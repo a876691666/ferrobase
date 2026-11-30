@@ -260,10 +260,10 @@ async fn list(
     let skip_total = param(&params, "skipTotal")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let sort_param = param(&params, "sort").map(String::as_str);
-    if let Err(error) = check_client_sort(&collection, sort_param, auth.as_ref()) {
-        return error.into_response();
-    }
-    let sort = record_sort(&collection, sort_param);
+    let sort = match client_sort(&collection, sort_param, is_superuser(auth.as_ref())) {
+        Ok(sort) => sort,
+        Err(error) => return error.into_response(),
+    };
     let offset = (page - 1).saturating_mul(per_page);
     let select_sql = format!(
         "SELECT * FROM {table}{where_sql} ORDER BY {sort} LIMIT {per_page} OFFSET {offset}"
@@ -1284,41 +1284,76 @@ fn compile_client_filter(
     .map_err(client_filter_error)
 }
 
-fn client_filter_error(error: FilterError) -> ApiError {
-    match error {
-        // PocketBase wraps the resolver error with an empty `BadRequestError`
-        // message, which is normalized to the generic text.
-        FilterError::NonFilterableField { .. } => ApiError::bad_request(GENERIC_BAD_REQUEST),
-        other => ApiError::bad_request(other.to_string()),
-    }
+/// Maps a client `?filter=` compilation error to Go's response envelope.
+///
+/// Go wraps every `searchProvider.Parse`/`Exec` error with
+/// `BadRequestError("", err)`; the empty message is normalized to the generic
+/// text and `safeErrorsData` serializes the wrapped error as `{}`, so the
+/// parser detail never reaches the client. That includes syntax errors, unknown
+/// fields, hidden fields, invalid macros and unsupported expressions.
+fn client_filter_error(_error: FilterError) -> ApiError {
+    ApiError::bad_request(GENERIC_BAD_REQUEST)
 }
 
-/// Rejects client `?sort=` fields the viewer may not filter by.
+/// Builds the `ORDER BY` clause for a client `?sort=` parameter.
 ///
-/// Go resolves every sort field with the same resolver instance that parsed the
-/// filter, so hidden fields are rejected for non-superusers exactly like hidden
-/// filter fields.
-fn check_client_sort(
+/// Mirrors Go's `search.ParseSortFromString` + `SortField.BuildExpr`:
+/// `@random` and `@rowid` are special keys, every other entry is resolved with
+/// the same field resolver that parsed the filter. An empty name (`sort=,`,
+/// `sort=-`), an unknown field, a hidden field for a non-superuser, a macro or
+/// any other non-column identifier (`@now`, `when.foo`) makes Go return the
+/// generic 400 envelope; the parser/resolver detail is never exposed.
+///
+/// Go additionally resolves dotted relation/JSON sort paths; Ferrobase rejects
+/// them instead of silently ignoring the requested order (documented gap).
+fn client_sort(
     collection: &Collection,
     sort: Option<&str>,
-    auth: Option<&AuthContext>,
-) -> Result<(), ApiError> {
-    if is_superuser(auth) {
-        return Ok(());
-    }
-    let Some(sort) = sort else {
-        return Ok(());
+    superuser: bool,
+) -> Result<String, ApiError> {
+    let Some(raw) = sort.filter(|value| !value.is_empty()) else {
+        // Go's `Provider.Parse` skips empty `sort` params; Ferrobase keeps its
+        // default `created DESC` order.
+        return Ok(default_record_sort(collection));
     };
-    for field in sort.split(',') {
-        let name = field.trim().trim_start_matches(['+', '-']);
+
+    let mut parts = Vec::with_capacity(raw.split(',').count());
+    for field in raw.split(',') {
+        let field = field.trim();
+        let (descending, name) = if let Some(name) = field.strip_prefix('-') {
+            (true, name)
+        } else {
+            (false, field.strip_prefix('+').unwrap_or(field))
+        };
         if name.is_empty() {
-            continue;
-        }
-        if collection.field(name).is_some_and(|field| field.hidden) {
             return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
         }
+        let direction = if descending { "DESC" } else { "ASC" };
+        match name {
+            "@random" => parts.push("RANDOM()".to_owned()),
+            "@rowid" => parts.push(format!("\"_rowid_\" {direction}")),
+            _ => {
+                let Some(field) = collection.field(name) else {
+                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+                };
+                if field.hidden && !superuser {
+                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+                }
+                parts.push(format!("{} {direction}", quote_identifier(name)));
+            }
+        }
     }
-    Ok(())
+    Ok(parts.join(", "))
+}
+
+/// Default record list order when no `sort` is requested (Ferrobase's
+/// pre-existing `created DESC` fallback).
+fn default_record_sort(collection: &Collection) -> String {
+    if collection.field("created").is_some() {
+        "created DESC".to_owned()
+    } else {
+        "id DESC".to_owned()
+    }
 }
 
 /// Shared resolver construction for rules and client filters.
@@ -1833,31 +1868,6 @@ fn hex(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-fn record_sort(collection: &Collection, sort: Option<&str>) -> String {
-    let Some(sort) = sort else {
-        return if collection.field("created").is_some() {
-            "created DESC".to_owned()
-        } else {
-            "id DESC".to_owned()
-        };
-    };
-    let (desc, name) = if let Some(name) = sort.strip_prefix('-') {
-        (true, name)
-    } else if let Some(name) = sort.strip_prefix('+') {
-        (false, name)
-    } else {
-        (false, sort)
-    };
-    if name.is_empty() || collection.field(name).is_none() {
-        return "id DESC".to_owned();
-    }
-    format!(
-        "{} {}",
-        quote_identifier(name),
-        if desc { "DESC" } else { "ASC" }
-    )
 }
 
 fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &str) -> ApiError {
@@ -5832,5 +5842,339 @@ mod realtime_tests {
             .await
             .expect("superuser hidden sort request");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn encode_query(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(byte as char);
+                }
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    }
+
+    async fn list_titles(router: &axum::Router, uri: &str) -> Vec<String> {
+        use tower::ServiceExt;
+
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", uri, None, &[], None))
+            .await
+            .expect("list request");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = json_response(response).await;
+        let mut titles: Vec<String> = body["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|item| item["title"].as_str().map(str::to_owned))
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    #[tokio::test]
+    async fn client_filter_and_sort_parse_errors_use_generic_envelope() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let notes = save_collection(&app, {
+            let mut collection = base_collection("client_errors", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &notes,
+            json!({"id": "clienterr000001", "title": "one"}),
+        )
+        .await;
+        let superuser = superuser_token(&app, "client_su_000001").await;
+
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/client_errors/records";
+
+        // Go wraps every client filter/sort failure with
+        // `BadRequestError("", err)`: the parser detail is never exposed and
+        // the data is always `{}`. This covers syntax errors, unknown fields,
+        // non-PocketBase macros and macro modifiers, for guests, users and
+        // superusers alike.
+        for query in [
+            "filter=title%20%3D",
+            "filter=unknown%20%3D%201",
+            "filter=%40today%20%3D%201",
+            "filter=%40week%20%3D%201",
+            "filter=%40now%3Aupper%20%3D%20%27X%27",
+            "filter=%40yesterday%3Alower%20%3D%20%27X%27",
+            "sort=unknown",
+            "sort=%2C",
+            "sort=-",
+            "sort=%40now",
+            "sort=title%20desc",
+        ] {
+            let uri = format!("{base}?{query}");
+            for authorization in [None, Some(superuser.as_str())] {
+                let response = router
+                    .clone()
+                    .oneshot(http_request("GET", &uri, authorization, &[], None))
+                    .await
+                    .expect("invalid client filter/sort request");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{uri} authorization={authorization:?}"
+                );
+                assert_eq!(
+                    json_response(response).await,
+                    json!({
+                        "status": 400,
+                        "message": GENERIC_BAD_REQUEST,
+                        "data": {},
+                    }),
+                    "{uri} authorization={authorization:?}"
+                );
+            }
+        }
+
+        // Valid sorts keep working, including Go's `@random`/`@rowid` keys and
+        // an empty `sort=` param (Go skips it).
+        for sort in [
+            "sort=title",
+            "sort=-title",
+            "sort=title%2C-id",
+            "sort=%2Btitle",
+            "sort=%40random",
+            "sort=-%40rowid",
+            "sort=",
+        ] {
+            let uri = format!("{base}?{sort}");
+            let response = router
+                .clone()
+                .oneshot(http_request("GET", &uri, Some(&superuser), &[], None))
+                .await
+                .expect("valid sort request");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_macros_filter_records_and_rules_use_go_utc_semantics() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let now = now_timestamp();
+        let notes = save_collection(&app, {
+            let mut collection = base_collection(
+                "time_notes_api",
+                vec![Field::text("title"), Field::date("when")],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        for (id, title, when) in [
+            ("timepast0000001", "past", "2000-06-15 12:00:00.000Z"),
+            ("timetoday000001", "today", now.as_str()),
+            ("timefuture00001", "future", "2999-01-01 00:00:00.000Z"),
+        ] {
+            insert_record(
+                &app,
+                &notes,
+                json!({"id": id, "title": title, "when": when}),
+            )
+            .await;
+        }
+
+        // The same macros are resolved inside collection rules.
+        let rules = save_collection(&app, {
+            let mut collection = base_collection(
+                "time_rules_api",
+                vec![Field::text("title"), Field::date("when")],
+            );
+            collection.list_rule = Some("when < @tomorrow".to_owned());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &rules,
+            json!({"id": "timepast0000002", "title": "past", "when": "2000-06-15 12:00:00.000Z"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &rules,
+            json!({"id": "timefuture00002", "title": "future", "when": "2999-01-01 00:00:00.000Z"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/time_notes_api/records";
+
+        let all = vec!["future".to_owned(), "past".to_owned(), "today".to_owned()];
+        for (filter, expected) in [
+            (
+                "when >= @todayStart && when <= @todayEnd",
+                vec!["today".to_owned()],
+            ),
+            ("when < @todayStart", vec!["past".to_owned()]),
+            ("when > @todayEnd", vec!["future".to_owned()]),
+            (
+                "when >= @monthStart && when <= @monthEnd",
+                vec!["today".to_owned()],
+            ),
+            (
+                "when >= @yearStart && when <= @yearEnd",
+                vec!["today".to_owned()],
+            ),
+            ("when < @yesterday", vec!["past".to_owned()]),
+            (
+                "when < @tomorrow",
+                vec!["past".to_owned(), "today".to_owned()],
+            ),
+            (
+                "@year >= 2000 && @month >= 1 && @month <= 12 && @day >= 1 \
+                 && @day <= 31 && @hour >= 0 && @hour <= 23 && @minute >= 0 \
+                 && @minute <= 59 && @second >= 0 && @second <= 59 \
+                 && @weekday >= 0 && @weekday <= 6",
+                all.clone(),
+            ),
+            ("@now > @yesterday && @now < @tomorrow", all.clone()),
+            (
+                "@todayStart < @todayEnd && @monthStart < @monthEnd \
+                 && @yearStart < @yearEnd",
+                all.clone(),
+            ),
+        ] {
+            let uri = format!("{base}?perPage=10&filter={}", encode_query(filter));
+            assert_eq!(list_titles(&router, &uri).await, expected, "{filter}");
+        }
+
+        // Collection rules resolve the macros too (guests included).
+        let rule_uri = format!(
+            "/api/collections/time_rules_api/records?filter={}",
+            encode_query("title != ''")
+        );
+        assert_eq!(
+            list_titles(&router, &rule_uri).await,
+            vec!["past".to_owned()]
+        );
+
+        // An invalid time macro in a client filter is the generic 400.
+        let invalid = format!("{base}?filter={}", encode_query("@today = 1"));
+        let response = router
+            .oneshot(http_request("GET", &invalid, None, &[], None))
+            .await
+            .expect("invalid macro request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_response(response).await,
+            json!({
+                "status": 400,
+                "message": GENERIC_BAD_REQUEST,
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_rule_resolves_request_body_relation_fields() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("body_rel_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let alice = insert_record(
+            &app,
+            &authors,
+            json!({"id": "bodyalice000001", "name": "Alice"}),
+        )
+        .await;
+        let bob = insert_record(
+            &app,
+            &authors,
+            json!({"id": "bodybob00000001", "name": "Bob"}),
+        )
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "body_rel_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            // Go joins the submitted relation id and checks the related
+            // record's field (`processRequestBodyRelationField`).
+            collection.update_rule = Some("@request.body.author.name = 'Alice'".to_owned());
+            collection
+        })
+        .await;
+        let alice_id = alice["id"].as_str().expect("alice id").to_owned();
+        let bob_id = bob["id"].as_str().expect("bob id").to_owned();
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "bodyrelpost0001", "title": "doc", "author": alice_id}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let uri = "/api/collections/body_rel_posts/records/bodyrelpost0001";
+
+        // Alice satisfies the rule through the joined relation.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "PATCH",
+                uri,
+                None,
+                &[],
+                Some(json!({"author": alice_id})),
+            ))
+            .await
+            .expect("alice relation update");
+        let status = response.status();
+        let body = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        // Bob does not (the rule sees his name, not his id).
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "PATCH",
+                uri,
+                None,
+                &[],
+                Some(json!({"author": bob_id})),
+            ))
+            .await
+            .expect("bob relation update");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // A missing relation value resolves to NULL, so the rule is false.
+        let response = router
+            .oneshot(http_request(
+                "PATCH",
+                uri,
+                None,
+                &[],
+                Some(json!({"title": "renamed"})),
+            ))
+            .await
+            .expect("missing relation update");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

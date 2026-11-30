@@ -12,7 +12,11 @@
 //! - `@request.auth.<path>` (relation paths from the authenticated record);
 //! - JSON/geoPoint sub-paths (`data.a.b`, `point.lat`) through
 //!   `JSON_EXTRACT`, with PocketBase's `NULL` fallback disabled;
-//! - `@now`.
+//! - every PocketBase time macro (`@now`, `@yesterday`, `@tomorrow`,
+//!   `@second`, `@minute`, `@hour`, `@day`, `@month`, `@weekday`, `@year`,
+//!   `@todayStart`, `@todayEnd`, `@monthStart`, `@monthEnd`, `@yearStart`,
+//!   `@yearEnd`) with Go's UTC date semantics and
+//!   `YYYY-MM-DD HH:MM:SS.sssZ` formatting;
 //!
 //! # SQL shape
 //!
@@ -50,7 +54,9 @@
 //! `@request.query.*` and `@request.body.*` are bound through
 //! [`FilterCompiler::with_request`]/[`FilterCompiler::with_body`]. Missing
 //! request values (including an unbound method) resolve to `NULL`, matching
-//! PocketBase's `resolveStaticRequestField`.
+//! PocketBase's `resolveStaticRequestField`. `@request.body.<relation>.<path>`
+//! joins the relation collection against the submitted relation id(s), like
+//! PocketBase's `processRequestBodyRelationField`.
 //!
 //! Client `?filter=`/`?sort=` parameters are compiled with
 //! [`FilterCompiler::with_allow_hidden_fields`]`(false)` for non-superusers, so
@@ -63,20 +69,22 @@
 //! - Joined collections' own `listRule` restrictions are not enforced
 //!   (PocketBase additionally requires a non-nil `listRule` on a joined
 //!   collection when `allowHiddenFields` is disabled).
-//! - Time macros other than `@now` are not resolved.
 //! - SQL functions with relation-path arguments are rejected.
 //! - The standalone `:each` modifier keeps `ferrobase-filter`'s documented
 //!   any-value semantics; PocketBase additionally requires every multi-value
 //!   element to match for non-`?` operators.
-//! - `@request.body.<relation>.<field>` paths resolve from the raw submitted
-//!   body instead of joining the relation collection.
+//! - `@request.body.<relation>.<path>` uses a stable join alias instead of
+//!   PocketBase's per-resolution random suffix; the resulting SQL semantics are
+//!   the same.
 
+use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
 use ferrobase_filter::{
     FilterError, MacroKind, MacroRef, NullFallback, RelationJoin, RelationPath, ResolvedField,
     Resolver, TimeMacro, parse, quote_identifier,
 };
 use serde_json::Value;
 
+use crate::util::{format_datetime, parse_datetime};
 use crate::{Collection, Field, FieldType};
 
 /// Maximum number of relation hops accepted in a single path.
@@ -164,7 +172,8 @@ impl<'a> FilterCompiler<'a> {
         self
     }
 
-    /// Overrides the `@now` value (useful for deterministic tests).
+    /// Overrides the UTC instant used by every time macro (useful for
+    /// deterministic tests).
     #[must_use]
     pub fn with_now(mut self, now: impl Into<String>) -> Self {
         self.now = now.into();
@@ -281,7 +290,7 @@ impl<'a> RecordFilterResolver<'a> {
         self
     }
 
-    /// Overrides the `@now` value.
+    /// Overrides the UTC instant used by every time macro.
     #[must_use]
     pub fn with_now(mut self, now: impl Into<String>) -> Self {
         self.now = now.into();
@@ -339,15 +348,36 @@ impl<'a> RecordFilterResolver<'a> {
             .find(|collection| collection.name == name_or_id || collection.id == name_or_id)
     }
 
-    /// Resolves `@request.body.<path>` against the submitted request body.
+    /// Resolves `@request.body.<path>`.
     ///
-    /// Mirrors `resolveStaticRequestField`: missing keys, a missing body and
-    /// non-object intermediate values all resolve to `NULL`. Plain scalars are
-    /// bound as parameters; arrays and objects are bound as their JSON text
-    /// (Go falls back to `json.Marshal` for non-castable values).
-    fn resolve_body(&self, path: &[String]) -> ResolvedField {
+    /// `@request.body.<relation>.<path>` follows PocketBase's
+    /// `processRequestBodyRelationField`: the referenced collection is joined
+    /// against the submitted relation id(s), so a rule such as
+    /// `@request.body.author.name = 'Alice'` checks the joined record instead
+    /// of the raw id string. A missing relation value resolves to `NULL`.
+    ///
+    /// Every other path mirrors `resolveStaticRequestField`: missing keys, a
+    /// missing body and non-object intermediate values all resolve to `NULL`.
+    /// Plain scalars are bound as parameters; arrays and objects are bound as
+    /// their JSON text (Go falls back to `json.Marshal` for non-castable
+    /// values).
+    fn resolve_body(
+        &mut self,
+        path: &[String],
+        canonical: &str,
+    ) -> Result<ResolvedField, FilterError> {
+        // Go only takes the relation join branch when the first path segment is
+        // a known relation field of the base collection (`bodyField.Type() ==
+        // FieldTypeRelation && totalProps > 3`).
+        if path.len() > 1
+            && let Some(field) = self.base.field(&path[0])
+            && field.field_type == FieldType::Relation
+        {
+            return self.resolve_body_relation(field, &path[1..], canonical);
+        }
+
         let Some(body) = self.body.as_ref() else {
-            return null_field();
+            return Ok(null_field());
         };
         let mut current = body.get(path.first().map(String::as_str).unwrap_or_default());
         for segment in path.iter().skip(1) {
@@ -355,13 +385,115 @@ impl<'a> RecordFilterResolver<'a> {
                 .and_then(Value::as_object)
                 .and_then(|object| object.get(segment));
         }
-        match current {
+        Ok(match current {
             None | Some(Value::Null) => null_field(),
             Some(value @ (Value::String(_) | Value::Bool(_) | Value::Number(_))) => {
                 param_field(value.clone())
             }
             Some(value) => param_field(value.to_string()),
+        })
+    }
+
+    /// Joins the collection of a `@request.body.<relation>` field and walks the
+    /// remaining path (`@request.body.author.name` → authors join + `name`).
+    fn resolve_body_relation(
+        &mut self,
+        field: &'a Field,
+        rest: &[String],
+        canonical: &str,
+    ) -> Result<ResolvedField, FilterError> {
+        let options = field.as_relation().map_err(|_| unresolved(canonical))?;
+        let target = self
+            .find_collection(&options.collection_id)
+            .ok_or_else(|| unresolved(canonical))?;
+        let ids = self.body_relation_ids(&field.name);
+        if ids.is_empty() {
+            return Ok(null_field());
         }
+
+        let alias = format!(
+            "__data_{}_{}",
+            columnify(&target.name),
+            columnify(&field.name)
+        );
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let join = RelationJoin::new(
+            quote_identifier(&target.name),
+            alias.clone(),
+            format!(
+                "{}.{} IN ({placeholders})",
+                quote_identifier(&alias),
+                quote_identifier("id")
+            ),
+        )
+        .with_params(ids.into_iter().map(Value::String));
+        let state = WalkState {
+            collection: target,
+            alias,
+            joins: vec![join],
+        };
+        let segments: Vec<&str> = rest.iter().map(String::as_str).collect();
+        self.walk(state, &segments, canonical)
+    }
+
+    /// Reads the submitted relation id(s) for `field` like Go's
+    /// `list.ToUniqueStringSlice`: a single string (or a JSON encoded array in
+    /// a multipart string), an array of strings/numbers and numbers are all
+    /// accepted; empty values and duplicates are dropped in order.
+    fn body_relation_ids(&self, field: &str) -> Vec<String> {
+        let Some(value) = self.body.as_ref().and_then(|body| body.get(field)) else {
+            return Vec::new();
+        };
+
+        let mut ids = Vec::new();
+        match value {
+            Value::Null | Value::Object(_) => {}
+            Value::String(text) if text.is_empty() => {}
+            Value::String(text) => {
+                if text.contains('[') {
+                    // Go unmarshals into `[]string`; anything that is not a
+                    // JSON string array (including `[1]`) falls back to the
+                    // raw string as a single id.
+                    match serde_json::from_str::<Vec<String>>(text) {
+                        Ok(items) => ids.extend(items),
+                        Err(_) => ids.push(text.clone()),
+                    }
+                } else {
+                    ids.push(text.clone());
+                }
+            }
+            Value::Array(items) => ids.extend(items.iter().filter_map(json_id_string)),
+            other => {
+                if let Some(id) = json_id_string(other) {
+                    ids.push(id);
+                }
+            }
+        }
+
+        // Go's `NonzeroUniques`: drop empty values, keep first-seen order.
+        let mut seen = std::collections::BTreeSet::new();
+        ids.retain(|id| !id.is_empty() && seen.insert(id.clone()));
+        ids
+    }
+
+    /// Resolves a PocketBase time macro against the compiler's UTC "now".
+    ///
+    /// Go looks the raw token up in its macro table *before* the field resolver
+    /// runs, so a modifier makes the token a non-macro (`@now:upper` fails to
+    /// resolve and the whole filter is rejected). Ferrobase parses the modifier
+    /// separately, so it is rejected here explicitly.
+    fn resolve_time_macro(
+        &self,
+        time: TimeMacro,
+        mac: &MacroRef,
+    ) -> Result<ResolvedField, FilterError> {
+        if mac.modifier.is_some() {
+            return Err(FilterError::UnresolvedMacro {
+                macro_name: mac.canonical_with_modifier(),
+                offset: mac.offset,
+            });
+        }
+        Ok(param_field(time_macro_value(&self.now, time)))
     }
 
     /// Resolves a plain dotted identifier from the base collection.
@@ -681,11 +813,7 @@ impl Resolver for RecordFilterResolver<'_> {
 
     fn resolve_macro(&mut self, mac: &MacroRef) -> Result<ResolvedField, FilterError> {
         match &mac.kind {
-            MacroKind::Time(TimeMacro::Now) => Ok(param_field(self.now.clone())),
-            MacroKind::Time(_) => Err(FilterError::UnresolvedMacro {
-                macro_name: mac.canonical_with_modifier(),
-                offset: mac.offset,
-            }),
+            MacroKind::Time(time) => self.resolve_time_macro(*time, mac),
             MacroKind::Request { root, path } if root == "auth" => {
                 self.resolve_auth(path, &mac.canonical())
             }
@@ -711,7 +839,9 @@ impl Resolver for RecordFilterResolver<'_> {
                 .cloned()
                 .map(param_field)
                 .unwrap_or_else(null_field)),
-            MacroKind::Request { root, path } if root == "body" => Ok(self.resolve_body(path)),
+            MacroKind::Request { root, path } if root == "body" => {
+                self.resolve_body(path, &mac.canonical())
+            }
             MacroKind::Request { .. } => Err(FilterError::UnresolvedMacro {
                 macro_name: mac.canonical_with_modifier(),
                 offset: mac.offset,
@@ -762,6 +892,83 @@ fn unresolved_macro(macro_name: &str) -> FilterError {
     FilterError::UnresolvedMacro {
         macro_name: macro_name.to_owned(),
         offset: 0,
+    }
+}
+
+/// Evaluates a PocketBase time macro against a UTC "now".
+///
+/// Mirrors `tools/search/identifier_macros.go` exactly:
+/// `@now`/`@yesterday`/`@tomorrow` are the shifted instants,
+/// `@todayStart`/`@todayEnd`/`@monthStart`/`@monthEnd`/`@yearStart`/
+/// `@yearEnd` are the UTC day/month/year boundaries (end boundaries are
+/// `23:59:59.999Z`, matching Go's nanosecond `999999999` truncated by the
+/// datetime formatter), and `@second`..`@year` are plain integers.
+fn time_macro_value(now: &str, time: TimeMacro) -> Value {
+    // `with_now` defaults to `now_timestamp()`, so parsing only fails for a
+    // malformed test/manual override; fall back to the current instant then.
+    let now = parse_datetime(now).unwrap_or_else(Utc::now);
+    let date = now.date_naive();
+    match time {
+        TimeMacro::Now => Value::from(format_datetime(now)),
+        TimeMacro::Yesterday => Value::from(format_datetime(now - Duration::days(1))),
+        TimeMacro::Tomorrow => Value::from(format_datetime(now + Duration::days(1))),
+        TimeMacro::Second => Value::from(i64::from(now.second())),
+        TimeMacro::Minute => Value::from(i64::from(now.minute())),
+        TimeMacro::Hour => Value::from(i64::from(now.hour())),
+        TimeMacro::Day => Value::from(i64::from(now.day())),
+        TimeMacro::Month => Value::from(i64::from(now.month())),
+        // Go's `time.Weekday` is Sunday=0..Saturday=6.
+        TimeMacro::Weekday => Value::from(i64::from(now.weekday().num_days_from_sunday())),
+        TimeMacro::Year => Value::from(i64::from(now.year())),
+        TimeMacro::TodayStart => Value::from(day_boundary(date, false)),
+        TimeMacro::TodayEnd => Value::from(day_boundary(date, true)),
+        TimeMacro::MonthStart => Value::from(day_boundary(
+            NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap_or(date),
+            false,
+        )),
+        TimeMacro::MonthEnd => Value::from(day_boundary(last_day_of_month(date), true)),
+        TimeMacro::YearStart => Value::from(day_boundary(
+            NaiveDate::from_ymd_opt(now.year(), 1, 1).unwrap_or(date),
+            false,
+        )),
+        TimeMacro::YearEnd => Value::from(day_boundary(
+            NaiveDate::from_ymd_opt(now.year(), 12, 31).unwrap_or(date),
+            true,
+        )),
+    }
+}
+
+/// Formats a UTC date at PocketBase's start/end of day, e.g.
+/// `2026-01-02 00:00:00.000Z` or `2026-01-02 23:59:59.999Z`.
+fn day_boundary(date: NaiveDate, end: bool) -> String {
+    let date = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+    if end {
+        format!("{date} 23:59:59.999Z")
+    } else {
+        format!("{date} 00:00:00.000Z")
+    }
+}
+
+/// Returns the last UTC day of `date`'s month (Go's `@monthEnd`).
+fn last_day_of_month(date: NaiveDate) -> NaiveDate {
+    let (year, month) = (date.year(), date.month());
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|first| first.pred_opt())
+        .unwrap_or(date)
+}
+
+/// Casts one JSON value the way Go's `cast.ToString` does for request bodies.
+fn json_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
     }
 }
 

@@ -7,6 +7,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
+
 /// CRC32 (IEEE 802.3) checksum, matching Go's `crc32.ChecksumIEEE`.
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
@@ -109,6 +111,44 @@ fn timestamp_from_unix(secs: i64, millis: u32) -> String {
     let minute = (secs_of_day % 3_600) / 60;
     let second = secs_of_day % 60;
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Parses a PocketBase datetime (`YYYY-MM-DD HH:MM:SS[.sss]Z`, RFC 3339, or a
+/// naive `YYYY-MM-DD HH:MM:SS`) into a UTC instant.
+///
+/// PocketBase's `types.DateTime` stores UTC, so an explicit non-UTC offset is
+/// converted to UTC instead of being kept as-is.
+pub(crate) fn parse_datetime(value: &str) -> Option<DateTime<Utc>> {
+    let trimmed = value.trim();
+
+    // `types.DateTime` values use a space separator; RFC 3339 requires `T`.
+    let rfc3339 = trimmed.replace(' ', "T");
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(&rfc3339) {
+        return Some(datetime.with_timezone(&Utc));
+    }
+
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, format) {
+            return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+        }
+    }
+
+    None
+}
+
+/// Formats a UTC instant exactly like Go's `types.DateTime.String()`
+/// (`2006-01-02 15:04:05.000Z`): milliseconds are truncated, not rounded.
+pub(crate) fn format_datetime(datetime: DateTime<Utc>) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}Z",
+        datetime.year(),
+        datetime.month(),
+        datetime.day(),
+        datetime.hour(),
+        datetime.minute(),
+        datetime.second(),
+        datetime.timestamp_subsec_millis(),
+    )
 }
 
 // Howard Hinnant's `civil_from_days` algorithm.

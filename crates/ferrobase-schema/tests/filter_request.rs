@@ -22,6 +22,7 @@ fn collections() -> Vec<Collection> {
     posts.add_field(Field::text("title"));
     posts.add_field(Field::text("secret").with_hidden(true));
     posts.add_field(Field::relation("author", &authors.id, 1));
+    posts.add_field(Field::relation("reviewers", &authors.id, 3));
     posts.add_field(Field::relation("hidden_author", &authors.id, 1).with_hidden(true));
     posts.add_field(Field::json("data"));
     posts.prepare_for_save();
@@ -128,6 +129,76 @@ fn request_body_macros_read_submitted_values() {
         .compile("@request.body.title = 'Draft'")
         .expect("unbound body is NULL");
     assert_eq!(compiled.params, vec![json!("Draft")], "{}", compiled.sql);
+}
+
+#[test]
+fn request_body_relation_paths_join_the_referenced_collection() {
+    let collections = collections();
+    let base = &collections[1];
+    let body = |value: serde_json::Value| value.as_object().cloned().expect("object body");
+
+    // `@request.body.author.name` joins the authors collection against the
+    // submitted relation id (Go's `processRequestBodyRelationField`).
+    let compiled = compiler(&collections, base)
+        .with_body(body(json!({"author": "author000000001"})))
+        .compile("@request.body.author.name = 'Alice'")
+        .expect("compile body relation macro");
+    assert!(compiled.sql.contains("req_authors"), "{}", compiled.sql);
+    assert!(
+        compiled.params.contains(&json!("author000000001")),
+        "{:?}",
+        compiled.params
+    );
+    assert!(
+        compiled.params.contains(&json!("Alice")),
+        "{:?}",
+        compiled.params
+    );
+
+    // Multiple values are de-duplicated and empty ids dropped, like Go's
+    // `list.ToUniqueStringSlice` + `NonzeroUniques`; the join ON parameters are
+    // repeated for the EXISTS/NOT EXISTS pair.
+    let compiled = compiler(&collections, base)
+        .with_body(body(json!({"reviewers": ["a1", "a2", "a1", ""]})))
+        .compile("@request.body.reviewers.name = 'Alice'")
+        .expect("compile multi-value body relation macro");
+    assert_eq!(
+        compiled
+            .params
+            .iter()
+            .filter(|value| **value == json!("a1"))
+            .count(),
+        2,
+        "{:?}",
+        compiled.params
+    );
+    assert!(
+        compiled.params.contains(&json!("a2")),
+        "{:?}",
+        compiled.params
+    );
+    assert!(
+        !compiled.params.contains(&json!("")),
+        "{:?}",
+        compiled.params
+    );
+
+    // A JSON encoded array in a multipart string is decoded as well.
+    let compiled = compiler(&collections, base)
+        .with_body(body(json!({"author": "[\"a1\",\"a2\"]"})))
+        .compile("@request.body.author.name = 'Alice'")
+        .expect("compile JSON encoded body relation ids");
+    for expected in [json!("a1"), json!("a2")] {
+        assert!(compiled.params.contains(&expected), "{:?}", compiled.params);
+    }
+
+    // A missing relation value resolves to NULL and adds no join.
+    let compiled = compiler(&collections, base)
+        .with_body(body(json!({"title": "no relation"})))
+        .compile("@request.body.author.name = 'Alice'")
+        .expect("missing body relation is NULL");
+    assert!(!compiled.sql.contains("req_authors"), "{}", compiled.sql);
+    assert_eq!(compiled.params, vec![json!("Alice")], "{}", compiled.sql);
 }
 
 #[test]
