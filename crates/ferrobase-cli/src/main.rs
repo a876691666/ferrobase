@@ -8,8 +8,9 @@
 //!
 //! JavaScript hooks are intentionally unsupported: `--hooksDir` is rejected
 //! with an explicit message, while `--hooksPool`/`--hooksWatch` are accepted
-//! for command-line compatibility and warned about. `--https` is rejected with
-//! a clear message because TLS/ACME is out of scope.
+//! for command-line compatibility and warned about. `--https` terminates TLS
+//! in-process: ACME (HTTP-01) for DNS domains and a cached self-signed
+//! certificate for IP/localhost listeners. See [`tls`].
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 mod migrate;
 mod migrations;
+mod tls;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -193,7 +195,11 @@ struct ServeArgs {
     #[arg(long, value_name = "ADDR")]
     http: Option<String>,
 
-    /// Rejected: TLS/ACME is not supported. Terminate TLS in a reverse proxy.
+    /// TLS listen address, e.g. 127.0.0.1:8443.
+    ///
+    /// DNS domains use ACME (HTTP-01) and IP/localhost hosts use a cached,
+    /// self-signed certificate; both are stored in `<dir>/.autocert_cache`.
+    /// Incoming HTTP traffic is redirected to HTTPS, like PocketBase.
     #[arg(long, value_name = "ADDR")]
     https: Option<String>,
 
@@ -206,7 +212,10 @@ struct ServeArgs {
     )]
     origins: Vec<String>,
 
-    /// Optional certificate domain(s), accepted for PocketBase compatibility.
+    /// Optional certificate domain(s) for ACME/HTTPS (PocketBase-compatible).
+    ///
+    /// Domain arguments default the HTTP listener to `0.0.0.0:80` and enable
+    /// HTTPS (also `0.0.0.0:443` by default) with an ACME certificate.
     #[arg(value_name = "DOMAIN")]
     domains: Vec<String>,
 }
@@ -324,10 +333,25 @@ fn print_help_for(name: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolves `serve`'s listener/config and rejects unsupported flags.
+/// A resolved `serve` invocation: config, domain arguments and TLS listener.
+#[derive(Debug)]
+struct ServeSetup {
+    config: Config,
+    domains: Vec<String>,
+    https_addr: Option<SocketAddr>,
+}
+
+/// Resolves `serve`'s listener/config.
 ///
-/// This is kept free of I/O so flag behavior is unit-testable.
-fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<(Config, Vec<String>)> {
+/// This is kept free of I/O so flag behavior is unit-testable. Listener
+/// defaults match PocketBase's `cmd/serve.go`:
+///
+/// * no domain args: HTTP `127.0.0.1:8090`, no TLS unless `--https` is set;
+/// * domain args: HTTP `0.0.0.0:80` and HTTPS `0.0.0.0:443`;
+/// * an explicit non-empty `--http`/`--https` always wins, and `--https ""`
+///   disables TLS only when no domain args are present (Go fills the HTTPS
+///   default back in for the domain form).
+fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<ServeSetup> {
     migrate::reject_explicit_migrations_dir(flags.migrations_dir.as_deref())?;
     if let Some(hooks_dir) = &flags.hooks_dir
         && !hooks_dir.as_os_str().is_empty()
@@ -336,14 +360,6 @@ fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<(Con
             "--hooksDir={} is not supported: Ferrobase has no JavaScript hooks; \
              compile a Rust Plugin into the binary instead",
             hooks_dir.display()
-        );
-    }
-    if let Some(https) = &args.https
-        && !https.trim().is_empty()
-    {
-        anyhow::bail!(
-            "--https={https} is not supported: Ferrobase does not terminate TLS/ACME; \
-             put a reverse proxy (Caddy, nginx, ...) in front of --http"
         );
     }
 
@@ -362,8 +378,30 @@ fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<(Con
             }
         });
     let addr = parse_http_addr(&http)?;
+    let https_addr = resolve_https_addr(args.https.as_deref(), &domains)?;
 
-    Ok((flags.serve_config(addr, args), domains))
+    Ok(ServeSetup {
+        config: flags.serve_config(addr, args),
+        domains,
+        https_addr,
+    })
+}
+
+/// Applies PocketBase's `--https`/domain defaults.
+fn resolve_https_addr(
+    value: Option<&str>,
+    domains: &[String],
+) -> anyhow::Result<Option<SocketAddr>> {
+    match value.map(str::trim) {
+        Some("") | None => {
+            if domains.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(parse_http_addr("0.0.0.0:443")?))
+            }
+        }
+        Some(value) => Ok(Some(parse_http_addr(value)?)),
+    }
 }
 
 /// Trims entries, splits comma-separated values and restores the `*` default.
@@ -394,46 +432,53 @@ fn normalize_domains(domains: &[String]) -> Vec<String> {
 }
 
 async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
-    let (config, domains) = resolve_serve(&flags, &args)?;
+    let ServeSetup {
+        config,
+        domains,
+        https_addr,
+    } = resolve_serve(&flags, &args)?;
     // Refuse to boot when the deployment still relies on PocketBase JS
     // migrations: booting silently would serve a schema that was never applied.
     migrate::reject_user_js_migrations(&config.data_dir, flags.migrations_dir.as_deref())?;
     init_tracing(flags.dev);
     warn_ignored_hooks(&flags);
-    if !domains.is_empty() {
-        tracing::warn!(
-            domains = %domains.join(","),
-            "domain arguments configure the HTTP listener default only; \
-             TLS/ACME is not supported, terminate TLS in a reverse proxy"
-        );
-    }
     tracing::debug!(
         automigrate = flags.automigrate,
         "Ferrobase does not generate migrations from collection changes"
     );
 
-    let addr = config.http_addr;
+    let http_addr = config.http_addr;
+    let data_dir = config.data_dir.clone();
+    let tls_plan = https_addr
+        .map(|https_addr| tls::plan(https_addr, http_addr, &domains))
+        .transpose()?;
+
     let mut app = App::new(config);
     app.bootstrap().await?;
     // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
     // registers the default jobs.
     app.start_cron()?;
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let local_addr = listener.local_addr()?;
-    tracing::info!(address = %local_addr, "Server started");
-
     let app = Arc::new(app);
     let router = ferrobase_api::router(Arc::clone(&app));
 
-    // Expose the peer address so request logs can record `remoteIP` like
-    // PocketBase does.
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    match tls_plan {
+        Some(plan) => serve_tls(plan, &data_dir, router).await?,
+        None => {
+            let listener = tokio::net::TcpListener::bind(http_addr).await?;
+            let local_addr = listener.local_addr()?;
+            tracing::info!(address = %local_addr, "Server started");
+
+            // Expose the peer address so request logs can record `remoteIP`
+            // like PocketBase does.
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+        }
+    }
 
     // `OnBootstrapClear`/`OnTerminate` stop the ticker before the app is
     // released.
@@ -442,6 +487,122 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
         app.shutdown();
     }
     Ok(())
+}
+
+/// Starts the HTTPS listener plus PocketBase's plain HTTP redirect listener.
+///
+/// Go ignores errors from the redirect listener (it is started with
+/// `go http.ListenAndServe(...)`), so a busy `--http` port must not stop the
+/// HTTPS server; we log a warning instead. The HTTPS listener itself is bound
+/// before the banner is logged, so a busy port fails the command like Go's
+/// `net.Listen` error path.
+async fn serve_tls(
+    plan: tls::TlsPlan,
+    data_dir: &std::path::Path,
+    router: axum::Router,
+) -> anyhow::Result<()> {
+    tls::install_crypto_provider();
+
+    let router = tls::with_www_redirects(router, plan.www_redirects.clone());
+    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+
+    let listener = std::net::TcpListener::bind(plan.https_addr)
+        .map_err(|err| anyhow::anyhow!("failed to listen on https {}: {err}", plan.https_addr))?;
+    listener.set_nonblocking(true)?;
+    let bound_addr = listener.local_addr()?;
+
+    match &plan.certificate {
+        tls::CertificatePlan::Local { hosts } => {
+            let certificate = tls::ensure_local_certificate(data_dir, hosts)?;
+            let config = tls::local_server_config(&certificate)?;
+            tracing::info!(
+                address = %plan.base_url,
+                https_address = %bound_addr,
+                http_address = %plan.http_addr,
+                certificate = plan.certificate.label(),
+                certificate_file = %certificate.cert_path.display(),
+                generated = certificate.generated,
+                "Server started"
+            );
+
+            let http_task = spawn_http_redirect(
+                plan.http_addr,
+                tls::redirect_router(plan.allowed_hosts.clone(), None),
+            );
+            let server = axum_server::from_tcp_rustls(
+                listener,
+                axum_server::tls_rustls::RustlsConfig::from_config(config),
+            )?
+            .serve(make_service);
+
+            let result = tokio::select! {
+                result = server => result,
+                () = shutdown_signal() => {
+                    tracing::info!("Shutdown signal received");
+                    Ok(())
+                }
+            };
+            http_task.abort();
+            result?;
+        }
+        tls::CertificatePlan::Acme { domains } => {
+            let (state, resolver, acceptor) = tls::acme_state(data_dir, domains)?;
+            let acme_task =
+                tls::spawn_acme_state(state, data_dir.join(tls::AUTOCERT_CACHE_DIR_NAME));
+            tracing::info!(
+                address = %plan.base_url,
+                https_address = %bound_addr,
+                http_address = %plan.http_addr,
+                certificate = plan.certificate.label(),
+                "Server started"
+            );
+
+            let http_task = spawn_http_redirect(
+                plan.http_addr,
+                tls::redirect_router(plan.allowed_hosts.clone(), Some(resolver)),
+            );
+            let server = axum_server::from_tcp(listener)?
+                .acceptor(acceptor)
+                .serve(make_service);
+
+            let result = tokio::select! {
+                result = server => result,
+                () = shutdown_signal() => {
+                    tracing::info!("Shutdown signal received");
+                    Ok(())
+                }
+            };
+            http_task.abort();
+            acme_task.abort();
+            result?;
+        }
+    }
+    Ok(())
+}
+
+/// Spawns the plain HTTP listener used in HTTPS mode.
+fn spawn_http_redirect(addr: SocketAddr, router: axum::Router) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let local_addr = listener.local_addr().unwrap_or(addr);
+                tracing::info!(
+                    address = %local_addr,
+                    "HTTP->HTTPS redirect listener started"
+                );
+                if let Err(err) = axum::serve(listener, router).await {
+                    tracing::warn!(error = %err, "HTTP->HTTPS redirect listener stopped");
+                }
+            }
+            // PocketBase ignores this error as well (the goroutine result is
+            // discarded); HTTPS keeps serving.
+            Err(err) => tracing::warn!(
+                address = %addr,
+                error = %err,
+                "failed to start the HTTP->HTTPS redirect listener"
+            ),
+        }
+    })
 }
 
 /// JS hooks flags are accepted for command-line compatibility but warned about,
@@ -1054,7 +1215,9 @@ mod tests {
     #[test]
     fn serve_defaults_match_pocketbase() {
         let (flags, args) = parse_serve(&["ferrobase", "serve"]);
-        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        let config = setup.config;
+        let domains = setup.domains;
 
         assert!(!flags.dev);
         assert!(flags.automigrate);
@@ -1091,7 +1254,7 @@ mod tests {
             "--encryptionEnv",
             "PB_ENC_KEY",
         ]);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
 
         assert!(flags.dev);
         assert_eq!(flags.query_timeout, Duration::from_secs(7));
@@ -1127,12 +1290,12 @@ mod tests {
     fn index_fallback_defaults_true_and_accepts_false() {
         let (flags, args) = parse_serve(&["ferrobase", "serve"]);
         assert!(flags.index_fallback);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert!(config.index_fallback);
 
         let (flags, args) = parse_serve(&["ferrobase", "serve", "--indexFallback=false"]);
         assert!(!flags.index_fallback);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert!(!config.index_fallback);
 
         let (flags, _) = parse_serve(&["ferrobase", "serve", "--indexFallback"]);
@@ -1142,7 +1305,7 @@ mod tests {
     #[test]
     fn query_timeout_zero_falls_back_to_thirty_seconds() {
         let (flags, args) = parse_serve(&["ferrobase", "serve", "--queryTimeout", "0"]);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert_eq!(config.query_timeout, Duration::from_secs(30));
     }
 
@@ -1157,7 +1320,7 @@ mod tests {
             "--origins",
             "https://a.example,https://b.example",
         ]);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert_eq!(
             config.allowed_origins,
             vec!["https://a.example", "https://b.example"]
@@ -1165,16 +1328,19 @@ mod tests {
 
         // PocketBase's StringSlice + Serve fall back to `*` when empty.
         let (flags, args) = parse_serve(&["ferrobase", "serve", "--origins", ""]);
-        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert_eq!(config.allowed_origins, vec!["*"]);
     }
 
     #[test]
-    fn domain_args_change_the_http_default_and_are_accepted() {
+    fn domain_args_change_the_http_default_and_enable_tls() {
         let (flags, args) = parse_serve(&["ferrobase", "serve", "example.com"]);
-        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
-        assert_eq!(domains, vec!["example.com"]);
-        assert_eq!(config.http_addr, "0.0.0.0:80".parse().unwrap());
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.domains, vec!["example.com"]);
+        assert_eq!(setup.config.http_addr, "0.0.0.0:80".parse().unwrap());
+        // PocketBase defaults HTTPS to :443 whenever domain args are given,
+        // even without an explicit --https.
+        assert_eq!(setup.https_addr, Some("0.0.0.0:443".parse().unwrap()));
 
         let (flags, args) = parse_serve(&[
             "ferrobase",
@@ -1183,23 +1349,43 @@ mod tests {
             "--http",
             "127.0.0.1:9543",
         ]);
-        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
-        assert_eq!(domains, vec!["example.com", "www.example.com"]);
-        assert_eq!(config.http_addr, "127.0.0.1:9543".parse().unwrap());
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.domains, vec!["example.com", "www.example.com"]);
+        assert_eq!(setup.config.http_addr, "127.0.0.1:9543".parse().unwrap());
+        assert_eq!(setup.https_addr, Some("0.0.0.0:443".parse().unwrap()));
     }
 
     #[test]
-    fn https_is_rejected_with_a_clear_error() {
-        let (flags, args) = parse_serve(&["ferrobase", "serve", "--https", ":443"]);
-        let err = resolve_serve(&flags, &args).expect_err("https must be rejected");
-        assert!(err.to_string().contains("--https=:443 is not supported"));
-        assert!(err.to_string().contains("does not terminate TLS/ACME"));
+    fn https_flag_is_resolved_and_keeps_the_http_redirect_listener() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--https", ":8443"]);
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.https_addr, Some("0.0.0.0:8443".parse().unwrap()));
+        // Go keeps the HTTP default (127.0.0.1:8090) for the redirect server.
+        assert_eq!(setup.config.http_addr, "127.0.0.1:8090".parse().unwrap());
+
+        let (flags, args) = parse_serve(&[
+            "ferrobase",
+            "serve",
+            "--https",
+            "127.0.0.1:9443",
+            "--http",
+            "127.0.0.1:9080",
+        ]);
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.https_addr, Some("127.0.0.1:9443".parse().unwrap()));
+        assert_eq!(setup.config.http_addr, "127.0.0.1:9080".parse().unwrap());
     }
 
     #[test]
-    fn empty_https_means_no_tls_like_pocketbase() {
+    fn empty_https_means_no_tls_only_without_domains() {
         let (flags, args) = parse_serve(&["ferrobase", "serve", "--https", ""]);
-        assert!(resolve_serve(&flags, &args).is_ok());
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.https_addr, None);
+
+        // Go's cmd/serve.go fills the HTTPS default back in for domains.
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "example.com", "--https", ""]);
+        let setup = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(setup.https_addr, Some("0.0.0.0:443".parse().unwrap()));
     }
 
     #[test]

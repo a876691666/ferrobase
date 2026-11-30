@@ -16,7 +16,8 @@
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ connect, subscribe options, rules, filters, visibility |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ✅ local/S3, conditional responses, protected `viewRule`, view-collection file resolution (`FindRecordByViewFile`) |
 | Admin UI assets (`ui/dist`) | Dashboard works unchanged | ✅ byte-identical; 15/15 Playwright |
-| CLI flags (`serve --http --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME not implemented; `--migrationsDir`/JS migrations rejected loudly |
+| CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir`/JS migrations rejected loudly |
+| TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
 
