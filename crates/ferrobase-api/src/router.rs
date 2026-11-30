@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -185,7 +184,19 @@ pub fn router_with_request_log(
         .fallback(public_or_not_found)
         .with_state(app.clone())
         .merge(ui)
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        // PocketBase's `pbBodyLimit` (-990): after the security, log, auth and
+        // rate-limit layers, before every route handler. It owns the 32 MiB
+        // global limit (with the batch/backup/record exceptions).
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            crate::body_limit::middleware,
+        ))
+        // axum's `Multipart`/`Bytes` extractors fall back to a 2 MiB body limit
+        // when no `DefaultBodyLimit` extension is present, which would reject
+        // legitimate file uploads before `body_limit`'s (larger, route-aware)
+        // limit applies. Disable the extractor limit; `body_limit` enforces the
+        // real one on the raw request body.
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
             rate_limit,
             crate::rate_limit::middleware,

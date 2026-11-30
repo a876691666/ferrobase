@@ -21,7 +21,6 @@ use crate::auth::AuthContext;
 use crate::error::ApiError;
 use crate::pick_fields::pick_fields;
 
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Go's `recordDelete` fallback message for a rejected/failed delete.
 const DELETE_FAILED_MESSAGE: &str = "Failed to delete record. Make sure that the record is not part of a required relation reference.";
 /// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
@@ -4232,9 +4231,12 @@ async fn read_record_body(
             .and_then(|value| value.to_str().ok())
             .map(|value| value.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
-            .await
-            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        let body = to_bytes(
+            request.into_body(),
+            crate::body_limit::collection_body_limit(collection),
+        )
+        .await
+        .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         if body.is_empty() {
             return Ok((Map::new(), Vec::new()));
         }
@@ -4256,9 +4258,12 @@ async fn read_record_body(
     }
 
     if is_urlencoded {
-        let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
-            .await
-            .map_err(|_| invalid_format())?;
+        let body = to_bytes(
+            request.into_body(),
+            crate::body_limit::collection_body_limit(collection),
+        )
+        .await
+        .map_err(|_| invalid_format())?;
         let (mut data, json_payload) = parse_urlencoded_record_body(collection, &body)?;
         if let Some(payload) = json_payload {
             for (key, value) in payload {

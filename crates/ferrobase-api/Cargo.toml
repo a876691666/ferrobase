@@ -29,6 +29,7 @@ percent-encoding = "2"
 jsonwebtoken.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+hyper = { version = "1", default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

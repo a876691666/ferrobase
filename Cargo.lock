@@ -1128,6 +1128,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "hyper",
  "jsonwebtoken",
  "mime_guess",
  "percent-encoding",
