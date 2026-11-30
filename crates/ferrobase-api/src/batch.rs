@@ -306,7 +306,7 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
     let mut uploads: BTreeMap<usize, Vec<BatchUpload>> = BTreeMap::new();
     let mut scalars: Vec<(usize, String, String)> = Vec::new();
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|_| read_body_error())?
@@ -320,7 +320,11 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
             // the outer form is normalized (`NewFileFromMultipart`).
             let filename = ferrobase_files::name::filepath_base(filename).to_owned();
             let content_type = field.content_type().map(str::to_owned);
-            let data = field.bytes().await.map_err(|_| read_body_error())?;
+            // Read the part straight into the buffer `Upload` owns (one copy
+            // instead of `Field::bytes` + `to_vec`).
+            let data = crate::request_body::read_multipart_field_bytes(&mut field)
+                .await
+                .map_err(|_| read_body_error())?;
             if let Some((index, key)) = request_part_suffix(&name) {
                 // Go's `filesystem.NewFileFromMultipart` normalizes the name as
                 // soon as the outer form is parsed, so by the time the record
@@ -328,7 +332,7 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
                 // the same stored-name shape.
                 let filename =
                     ferrobase_files::name::normalize_filename_with_content(&filename, &data);
-                let upload = Upload::new(data.to_vec(), filename);
+                let upload = Upload::new(data, filename);
                 let upload = if let Some(content_type) = content_type {
                     upload.with_content_type(content_type)
                 } else {

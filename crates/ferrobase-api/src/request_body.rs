@@ -18,6 +18,7 @@
 //! body, which Go decodes into `map[string]any` and then coerces per field.
 
 use axum::body::to_bytes;
+use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{FromRequest, Multipart, Request};
 use axum::http::header::CONTENT_TYPE;
 use serde_json::{Map, Value};
@@ -90,6 +91,25 @@ pub(crate) async fn read_object(request: Request) -> Option<Map<String, Value>> 
 
     let value: Value = serde_json::from_slice(&body).ok()?;
     value.as_object().cloned()
+}
+
+/// Reads one multipart field body into a single owned buffer.
+///
+/// This performs the same operation as `axum::extract::multipart::Field::bytes`
+/// (multer's per-chunk size checking and error values are preserved) but it
+/// collects the chunks straight into the `Vec<u8>` that
+/// [`ferrobase_files::Upload`] owns. `Field::bytes` builds an intermediate
+/// `BytesMut`/`Bytes` that callers then had to `to_vec()`, so a 1 MiB file part
+/// was copied twice (plus the intermediate allocation); reading the chunks
+/// directly copies it once.
+pub(crate) async fn read_multipart_field_bytes(
+    field: &mut Field<'_>,
+) -> Result<Vec<u8>, MultipartError> {
+    let mut data = Vec::new();
+    while let Some(chunk) = field.chunk().await? {
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 /// Appends `value` under `name`, turning repeated keys into a JSON array (Go's

@@ -728,3 +728,23 @@ fn accepts_zero_byte_uploads_like_pocketbase() {
     assert_eq!(read.size, 0);
     assert_eq!(read.content_type, "text/plain");
 }
+
+/// Guards the upload-latency fix: PocketBase's `fileblob` driver never calls
+/// `Sync`, so Ferrobase must not fsync the blob, the `.attrs` sidecar or the
+/// parent directory by default either. Fsyncing all three used to be the
+/// dominant cost of a 1 MiB upload (~12-14 ms of a ~15 ms request; see
+/// `lane/fixuploadperf`). The temp-file + rename sequence still keeps every
+/// file whole and atomic; `LocalOptions { fsync: true }` remains available for
+/// callers that want crash durability.
+#[test]
+fn local_storage_skips_fsync_by_default_like_pocketbase() {
+    assert!(!ferrobase_files::LocalOptions::default().fsync);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ferrobase_files::LocalObjectStore::new(dir.path()).unwrap();
+    assert!(!store.fsync_enabled());
+
+    // The durability opt-in still works.
+    let store = ferrobase_files::LocalObjectStore::with_fsync(dir.path(), true).unwrap();
+    assert!(store.fsync_enabled());
+}
