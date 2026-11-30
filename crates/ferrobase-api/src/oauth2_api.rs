@@ -1,0 +1,2512 @@
+//! Record OAuth2 auth endpoints and the OAuth2 redirect relay.
+//!
+//! Mirrors PocketBase v0.42.3:
+//!
+//! * `apis/record_auth_with_oauth2.go` — `POST /api/collections/{collection}/auth-with-oauth2`
+//! * `apis/record_auth_with_oauth2_redirect.go` — `GET|POST /api/oauth2-redirect`
+//! * `core/record_auth_with_oauth2.go` — the `_externalAuths` relation and the
+//!   create/update rules of the linked auth record.
+//!
+//! # Flow
+//!
+//! 1. The client calls [`crate::auth_api::methods`] (`/auth-methods`), picks a
+//!    provider and opens `authURL + redirectURL`, appending the returned
+//!    `state` (and, for PKCE providers, the `codeVerifier` is kept locally).
+//! 2. The provider redirects the browser to `/api/oauth2-redirect` with
+//!    `state`, `code` and optionally `error`. That handler relays the payload to
+//!    the **realtime subscription client whose id equals `state`** (the
+//!    PocketBase "All in one" flow), which is how `state` is validated, then
+//!    redirects the browser to the dashboard success/failure page.
+//! 3. The app calls `/auth-with-oauth2` with the `code`, `codeVerifier` and
+//!    `redirectURL`. The token exchange and user-info fetch happen through the
+//!    [`OAuth2Client`] trait (the production implementation is
+//!    [`ReqwestOAuth2Client`]; tests inject a mock through the
+//!    [`OAuth2ClientHandle`] request extension, so no test touches the network).
+//!
+//! # Deliberate differences / unimplemented parts
+//!
+//! * **User-info mapping is generic.** PocketBase parses every provider's
+//!   user-info response with a dedicated struct and, for some providers, an
+//!   extra email request. Ferrobase normalizes a common set of keys plus the
+//!   OIDC `id_token` claims (see [`map_user_info`]); GitHub's
+//!   `GET /user/emails` fallback is the only provider-specific request and it
+//!   lives in [`ReqwestOAuth2Client::fetch_user`]. Documented gap: providers
+//!   with deeply nested profiles (for example Kakao's `kakao_account`) are only
+//!   partially mapped.
+//! * **Avatar file download is not implemented.** When the mapped avatar field
+//!   is a `file` field PocketBase downloads the image; Ferrobase skips the
+//!   mapping (the URL is not written to a file field).
+//! * **`state` is not a CSRF token in the auth endpoint**, exactly like
+//!   PocketBase: it is bound to the realtime subscription client by the redirect
+//!   relay. PKCE is forwarded as the `code_verifier` token-endpoint parameter.
+//! * **MFA challenge is not implemented** (auth-with-password/OTP have the same
+//!   limitation in this codebase): the response is always the token envelope.
+//! * **No transaction wrapper.** PocketBase runs the record upsert in a
+//!   transaction; the sequential statements below are idempotent enough for a
+//!   single-process SQLite deployment but are not atomic.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::body::to_bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ferrobase_auth::oauth2::{
+    OAuth2Provider, OAuth2User, ProviderInfo, TokenResponse, build_provider_info, generate_state,
+    get, parse_form_token_response,
+};
+use ferrobase_core::App;
+use ferrobase_realtime::{
+    CLIENT_IP_METADATA_KEY, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC,
+};
+use ferrobase_schema::{Collection, FieldType, OAuth2ProviderConfig, quote_identifier};
+use serde_json::{Map, Value, json};
+
+use crate::auth::AuthContext;
+use crate::auth_api::{auth_collection, issue_token, missing_auth_collection};
+use crate::error::ApiError;
+use crate::records::{create_record_internal, generate_id, now_timestamp, query_one_by_id};
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+const OAUTH2_DISABLED: &str = "The collection is not configured to allow OAuth2 authentication.";
+const FETCH_TOKEN_ERROR: &str = "Failed to fetch OAuth2 token.";
+const FETCH_USER_ERROR: &str = "Failed to fetch OAuth2 user.";
+const AUTH_ERROR: &str = "Failed to authenticate.";
+
+/// Dashboard success page (`oauth2RedirectSuccessPath`).
+const SUCCESS_REDIRECT: &str = "../_/#/auth/oauth2-redirect-success";
+/// Dashboard failure page (`oauth2RedirectFailurePath`).
+const FAILURE_REDIRECT: &str = "../_/#/auth/oauth2-redirect-failure";
+/// Apple forwards the user's name only on the very first redirect.
+const APPLE_NAME_TTL: Duration = Duration::from_secs(60);
+/// PocketBase's `oauth2RedirectAppleNameStoreKeyPrefix`.
+const APPLE_NAME_STORE_LIMIT: usize = 1000;
+
+// ---------------------------------------------------------------------------
+// /auth-methods oauth2 providers
+// ---------------------------------------------------------------------------
+
+/// Builds the `oauth2` object and the legacy `authProviders` array of the
+/// `/auth-methods` response (`recordAuthMethods` in
+/// `apis/record_auth_methods.go`).
+pub(crate) fn auth_methods_oauth2(config: &ferrobase_schema::OAuth2Config) -> (Value, Vec<Value>) {
+    if !config.enabled {
+        return (json!({ "providers": [], "enabled": false }), Vec::new());
+    }
+
+    let mut providers: Vec<Value> = Vec::new();
+    for provider_config in config.providers.iter().flatten() {
+        let Ok(provider) = provider_from_config(provider_config) else {
+            // PocketBase skips (and debug-logs) providers that fail to init.
+            tracing::debug!(provider = %provider_config.name, "failed to init OAuth2 provider");
+            continue;
+        };
+
+        let state = generate_state();
+        match build_provider_info(&provider, &state, None) {
+            Ok(mut info) => {
+                info.logo = provider_logo(&provider_config.name);
+                providers.push(provider_info_json(&info));
+            }
+            Err(error) => {
+                // PocketBase's oauth2 config would emit a malformed URL for an
+                // empty authURL; Ferrobase omits the provider instead.
+                tracing::debug!(provider = %provider_config.name, %error, "invalid OAuth2 auth URL");
+            }
+        }
+    }
+
+    let legacy = providers
+        .iter()
+        .map(|provider| {
+            let mut provider = provider.clone();
+            if let Some(object) = provider.as_object_mut() {
+                object.insert("logo".to_owned(), json!(""));
+            }
+            provider
+        })
+        .collect();
+
+    (json!({ "providers": providers, "enabled": true }), legacy)
+}
+
+fn provider_info_json(info: &ProviderInfo) -> Value {
+    serde_json::to_value(info).unwrap_or(Value::Null)
+}
+
+/// Embeds the provider logo bundled in `oauth2_providers.json` (the same assets
+/// PocketBase ships) keyed by provider name.
+fn provider_logo(name: &str) -> String {
+    static LOGOS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    LOGOS
+        .get_or_init(|| {
+            let providers: Vec<Value> =
+                serde_json::from_str(include_str!("oauth2_providers.json")).unwrap_or_default();
+            providers
+                .iter()
+                .filter_map(|provider| {
+                    Some((
+                        provider.get("name")?.as_str()?.to_owned(),
+                        provider.get("logo")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Materializes an upstream provider from the collection configuration
+/// (`OAuth2ProviderConfig.InitProvider`): unknown names are rejected and empty
+/// override values are ignored.
+fn provider_from_config(config: &OAuth2ProviderConfig) -> Result<OAuth2Provider, ()> {
+    let defaults = get(&config.name).ok_or(())?;
+    let mut provider = OAuth2Provider::from_defaults(defaults);
+
+    if !config.client_id.is_empty() {
+        provider.client_id.clone_from(&config.client_id);
+    }
+    if !config.client_secret.is_empty() {
+        provider.client_secret.clone_from(&config.client_secret);
+    }
+    if !config.auth_url.is_empty() {
+        provider.auth_url.clone_from(&config.auth_url);
+    }
+    if !config.token_url.is_empty() {
+        provider.token_url.clone_from(&config.token_url);
+    }
+    if !config.user_info_url.is_empty() {
+        provider.user_info_url.clone_from(&config.user_info_url);
+    }
+    if !config.display_name.is_empty() {
+        provider.display_name.clone_from(&config.display_name);
+    }
+    if let Some(pkce) = config.pkce {
+        provider.pkce = pkce;
+    }
+    if let Some(extra) = &config.extra {
+        provider.extra = extra.clone();
+    }
+
+    Ok(provider)
+}
+
+// ---------------------------------------------------------------------------
+// /api/oauth2-redirect
+// ---------------------------------------------------------------------------
+
+/// Payload relayed through the `@oauth2` realtime topic
+/// (`apis.oauth2RedirectData`).
+#[derive(Debug, serde::Serialize)]
+struct RedirectData {
+    state: String,
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+}
+
+/// `GET|POST /api/oauth2-redirect`
+pub(crate) async fn redirect(State(app): State<Arc<App>>, request: Request) -> Response {
+    let method = request.method().clone();
+    if method == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if method != Method::GET && method != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    // Captured before the request body is consumed.
+    let real_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
+    let Some((state, code, error, apple_user)) = redirect_params(request).await else {
+        return failure_redirect(&method);
+    };
+
+    if state.is_empty() {
+        tracing::warn!("missing OAuth2 state parameter");
+        return failure_redirect(&method);
+    }
+
+    let broker = app.realtime_broker();
+    let Ok(client) = broker.client_by_id(&state) else {
+        tracing::warn!(client_id = %state, "missing or invalid OAuth2 subscription client");
+        return failure_redirect(&method);
+    };
+    if client.is_discarded() || !client.has_subscription(OAUTH2_TOPIC) {
+        tracing::warn!(client_id = %state, "missing or invalid OAuth2 subscription client");
+        return failure_redirect(&method);
+    }
+
+    // XSRF mitigation: the IP that completed the authentication should match
+    // the IP that opened the realtime connection/subscription.
+    let connection_ip = client
+        .metadata(CLIENT_IP_METADATA_KEY)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let subscription_ip = client
+        .metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    // Unlike PocketBase (whose `RealIP` always returns the connection address)
+    // an unknown redirect IP fails the cross-check instead of matching an empty
+    // subscription IP.
+    if !connection_ip.is_empty()
+        && real_ip != connection_ip
+        && (real_ip.is_empty() || real_ip != subscription_ip)
+    {
+        tracing::warn!(
+            %connection_ip,
+            %subscription_ip,
+            redirect_client_ip = %real_ip,
+            "OAuth2 redirect IP mismatch"
+        );
+        return failure_redirect(&method);
+    }
+
+    if !apple_user.is_empty()
+        && error.is_empty()
+        && !code.is_empty()
+        && let Err(error) = store_apple_name(&code, &apple_user)
+    {
+        tracing::warn!(%error, "failed to parse Apple redirect user name");
+    }
+
+    let data = RedirectData {
+        state: state.clone(),
+        code: code.clone(),
+        error: error.clone(),
+    };
+    match serde_json::to_value(&data) {
+        Ok(payload) => match ferrobase_realtime::Message::oauth2(&payload) {
+            Ok(message) => {
+                if let Err(send_error) = client.send(message) {
+                    tracing::warn!(%send_error, "failed to relay OAuth2 redirect data");
+                }
+            }
+            Err(encode_error) => {
+                tracing::warn!(%encode_error, "failed to encode OAuth2 redirect data");
+                return failure_redirect(&method);
+            }
+        },
+        Err(encode_error) => {
+            tracing::warn!(%encode_error, "failed to encode OAuth2 redirect data");
+            return failure_redirect(&method);
+        }
+    }
+
+    client.unsubscribe([OAUTH2_TOPIC]);
+
+    if !error.is_empty() || code.is_empty() {
+        tracing::warn!(%error, client_id = %state, "failed OAuth2 redirect");
+        return failure_redirect(&method);
+    }
+
+    success_redirect(&method)
+}
+
+/// Reads the redirect payload from the query string (GET) or the form/JSON body
+/// (POST), matching Go's `BindBody` + query parsing.
+async fn redirect_params(request: Request) -> Option<(String, String, String, String)> {
+    let method = request.method().clone();
+    let query = request.uri().query().unwrap_or_default().to_owned();
+
+    if method == Method::GET {
+        // PocketBase only reads the Apple `user` field from the (form_post)
+        // body, never from the query string.
+        let (state, code, error, _user) = parse_fields(query.as_bytes());
+        return Some((state, code, error, String::new()));
+    }
+
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
+
+    if body.is_empty() {
+        return Some(Default::default());
+    }
+
+    if content_type.contains("application/x-www-form-urlencoded") {
+        return Some(parse_fields(&body));
+    }
+
+    if content_type.contains("application/json") {
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        let object = value.as_object()?;
+        return Some((
+            field_str(object, "state"),
+            field_str(object, "code"),
+            field_str(object, "error"),
+            field_str(object, "user"),
+        ));
+    }
+
+    // PocketBase's multipart/form-data support is only relevant for Apple's
+    // `form_post` response, which uses urlencoded bodies.
+    None
+}
+
+fn parse_fields(bytes: &[u8]) -> (String, String, String, String) {
+    let mut state = String::new();
+    let mut code = String::new();
+    let mut error = String::new();
+    let mut user = String::new();
+    for (key, value) in url::form_urlencoded::parse(bytes) {
+        match key.as_ref() {
+            "state" => state = value.into_owned(),
+            "code" => code = value.into_owned(),
+            "error" => error = value.into_owned(),
+            "user" => user = value.into_owned(),
+            _ => {}
+        }
+    }
+    (state, code, error, user)
+}
+
+fn field_str(object: &Map<String, Value>, key: &str) -> String {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// PocketBase uses `307 Temporary Redirect` for GET and `303 See Other` for the
+/// other methods (`redirectStatusCode`).
+fn redirect_status(method: &Method) -> StatusCode {
+    if method == Method::GET {
+        StatusCode::TEMPORARY_REDIRECT
+    } else {
+        StatusCode::SEE_OTHER
+    }
+}
+
+fn success_redirect(method: &Method) -> Response {
+    redirect_response(method, SUCCESS_REDIRECT)
+}
+
+fn failure_redirect(method: &Method) -> Response {
+    redirect_response(method, FAILURE_REDIRECT)
+}
+
+fn redirect_response(method: &Method, location: &str) -> Response {
+    Response::builder()
+        .status(redirect_status(method))
+        .header(header::LOCATION, location)
+        .body(axum::body::Body::empty())
+        .expect("static redirect response")
+}
+
+// ---------------------------------------------------------------------------
+// Apple one-time name store
+// ---------------------------------------------------------------------------
+
+struct AppleName {
+    name: String,
+    stored_at: Instant,
+}
+
+fn apple_names() -> &'static Mutex<HashMap<String, AppleName>> {
+    static STORE: OnceLock<Mutex<HashMap<String, AppleName>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parses `{"name":{"firstName":"...","lastName":"..."}}` and stores it under
+/// the authorization code for one minute (`parseAndStoreAppleRedirectName`).
+fn store_apple_name(code: &str, serialized: &str) -> Result<(), String> {
+    let key = format!("@redirect_name_{code}");
+    if key.len() > APPLE_NAME_STORE_LIMIT {
+        return Err("name key is too large".to_owned());
+    }
+
+    let parsed: Value = serde_json::from_str(serialized).map_err(|error| error.to_string())?;
+    let full_name = format!(
+        "{} {}",
+        parsed
+            .pointer("/name/firstName")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        parsed
+            .pointer("/name/lastName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    );
+    let full_name: String = full_name.trim().chars().take(150).collect();
+    if full_name.is_empty() {
+        return Ok(());
+    }
+
+    let mut store = apple_names()
+        .lock()
+        .map_err(|_| "Apple name store is poisoned".to_owned())?;
+    store.retain(|_, entry| entry.stored_at.elapsed() < APPLE_NAME_TTL);
+    store.insert(
+        key,
+        AppleName {
+            name: full_name,
+            stored_at: Instant::now(),
+        },
+    );
+    Ok(())
+}
+
+fn take_apple_name(code: &str) -> Option<String> {
+    let key = format!("@redirect_name_{code}");
+    let mut store = apple_names().lock().ok()?;
+    let entry = store.remove(&key)?;
+    (entry.stored_at.elapsed() < APPLE_NAME_TTL).then_some(entry.name)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP client abstraction
+// ---------------------------------------------------------------------------
+
+/// Boxed future used by the (object-safe) [`OAuth2Client`] trait.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Performs the two OAuth2 provider calls.
+///
+/// Production uses [`ReqwestOAuth2Client`]; embedders and tests can inject
+/// another implementation through the [`OAuth2ClientHandle`] request extension
+/// so no test touches the network.
+pub trait OAuth2Client: Send + Sync + 'static {
+    /// Exchanges the authorization `code` for a token.
+    fn exchange_token<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        code: &'a str,
+        code_verifier: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TokenResponse, String>>;
+
+    /// Fetches and normalizes the provider user for `token`.
+    fn fetch_user<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        token: &'a TokenResponse,
+    ) -> BoxFuture<'a, Result<OAuth2User, String>>;
+}
+
+/// Request extension carrying the OAuth2 HTTP client.
+///
+/// Insert it with `request.extensions_mut().insert(handle)` to replace the
+/// default [`ReqwestOAuth2Client`] (used by tests and embedders).
+#[derive(Clone)]
+pub struct OAuth2ClientHandle(pub(crate) Arc<dyn OAuth2Client>);
+
+impl OAuth2ClientHandle {
+    /// Wraps a client implementation.
+    #[must_use]
+    pub fn new(client: impl OAuth2Client) -> Self {
+        Self(Arc::new(client))
+    }
+
+    /// The production client used when the request carries no extension.
+    fn production() -> Self {
+        Self(Arc::new(ReqwestOAuth2Client))
+    }
+}
+
+impl OAuth2Client for OAuth2ClientHandle {
+    fn exchange_token<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        code: &'a str,
+        code_verifier: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TokenResponse, String>> {
+        self.0.exchange_token(provider, code, code_verifier)
+    }
+
+    fn fetch_user<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        token: &'a TokenResponse,
+    ) -> BoxFuture<'a, Result<OAuth2User, String>> {
+        self.0.fetch_user(provider, token)
+    }
+}
+
+/// `reqwest`-backed implementation of [`OAuth2Client`].
+pub(crate) struct ReqwestOAuth2Client;
+
+impl ReqwestOAuth2Client {
+    fn http() -> &'static reqwest::Client {
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                // PocketBase wraps both calls in a 30s context timeout.
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    }
+
+    async fn fetch_github_email(access_token: &str) -> Option<String> {
+        let response = Self::http()
+            .get("https://api.github.com/user/emails")
+            .bearer_auth(access_token)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let emails: Value = response.json().await.ok()?;
+        let emails = emails.as_array()?;
+        emails
+            .iter()
+            .find(|email| {
+                email
+                    .get("primary")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && email
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .or_else(|| {
+                emails.iter().find(|email| {
+                    email
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+            })
+            .and_then(|email| email.get("email"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+}
+
+impl OAuth2Client for ReqwestOAuth2Client {
+    fn exchange_token<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        code: &'a str,
+        code_verifier: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TokenResponse, String>> {
+        Box::pin(async move {
+            if provider.token_url.is_empty() {
+                return Err("missing OAuth2 token endpoint".to_owned());
+            }
+
+            let mut form: Vec<(&str, &str)> = vec![
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("client_id", provider.client_id.as_str()),
+                ("client_secret", provider.client_secret.as_str()),
+                ("redirect_uri", provider.redirect_url.as_str()),
+            ];
+            if provider.pkce
+                && let Some(verifier) = code_verifier
+            {
+                form.push(("code_verifier", verifier));
+            }
+
+            let response = Self::http()
+                .post(&provider.token_url)
+                .header(header::ACCEPT, "application/json")
+                .form(&form)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = response.status();
+            let body = response.text().await.map_err(|error| error.to_string())?;
+            if !status.is_success() {
+                return Err(format!("token endpoint returned {status}"));
+            }
+
+            let token = TokenResponse::from_json(&body)
+                .or_else(|_| parse_form_token_response(&body))
+                .map_err(|error| error.to_string())?;
+            if token.access_token.is_empty() {
+                // GitHub answers 200 with an `error` field for invalid codes.
+                return Err("token endpoint returned an empty access token".to_owned());
+            }
+            Ok(token)
+        })
+    }
+
+    fn fetch_user<'a>(
+        &'a self,
+        provider: &'a OAuth2Provider,
+        token: &'a TokenResponse,
+    ) -> BoxFuture<'a, Result<OAuth2User, String>> {
+        Box::pin(async move {
+            let body = if provider.user_info_url.is_empty() {
+                Value::Null
+            } else {
+                let response = Self::http()
+                    .get(&provider.user_info_url)
+                    .bearer_auth(&token.access_token)
+                    .header(header::ACCEPT, "application/json")
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let status = response.status();
+                let text = response.text().await.map_err(|error| error.to_string())?;
+                if !status.is_success() {
+                    return Err(format!("user info endpoint returned {status}"));
+                }
+                serde_json::from_str::<Value>(&text).map_err(|error| error.to_string())?
+            };
+
+            let mut user = map_user_info(&provider.name, &body, token);
+            if user.email.is_empty()
+                && provider.name == "github"
+                && let Some(email) = Self::fetch_github_email(&token.access_token).await
+            {
+                user.email = email;
+            }
+            if user.id.is_empty() {
+                return Err("missing OAuth2 user id".to_owned());
+            }
+            Ok(user)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User-info mapping (pure)
+// ---------------------------------------------------------------------------
+
+/// Normalizes a provider user-info response into PocketBase's `auth.AuthUser`.
+///
+/// The mapping is intentionally generic: it looks for the common RFC/OIDC
+/// claim names first, then falls back to the `id_token` claims. See the module
+/// docs for the documented provider-specific gaps.
+#[must_use]
+pub(crate) fn map_user_info(_provider: &str, body: &Value, token: &TokenResponse) -> OAuth2User {
+    let raw_user = body.as_object().cloned().unwrap_or_default();
+    let claims = id_token_claims(token);
+
+    // Twitter (v2) wraps the profile in a `data` object; Kakao nests the
+    // interesting fields under `kakao_account`.
+    let nested = body
+        .get("data")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let kakao = body
+        .get("kakao_account")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let kakao_profile = kakao
+        .get("profile")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let sources: Vec<&Map<String, Value>> =
+        vec![&nested, &kakao_profile, &kakao, &raw_user, &claims];
+
+    let find = |keys: &[&str]| -> String {
+        for map in &sources {
+            if let Some(value) = string_value(map, keys) {
+                return value;
+            }
+        }
+        String::new()
+    };
+
+    let id = find(&[
+        "id",
+        "sub",
+        "user_id",
+        "userId",
+        "account_id",
+        "uuid",
+        "openid",
+    ]);
+    let name = find(&[
+        "name",
+        "displayName",
+        "display_name",
+        "full_name",
+        "nickname",
+        "login",
+        "username",
+        "preferred_username",
+    ]);
+    let username = find(&[
+        "login",
+        "username",
+        "screen_name",
+        "nickname",
+        "preferred_username",
+        "user_name",
+    ]);
+    let mut avatar_url = find(&[
+        "avatar_url",
+        "avatarURL",
+        "avatarUrl",
+        "profile_image_url",
+        "profile_picture_url",
+        "pictureUrl",
+        "avatar",
+        "picture",
+    ]);
+    let email = find(&["email", "emailAddress", "account_email", "mail"]);
+
+    // Facebook and a few other providers return the avatar as
+    // `{"picture":{"data":{"url":"..."}}}`.
+    if avatar_url.is_empty()
+        && let Some(url) = body.pointer("/picture/data/url").and_then(Value::as_str)
+    {
+        avatar_url = url.to_owned();
+    }
+
+    OAuth2User {
+        raw_user,
+        id,
+        name,
+        username,
+        avatar_url_legacy: avatar_url.clone(),
+        avatar_url,
+        access_token: token.access_token.clone(),
+        refresh_token: token.refresh_token.clone().unwrap_or_default(),
+        email,
+        expiry: token_expiry(token),
+    }
+}
+
+fn string_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        match map.get(*key) {
+            Some(Value::String(value)) if !value.is_empty() => return Some(value.clone()),
+            Some(Value::Number(value)) => return Some(value.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Decodes the (unverified) `id_token` payload claims.
+///
+/// PocketBase delegates the verification to `golang.org/x/oauth2` providers;
+/// Ferrobase only reads the claims for the user mapping. The signature is NOT
+/// verified — the token was received over the TLS-protected back channel.
+fn id_token_claims(token: &TokenResponse) -> Map<String, Value> {
+    let Some(id_token) = token.id_token.as_deref() else {
+        return Map::new();
+    };
+    let mut parts = id_token.split('.');
+    let Some(payload) = parts.nth(1) else {
+        return Map::new();
+    };
+    let Ok(decoded) = URL_SAFE_NO_PAD.decode(payload) else {
+        return Map::new();
+    };
+    serde_json::from_slice::<Value>(&decoded)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn token_expiry(token: &TokenResponse) -> Option<String> {
+    let expires_in = token.expires_in?;
+    if expires_in <= 0 {
+        return None;
+    }
+    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(
+        ferrobase_auth::now_unix().saturating_add(expires_in),
+        0,
+    )?;
+    Some(expires_at.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
+}
+
+// ---------------------------------------------------------------------------
+// POST /auth-with-oauth2
+// ---------------------------------------------------------------------------
+
+/// `POST /api/collections/{collection}/auth-with-oauth2`
+pub(crate) async fn with_oauth2(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+    if !options.oauth2.enabled {
+        return ApiError::forbidden(OAUTH2_DISABLED).into_response();
+    }
+
+    let fallback_record_id = request
+        .extensions()
+        .get::<AuthContext>()
+        .filter(|auth| auth.record.collection_id == collection.id)
+        .map(|auth| auth.record.id.clone());
+    let expand_spec = query_param(&request, "expand");
+    let client = request
+        .extensions()
+        .get::<OAuth2ClientHandle>()
+        .cloned()
+        .unwrap_or_else(OAuth2ClientHandle::production);
+
+    let Some(mut body) = read_json(request).await else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+    let Some(body_object) = body.as_object_mut() else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let provider_name = body_object
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let code = body_object
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let code_verifier = body_object
+        .get("codeVerifier")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut redirect_url = body_object
+        .get("redirectURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if redirect_url.is_empty() {
+        // Deprecated `redirectUrl` alias (removed upstream after v0.22).
+        let legacy = body_object
+            .get("redirectUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !legacy.is_empty() {
+            tracing::warn!("redirectUrl body param is deprecated, use redirectURL instead");
+            redirect_url = legacy.to_owned();
+        }
+    }
+    let create_data = match body_object.get("createData") {
+        Some(Value::Object(object)) => object.clone(),
+        Some(Value::Null) | None => Map::new(),
+        Some(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
+    };
+
+    // Form validation (Go `recordOAuth2LoginForm.validate`).
+    let mut data = Map::new();
+    if provider_name.is_empty() {
+        data.insert(
+            "provider".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    } else if provider_name.len() > 100 {
+        data.insert(
+            "provider".to_owned(),
+            json!({
+                "code": "validation_length_out_of_range",
+                "message": "The length must be between 0 and 100.",
+                "params": {"min": 0, "max": 100},
+            }),
+        );
+    } else if !has_provider(&options.oauth2.providers, &provider_name) {
+        data.insert(
+            "provider".to_owned(),
+            json!({
+                "code": "validation_invalid_provider",
+                "message": format!(
+                    "Provider with name {provider_name} is missing or is not enabled."
+                ),
+                "params": {"name": provider_name},
+            }),
+        );
+    }
+    if code.is_empty() {
+        data.insert(
+            "code".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    }
+    if !data.is_empty() {
+        return ApiError::new(StatusCode::BAD_REQUEST, LOAD_ERROR, Value::Object(data))
+            .into_response();
+    }
+
+    // Provider init (the validation above guarantees the config exists).
+    let Some(provider_config) = options
+        .oauth2
+        .providers
+        .iter()
+        .flatten()
+        .find(|config| config.name == provider_name)
+    else {
+        return ApiError::internal("Missing or invalid provider config.").into_response();
+    };
+    let Ok(mut provider) = provider_from_config(provider_config) else {
+        return ApiError::internal(format!("Failed to init provider {provider_name}"))
+            .into_response();
+    };
+    if redirect_url.is_empty() {
+        redirect_url = default_redirect_url(&app);
+    }
+    provider.redirect_url = redirect_url;
+
+    let exchange_verifier =
+        (provider.pkce && !code_verifier.is_empty()).then_some(code_verifier.as_str());
+    let token = match client
+        .exchange_token(&provider, &code, exchange_verifier)
+        .await
+    {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(%error, provider = %provider_name, "OAuth2 token fetch failed");
+            return ApiError::bad_request(FETCH_TOKEN_ERROR).into_response();
+        }
+    };
+    let mut user = match client.fetch_user(&provider, &token).await {
+        Ok(user) => user,
+        Err(error) => {
+            tracing::warn!(%error, provider = %provider_name, "OAuth2 user fetch failed");
+            return ApiError::bad_request(FETCH_USER_ERROR).into_response();
+        }
+    };
+
+    // Apple returns the display name only on the first redirect.
+    if provider_name == "apple" && user.name.is_empty() {
+        if let Some(name) = take_apple_name(&code) {
+            user.name = name;
+        } else {
+            tracing::debug!("missing or already removed Apple user's name");
+        }
+    }
+
+    let related = match find_external_auth(&app, &collection, &provider_name, &user.id).await {
+        Ok(related) => related,
+        Err(error) => return error.into_response(),
+    };
+
+    let mut related = related;
+    let mut record_id = if let Some(record_ref) = related.as_deref() {
+        record_ref.to_owned()
+    } else if let Some(fallback) = fallback_record_id.as_deref() {
+        fallback.to_owned()
+    } else if user.email.is_empty() {
+        String::new()
+    } else {
+        match find_auth_record_by_email(&app, &collection, &user.email).await {
+            Ok(found) => found.unwrap_or_default(),
+            Err(error) => return error.into_response(),
+        }
+    };
+
+    let mut is_new = false;
+    if record_id.is_empty() {
+        match create_oauth2_record(&app, &collection, &create_data, &user).await {
+            Ok(id) => {
+                record_id = id;
+                is_new = true;
+            }
+            Err(error) => return error.into_response(),
+        }
+    } else if let Err(error) = update_oauth2_record(
+        &app,
+        &collection,
+        &record_id,
+        &mut related,
+        fallback_record_id.as_deref(),
+        &user,
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
+    if related.is_none()
+        && let Err(error) =
+            insert_external_auth(&app, &collection, &record_id, &provider_name, &user.id).await
+    {
+        return error.into_response();
+    }
+
+    let token = match issue_token(&app, &collection, &record_id).await {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
+    };
+    let record = match load_record(&app, &collection, &record_id).await {
+        Ok(record) => record,
+        Err(error) => return error.into_response(),
+    };
+
+    let mut record = record;
+    if let Some(spec) = expand_spec.as_deref() {
+        crate::records::expand_record(&app, &collection, &mut record, spec).await;
+    }
+
+    let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));
+    if let Some(object) = meta.as_object_mut() {
+        object.insert("isNew".to_owned(), json!(is_new));
+    }
+
+    axum::Json(json!({
+        "meta": meta,
+        "record": Value::Object(record),
+        "token": token,
+    }))
+    .into_response()
+}
+
+fn validation_item(code: &str, message: &str) -> Value {
+    json!({ "code": code, "message": message })
+}
+
+fn has_provider(providers: &Option<Vec<OAuth2ProviderConfig>>, name: &str) -> bool {
+    providers
+        .iter()
+        .flatten()
+        .any(|provider| provider.name == name)
+}
+
+/// Redirect URL used for the token exchange when the client did not submit one.
+///
+/// PocketBase forwards an empty `redirectURL` (which most providers reject);
+/// Ferrobase falls back to the configured `meta.appURL` + the redirect route.
+fn default_redirect_url(app: &App) -> String {
+    let app_url = app.settings().meta.app_url.trim_end_matches('/').to_owned();
+    format!("{app_url}/api/oauth2-redirect")
+}
+
+async fn read_json(request: Request) -> Option<Value> {
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+fn query_param(request: &Request, name: &str) -> Option<String> {
+    request.uri().query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_owned())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Record upsert
+// ---------------------------------------------------------------------------
+
+async fn find_external_auth(
+    app: &App,
+    collection: &Collection,
+    provider: &str,
+    provider_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let collection_id = collection.id.clone();
+    let provider = provider.to_owned();
+    let provider_id = provider_id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(
+                "SELECT recordRef FROM _externalAuths
+                 WHERE collectionRef = ?1 AND provider = ?2 AND providerId = ?3
+                 LIMIT 1",
+                [collection_id, provider, provider_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed OAuth2 relation check");
+            ApiError::internal("Failed OAuth2 relation check.")
+        })
+}
+
+/// Result of the lookup part of the record upsert.
+async fn find_auth_record_by_email(
+    app: &App,
+    collection: &Collection,
+    email: &str,
+) -> Result<Option<String>, ApiError> {
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT id FROM {table} WHERE email = ?1 LIMIT 1");
+    let email = email.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [email], |row| row.get::<_, String>(0))
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed OAuth2 auth record check");
+            ApiError::internal("Failed OAuth2 auth record check.")
+        })
+}
+
+async fn create_oauth2_record(
+    app: &App,
+    collection: &Collection,
+    create_data: &Map<String, Value>,
+    user: &OAuth2User,
+) -> Result<String, ApiError> {
+    // Extra check so that a superuser record can never be created through OAuth2.
+    if collection.name == "_superusers" {
+        return Err(ApiError::bad_request(AUTH_ERROR));
+    }
+
+    let fields = collection
+        .options
+        .as_auth()
+        .map_err(|_| ApiError::bad_request(AUTH_ERROR))?
+        .oauth2
+        .mapped_fields
+        .clone();
+
+    let mut payload = create_data.clone();
+    // PocketBase's internal OAuth2 create request sets a random password when
+    // none is submitted (`RequestInfoContextOAuth2` in `record_crud.go`), which
+    // also satisfies the required `password` field.
+    if collection.collection_type == ferrobase_schema::CollectionType::Auth
+        && !payload.contains_key("password")
+    {
+        payload.insert(
+            "password".to_owned(),
+            json!(ferrobase_auth::random::random_string(30)),
+        );
+    }
+
+    let has_email = payload
+        .get("email")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    if !has_email {
+        payload.insert("email".to_owned(), json!(user.email));
+    }
+
+    if !fields.id.is_empty() && !payload.contains_key(&fields.id) {
+        payload.insert(fields.id.clone(), json!(user.id));
+    }
+    if !fields.name.is_empty() && !payload.contains_key(&fields.name) {
+        payload.insert(fields.name.clone(), json!(user.name));
+    }
+    if !fields.username.is_empty()
+        && !payload.contains_key(&fields.username)
+        && !user.username.is_empty()
+        && can_assign_username(app, collection, &fields.username, &user.username).await
+    {
+        payload.insert(fields.username.clone(), json!(user.username));
+    }
+    if !fields.avatar_url.is_empty()
+        && !payload.contains_key(&fields.avatar_url)
+        && !user.avatar_url.is_empty()
+    {
+        match collection.field(&fields.avatar_url) {
+            // PocketBase downloads the avatar into `file` fields; Ferrobase
+            // deliberately skips that (documented gap).
+            Some(field) if field.field_type == FieldType::File => {
+                tracing::debug!(
+                    field = %fields.avatar_url,
+                    "skipping OAuth2 avatar file download"
+                );
+            }
+            Some(_) => {
+                payload.insert(fields.avatar_url.clone(), json!(user.avatar_url));
+            }
+            None => {}
+        }
+    }
+
+    let record = create_record_internal(app, collection, payload).await?;
+    let record_id = record
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    // Mark the record as verified while the OAuth2 email matches.
+    let record_email = record
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let verified = record
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if record_email == user.email && !verified {
+        let mut patch = Map::new();
+        patch.insert("verified".to_owned(), json!(true));
+        crate::records::update_record_internal(app, collection, &record_id, patch).await?;
+    }
+
+    Ok(record_id)
+}
+
+/// `oldCanAssignUsername`: only assign the mapped username when the value is
+/// valid for the field and unique.
+async fn can_assign_username(
+    app: &App,
+    collection: &Collection,
+    field: &str,
+    username: &str,
+) -> bool {
+    let Some(target) = collection.field(field) else {
+        return false;
+    };
+    if ferrobase_schema::validate_value(target, &json!(username)).is_err() {
+        return false;
+    }
+    if target.field_type != FieldType::Text {
+        return true;
+    }
+
+    let table = quote_identifier(&collection.name);
+    let column = quote_identifier(field);
+    let sql = format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1");
+    let username = username.to_owned();
+    app.db()
+        .with_conn(move |conn| conn.query_row(&sql, [username], |row| row.get::<_, i64>(0)))
+        .await
+        .map(|count| count == 0)
+        .unwrap_or(false)
+}
+
+struct RecordAuthState {
+    email: String,
+    verified: bool,
+}
+
+async fn record_auth_state(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Result<Option<RecordAuthState>, ApiError> {
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT email, verified FROM {table} WHERE id = ?1");
+    let record_id = record_id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [record_id], |row| {
+                Ok(RecordAuthState {
+                    email: row.get::<_, String>(0)?,
+                    verified: row.get::<_, i64>(1)? != 0,
+                })
+            })
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to load OAuth2 auth record state");
+            ApiError::internal("Failed OAuth2 auth record check.")
+        })
+}
+
+/// Applies PocketBase's existing-record rules: unverified records get a random
+/// password (pre-hijacking protection), their previous OAuth2 links are removed,
+/// and the email/verified fields are upgraded from the provider data.
+async fn update_oauth2_record(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    related: &mut Option<String>,
+    fallback_record_id: Option<&str>,
+    user: &OAuth2User,
+) -> Result<(), ApiError> {
+    let Some(state) = record_auth_state(app, collection, record_id).await? else {
+        return Err(ApiError::not_found());
+    };
+
+    let is_logged_auth_record = fallback_record_id == Some(record_id);
+    let mut patch = Map::new();
+
+    if !is_logged_auth_record && !state.verified {
+        patch.insert(
+            "password".to_owned(),
+            json!(ferrobase_auth::random::random_string(30)),
+        );
+    }
+
+    if !state.verified {
+        delete_external_auths(app, collection, record_id).await?;
+        *related = None;
+    }
+
+    let mut needs_update = !patch.is_empty();
+    if state.email.is_empty() && !user.email.is_empty() {
+        patch.insert("email".to_owned(), json!(user.email));
+        needs_update = true;
+    }
+    if !state.verified && (state.email.is_empty() || state.email == user.email) {
+        patch.insert("verified".to_owned(), json!(true));
+        needs_update = true;
+    }
+
+    if needs_update {
+        crate::records::update_record_internal(app, collection, record_id, patch).await?;
+    }
+    Ok(())
+}
+
+async fn delete_external_auths(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Result<(), ApiError> {
+    let collection_id = collection.id.clone();
+    let record_id = record_id.to_owned();
+    app.db()
+        .with_write(move |conn| {
+            conn.execute(
+                "DELETE FROM _externalAuths WHERE collectionRef = ?1 AND recordRef = ?2",
+                [collection_id, record_id],
+            )
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to clear OAuth2 relations");
+            ApiError::bad_request(AUTH_ERROR)
+        })?;
+    Ok(())
+}
+
+async fn insert_external_auth(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    provider: &str,
+    provider_id: &str,
+) -> Result<(), ApiError> {
+    let Some(external) = app.collection(ferrobase_auth::COLLECTION_NAME_EXTERNAL_AUTHS) else {
+        return Err(ApiError::internal(
+            "Something went wrong while processing your request.",
+        ));
+    };
+    let id = generate_id(&external);
+    let now = now_timestamp();
+    let collection_id = collection.id.clone();
+    let record_id = record_id.to_owned();
+    let provider = provider.to_owned();
+    let provider_id = provider_id.to_owned();
+    app.db()
+        .with_write(move |conn| {
+            conn.execute(
+                "INSERT INTO _externalAuths
+                    (id, collectionRef, recordRef, provider, providerId, created, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                [id, collection_id, record_id, provider, provider_id, now],
+            )
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to save OAuth2 relation");
+            ApiError::bad_request(AUTH_ERROR)
+        })?;
+    Ok(())
+}
+
+async fn load_record(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Result<Map<String, Value>, ApiError> {
+    let id = record_id.to_owned();
+    let collection_for_query = Arc::new(collection.clone());
+    let record = app
+        .db()
+        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &id))
+        .await
+        .map_err(|_| ApiError::internal("Something went wrong while processing your request."))?;
+    match record {
+        Some(mut record) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            Ok(record)
+        }
+        None => Err(ApiError::not_found()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use ferrobase_realtime::Client;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn next_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn github_config() -> OAuth2ProviderConfig {
+        OAuth2ProviderConfig {
+            pkce: None,
+            name: "github".to_owned(),
+            client_id: "client-id".to_owned(),
+            client_secret: "client-secret".to_owned(),
+            auth_url: "https://github.com/login/oauth/authorize".to_owned(),
+            token_url: "https://github.com/login/oauth/access_token".to_owned(),
+            user_info_url: "https://api.github.com/user".to_owned(),
+            display_name: String::new(),
+            extra: None,
+        }
+    }
+
+    async fn test_app(
+        collection: &str,
+        providers: Vec<OAuth2ProviderConfig>,
+    ) -> (Arc<App>, axum::Router) {
+        let id = next_id();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-oauth2-test-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+        let app = Arc::new(app);
+
+        let mut collection = (*app.collection(collection).expect("collection")).clone();
+        let old = collection.clone();
+        {
+            let options = collection.options.as_auth_mut().expect("auth options");
+            options.oauth2.enabled = true;
+            options.oauth2.providers = Some(providers);
+        }
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("enable oauth2");
+
+        let router = crate::router::router(Arc::clone(&app));
+        (app, router)
+    }
+
+    struct MockCalls {
+        code: String,
+        verifier: Option<String>,
+        redirect_url: String,
+        access_token: String,
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        token: Option<TokenResponse>,
+        user: Option<OAuth2User>,
+        token_error: Option<String>,
+        user_error: Option<String>,
+        calls: Mutex<Option<MockCalls>>,
+    }
+
+    impl OAuth2Client for Arc<MockState> {
+        fn exchange_token<'a>(
+            &'a self,
+            provider: &'a OAuth2Provider,
+            code: &'a str,
+            code_verifier: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<TokenResponse, String>> {
+            let state = Arc::clone(self);
+            let redirect_url = provider.redirect_url.clone();
+            Box::pin(async move {
+                if let Ok(mut calls) = state.calls.lock() {
+                    *calls = Some(MockCalls {
+                        code: code.to_owned(),
+                        verifier: code_verifier.map(str::to_owned),
+                        redirect_url,
+                        access_token: String::new(),
+                    });
+                }
+                if let Some(error) = &state.token_error {
+                    return Err(error.clone());
+                }
+                state.token.clone().ok_or_else(|| "no token".to_owned())
+            })
+        }
+
+        fn fetch_user<'a>(
+            &'a self,
+            _provider: &'a OAuth2Provider,
+            token: &'a TokenResponse,
+        ) -> BoxFuture<'a, Result<OAuth2User, String>> {
+            let state = Arc::clone(self);
+            Box::pin(async move {
+                if let Ok(mut calls) = state.calls.lock()
+                    && let Some(calls) = calls.as_mut()
+                {
+                    calls.access_token.clone_from(&token.access_token);
+                }
+                if let Some(error) = &state.user_error {
+                    return Err(error.clone());
+                }
+                state.user.clone().ok_or_else(|| "no user".to_owned())
+            })
+        }
+    }
+
+    fn oauth_user(id: &str, email: &str, name: &str) -> OAuth2User {
+        OAuth2User {
+            id: id.to_owned(),
+            email: email.to_owned(),
+            name: name.to_owned(),
+            username: "oauthuser".to_owned(),
+            avatar_url: "https://example.com/avatar.png".to_owned(),
+            avatar_url_legacy: "https://example.com/avatar.png".to_owned(),
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+            ..OAuth2User::default()
+        }
+    }
+
+    fn mock_client(state: &Arc<MockState>) -> OAuth2ClientHandle {
+        OAuth2ClientHandle::new(Arc::clone(state))
+    }
+
+    async fn send(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        content_type: &str,
+        body: &str,
+        client: Option<OAuth2ClientHandle>,
+    ) -> (StatusCode, Option<Value>, Option<String>) {
+        let mut request = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        if let Some(client) = client {
+            request.extensions_mut().insert(client);
+        }
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&bytes).ok()
+        };
+        (status, value, location)
+    }
+
+    fn auth_body(provider: &str, code: &str) -> String {
+        json!({
+            "provider": provider,
+            "code": code,
+            "codeVerifier": "verifier-123",
+            "redirectURL": "https://app.example.com/api/oauth2-redirect",
+        })
+        .to_string()
+    }
+
+    async fn external_auth_count(app: &App) -> i64 {
+        app.db()
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM _externalAuths", [], |row| row.get(0))
+            })
+            .await
+            .unwrap()
+    }
+
+    // -- auth-methods -----------------------------------------------------
+
+    #[tokio::test]
+    async fn auth_methods_lists_configured_providers() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let (status, body, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-methods",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let body = body.expect("body");
+        assert_eq!(body["oauth2"]["enabled"], json!(true));
+        let providers = body["oauth2"]["providers"].as_array().expect("providers");
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider["name"], json!("github"));
+        assert_eq!(provider["displayName"], json!("GitHub"));
+        assert!(
+            provider["logo"]
+                .as_str()
+                .is_some_and(|logo| !logo.is_empty())
+        );
+        assert_eq!(provider["state"].as_str().unwrap().len(), 30);
+        assert_eq!(provider["codeVerifier"].as_str().unwrap().len(), 43);
+        assert_eq!(provider["codeChallengeMethod"], json!("S256"));
+        assert_eq!(
+            provider["codeChallenge"],
+            json!(expected_pkce_challenge(provider))
+        );
+        assert_eq!(provider["authURL"], provider["authUrl"]);
+        assert!(
+            provider["authURL"]
+                .as_str()
+                .unwrap()
+                .ends_with("&redirect_uri=")
+        );
+
+        // The legacy array mirrors the entries without the logo.
+        let legacy = body["authProviders"].as_array().expect("authProviders");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0]["name"], json!("github"));
+        assert_eq!(legacy[0]["logo"], json!(""));
+    }
+
+    fn expected_pkce_challenge(provider: &Value) -> String {
+        let verifier = provider["codeVerifier"].as_str().unwrap();
+        ferrobase_auth::crypto::s256_challenge(verifier)
+    }
+
+    #[tokio::test]
+    async fn auth_methods_generates_a_fresh_state_per_call() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let first = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-methods",
+            "application/json",
+            "",
+            None,
+        )
+        .await
+        .1
+        .expect("body");
+        let second = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-methods",
+            "application/json",
+            "",
+            None,
+        )
+        .await
+        .1
+        .expect("body");
+
+        let first_state = first["oauth2"]["providers"][0]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second_state = second["oauth2"]["providers"][0]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(first_state, second_state);
+        // Each URL embeds its own state (the value clients echo to the redirect).
+        assert!(
+            first["oauth2"]["providers"][0]["authURL"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("state={first_state}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_methods_without_oauth2_returns_empty_providers() {
+        let id = next_id();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-oauth2-test-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+        let router = crate::router::router(Arc::new(app));
+
+        let (status, body, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-methods",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body.expect("body");
+        assert_eq!(body["oauth2"]["enabled"], json!(false));
+        assert_eq!(body["oauth2"]["providers"], json!([]));
+        assert_eq!(body["authProviders"], json!([]));
+    }
+
+    // -- auth-with-oauth2 validation --------------------------------------
+
+    #[tokio::test]
+    async fn auth_with_oauth2_disabled_collection_is_forbidden() {
+        let id = next_id();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-oauth2-test-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+        let router = crate::router::router(Arc::new(app));
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = body.expect("body");
+        assert_eq!(body["status"], json!(403));
+        assert_eq!(body["data"], json!({}));
+        assert_eq!(body["message"], json!(OAUTH2_DISABLED));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_invalid_body_is_load_error() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            r#"{"provider""#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(LOAD_ERROR));
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_requires_provider_and_code() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            "{}",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(LOAD_ERROR));
+        assert_eq!(
+            body["data"]["provider"]["code"],
+            json!("validation_required")
+        );
+        assert_eq!(
+            body["data"]["provider"]["message"],
+            json!("Cannot be blank.")
+        );
+        assert_eq!(body["data"]["code"]["code"], json!("validation_required"));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_rejects_unknown_provider() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("missing", "code"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(LOAD_ERROR));
+        assert_eq!(
+            body["data"]["provider"]["code"],
+            json!("validation_invalid_provider")
+        );
+        assert_eq!(
+            body["data"]["provider"]["message"],
+            json!("Provider with name missing is missing or is not enabled.")
+        );
+        assert_eq!(body["data"]["provider"]["params"]["name"], json!("missing"));
+        assert!(body["data"].get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_rejects_oversized_provider_name() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let provider = "a".repeat(101);
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body(&provider, "code"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(
+            body["data"]["provider"]["code"],
+            json!("validation_length_out_of_range")
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_fetch_token_error() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token_error: Some("boom".to_owned()),
+            ..MockState::default()
+        });
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(FETCH_TOKEN_ERROR));
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_fetch_user_error() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user_error: Some("boom".to_owned()),
+            ..MockState::default()
+        });
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(FETCH_USER_ERROR));
+    }
+
+    // -- auth-with-oauth2 flow -------------------------------------------
+
+    #[tokio::test]
+    async fn auth_with_oauth2_creates_and_links_record() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                refresh_token: Some("refresh".to_owned()),
+                expires_in: Some(3600),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("42", "oauth@example.com", "OAuth User")),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-1"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("body");
+        assert!(body["token"].as_str().is_some_and(|token| token.len() > 20));
+        assert_eq!(body["record"]["email"], json!("oauth@example.com"));
+        assert_eq!(body["record"]["verified"], json!(true));
+        assert_eq!(body["record"]["name"], json!("OAuth User"));
+        assert_eq!(body["record"]["collectionName"], json!("users"));
+        assert_eq!(body["meta"]["id"], json!("42"));
+        assert_eq!(body["meta"]["isNew"], json!(true));
+        assert_eq!(body["meta"]["email"], json!("oauth@example.com"));
+        assert_eq!(body["meta"]["accessToken"], json!("access"));
+        assert_eq!(body["meta"]["refreshToken"], json!("refresh"));
+
+        // The PKCE verifier and the submitted redirect URL reach the provider.
+        let (seen_code, seen_verifier, seen_redirect, seen_token) = {
+            let calls = state.calls.lock().unwrap();
+            let calls = calls.as_ref().expect("calls");
+            (
+                calls.code.clone(),
+                calls.verifier.clone(),
+                calls.redirect_url.clone(),
+                calls.access_token.clone(),
+            )
+        };
+        assert_eq!(seen_code, "code-1");
+        assert_eq!(seen_verifier.as_deref(), Some("verifier-123"));
+        assert_eq!(seen_redirect, "https://app.example.com/api/oauth2-redirect");
+        assert_eq!(seen_token, "access");
+
+        assert_eq!(external_auth_count(&app).await, 1);
+        let record_id = body["record"]["id"].as_str().unwrap().to_owned();
+        let linked: String = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT recordRef FROM _externalAuths WHERE provider = 'github' AND providerId = '42'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(linked, record_id);
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_reuses_existing_link() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        let mut first_record_id = String::new();
+        for (code, expected_new) in [("code-1", true), ("code-2", false)] {
+            let state = Arc::new(MockState {
+                token: Some(TokenResponse {
+                    access_token: "access".to_owned(),
+                    ..TokenResponse::default()
+                }),
+                user: Some(oauth_user("42", "oauth@example.com", "OAuth User")),
+                ..MockState::default()
+            });
+            let (status, body, _) = send(
+                &router,
+                Method::POST,
+                "/api/collections/users/auth-with-oauth2",
+                "application/json",
+                &auth_body("github", code),
+                Some(mock_client(&state)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let body = body.expect("body");
+            assert_eq!(body["meta"]["isNew"], json!(expected_new));
+            let record_id = body["record"]["id"].as_str().unwrap().to_owned();
+            if first_record_id.is_empty() {
+                first_record_id = record_id;
+            } else {
+                assert_eq!(first_record_id, record_id);
+            }
+        }
+        assert_eq!(external_auth_count(&app).await, 1);
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_falls_back_to_default_redirect_url() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("42", "oauth@example.com", "OAuth User")),
+            ..MockState::default()
+        });
+        let body = json!({"provider": "github", "code": "code"});
+        let (status, response_body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &body.to_string(),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response_body:?}");
+        let seen_redirect = {
+            let calls = state.calls.lock().unwrap();
+            calls.as_ref().map(|calls| calls.redirect_url.clone())
+        };
+        assert_eq!(
+            seen_redirect.as_deref(),
+            Some("http://localhost:8090/api/oauth2-redirect")
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_never_creates_superusers() {
+        let (_app, router) = test_app("_superusers", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("42", "oauth@example.com", "OAuth User")),
+            ..MockState::default()
+        });
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/_superusers/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(AUTH_ERROR));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_rejects_duplicate_email() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        // Pre-create a record that is *not* found by email (it has none) but
+        // occupies the primary key supplied through createData.
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("42", "oauth@example.com", "OAuth User")),
+            ..MockState::default()
+        });
+        let first = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-1"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(first.0, StatusCode::OK);
+        let existing_id = first.1.unwrap()["record"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // A different provider account that submits the same record id.
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("99", "other@example.com", "Other")),
+            ..MockState::default()
+        });
+        let body = json!({
+            "provider": "github",
+            "code": "code-2",
+            "createData": {"id": existing_id},
+        });
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &body.to_string(),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!("Failed to create record."));
+    }
+
+    // -- /api/oauth2-redirect --------------------------------------------
+
+    fn subscribe_client(app: &App, state: &str) -> Arc<Client> {
+        let client = Arc::new(Client::with_id(state, 8));
+        client.subscribe([OAUTH2_TOPIC]);
+        // `register` returns the previously registered client with this id.
+        let _ = app.realtime_broker().register(Arc::clone(&client));
+        client
+    }
+
+    #[tokio::test]
+    async fn redirect_requires_state() {
+        let (_app, router) = test_app("users", vec![]).await;
+        let (status, body, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=123",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+        assert!(body.is_none());
+    }
+
+    #[tokio::test]
+    async fn redirect_unknown_state_fails() {
+        let (_app, router) = test_app("users", vec![]).await;
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=123&state=missing",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+    }
+
+    #[tokio::test]
+    async fn redirect_discarded_client_fails() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = subscribe_client(&app, "state-discarded");
+        client.discard();
+
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=123&state=state-discarded",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+    }
+
+    #[tokio::test]
+    async fn redirect_client_without_subscription_fails() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = Arc::new(Client::with_id("state-plain", 8));
+        let _ = app.realtime_broker().register(client);
+
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=123&state=state-plain",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+    }
+
+    #[tokio::test]
+    async fn redirect_relays_payload_to_oauth2_client() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = subscribe_client(&app, "state-ok");
+        let mut receiver = client.take_receiver().expect("receiver");
+
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=abc&state=state-ok",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-success"));
+
+        let message = receiver.try_recv().expect("relayed message");
+        assert_eq!(message.name, OAUTH2_TOPIC);
+        let payload: Value = serde_json::from_slice(&message.data).unwrap();
+        assert_eq!(payload["state"], json!("state-ok"));
+        assert_eq!(payload["code"], json!("abc"));
+        assert!(payload.get("error").is_none());
+        assert!(!client.has_subscription(OAUTH2_TOPIC));
+    }
+
+    #[tokio::test]
+    async fn redirect_post_uses_see_other() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = subscribe_client(&app, "state-post");
+        let mut receiver = client.take_receiver().expect("receiver");
+
+        let (status, _, location) = send(
+            &router,
+            Method::POST,
+            "/api/oauth2-redirect",
+            "application/x-www-form-urlencoded",
+            "code=abc&state=state-post",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(location.unwrap().contains("/oauth2-redirect-success"));
+
+        let message = receiver.try_recv().expect("relayed message");
+        let payload: Value = serde_json::from_slice(&message.data).unwrap();
+        assert_eq!(payload["code"], json!("abc"));
+    }
+
+    #[tokio::test]
+    async fn redirect_provider_error_is_relayed_then_fails() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = subscribe_client(&app, "state-error");
+        let mut receiver = client.take_receiver().expect("receiver");
+
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=abc&error=denied&state=state-error",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+
+        let message = receiver.try_recv().expect("relayed message");
+        let payload: Value = serde_json::from_slice(&message.data).unwrap();
+        assert_eq!(payload["error"], json!("denied"));
+    }
+
+    #[tokio::test]
+    async fn redirect_ip_mismatch_fails() {
+        let (app, router) = test_app("users", vec![]).await;
+        let client = subscribe_client(&app, "state-ip");
+        client.set_metadata(CLIENT_IP_METADATA_KEY, json!("203.0.113.9"));
+
+        let (status, _, location) = send(
+            &router,
+            Method::GET,
+            "/api/oauth2-redirect?code=abc&state=state-ip",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.unwrap().contains("/oauth2-redirect-failure"));
+    }
+
+    #[tokio::test]
+    async fn redirect_accepts_matching_proxy_ip() {
+        let (app, _router) = test_app("users", vec![]).await;
+        let mut settings = (*app.settings()).clone();
+        settings.trusted_proxy.headers = vec!["X-Forwarded-For".to_owned()];
+        app.save_settings(settings).await.expect("trusted proxy");
+        let router = crate::router::router(Arc::clone(&app));
+
+        let client = subscribe_client(&app, "state-proxy");
+        client.set_metadata(CLIENT_IP_METADATA_KEY, json!("203.0.113.9"));
+
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/oauth2-redirect?code=abc&state=state-proxy")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(Body::empty())
+            .unwrap();
+        // The default trusted proxy headers include `X-Forwarded-For`.
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert!(location.contains("/oauth2-redirect-success"));
+    }
+
+    // -- user-info mapping ------------------------------------------------
+
+    #[test]
+    fn maps_github_user_info() {
+        let body = json!({
+            "id": 42,
+            "login": "octocat",
+            "name": "The Octocat",
+            "avatar_url": "https://avatars.example.com/u/42",
+            "email": "octocat@example.com"
+        });
+        let user = map_user_info("github", &body, &TokenResponse::default());
+        assert_eq!(user.id, "42");
+        assert_eq!(user.name, "The Octocat");
+        assert_eq!(user.username, "octocat");
+        assert_eq!(user.avatar_url, "https://avatars.example.com/u/42");
+        assert_eq!(user.avatar_url_legacy, user.avatar_url);
+        assert_eq!(user.email, "octocat@example.com");
+        assert_eq!(user.raw_user.get("login").unwrap(), "octocat");
+    }
+
+    #[test]
+    fn maps_token_expiry() {
+        let token = TokenResponse {
+            access_token: "at".to_owned(),
+            expires_in: Some(3600),
+            ..TokenResponse::default()
+        };
+        let user = map_user_info("google", &json!({"id": "1"}), &token);
+        let expiry = user.expiry.expect("expiry");
+        assert!(expiry.ends_with('Z'));
+        assert_eq!(expiry.len(), "2026-01-01 00:00:00.000Z".len());
+    }
+
+    #[test]
+    fn maps_nested_and_picture_profiles() {
+        let twitter = json!({
+            "data": {
+                "id": "7",
+                "name": "Twitter User",
+                "username": "twuser",
+                "profile_image_url": "https://img.example.com/t.png"
+            }
+        });
+        let user = map_user_info("twitter", &twitter, &TokenResponse::default());
+        assert_eq!(user.id, "7");
+        assert_eq!(user.username, "twuser");
+        assert_eq!(user.avatar_url, "https://img.example.com/t.png");
+
+        let facebook = json!({
+            "id": "8",
+            "name": "FB User",
+            "picture": {"data": {"url": "https://img.example.com/f.png"}}
+        });
+        let user = map_user_info("facebook", &facebook, &TokenResponse::default());
+        assert_eq!(user.id, "8");
+        assert_eq!(user.avatar_url, "https://img.example.com/f.png");
+    }
+
+    #[test]
+    fn maps_id_token_claims() {
+        let payload = json!({
+            "sub": "1234567890",
+            "name": "Apple User",
+            "email": "apple@example.com",
+            "picture": "https://img.example.com/a.png"
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        let id_token = format!("header.{encoded}.signature");
+        let token = TokenResponse {
+            access_token: "at".to_owned(),
+            id_token: Some(id_token),
+            ..TokenResponse::default()
+        };
+
+        let user = map_user_info("apple", &Value::Null, &token);
+        assert_eq!(user.id, "1234567890");
+        assert_eq!(user.name, "Apple User");
+        assert_eq!(user.email, "apple@example.com");
+        assert_eq!(user.avatar_url, "https://img.example.com/a.png");
+    }
+
+    #[test]
+    fn malformed_id_token_is_ignored() {
+        let token = TokenResponse {
+            access_token: "at".to_owned(),
+            id_token: Some("not-a-jwt".to_owned()),
+            ..TokenResponse::default()
+        };
+        let user = map_user_info("apple", &json!({"sub": "9"}), &token);
+        assert_eq!(user.id, "9");
+        assert!(user.email.is_empty());
+    }
+
+    // -- Apple name forwarding -------------------------------------------
+
+    #[test]
+    fn apple_name_store_roundtrip_and_truncation() {
+        store_apple_name(
+            "code-roundtrip",
+            r#"{"name":{"firstName":"Ada","lastName":"Lovelace"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            take_apple_name("code-roundtrip").as_deref(),
+            Some("Ada Lovelace")
+        );
+        // The entry is one-shot.
+        assert!(take_apple_name("code-roundtrip").is_none());
+
+        let long = format!(
+            r#"{{"name":{{"firstName":"{}","lastName":"x"}}}}"#,
+            "a".repeat(200)
+        );
+        store_apple_name("code-long", &long).unwrap();
+        let stored = take_apple_name("code-long").expect("stored name");
+        assert!(stored.len() <= 150);
+
+        store_apple_name("code-empty", r#"{"name":{"firstName":"","lastName":""}}"#).unwrap();
+        assert!(take_apple_name("code-empty").is_none());
+    }
+
+    #[test]
+    fn provider_from_config_applies_overrides() {
+        let mut config = github_config();
+        config.pkce = Some(false);
+        config.display_name = "My GitHub".to_owned();
+        let provider = provider_from_config(&config).expect("provider");
+        assert_eq!(provider.client_id, "client-id");
+        assert_eq!(provider.client_secret, "client-secret");
+        assert_eq!(provider.display_name, "My GitHub");
+        assert!(!provider.pkce);
+
+        let mut unknown = github_config();
+        unknown.name = "myspace".to_owned();
+        assert!(provider_from_config(&unknown).is_err());
+    }
+}

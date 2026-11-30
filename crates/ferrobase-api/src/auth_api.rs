@@ -47,16 +47,14 @@ pub(crate) async fn methods(
         Vec::new()
     };
     let password_enabled = options.password_auth.enabled;
+    let (oauth2, auth_providers) = crate::oauth2_api::auth_methods_oauth2(&options.oauth2);
 
     Json(json!({
         "password": {
             "identityFields": identity_fields,
             "enabled": password_enabled,
         },
-        "oauth2": {
-            "providers": [],
-            "enabled": false,
-        },
+        "oauth2": oauth2,
         "mfa": {
             "enabled": options.mfa.enabled,
             "duration": if options.mfa.enabled { options.mfa.duration } else { 0 },
@@ -65,7 +63,7 @@ pub(crate) async fn methods(
             "enabled": options.otp.enabled,
             "duration": if options.otp.enabled { options.otp.duration } else { 0 },
         },
-        "authProviders": [],
+        "authProviders": auth_providers,
         "usernamePassword": password_enabled && identity_fields.iter().any(|f| f == "username"),
         "emailPassword": password_enabled && identity_fields.iter().any(|f| f == "email"),
     }))
@@ -355,7 +353,7 @@ pub(crate) async fn issue_response(
     record_response(app, collection, record_id, token, expand).await
 }
 
-async fn issue_token(
+pub(crate) async fn issue_token(
     app: &App,
     collection: &Collection,
     record_id: &str,

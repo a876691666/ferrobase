@@ -12,6 +12,7 @@ pub mod error;
 pub mod files;
 pub mod logs_api;
 pub mod mfa_api;
+pub mod oauth2_api;
 pub mod ops_api;
 pub mod otp_api;
 pub mod realtime;
