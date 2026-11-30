@@ -23,6 +23,9 @@ pub enum Error {
     /// Collection schema/model failure.
     #[error("schema error: {0}")]
     Schema(String),
+    /// Cron, backup or log primitive failure.
+    #[error(transparent)]
+    Jobs(#[from] ferrobase_jobs::JobsError),
     /// Feature not yet implemented in the current milestone.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
