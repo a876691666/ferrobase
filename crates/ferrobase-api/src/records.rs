@@ -323,12 +323,20 @@ async fn create(
     }
 
     let expand_spec = query_param(&request, "expand");
-    let (mut data, uploads) = match read_record_body(request, &collection).await {
+    let superuser = is_superuser(auth.as_ref());
+    let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
 
-    sanitize_input(&mut data);
+    let raw = prepare_input(&collection, raw, superuser);
+    if !superuser {
+        uploads.retain(|part| !is_hidden_upload(&collection, &part.field));
+    }
+    // Go's `recordDataFromRequest` resolves the modifiers against a blank
+    // record on create (`field-` therefore removes nothing / is a no-op).
+    let empty = Map::new();
+    let mut data = resolve_modifiers(&collection, &empty, raw.clone());
     prepare_auth_values(&collection, &mut data, true);
     if !data.contains_key("id") {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
@@ -338,10 +346,11 @@ async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let saved_files = match apply_uploads(&app, &collection, &record_id, &mut data, uploads).await {
-        Ok(saved) => saved,
-        Err(error) => return error.into_response(),
-    };
+    let saved_files =
+        match apply_uploads(&app, &collection, &record_id, &raw, &mut data, uploads).await {
+            Ok(saved) => saved,
+            Err(error) => return error.into_response(),
+        };
     let now = now_timestamp();
     if collection.field("created").is_some() {
         data.insert("created".to_owned(), json!(now));
@@ -416,7 +425,8 @@ async fn update(
     }
 
     let expand_spec = query_param(&request, "expand");
-    let (patch, uploads) = match read_record_body(request, &collection).await {
+    let superuser = is_superuser(auth.as_ref());
+    let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
@@ -460,6 +470,14 @@ async fn update(
         }
     }
 
+    let raw = prepare_input(&collection, raw, superuser);
+    if !superuser {
+        uploads.retain(|part| !is_hidden_upload(&collection, &part.field));
+    }
+    // Go resolves the `field+`/`+field`/`field-` form modifiers against the
+    // already loaded record before the patch is applied.
+    let patch = resolve_modifiers(&collection, &existing, raw.clone());
+
     let existing_files = record_file_names(&collection, &existing);
     let mut merged = existing;
     for (key, value) in patch {
@@ -471,17 +489,20 @@ async fn update(
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
     }
-    let saved_files = match apply_uploads(&app, &collection, &id, &mut merged, uploads).await {
+    let saved_files = match apply_uploads(&app, &collection, &id, &raw, &mut merged, uploads).await
+    {
         Ok(saved) => saved,
         Err(error) => return error.into_response(),
     };
 
     if let Err(errors) = collection.validate_record_values(&merged) {
+        cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return validation_errors(errors, "Failed to update record.").into_response();
     }
     let constraint_errors =
         validate_storage_constraints(&app, &collection, &merged, Some(&id)).await;
     if !constraint_errors.is_empty() {
+        cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return validation_errors(constraint_errors, "Failed to update record.").into_response();
     }
 
@@ -2279,10 +2300,264 @@ fn insert_or_append(data: &mut Map<String, Value>, name: &str, value: Value) {
     }
 }
 
+/// Sanitizes the client input and removes the hidden schema fields from it
+/// unless the request has superuser auth.
+///
+/// Mirrors the tail of Go's `apis.recordDataFromRequest`:
+///
+/// ```go
+/// // unset hidden fields for non-superusers
+/// if !info.HasSuperuserAuth() {
+///     for _, f := range record.Collection().Fields {
+///         if f.GetHidden() {
+///             if isAuth && f.GetName() == core.FieldNamePassword {
+///                 continue
+///             }
+///             delete(result, f.GetName())
+///         }
+///     }
+/// }
+/// ```
+///
+/// The auth `password` field stays exempt so regular signup/auth flows keep
+/// working.
+fn prepare_input(
+    collection: &Collection,
+    mut data: Map<String, Value>,
+    superuser: bool,
+) -> Map<String, Value> {
+    sanitize_input(&mut data);
+    if superuser {
+        return data;
+    }
+
+    let is_auth = collection.is_auth();
+    for field in &collection.fields {
+        if !field.hidden {
+            continue;
+        }
+        if is_auth && field.name == "password" {
+            continue;
+        }
+        let name = field.name.as_str();
+        data.remove(name);
+        data.remove(&format!("{name}+"));
+        data.remove(&format!("+{name}"));
+        data.remove(&format!("{name}-"));
+    }
+    data
+}
+
+/// The setters a schema field exposes through the `field+`/`+field`/`field-`
+/// form modifiers.
+///
+/// Mirrors Go's `SetterFinder` implementations (`core/field_file.go`,
+/// `core/field_select.go`, `core/field_relation.go`, `core/field_number.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldModifier {
+    /// The plain field key (`SetIfFieldExists` direct match).
+    Set,
+    Prepend,
+    Append,
+    Subtract,
+    Add,
+    SubtractNumber,
+}
+
+/// Finds the field setter matching `key`, exactly like Go's
+/// `Record.SetIfFieldExists` (schema field order, first match wins).
+fn field_modifier<'a>(collection: &'a Collection, key: &str) -> Option<(&'a Field, FieldModifier)> {
+    for field in &collection.fields {
+        let name = field.name.as_str();
+        if key == name {
+            return Some((field, FieldModifier::Set));
+        }
+        match field.field_type {
+            FieldType::File | FieldType::Select | FieldType::Relation => {
+                if key.strip_prefix('+') == Some(name) {
+                    return Some((field, FieldModifier::Prepend));
+                }
+                if key.strip_suffix('+') == Some(name) {
+                    return Some((field, FieldModifier::Append));
+                }
+                if key.strip_suffix('-') == Some(name) {
+                    return Some((field, FieldModifier::Subtract));
+                }
+            }
+            FieldType::Number => {
+                if key.strip_suffix('+') == Some(name) {
+                    return Some((field, FieldModifier::Add));
+                }
+                if key.strip_suffix('-') == Some(name) {
+                    return Some((field, FieldModifier::SubtractNumber));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Casts a raw field value to a list of non-empty strings (a single string is
+/// a one element list; arrays keep their string items).
+///
+/// Like Go's `list.ToUniqueStringSlice`, a string that contains a JSON array
+/// is decoded as such (multipart modifier keys such as `items-` are bound as
+/// plain strings, so this is how a JSON list value reaches the setter).
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::String(value) if !value.is_empty() => {
+            if value.contains('[')
+                && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(value)
+            {
+                return items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            vec![value.clone()]
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Stores a multi-value field the way Go does: a JSON array when `maxSelect`
+/// allows multiple values, otherwise the last selected string.
+fn normalize_multi_value(field: &Field, values: Vec<String>) -> Value {
+    let mut unique: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        if value.is_empty() || unique.contains(&value) {
+            continue;
+        }
+        unique.push(value);
+    }
+
+    if field.is_multiple() {
+        Value::Array(unique.into_iter().map(Value::String).collect())
+    } else {
+        Value::String(unique.pop().unwrap_or_default())
+    }
+}
+
+fn number_value(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+        .unwrap_or(0.0)
+}
+
+/// Resolves PocketBase form modifiers (`field+`, `+field`, `field-`) against
+/// the current record values.
+///
+/// Mirrors `core.Record.ReplaceModifiers`: the keys are applied shortest
+/// first (Go explains that the map iteration order is not guaranteed and this
+/// keeps the behavior reproducible), the modifier keys are removed and the
+/// resolved value is stored under the plain field name.
+fn resolve_modifiers(
+    collection: &Collection,
+    base: &Map<String, Value>,
+    values: Map<String, Value>,
+) -> Map<String, Value> {
+    if values.is_empty() {
+        return values;
+    }
+
+    let mut result = values;
+    let mut current = base.clone();
+    let mut keys: Vec<String> = result.keys().cloned().collect();
+    keys.sort_by_key(|key| key.len());
+
+    for key in keys {
+        let Some((field, modifier)) = field_modifier(collection, &key) else {
+            continue;
+        };
+        let Some(value) = result.get(&key).cloned() else {
+            continue;
+        };
+        let name = field.name.clone();
+
+        if modifier == FieldModifier::Set {
+            current.insert(name, value);
+            continue;
+        }
+
+        let current_value = current.get(&name).cloned().unwrap_or(Value::Null);
+        let resolved = match modifier {
+            FieldModifier::Prepend => {
+                let mut next = string_list(Some(&value));
+                next.extend(string_list(Some(&current_value)));
+                normalize_multi_value(field, next)
+            }
+            FieldModifier::Append => {
+                let mut next = string_list(Some(&current_value));
+                next.extend(string_list(Some(&value)));
+                normalize_multi_value(field, next)
+            }
+            FieldModifier::Subtract => {
+                let removed = string_list(Some(&value));
+                let next: Vec<String> = string_list(Some(&current_value))
+                    .into_iter()
+                    .filter(|item| !removed.contains(item))
+                    .collect();
+                normalize_multi_value(field, next)
+            }
+            FieldModifier::Add => {
+                json!(number_value(&current_value) + number_value(&value))
+            }
+            FieldModifier::SubtractNumber => {
+                json!(number_value(&current_value) - number_value(&value))
+            }
+            FieldModifier::Set => unreachable!("plain setters are handled above"),
+        };
+
+        result.remove(&key);
+        current.insert(name.clone(), resolved.clone());
+        result.insert(name, resolved);
+    }
+
+    result
+}
+
+/// Returns the file field a multipart file part targets.
+///
+/// Go's `extractUploadedFiles` accepts the plain field name plus the
+/// `+field`/`field+` modifiers (it never reads `field-` as a file upload).
+fn upload_target_field<'a>(collection: &'a Collection, name: &str) -> Option<&'a Field> {
+    for field in &collection.fields {
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        let field_name = field.name.as_str();
+        if name == field_name
+            || name.strip_prefix('+') == Some(field_name)
+            || name.strip_suffix('+') == Some(field_name)
+        {
+            return Some(field);
+        }
+    }
+    None
+}
+
+fn is_hidden_upload(collection: &Collection, name: &str) -> bool {
+    upload_target_field(collection, name).is_some_and(|field| field.hidden)
+}
+
 async fn apply_uploads(
     app: &App,
     collection: &Collection,
     record_id: &str,
+    raw: &Map<String, Value>,
     data: &mut Map<String, Value>,
     uploads: Vec<UploadPart>,
 ) -> Result<Vec<(String, String)>, ApiError> {
@@ -2294,13 +2569,15 @@ async fn apply_uploads(
         .map_err(|_| ApiError::internal("Failed to save file."))?;
     let mut saved: Vec<(String, String)> = Vec::new();
 
+    // Group the parts by their raw form key like Go's `FindUploadedFiles`,
+    // which returns one file list per key (repeated keys are not separate
+    // fields). Keys are then applied shortest first, matching
+    // `Record.ReplaceModifiers`.
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for part in uploads {
-        let Some(field) = collection.field(&part.field) else {
+        let Some(field) = upload_target_field(collection, &part.field) else {
             continue;
         };
-        if field.field_type != FieldType::File {
-            continue;
-        }
         let Ok(options) = field.as_file() else {
             continue;
         };
@@ -2330,19 +2607,56 @@ async fn apply_uploads(
             }
         };
 
-        let multiple = options.max_select > 1;
-        if multiple {
-            let mut values = match data.remove(&part.field) {
-                Some(Value::Array(values)) => values,
-                Some(Value::String(value)) if !value.is_empty() => vec![Value::String(value)],
-                _ => Vec::new(),
-            };
-            values.push(Value::String(stored.name.clone()));
-            data.insert(part.field.clone(), Value::Array(values));
-        } else {
-            data.insert(part.field.clone(), Value::String(stored.name.clone()));
+        match groups.iter_mut().find(|(key, _)| key == &part.field) {
+            Some((_, names)) => names.push(stored.name.clone()),
+            None => groups.push((part.field.clone(), vec![stored.name.clone()])),
         }
-        saved.push((part.field, stored.name));
+        saved.push((field.name.clone(), stored.name));
+    }
+
+    groups.sort_by_key(|(key, _)| key.len());
+
+    for (key, names) in groups {
+        let Some(field) = upload_target_field(collection, &key) else {
+            continue;
+        };
+        let field_name = field.name.clone();
+        let modifier = if key.strip_prefix('+') == Some(field_name.as_str()) {
+            FieldModifier::Prepend
+        } else if key.strip_suffix('+') == Some(field_name.as_str()) {
+            FieldModifier::Append
+        } else {
+            FieldModifier::Set
+        };
+
+        let resolved = match modifier {
+            FieldModifier::Set => {
+                // A plain file upload replaces the stored file list. Go only
+                // merges the submitted *body* value for the same key (not the
+                // existing record files) to avoid accidental deletions when
+                // the multipart body also repeats plain file names.
+                let mut values = if raw.contains_key(&field_name) {
+                    string_list(raw.get(&field_name))
+                } else {
+                    Vec::new()
+                };
+                values.extend(names);
+                normalize_multi_value(field, values)
+            }
+            FieldModifier::Prepend => {
+                let mut values = names;
+                values.extend(string_list(data.get(&field_name)));
+                normalize_multi_value(field, values)
+            }
+            FieldModifier::Append => {
+                let mut values = string_list(data.get(&field_name));
+                values.extend(names);
+                normalize_multi_value(field, values)
+            }
+            _ => unreachable!("file uploads only support set/append/prepend"),
+        };
+
+        data.insert(field_name, resolved);
     }
 
     Ok(saved)
@@ -2574,6 +2888,122 @@ mod realtime_tests {
 
     fn has_key(value: &Value, key: &str) -> bool {
         value.get(key).is_some()
+    }
+
+    /// A valid 1x1 transparent PNG so the stored files get a stable mime type.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    const MULTIPART_BOUNDARY: &str = "ferrobase-field-marker-boundary";
+
+    fn multipart_body(fields: &[(&str, &str)], files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        for (name, filename, content) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{MULTIPART_BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    fn multipart_request(
+        method: &str,
+        uri: &str,
+        fields: &[(&str, &str)],
+        files: &[(&str, &str, &[u8])],
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let body = multipart_body(fields, files);
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
+            );
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder
+            .body(axum::body::Body::from(body))
+            .expect("multipart request")
+    }
+
+    fn json_request(
+        method: &str,
+        uri: &str,
+        body: Value,
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json");
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("json request")
+    }
+
+    async fn send(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.expect("request");
+        let status = response.status();
+        (status, json_response(response).await)
+    }
+
+    async fn assert_storage_file(
+        app: &App,
+        collection_id: &str,
+        record_id: &str,
+        name: &str,
+        expected: bool,
+    ) {
+        let storage = app.async_storage().expect("storage");
+        let exists = storage
+            .exists(
+                collection_id.to_owned(),
+                record_id.to_owned(),
+                name.to_owned(),
+            )
+            .await
+            .expect("storage exists");
+        assert_eq!(exists, expected, "storage existence mismatch for {name}");
+    }
+
+    fn stored_names(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .expect("file array")
+            .iter()
+            .map(|item| item.as_str().expect("file name").to_owned())
+            .collect()
     }
 
     #[tokio::test]
@@ -4300,5 +4730,473 @@ mod realtime_tests {
 
         // Keep the SSE body alive until here so the client stays registered.
         drop(body);
+    }
+
+    async fn file_marker_collection(app: &App, name: &str) -> Collection {
+        save_collection(app, {
+            let mut collection = base_collection(
+                name,
+                vec![
+                    Field::text("title"),
+                    Field::file("avatar", 0),
+                    Field::file("avatars", 0).with_option("maxSelect", json!(5)),
+                ],
+            );
+            collection.create_rule = Some(String::new());
+            collection.update_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await
+    }
+
+    /// Unit-level parity check for Go's `Record.ReplaceModifiers` across the
+    /// field types that expose setters (file, select, number).
+    #[test]
+    fn resolve_modifiers_matches_go_replace_modifiers() {
+        let mut collection = Collection::new_base("modifier_fields");
+        collection.add_field(Field::text("title"));
+        collection.add_field(Field::select("tags", ["a", "b", "c", "d"], 3));
+        collection.add_field(Field::number("total"));
+        collection.add_field(Field::file("files", 0).with_option("maxSelect", json!(3)));
+
+        let base = json!({
+            "tags": ["a", "b"],
+            "total": 2,
+            "files": ["x.jpg", "y.jpg"],
+        });
+        let values = json!({
+            "tags-": "a",
+            "tags+": "c",
+            "total+": 3,
+            "total-": 1,
+            "files-": ["x.jpg"],
+            "files+": "z.jpg",
+        });
+
+        let result = resolve_modifiers(
+            &collection,
+            base.as_object().expect("base object"),
+            values.as_object().expect("values object").clone(),
+        );
+
+        assert_eq!(result["tags"], json!(["b", "c"]));
+        assert_eq!(result["total"].as_f64(), Some(4.0));
+        assert_eq!(result["files"], json!(["y.jpg", "z.jpg"]));
+        assert!(!result.contains_key("tags-"));
+        assert!(!result.contains_key("files+"));
+    }
+
+    #[tokio::test]
+    async fn multipart_field_minus_markers_remove_files_and_storage() {
+        let app = test_app().await;
+        let collection = file_marker_collection(&app, "field_marker_files").await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/field_marker_files/records",
+                &[("title", "markers")],
+                &[
+                    ("avatar", "avatar.png", PNG_1X1),
+                    ("avatars", "one.png", PNG_1X1),
+                    ("avatars", "two.png", PNG_1X1),
+                    ("avatars", "three.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let avatar = record["avatar"].as_str().expect("avatar name").to_owned();
+        let avatars = stored_names(&record["avatars"]);
+        assert_eq!(avatars.len(), 3, "{record:?}");
+        assert_storage_file(&app, &collection_id, &record_id, &avatar, true).await;
+        for name in &avatars {
+            assert_storage_file(&app, &collection_id, &record_id, name, true).await;
+        }
+
+        let record_uri = format!("/api/collections/field_marker_files/records/{record_id}");
+
+        // `avatar-` removes the named single file and its storage object.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[("avatar-", avatar.as_str())],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["avatar"], json!(""));
+        assert_storage_file(&app, &collection_id, &record_id, &avatar, false).await;
+
+        // `avatars-` removes only the selected file from a multi file field.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[("avatars-", avatars[0].as_str())],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(stored_names(&updated["avatars"]), avatars[1..].to_vec());
+        assert_storage_file(&app, &collection_id, &record_id, &avatars[0], false).await;
+        for name in &avatars[1..] {
+            assert_storage_file(&app, &collection_id, &record_id, name, true).await;
+        }
+
+        // Repeated `avatars-` keys subtract every named file.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[
+                    ("avatars-", avatars[1].as_str()),
+                    ("avatars-", avatars[2].as_str()),
+                ],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["avatars"], json!([]));
+        for name in &avatars {
+            assert_storage_file(&app, &collection_id, &record_id, name, false).await;
+        }
+
+        // A JSON array under the modifier key (as sent through
+        // `@jsonPayload`) subtracts every listed file.
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/field_marker_files/records",
+                &[("title", "json-array")],
+                &[
+                    ("avatars", "left.png", PNG_1X1),
+                    ("avatars", "right.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let json_id = record["id"].as_str().expect("record id").to_owned();
+        let json_avatars = stored_names(&record["avatars"]);
+        let payload = json!({"avatars-": [json_avatars[0].clone(), json_avatars[1].clone()]});
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &format!("/api/collections/field_marker_files/records/{json_id}"),
+                &[("@jsonPayload", &payload.to_string())],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["avatars"], json!([]));
+        for name in &json_avatars {
+            assert_storage_file(&app, &collection_id, &json_id, name, false).await;
+        }
+
+        // On create there is nothing to subtract, so `avatar-` is a no-op.
+        let (status, created) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/field_marker_files/records",
+                &[("title", "create-marker"), ("avatar-", "ghost.png")],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        assert_eq!(created["avatar"], json!(""));
+    }
+
+    #[tokio::test]
+    async fn multipart_field_plus_uploads_keep_and_append_existing_files() {
+        let app = test_app().await;
+        let collection = file_marker_collection(&app, "field_marker_append").await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/field_marker_append/records",
+                &[("title", "append")],
+                &[
+                    ("avatars", "one.png", PNG_1X1),
+                    ("avatars", "two.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let original = stored_names(&record["avatars"]);
+        assert_eq!(original.len(), 2, "{record:?}");
+        let record_uri = format!("/api/collections/field_marker_append/records/{record_id}");
+
+        // `avatars+` appends an upload without removing the existing files.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[],
+                &[("avatars+", "three.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let appended = stored_names(&updated["avatars"]);
+        assert_eq!(appended.len(), 3, "{updated:?}");
+        assert_eq!(&appended[..2], original.as_slice());
+        for name in &original {
+            assert_storage_file(&app, &collection_id, &record_id, name, true).await;
+        }
+        assert_storage_file(&app, &collection_id, &record_id, &appended[2], true).await;
+
+        // `+avatars` prepends an upload (same existing files are kept).
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[],
+                &[("+avatars", "zero.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let prepended = stored_names(&updated["avatars"]);
+        assert_eq!(prepended.len(), 4, "{updated:?}");
+        assert!(!appended.contains(&prepended[0]), "{updated:?}");
+        assert_eq!(&prepended[1..], appended.as_slice());
+        assert_storage_file(&app, &collection_id, &record_id, &prepended[0], true).await;
+
+        // maxSelect is still enforced for modifier uploads, and the rejected
+        // uploads are cleaned from storage.
+        let storage = app.async_storage().expect("storage");
+        let before_count = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files")
+            .len();
+        let (status, error) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[],
+                &[
+                    ("avatars+", "four.png", PNG_1X1),
+                    ("avatars+", "five.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+        assert_eq!(
+            error["data"]["avatars"]["code"],
+            json!("validation_too_many_files"),
+            "{error:?}"
+        );
+        let after_count = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files")
+            .len();
+        assert_eq!(
+            after_count, before_count,
+            "rejected modifier uploads must be removed from storage"
+        );
+
+        // A plain upload replaces the whole stored list, like Go.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &record_uri,
+                &[],
+                &[("avatars", "solo.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let replaced = stored_names(&updated["avatars"]);
+        assert_eq!(replaced.len(), 1, "{updated:?}");
+        for name in &prepended {
+            assert_storage_file(&app, &collection_id, &record_id, name, false).await;
+        }
+        assert_storage_file(&app, &collection_id, &record_id, &replaced[0], true).await;
+    }
+
+    #[tokio::test]
+    async fn hidden_fields_are_stripped_from_non_superuser_write_input() {
+        let app = test_app().await;
+        save_collection(&app, {
+            let mut collection = base_collection(
+                "field_marker_vault",
+                vec![
+                    Field::text("title"),
+                    Field::text("secret").with_hidden(true),
+                ],
+            );
+            collection.create_rule = Some(String::new());
+            collection.update_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.list_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let members = save_collection(&app, Collection::new_auth("field_marker_members")).await;
+        let user_token = seed_auth_record(
+            &app,
+            &members,
+            "field_marker_user1",
+            "field-marker@example.com",
+            false,
+        )
+        .await;
+        let super_token = superuser_token(&app, "field_marker_super").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let records_uri = "/api/collections/field_marker_vault/records";
+
+        // 1. A regular user cannot set a hidden field on create.
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                records_uri,
+                json!({"title": "user", "secret": "user-secret"}),
+                Some(&user_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let user_id = created["id"].as_str().expect("record id").to_owned();
+        assert!(
+            !has_key(&created, "secret"),
+            "hidden fields must not be exported to regular users: {created:?}"
+        );
+        let user_uri = format!("{records_uri}/{user_id}");
+        let (status, stored) = send(&router, get_request(user_uri, Some(&super_token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored["secret"],
+            json!(""),
+            "a regular user create must not store the hidden value: {stored:?}"
+        );
+
+        // 2. A superuser may set the hidden field.
+        let (status, admin) = send(
+            &router,
+            json_request(
+                "POST",
+                records_uri,
+                json!({"title": "admin", "secret": "admin-secret"}),
+                Some(&super_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{admin:?}");
+        assert_eq!(admin["secret"], json!("admin-secret"));
+        let admin_id = admin["id"].as_str().expect("record id").to_owned();
+        let admin_uri = format!("{records_uri}/{admin_id}");
+
+        // 3. A regular user cannot change (or clear) the hidden field on
+        //    update; the stored value is preserved, visible fields still work.
+        let (status, updated) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &admin_uri,
+                json!({"title": "tampered", "secret": "hacked"}),
+                Some(&user_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert!(
+            !has_key(&updated, "secret"),
+            "hidden fields must stay hidden: {updated:?}"
+        );
+        let (status, stored) =
+            send(&router, get_request(admin_uri.clone(), Some(&super_token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["title"], json!("tampered"));
+        assert_eq!(
+            stored["secret"],
+            json!("admin-secret"),
+            "a stripped hidden input must keep the existing value: {stored:?}"
+        );
+
+        // 4. A superuser update can change the hidden field.
+        let (status, updated) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &admin_uri,
+                json!({"secret": "rotated"}),
+                Some(&super_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["secret"], json!("rotated"));
+        let (status, stored) = send(&router, get_request(admin_uri, Some(&super_token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["secret"], json!("rotated"));
+
+        // 5. Multipart input is filtered exactly the same way.
+        let (status, created) = send(
+            &router,
+            multipart_request(
+                "POST",
+                records_uri,
+                &[("title", "multipart"), ("secret", "multipart-secret")],
+                &[],
+                Some(&user_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let multipart_id = created["id"].as_str().expect("record id").to_owned();
+        let (status, stored) = send(
+            &router,
+            get_request(format!("{records_uri}/{multipart_id}"), Some(&super_token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["secret"], json!(""));
     }
 }
