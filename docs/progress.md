@@ -1421,8 +1421,10 @@ oracle.
 - Integrity matrix: **92/92**.
 - Query fuzz: **10,894/10,900 (99.94 %)** — five order-only joined
   sort+filter cases and one `@random`.
-- Schema fuzz: **19,947/19,988 (99.79 %)** — 41 validation-detail/envelope
-  differences, no record-value divergence.
+- Schema fuzz: **19,906/19,947 (99.79 %)** — 41 mismatches: 33 deterministic
+  validation-detail/envelope differences, 3 Go-random bind strings, 1 transport
+  reset and 4 failed-import partial-persistence state cases; no record-value
+  divergence.
 - Files: **94 pass / 12 caveat / 0 fail**; PNG/GIF/alpha thumbnail pixels are
   byte-for-byte identical after decoding, real MinIO S3 success path verified.
 - Realtime: **75/76 semantic**; admin settings 54/54, logs 23/23, backups
