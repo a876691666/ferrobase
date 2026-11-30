@@ -18,14 +18,19 @@
 //!
 //! PocketBase's `--migrationsDir` normally points at user JavaScript
 //! migrations. Ferrobase cannot execute those, so every command that would
-//! apply them (`serve`, `superuser`, `migrate up|down|history`) rejects the
-//! flag and refuses to start when the default migrations directory contains
-//! `.js`/`.ts` files. Only `migrate create` accepts the flag (it writes a Rust
-//! stub). This is a deliberate, loud failure instead of a silent no-op.
+//! apply them (`serve`, `superuser`, `migrate up|down|history`) refuses to run
+//! when the selected directory contains `.js`/`.ts` files (the explicit
+//! `--migrationsDir` when given, otherwise the default
+//! `<dataDir>/../pb_migrations`). Empty directories and non-JavaScript files
+//! (including Ferrobase's `.rs` stubs) are accepted because PocketBase ignores
+//! them too. This is a deliberate, loud failure instead of a silent no-op.
 //!
-//! Unlike Go's interactive `down`/`create` prompts, the commands never prompt:
-//! they are safe to use from scripts. `migrate` without an action behaves like
-//! `up`, matching PocketBase.
+//! `migrate down` mirrors PocketBase's interactive `(y/N)` prompt. When there
+//! is no compiled Rust migration to revert it cannot fake Go's reversion of a
+//! built-in migration: on confirmation it fails with an explicit explanation,
+//! while an empty answer/EOF cancels with PocketBase's exact wording. The other
+//! commands never prompt and are safe to use from scripts. `migrate` without
+//! an action behaves like `up`, matching PocketBase.
 
 use std::fs;
 use std::io::Write;
@@ -34,7 +39,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
-use ferrobase_db::{Database, MigrationsRunner};
+use ferrobase_db::{Database, MigrationsRunner, POCKETBASE_SYSTEM_MIGRATIONS};
 
 use crate::migrations::system_migrations;
 
@@ -54,41 +59,31 @@ pub fn default_migrations_dir(data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Rejects an explicitly provided `--migrationsDir`.
-///
-/// Go accepts this flag and loads JS/TS migrations from it. Ferrobase has no
-/// JavaScript runtime, so accepting it silently would skip the user's schema
-/// changes. `migrate create` is the only command that still uses the value.
-pub fn reject_explicit_migrations_dir(migrations_dir: Option<&Path>) -> anyhow::Result<()> {
-    let Some(dir) = migrations_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    bail!(
-        "--migrationsDir={} is not supported: Ferrobase has no JavaScript migration loader, \
-         so user JS/TS migrations cannot be applied. Port them to compiled Rust migrations \
-         (`ferrobase migrate create ...`) or run PocketBase for the migration step.",
-        dir.display()
-    );
-}
-
 /// Rejects unsupported user JavaScript migrations for a command that would
 /// apply them.
 ///
-/// This covers both an explicit `--migrationsDir` (Ferrobase cannot load it)
-/// and `.js`/`.ts` files sitting in the default `<dataDir>/../pb_migrations`
-/// directory.
+/// An explicit `--migrationsDir` replaces PocketBase's default
+/// `<dataDir>/../pb_migrations` directory, exactly like Go. Either way only
+/// `.js`/`.ts` files are a problem: empty directories and other files (such as
+/// Ferrobase's `.rs` stubs) are accepted because PocketBase ignores them.
 pub fn reject_user_js_migrations(
     data_dir: &Path,
     migrations_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
-    reject_explicit_migrations_dir(migrations_dir)?;
-    reject_js_migrations_in(&default_migrations_dir(data_dir))
+    match migrations_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => reject_js_migrations_in_dir(dir, Some(dir)),
+        None => reject_js_migrations_in_dir(&default_migrations_dir(data_dir), None),
+    }
 }
 
 /// Rejects JavaScript/TypeScript migration files in `dir`.
-pub fn reject_js_migrations_in(dir: &Path) -> anyhow::Result<()> {
+///
+/// `explicit` carries the `--migrationsDir` value when the directory came from
+/// the flag, so the error can name the flag like PocketBase's own diagnostics.
+fn reject_js_migrations_in_dir(dir: &Path, explicit: Option<&Path>) -> anyhow::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
+        // Go's jsvm accepts a missing migrations directory (nothing to load).
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => bail!(
             "failed to read user migrations directory {}: {err}",
@@ -113,14 +108,24 @@ pub fn reject_js_migrations_in(dir: &Path) -> anyhow::Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    bail!(
-        "user JavaScript migrations found in {} ({}): Ferrobase has no JavaScript migration \
-         loader and will not apply them. Refusing to continue rather than silently skipping \
-         schema changes; port these migrations to compiled Rust migrations (`ferrobase migrate \
-         create ...`) or run PocketBase for the migration step.",
-        dir.display(),
-        files.join(", ")
-    );
+
+    let files = files.join(", ");
+    match explicit {
+        Some(dir) => bail!(
+            "--migrationsDir={} contains user JavaScript migrations ({files}): Ferrobase has no \
+             JavaScript migration loader and will not apply them. Refusing to continue rather \
+             than silently skipping schema changes; port these migrations to compiled Rust \
+             migrations (`ferrobase migrate create ...`) or run PocketBase for the migration step.",
+            dir.display()
+        ),
+        None => bail!(
+            "user JavaScript migrations found in {} ({files}): Ferrobase has no JavaScript \
+             migration loader and will not apply them. Refusing to continue rather than silently \
+             skipping schema changes; port these migrations to compiled Rust migrations \
+             (`ferrobase migrate create ...`) or run PocketBase for the migration step.",
+            dir.display()
+        ),
+    }
 }
 
 /// Arguments of the `migrate` command.
@@ -142,6 +147,11 @@ pub enum MigrateAction {
     History,
     /// Creates a new Rust migration stub.
     Create(CreateArgs),
+    /// Captures PocketBase migration actions Ferrobase does not implement
+    /// (`collections`, `history-sync`, or anything else) so they fail with
+    /// Go's "unsupported command" wording and exit code instead of clap's.
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 /// Arguments of `migrate down`.
@@ -183,7 +193,16 @@ pub async fn run(
     migrations_dir: Option<PathBuf>,
     args: MigrateArgs,
 ) -> anyhow::Result<()> {
-    let action = args.action.unwrap_or(MigrateAction::Up);
+    let action = match args.action.unwrap_or(MigrateAction::Up) {
+        MigrateAction::External(args) => {
+            // PocketBase's runner prints `unsupported command: "<cmd>"` to
+            // stderr and exits 1 for unknown actions.
+            let name = args.first().map(String::as_str).unwrap_or_default();
+            eprintln!("unsupported command: {name:?}");
+            std::process::exit(1);
+        }
+        action => action,
+    };
 
     let migrations_dir = migrations_dir.filter(|dir| !dir.as_os_str().is_empty());
 
@@ -212,9 +231,115 @@ pub async fn run(
     let runner = system_migrations();
     match action {
         MigrateAction::Up => up(&db, &runner).await,
-        MigrateAction::Down(down) => self::down(&db, &runner, down.steps).await,
+        MigrateAction::Down(down) => down_action(&db, &runner, down.steps).await,
         MigrateAction::History => history(&db).await.map(|_| ()),
         MigrateAction::Create(_) => unreachable!("handled above"),
+        MigrateAction::External(_) => unreachable!("handled above"),
+    }
+}
+
+/// Runs `migrate down` with PocketBase's interactive confirmation semantics.
+///
+/// Ferrobase has no compiled `down` for PocketBase's built-in system
+/// migrations. When the binary has nothing it can revert, mirror Go: show the
+/// migrations that *would* be reverted and ask for confirmation. EOF (or any
+/// non-answer, e.g. a script/CI invocation) cancels with PocketBase's exact
+/// wording and exit code 0. Confirming cannot be faked, so it fails with an
+/// explicit explanation instead of claiming a reversion that did not happen.
+async fn down_action(db: &Database, runner: &MigrationsRunner, steps: usize) -> anyhow::Result<()> {
+    // `MigrationsRunner::applied` lists every `_migrations` row; only files
+    // registered in this binary can actually be reverted by Ferrobase.
+    let registered: std::collections::HashSet<&str> = runner
+        .migrations()
+        .iter()
+        .map(|migration| migration.file)
+        .collect();
+    let has_registered_applied = runner
+        .applied(db)
+        .await?
+        .iter()
+        .any(|file| registered.contains(file.as_str()));
+    if has_registered_applied {
+        return down(db, runner, steps).await;
+    }
+
+    let names = last_applied_system_migrations(db, steps).await?;
+    let message = format!(
+        "\n{}\nDo you really want to revert the last {steps} applied migration(s)?",
+        names.join("\n")
+    );
+    if !prompt_yes_no(&message)? {
+        println!("The command has been cancelled");
+        return Ok(());
+    }
+
+    bail!(
+        "cannot revert {}: Ferrobase has no compiled down migration for PocketBase's built-in \
+         system migrations and no JavaScript migration loader. Run PocketBase for this step.",
+        if names.is_empty() {
+            "the requested migration(s)".to_owned()
+        } else {
+            names.join(", ")
+        }
+    )
+}
+
+/// Returns up to `limit` applied PocketBase system migration names, newest
+/// first, exactly like Go's `lastAppliedMigrations` (which orders by `applied`
+/// then file descending and only considers names known to the binary).
+async fn last_applied_system_migrations(
+    db: &Database,
+    limit: usize,
+) -> anyhow::Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let rows: Vec<(String, i64)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT file, applied FROM _migrations ORDER BY applied DESC, file DESC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(file, _)| file)
+        .filter(|file| POCKETBASE_SYSTEM_MIGRATIONS.contains(&file.as_str()))
+        .take(limit)
+        .collect())
+}
+
+/// PocketBase's `osutils.YesNoPrompt` (without colour): `(y/N)` on stderr, an
+/// empty answer uses the `false` fallback, and EOF behaves like an empty
+/// answer. Unknown answers are re-prompted.
+fn prompt_yes_no(message: &str) -> anyhow::Result<bool> {
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        eprint!("{message} (y/N) ");
+        std::io::stderr()
+            .flush()
+            .context("flush confirmation prompt")?;
+
+        line.clear();
+        if stdin
+            .read_line(&mut line)
+            .context("read confirmation answer")?
+            == 0
+        {
+            return Ok(false);
+        }
+
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" => return Ok(false),
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => {}
+        }
     }
 }
 
@@ -524,6 +649,79 @@ mod tests {
                 format_applied(1_796_034_479).trim_end_matches("000Z")
             )
         );
+    }
+
+    #[test]
+    fn empty_and_non_js_migration_dirs_are_accepted() {
+        let base = temp_dir("mig-dirs");
+        let data = base.join("pb_data");
+        let empty = base.join("empty");
+        let rust_only = base.join("rust-only");
+        let missing = base.join("missing");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&rust_only).unwrap();
+        std::fs::write(rust_only.join("1_add_widgets.rs"), "// stub\n").unwrap();
+
+        // PocketBase accepts every one of these; only `.js`/`.ts` matter.
+        reject_user_js_migrations(&data, Some(&empty)).unwrap();
+        reject_user_js_migrations(&data, Some(&rust_only)).unwrap();
+        reject_user_js_migrations(&data, Some(&missing)).unwrap();
+        // The default `<dataDir>/../pb_migrations` is absent as well.
+        reject_user_js_migrations(&data, None).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_js_migration_dir_names_the_flag_and_files() {
+        let base = temp_dir("mig-js");
+        let data = base.join("pb_data");
+        let js = base.join("js");
+        std::fs::create_dir_all(&js).unwrap();
+        std::fs::write(js.join("2_b.js"), "// js\n").unwrap();
+        std::fs::write(js.join("1_a.ts"), "// ts\n").unwrap();
+        std::fs::write(js.join("keep.rs"), "// stub\n").unwrap();
+        std::fs::create_dir_all(js.join("nested")).unwrap();
+        std::fs::write(js.join("nested/ignored.js"), "// nested\n").unwrap();
+
+        let err = reject_user_js_migrations(&data, Some(&js)).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(&format!("--migrationsDir={}", js.display())));
+        assert!(message.contains("no JavaScript migration loader"));
+        assert!(message.contains("1_a.ts, 2_b.js"), "{message}");
+        assert!(!message.contains("ignored.js"), "nested files are ignored");
+        assert!(!message.contains("keep.rs"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn last_applied_system_migrations_are_newest_first_and_limited() {
+        let dir = temp_dir("last-applied");
+        let db = Database::open(dir.join("data.db")).await.unwrap();
+        ferrobase_core::system::bootstrap(&db).await.unwrap();
+
+        let all = last_applied_system_migrations(&db, 99).await.unwrap();
+        assert_eq!(all.len(), POCKETBASE_SYSTEM_MIGRATIONS.len());
+        assert_eq!(all.first().unwrap(), "1778828400_normalize_indexes.go");
+
+        let two = last_applied_system_migrations(&db, 2).await.unwrap();
+        assert_eq!(
+            two,
+            vec![
+                "1778828400_normalize_indexes.go".to_owned(),
+                "1763020353_update_default_auth_alert_templates.go".to_owned(),
+            ]
+        );
+
+        assert!(
+            last_applied_system_migrations(&db, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]

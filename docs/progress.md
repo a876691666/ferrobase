@@ -1382,3 +1382,34 @@ oracle.
 - Residual: S3 downloads still buffer the object in
   `S3ObjectStore::open` (the blocking `ObjectStore` API has no seekable remote
   stream); local storage is the default and fully streams.
+
+## 2026-12-01 — remaining non-JS CLI flag and exit parity
+
+- **Version flags**: `-v`/`--version` now print `<name> version <version>`
+  (Go's wording) and exit 0; `-V` prints the root help and exits 0, matching
+  Go's ignored-unknown-flag behavior. `version` as a positional remains an
+  unknown command (exit 1).
+- **Exit codes/wording**: unknown commands report
+  `unknown command "<cmd>" for "<binary>"` on stderr with exit 1, and unknown
+  `migrate` actions report `unsupported command: "<cmd>"` with exit 1 (both
+  were clap's generic exit 2). `migrate collections`/`history-sync` are
+  intentionally *not* advertised in help because Ferrobase does not implement
+  them (they are JS-migration generators); they fail as unsupported instead.
+- **`--migrationsDir`**: no longer rejected wholesale. The selected directory
+  (the flag when given, else `<dataDir>/../pb_migrations`) is scanned, and only
+  actual `.js`/`.ts` files fail (exit 1, listing them). Empty/missing
+  directories and Rust `.rs` stubs are accepted, matching Go's `.js`/`.ts`-only
+  loader; `serve` with an empty explicit migrations dir boots.
+- **`migrate down`**: mirrors Go's interactive `(y/N)` prompt byte-for-byte and
+  cancels with `The command has been cancelled` and exit 0 on EOF; confirming a
+  built-in Go migration fails with an explicit "no compiled down migration"
+  error instead of faking a reversion. `migrate up`/`history` are unchanged.
+- **Startup stderr**: non-`--dev` commands are silent on success (logging
+  defaults to `warn`; `--dev` restores debug/info), matching PocketBase.
+  `update` still fails with its clear "not supported" message.
+- Tests: new `cli_parity_cli` integration suite (version/help/exit-code/stderr
+  contract) plus expanded `migrate`/ops tests for the prompt, migrations-dir
+  acceptance and JS rejection. `cargo test -p ferrobase-cli` green
+  (43 unit + 49 integration), `cargo fmt --all --check`, `cargo check
+  --workspace`, `cargo clippy -p ferrobase-cli --all-targets --no-deps
+  -- -D warnings`, full differential **272/272**.

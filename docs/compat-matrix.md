@@ -9,14 +9,14 @@
 | Surface | Required for “drop-in” | Status |
 |---|---|---|
 | `pb_data/data.db` schema and values | Open either direction without replaying migrations | ✅ Go `pb_data` boots in Ferrobase; Ferrobase `pb_data` boots in Go (`_migrations` baseline history) |
-| REST paths, status codes, JSON envelopes | Same clients, same SDK | ✅ 257/257 differential cases |
+| REST paths, status codes, JSON envelopes | Same clients, same SDK | ✅ 272/272 differential cases |
 | Filter DSL, sort, expand, `fields` | Same query strings | ✅ relation joins, time macros, dotted sorts; joined `listRule` constraint still partial |
 
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ✅ auth/file/MFA tokens |
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ connect, subscribe options, rules, filters, visibility |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ✅ local/S3, conditional responses, protected `viewRule`, view-collection file resolution (`FindRecordByViewFile`) |
 | Admin UI assets (`ui/dist`) | Dashboard works unchanged | ✅ byte-identical; 23/23 Playwright |
-| CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir`/JS migrations rejected loudly |
+| CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir` accepted (empty/non-JS), `.js`/`.ts` migrations rejected loudly |
 | TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
@@ -180,11 +180,17 @@ Known deviations (none block normal BaaS/dashboard use):
   cached assets when unchanged (304), matching Go.
 - **CLI** adds `migrate up/down/history/create`; Ferrobase migrations are
   compile-time Rust, so `create` emits an inert stub and `down` cannot roll
-  back Go's JS migrations. `--migrationsDir` is accepted by the parser (global,
-  like Go) but rejected with exit 1 by every command that would apply user
-  migrations; `.js`/`.ts` files in the default `<dataDir>/../pb_migrations`
-  directory are also rejected by name instead of being silently ignored. Only
-  `migrate create` uses `--migrationsDir` (Rust stub).
+  back Go's JS migrations. `--migrationsDir` is accepted like Go's global flag;
+  `serve`, `superuser` and `migrate up|down|history` only fail (exit 1, naming
+  the offending files) when the selected directory actually contains `.js`/`.ts`
+  files. Empty/missing directories and non-JS files such as Rust stubs are
+  accepted, matching Go's `.js`/`.ts`-only loader. `migrate down` mirrors Go's
+  interactive prompt and cancels with Go's exact wording/exit code on EOF; a
+  confirmed reversion of Go's built-in migrations fails honestly because
+  Ferrobase has no compiled `down` for them. Unknown commands and unknown
+  `migrate` actions exit 1 with Go's wording, `-v`/`--version` print
+  `<name> version <version>`, `-V` prints help (Go's ignored-flag behavior), and
+  successful non-`--dev` commands stay silent on stderr.
 - **Default paths** match Go's `argv[0]` anchor: `--dir` defaults to
   `<argv[0] dir>/pb_data`, `--publicDir` to `<argv[0] dir>/pb_public` and
   `--migrationsDir` to `<dataDir>/../pb_migrations`. A symlink uses the
