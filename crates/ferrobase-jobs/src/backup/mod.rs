@@ -190,8 +190,69 @@ pub struct RestoreReport {
     pub old_data_dir: Option<PathBuf>,
 }
 
+/// Shared slot tracking the single active backup/restore operation.
+///
+/// PocketBase keeps this state in `app.Store()` under `@activeBackup`; sharing
+/// one [`BackupActivity`] between the API handlers and the automatic backup
+/// cron makes the "another backup/restore process has already been started"
+/// guard process-wide instead of per-request.
+///
+/// Clones share the same slot. The slot is empty when no operation is running.
+#[derive(Debug, Clone, Default)]
+pub struct BackupActivity {
+    active: Arc<Mutex<Option<String>>>,
+}
+
+impl BackupActivity {
+    /// Creates an idle activity slot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The name of the operation currently in progress, if any.
+    #[must_use]
+    pub fn current(&self) -> Option<String> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` when another backup/restore operation is running.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Atomically reserves the slot for `name`.
+    ///
+    /// Returns [`JobsError::Busy`] when another operation holds it. The
+    /// returned guard releases the slot when dropped.
+    pub fn begin(&self, name: impl Into<String>) -> Result<ActiveOperation> {
+        let mut slot = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(active) = slot.as_ref() {
+            return Err(JobsError::Busy(active.clone()));
+        }
+        *slot = Some(name.into());
+
+        Ok(ActiveOperation {
+            slot: Arc::clone(&self.active),
+        })
+    }
+}
+
 /// RAII guard for the single-active-operation slot.
-struct ActiveOperation {
+///
+/// The slot is released on drop, matching PocketBase's
+/// `defer app.Store().Remove(StoreKeyActiveBackup)`.
+#[derive(Debug)]
+#[must_use = "the operation slot is released as soon as the guard is dropped"]
+pub struct ActiveOperation {
     slot: Arc<Mutex<Option<String>>>,
 }
 
@@ -226,7 +287,7 @@ pub struct BackupManager {
     backups_dir: PathBuf,
     app_name: String,
     excludes: Vec<String>,
-    active: Arc<Mutex<Option<String>>>,
+    activity: BackupActivity,
 }
 
 impl BackupManager {
@@ -243,7 +304,7 @@ impl BackupManager {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
-            active: Arc::new(Mutex::new(None)),
+            activity: BackupActivity::new(),
         }
     }
 
@@ -277,6 +338,21 @@ impl BackupManager {
         self
     }
 
+    /// Shares an operation slot with another manager.
+    ///
+    /// Use this to keep the single-active-operation guard process-wide, e.g.
+    /// between `POST /api/backups`, `POST /api/backups/{key}/restore` and the
+    /// automatic backup cron.
+    pub fn with_activity(mut self, activity: BackupActivity) -> Self {
+        self.activity = activity;
+        self
+    }
+
+    /// The shared operation slot used by this manager.
+    pub fn activity(&self) -> &BackupActivity {
+        &self.activity
+    }
+
     /// The managed `pb_data` directory.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -299,26 +375,20 @@ impl BackupManager {
 
     /// The name of the backup/restore operation currently in progress, if any.
     pub fn active_operation(&self) -> Option<String> {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.activity.current()
     }
 
-    fn begin_operation(&self, name: &str) -> Result<ActiveOperation> {
-        let mut slot = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if let Some(active) = slot.as_ref() {
-            return Err(JobsError::Busy(active.clone()));
-        }
-        *slot = Some(name.to_string());
-
-        Ok(ActiveOperation {
-            slot: Arc::clone(&self.active),
-        })
+    /// Atomically reserves the single-operation slot for `name`.
+    ///
+    /// The backup/restore helpers below acquire the slot automatically. Call
+    /// this directly only when an operation is started asynchronously and the
+    /// reservation must cover the time before the work begins (the API's
+    /// fire-and-forget restore does that to answer `204` only after the
+    /// restore is guaranteed to be scheduled). Keep the returned guard alive
+    /// for the whole operation and use [`BackupManager::restore_reserved`] to
+    /// restore without trying to acquire the slot again.
+    pub fn begin_operation(&self, name: &str) -> Result<ActiveOperation> {
+        self.activity.begin(name)
     }
 
     /// Generates a backup name for the given prefix using the current UTC
@@ -601,6 +671,29 @@ impl BackupManager {
         self.restore_archive(&path, options)
     }
 
+    /// Restores the local backup `key` assuming the caller already reserved the
+    /// operation slot with [`BackupManager::begin_operation`].
+    ///
+    /// This is what the API uses for its fire-and-forget restore: the request
+    /// handler reserves the slot before answering `204`, and the background
+    /// task performs the swap without contending for it again.
+    pub fn restore_reserved(&self, key: &str) -> Result<RestoreReport> {
+        self.restore_reserved_with(key, &RestoreOptions::default())
+    }
+
+    /// [`BackupManager::restore_reserved`] with explicit options.
+    pub fn restore_reserved_with(
+        &self,
+        key: &str,
+        options: &RestoreOptions,
+    ) -> Result<RestoreReport> {
+        let path = self.path(key)?;
+        if !path.is_file() {
+            return Err(JobsError::BackupNotFound(key.to_string()));
+        }
+        self.restore_archive_locked(&path, options)
+    }
+
     /// Restores an arbitrary zip archive (e.g. an uploaded backup).
     ///
     /// PocketBase refuses restores on Windows because the database files stay
@@ -616,6 +709,25 @@ impl BackupManager {
         if !zip_path.is_file() {
             return Err(JobsError::BackupNotFound(display));
         }
+
+        let backup_name = zip_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| display.clone());
+
+        let _active = self.begin_operation(&backup_name)?;
+
+        self.restore_archive_locked(zip_path, options)
+    }
+
+    /// Restore body shared by the slot-acquiring and slot-reserving entry
+    /// points.
+    fn restore_archive_locked(
+        &self,
+        zip_path: &Path,
+        options: &RestoreOptions,
+    ) -> Result<RestoreReport> {
+        let display = zip_path.display().to_string();
         if !self.data_dir.is_dir() {
             return Err(JobsError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -627,8 +739,6 @@ impl BackupManager {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| display.clone());
-
-        let _active = self.begin_operation(&backup_name)?;
 
         let temp_root = self.temp_dir();
         fs::create_dir_all(&temp_root)?;

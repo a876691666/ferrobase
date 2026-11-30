@@ -170,9 +170,10 @@ impl Schedule {
 
         let segments: Vec<&str> = expanded.split(' ').collect();
         if segments.len() != 5 {
-            return Err(JobsError::Cron(format!(
-                "invalid cron expression {expression:?} - must be a valid macro or have exactly 5 space separated segments"
-            )));
+            return Err(JobsError::Cron(
+                "invalid cron expression - must be a valid macro or to have exactly 5 space separated segments"
+                    .into(),
+            ));
         }
 
         let minutes = parse_segment(segments[0], 0, 59)?;
@@ -364,24 +365,25 @@ impl std::str::FromStr for Schedule {
 }
 
 /// Parses one cron segment exactly like PocketBase's `parseCronSegment`.
+///
+/// Error messages match Go's `strconv.Atoi`/`fmt.Errorf` text so that the
+/// `PATCH /api/settings` validation envelope can be byte-identical.
 fn parse_segment(segment: &str, min: u32, max: u32) -> Result<BTreeSet<u32>> {
     let mut slots = BTreeSet::new();
+    let (min_i, max_i) = (i64::from(min), i64::from(max));
 
     for part in segment.split(',') {
         let step_parts: Vec<&str> = part.split('/').collect();
 
+        // Go parses with `strconv.Atoi`, which accepts negative values; the
+        // range checks below reject them (the integer parser does not).
         let step = match step_parts.len() {
             1 => 1,
             2 => {
-                let parsed: u32 = step_parts[1].parse().map_err(|_| {
-                    JobsError::Cron(format!(
-                        "invalid segment step {:?} - must be a positive integer",
-                        step_parts[1]
-                    ))
-                })?;
-                if parsed < 1 || parsed > max {
+                let parsed = parse_go_int(step_parts[1])?;
+                if parsed < 1 || parsed > max_i {
                     return Err(JobsError::Cron(format!(
-                        "invalid segment step boundary - the step must be between 1 and {max}"
+                        "invalid segment step boundary - the step must be between 1 and the {max}"
                     )));
                 }
                 parsed
@@ -394,7 +396,7 @@ fn parse_segment(segment: &str, min: u32, max: u32) -> Result<BTreeSet<u32>> {
         };
 
         let (range_min, range_max) = if step_parts[0] == "*" {
-            (min, max)
+            (min_i, max_i)
         } else {
             let range_parts: Vec<&str> = step_parts[0].split('-').collect();
             match range_parts.len() {
@@ -405,12 +407,28 @@ fn parse_segment(segment: &str, min: u32, max: u32) -> Result<BTreeSet<u32>> {
                                 .into(),
                         ));
                     }
-                    let parsed: u32 = parse_value(range_parts[0], min, max)?;
+                    let parsed = parse_go_int(range_parts[0])?;
+                    if parsed < min_i || parsed > max_i {
+                        return Err(JobsError::Cron(
+                            "invalid segment value - must be between the min and max of the segment"
+                                .into(),
+                        ));
+                    }
                     (parsed, parsed)
                 }
                 2 => {
-                    let parsed_min = parse_value(range_parts[0], min, max)?;
-                    let parsed_max = parse_value(range_parts[1], parsed_min, max)?;
+                    let parsed_min = parse_go_int(range_parts[0])?;
+                    if parsed_min < min_i || parsed_min > max_i {
+                        return Err(JobsError::Cron(format!(
+                            "invalid segment range minimum - must be between {min} and {max}"
+                        )));
+                    }
+                    let parsed_max = parse_go_int(range_parts[1])?;
+                    if parsed_max < parsed_min || parsed_max > max_i {
+                        return Err(JobsError::Cron(format!(
+                            "invalid segment range maximum - must be between {parsed_min} and {max}"
+                        )));
+                    }
                     (parsed_min, parsed_max)
                 }
                 _ => {
@@ -423,31 +441,18 @@ fn parse_segment(segment: &str, min: u32, max: u32) -> Result<BTreeSet<u32>> {
 
         let mut value = range_min;
         while value <= range_max {
-            slots.insert(value);
+            slots.insert(value as u32);
             value += step;
         }
-    }
-
-    if slots.is_empty() {
-        return Err(JobsError::Cron(
-            "invalid segment - no matching values".into(),
-        ));
     }
 
     Ok(slots)
 }
 
-/// Parses a single segment value inside `[min, max]`.
-fn parse_value(raw: &str, min: u32, max: u32) -> Result<u32> {
-    let parsed: u32 = raw
-        .parse()
-        .map_err(|_| JobsError::Cron(format!("invalid segment value {raw:?}")))?;
-    if parsed < min || parsed > max {
-        return Err(JobsError::Cron(format!(
-            "invalid segment value {raw:?} - must be between {min} and {max}"
-        )));
-    }
-    Ok(parsed)
+/// Parses an integer with Go's `strconv.Atoi` semantics and error text.
+fn parse_go_int(raw: &str) -> Result<i64> {
+    raw.parse::<i64>()
+        .map_err(|_| JobsError::Cron(format!("strconv.Atoi: parsing {raw:?}: invalid syntax")))
 }
 
 #[cfg(test)]
@@ -527,6 +532,55 @@ mod tests {
                 "expected {invalid:?} to be rejected"
             );
         }
+    }
+
+    fn cron_message(expression: &str) -> String {
+        match Schedule::parse(expression) {
+            Err(JobsError::Cron(message)) => message,
+            other => panic!("expected a cron error for {expression:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_error_messages_match_go() {
+        // PocketBase's `cron.NewSchedule` texts, used verbatim by the
+        // `PATCH /api/settings` validation envelope (after `Sentenize`).
+        assert_eq!(
+            cron_message("invalid"),
+            "invalid cron expression - must be a valid macro or to have exactly 5 space separated segments"
+        );
+        assert_eq!(
+            cron_message("* * * * * *"),
+            "invalid cron expression - must be a valid macro or to have exactly 5 space separated segments"
+        );
+        assert_eq!(
+            cron_message("60 * * * *"),
+            "invalid segment value - must be between the min and max of the segment"
+        );
+        assert_eq!(
+            cron_message("0 0 1-40 * *"),
+            "invalid segment range maximum - must be between 1 and 31"
+        );
+        assert_eq!(
+            cron_message("0 0 0-30 * *"),
+            "invalid segment range minimum - must be between 1 and 31"
+        );
+        assert_eq!(
+            cron_message("*/0 * * * *"),
+            "invalid segment step boundary - the step must be between 1 and the 59"
+        );
+        assert_eq!(
+            cron_message("1/2 * * * *"),
+            "invalid segment step - step > 1 could be used only with the wildcard or range format"
+        );
+        assert_eq!(
+            cron_message("1-2-3 * * * *"),
+            "invalid segment range format - the range must have 1 or 2 parts"
+        );
+        assert_eq!(
+            cron_message("a * * * *"),
+            "strconv.Atoi: parsing \"a\": invalid syntax"
+        );
     }
 
     #[test]

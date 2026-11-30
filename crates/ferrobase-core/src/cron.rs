@@ -32,7 +32,7 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use ferrobase_db::Database;
 use ferrobase_jobs::JobsError;
-use ferrobase_jobs::backup::{AUTO_BACKUP_NAME_PREFIX, BackupManager};
+use ferrobase_jobs::backup::{AUTO_BACKUP_NAME_PREFIX, BackupActivity, BackupManager};
 use ferrobase_jobs::cleanup::{self, ExpiringCollection};
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::logs::{LogStore, RetentionPolicy};
@@ -89,6 +89,7 @@ pub struct CronRuntime {
     collections: Arc<CollectionsCache>,
     data_dir: PathBuf,
     auxiliary_path: PathBuf,
+    backup_activity: BackupActivity,
 }
 
 impl CronRuntime {
@@ -105,7 +106,19 @@ impl CronRuntime {
             collections,
             data_dir: data_dir.to_path_buf(),
             auxiliary_path: data_dir.join("auxiliary.db"),
+            backup_activity: BackupActivity::new(),
         }
+    }
+
+    /// Shares the process-wide backup/restore slot with the API.
+    ///
+    /// With a shared [`BackupActivity`], an automatic backup and a manual
+    /// create/restore cannot run at the same time (PocketBase's
+    /// `@activeBackup` store key).
+    #[must_use]
+    pub fn with_activity(mut self, activity: BackupActivity) -> Self {
+        self.backup_activity = activity;
+        self
     }
 
     /// Path of the auxiliary database holding `_logs`.
@@ -120,7 +133,9 @@ impl CronRuntime {
     /// rename applies to the next run without re-registering the job.
     fn backup_manager(&self) -> BackupManager {
         let app_name = self.settings.load_full().meta.app_name.clone();
-        BackupManager::new(self.data_dir.clone()).with_app_name(app_name)
+        BackupManager::new(self.data_dir.clone())
+            .with_app_name(app_name)
+            .with_activity(self.backup_activity.clone())
     }
 
     /// `__pbAutoBackup__`: creates one `@auto_pb_backup_*` archive and then
@@ -796,14 +811,22 @@ mod tests {
         let (app, dir) = test_app("autobackup-invalid").await;
         configure_backups(&app, "0 * * * *", 3).await;
 
-        // `Cron.Add` parses before replacing, so a bad expression must not
-        // drop the working job (the API layer rejects it before saving in Go).
-        configure_backups(&app, "not a cron", 3).await;
+        // `App::save_settings` validates the cron like Go's `App.Save`, so a
+        // bad expression never reaches the scheduler and must not drop the
+        // working job or change the in-memory snapshot.
+        let mut settings = (*app.settings()).clone();
+        settings.backups.cron = "not a cron".to_owned();
+        let error = app
+            .save_settings(settings)
+            .await
+            .expect_err("invalid cron must be rejected");
+        assert!(matches!(error, Error::Settings(_)), "{error:?}");
 
         assert_eq!(
             app.cron().get(AUTO_BACKUP_JOB).unwrap().expression(),
             "0 * * * *"
         );
+        assert_eq!(app.settings().backups.cron, "0 * * * *");
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

@@ -171,6 +171,30 @@ hooks (`RecordsListQuery` etc.) with the same “safe query builder” constrain
 - List/search uses `COUNT(*)` + `SELECT` unless `skipTotal=1`, matching
   PocketBase's two-statement behavior.
 
+### 8.1 Live backup restore
+
+`POST /api/backups/{key}/restore` keeps PocketBase's API contract (superuser
+only, `400` for a missing key or an active backup slot, `204` + background
+restore) but coordinates it with Ferrobase's owned SQLite handles:
+
+1. the handler atomically reserves the process-wide backup slot before
+   answering, so a second restore/create gets the Go `400` instead of racing;
+2. after a one-second grace period (Go's `routine.FireAndForget` sleep), the
+   task stops the cron ticker and closes both SQLite pools
+   (`App::quiesce_for_restore`);
+3. `ferrobase-jobs` extracts the archive into `.pb_temp_to_delete`, moves the
+   current data aside and moves the extracted content in (reverting on error);
+4. the server re-execs itself (`core/backup_restore.go`'s `App.Restart`). The
+   new process bootstraps from the restored directory and removes
+   `.pb_temp_to_delete/old_pb_data_*` like Go does.
+
+While the restore runs the app answers database-backed requests with errors;
+that window is a few milliseconds. A request already inside SQLite keeps the
+old inode alive on Unix, so it cannot corrupt the restored files. Windows is
+refused with a documented `400` before anything is moved. Tests replace the
+re-exec with `App::set_restart_handler`; the non-destructive paths (missing
+key, busy slot, auth, methods) are ordinary contract tests.
+
 ## 9. Verification strategy
 
 1. **Contract tests** (`cargo test`): status, headers, exact JSON.

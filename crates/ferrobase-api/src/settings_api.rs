@@ -70,6 +70,24 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
+    // PocketBase's `Settings.Validate` runs inside `App.Save`; surface its
+    // nested field errors in `data` (`{"backups":{"cron":{...}}}`).
+    if let Err(invalid) = settings.validate() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "An error occurred while saving the new settings.",
+            json!({
+                invalid.section: {
+                    invalid.field: {
+                        "code": invalid.code,
+                        "message": invalid.message,
+                    }
+                }
+            }),
+        )
+        .into_response();
+    }
+
     if app.save_settings(settings).await.is_err() {
         return ApiError::bad_request("An error occurred while saving the new settings.")
             .into_response();
@@ -264,5 +282,106 @@ mod tests {
             String::from_utf8_lossy(&bytes)
                 .contains("The request requires valid record authorization token.")
         );
+    }
+
+    // ---------------------------------------------------------------
+    // `settings.backups.cron` validation
+    // ---------------------------------------------------------------
+
+    async fn patch_settings(router: &axum::Router, token: &str, body: &str) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn invalid_backup_cron_matches_go_validation_envelope() {
+        let (router, app, token) = test_router().await;
+
+        let (status, body) =
+            patch_settings(&router, &token, r#"{"backups":{"cron":"invalid"}}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 400,
+                "message": "An error occurred while saving the new settings.",
+                "data": {
+                    "backups": {
+                        "cron": {
+                            "code": "validation_invalid_cron",
+                            "message": "Invalid cron expression - must be a valid macro or to have exactly 5 space separated segments."
+                        }
+                    }
+                }
+            })
+        );
+
+        // The failed PATCH must not change the in-memory or persisted settings.
+        assert_eq!(app.settings().backups.cron, "");
+        let loaded = Settings::load(app.db()).await.unwrap().unwrap();
+        assert_eq!(loaded.backups.cron, "");
+        assert!(app.cron().get("__pbAutoBackup__").is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_cron_segment_message_matches_go() {
+        let (router, app, token) = test_router().await;
+
+        // A parseable segment count but an out-of-range value uses Go's
+        // segment error text (sentenized by the envelope).
+        let (status, body) =
+            patch_settings(&router, &token, r#"{"backups":{"cron":"99 * * * *"}}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["backups"]["cron"],
+            serde_json::json!({
+                "code": "validation_invalid_cron",
+                "message": "Invalid segment value - must be between the min and max of the segment.",
+            })
+        );
+        assert_eq!(app.settings().backups.cron, "");
+    }
+
+    #[tokio::test]
+    async fn invalid_cron_keeps_the_existing_schedule_and_valid_cron_reactivates_it() {
+        let (router, app, token) = test_router().await;
+
+        // A valid expression registers `__pbAutoBackup__`.
+        let (status, _) =
+            patch_settings(&router, &token, r#"{"backups":{"cron":"*/10 * * * *"}}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(app.settings().backups.cron, "*/10 * * * *");
+        let job = app.cron().get("__pbAutoBackup__").expect("autobackup job");
+        assert_eq!(job.expression(), "*/10 * * * *");
+
+        // The rejected PATCH leaves both the scheduler and the snapshot alone.
+        let (status, _) = patch_settings(&router, &token, r#"{"backups":{"cron":"nope"}}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.settings().backups.cron, "*/10 * * * *");
+        let job = app.cron().get("__pbAutoBackup__").expect("autobackup job");
+        assert_eq!(job.expression(), "*/10 * * * *");
+
+        let loaded = Settings::load(app.db()).await.unwrap().unwrap();
+        assert_eq!(loaded.backups.cron, "*/10 * * * *");
     }
 }

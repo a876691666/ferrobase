@@ -1,17 +1,37 @@
-//! Superuser operations endpoints: cron list and backups.
+//! Superuser operations endpoints: cron list, backups and live restore.
+//!
+//! `POST /api/backups/{key}/restore` follows PocketBase's `apis/backup.go`
+//! contract (superuser only, `400` for a missing key or a busy backup slot,
+//! `204` then a background restore). Because Ferrobase owns open SQLite pools,
+//! the background path quiesces the process and re-executes it instead of
+//! serving from a swapped data directory; see [`backup_restore`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::{App, RestoreOutcome};
 use ferrobase_jobs::JobsError;
-use ferrobase_jobs::backup::BackupManager;
 
 use crate::error::ApiError;
+
+/// Grace period between the `204` and the destructive part of a restore.
+///
+/// PocketBase sleeps one second in its fire-and-forget goroutine so the HTTP
+/// response is flushed before the process restarts; the same delay keeps the
+/// reply reliable here.
+const RESTORE_RESPONSE_GRACE: Duration = Duration::from_secs(1);
+
+/// `POST /api/backups/{key}/restore` — `400` when another operation is active.
+const BUSY_MESSAGE: &str =
+    "Try again later - another backup/restore process has already been started.";
+
+/// `POST /api/backups/{key}/restore` — `400` for an unknown/invalid key.
+const MISSING_BACKUP_MESSAGE: &str = "Missing or invalid backup file.";
 
 /// `GET /api/crons`
 ///
@@ -67,8 +87,10 @@ pub(crate) async fn backups(State(app): State<Arc<App>>, request: Request) -> Re
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager =
-        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
+    let manager = app
+        .backups()
+        .clone()
+        .with_app_name(app.settings().meta.app_name.clone());
 
     match *request.method() {
         Method::GET => match manager.list() {
@@ -89,6 +111,12 @@ pub(crate) async fn backups(State(app): State<Arc<App>>, request: Request) -> Re
                 .await;
             match result {
                 Ok(info) => Json(info).into_response(),
+                // Go's `backupCreate` refuses while another backup/restore
+                // owns the slot. The manager reports it through the VACUUM
+                // closure's error.
+                Err(error) if is_busy_error(&error) => {
+                    ApiError::bad_request(BUSY_MESSAGE).into_response()
+                }
                 Err(error) => {
                     tracing::warn!(%error, "create backup failed");
                     ApiError::internal("Failed to create backup.").into_response()
@@ -153,17 +181,29 @@ pub(crate) async fn backup_item(
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager =
-        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
+    let manager = app
+        .backups()
+        .clone()
+        .with_app_name(app.settings().meta.app_name.clone());
 
     match *request.method() {
-        Method::DELETE => match manager.delete(&key) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => {
-                tracing::warn!(%error, "delete backup failed");
-                ApiError::not_found().into_response()
+        Method::DELETE => {
+            // PocketBase refuses to delete the archive a restore is currently
+            // reading (`backupDelete`'s active-key guard).
+            if manager.active_operation().as_deref() == Some(key.as_str()) {
+                return ApiError::bad_request(
+                    "The backup is currently being used and cannot be deleted.",
+                )
+                .into_response();
             }
-        },
+            match manager.delete(&key) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => {
+                    tracing::warn!(%error, "delete backup failed");
+                    ApiError::not_found().into_response()
+                }
+            }
+        }
         Method::GET | Method::HEAD => {
             let path = app.config().data_dir.join("backups").join(&key);
             let data = match tokio::fs::read(&path).await {
@@ -193,6 +233,144 @@ pub(crate) async fn backup_item(
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
+}
+
+/// Returns whether a database call failed because the backup manager was busy.
+///
+/// `BackupManager::create_with_snapshot` runs inside a `rusqlite` closure, so
+/// its [`JobsError`] is wrapped in a `ToSqlConversionFailure`.
+fn is_busy_error(error: &ferrobase_db::Error) -> bool {
+    match error {
+        ferrobase_db::Error::Sqlite(rusqlite::Error::ToSqlConversionFailure(inner)) => {
+            matches!(inner.downcast_ref::<JobsError>(), Some(JobsError::Busy(_)))
+        }
+        _ => false,
+    }
+}
+
+/// `POST /api/backups/{key}/restore` — restores a backup and restarts the app.
+///
+/// # Semantics
+///
+/// Mirrors `apis/backup.go` (`backupRestore`):
+///
+/// - superuser only; a guest gets `401` and a non-superuser token `403`;
+/// - a non-`POST` method is PocketBase's `404`: `GET`/`HEAD` use the
+///   `"File not found."` static-file envelope, other methods the generic
+///   `"The requested resource wasn't found."`;
+/// - `400 {"message":"Try again later - another backup/restore process has
+///   already been started."}` when the shared backup/restore slot is taken (the
+///   busy check comes first, exactly like Go);
+/// - `400 {"message":"Missing or invalid backup file."}` when the key does not
+///   name a file in the backups directory (this also rejects path traversal);
+/// - otherwise `204` and the restore runs in the background.
+///
+/// # Safety
+///
+/// The running process owns open SQLite pools, so the background task
+/// **quiesces** before touching the data directory:
+///
+/// 1. reserve the operation slot synchronously (so concurrent restores and
+///    backups answer `400` immediately instead of racing);
+/// 2. wait [`RESTORE_RESPONSE_GRACE`] so the `204` reaches the client;
+/// 3. stop the cron ticker and close the SQLite writer/read pool
+///    ([`App::quiesce_for_restore`]);
+/// 4. run the two-phase `pb_data` swap from `ferrobase-jobs` (extract to
+///    `.pb_temp_to_delete`, move the old content aside, move the extracted
+///    content in, revert on failure);
+/// 5. re-execute the server binary with the same arguments and environment
+///    (`core/backup_restore.go`'s `App.Restart`). The new process bootstraps
+///    from the restored directory and removes the temporary old-data folder.
+///
+/// Between steps 3 and 5 the app cannot serve database-backed requests; that
+/// window is a few milliseconds. A request that was already inside the
+/// database layer keeps using the old inode (on Unix), so it cannot corrupt the
+/// restored files. Windows is refused with a documented `400` before any file
+/// is moved because its filesystem cannot rename an open database.
+///
+/// Tests replace the restart step with [`App::set_restart_handler`] so the test
+/// process survives; the default handler re-execs or exits.
+pub(crate) async fn backup_restore(
+    State(app): State<Arc<App>>,
+    Path(key): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+    match *request.method() {
+        Method::POST => {}
+        // CORS preflight is normally answered by the middleware before the
+        // handler; keep the branch for direct dispatches.
+        Method::OPTIONS => return StatusCode::NO_CONTENT.into_response(),
+        // PocketBase's missing-route fallback: GET/HEAD look like a static
+        // file lookup and answer `File not found.`, everything else the
+        // generic "requested resource wasn't found" envelope.
+        Method::GET | Method::HEAD => return ApiError::file_not_found().into_response(),
+        _ => return ApiError::not_found().into_response(),
+    }
+
+    // `core/backup_restore.go` refuses on Windows *inside* the restore; doing
+    // it in the handler is safer: a doomed restore never touches `pb_data`.
+    if cfg!(windows) {
+        return ApiError::bad_request("Restore is not supported on Windows.").into_response();
+    }
+
+    let manager = app
+        .backups()
+        .clone()
+        .with_app_name(app.settings().meta.app_name.clone());
+
+    // Go checks the active operation before the file existence, so a busy
+    // instance answers `400` even for a missing key.
+    if manager.active_operation().is_some() {
+        return ApiError::bad_request(BUSY_MESSAGE).into_response();
+    }
+
+    // Reserve the slot before replying so two concurrent restores cannot both
+    // receive `204` (Go has a race there: both pass the `Store().Has` check and
+    // the loser only logs a background error).
+    let guard = match manager.begin_operation(&key) {
+        Ok(guard) => guard,
+        Err(JobsError::Busy(_)) => return ApiError::bad_request(BUSY_MESSAGE).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, backup = %key, "failed to reserve the backup restore slot");
+            return ApiError::internal("Failed to start the backup restore.").into_response();
+        }
+    };
+
+    // `exists` validates the key as well, so `../x` and absolute paths are a
+    // missing backup rather than a filesystem access.
+    if !manager.exists(&key) {
+        drop(guard);
+        return ApiError::bad_request(MISSING_BACKUP_MESSAGE).into_response();
+    }
+
+    let restore_app = Arc::clone(&app);
+    tokio::spawn(async move {
+        // Hold the reservation for the whole background operation: a second
+        // restore/create request answers `400` while this task runs.
+        let _guard = guard;
+
+        tokio::time::sleep(RESTORE_RESPONSE_GRACE).await;
+        tracing::info!(backup = %key, "live backup restore started; quiescing the process");
+        restore_app.quiesce_for_restore().await;
+
+        let outcome = match manager.restore_reserved(&key) {
+            Ok(report) => RestoreOutcome::Restored(report),
+            Err(error) => {
+                tracing::error!(backup = %key, %error, "live backup restore failed");
+                RestoreOutcome::Failed {
+                    backup: key.clone(),
+                    error: error.to_string(),
+                }
+            }
+        };
+
+        restore_app.restart_after_restore(&outcome);
+    });
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]
@@ -455,5 +633,324 @@ mod tests {
 
         let (status, _) = send(&router, Method::POST, "/api/crons/__pbOTPCleanup__", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ---------------------------------------------------------------
+    // Backup restore
+    // ---------------------------------------------------------------
+
+    /// Seeds one `users` record and returns a valid non-superuser auth token.
+    async fn user_token(app: &App) -> String {
+        const TOKEN_KEY: &str = "userrestoretokenkey";
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `users`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('user_restore', '', ?1, 'user_restore@example.com', 0, 0,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [TOKEN_KEY],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed user");
+
+        let collection = app.collection("users").expect("users");
+        let secret = collection
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = jwt::auth_claims("user_restore", collection.id.clone());
+        jwt::sign_for(
+            claims,
+            &format!("{TOKEN_KEY}{secret}"),
+            Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign user token")
+    }
+
+    async fn create_backup(router: &Router, token: &str) -> String {
+        let (status, body) = send(router, Method::POST, "/api/backups", Some(token)).await;
+        assert_eq!(status, StatusCode::OK);
+        body["key"].as_str().expect("backup key").to_owned()
+    }
+
+    #[tokio::test]
+    async fn backup_restore_missing_key_matches_go_400() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/missing.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 400,
+                "message": "Missing or invalid backup file.",
+                "data": {},
+            })
+        );
+
+        // A traversal-looking key is a missing backup, never a filesystem read.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/..%2Fdata.db/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Missing or invalid backup file.");
+    }
+
+    #[tokio::test]
+    async fn backup_restore_busy_slot_matches_go_400() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        // Go checks the active operation before the file existence, so a busy
+        // instance reports "try again later" even for a missing key.
+        let guard = app
+            .backups()
+            .begin_operation("other.zip")
+            .expect("reserve the operation slot");
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/missing.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 400,
+                "message": "Try again later - another backup/restore process has already been started.",
+                "data": {},
+            })
+        );
+
+        drop(guard);
+
+        // Once released the same request reports the missing file again.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/missing.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Missing or invalid backup file.");
+    }
+
+    #[tokio::test]
+    async fn backup_restore_requires_superuser() {
+        let (app, router) = test_app().await;
+        let user = user_token(&app).await;
+
+        let (status, _) = send(&router, Method::POST, "/api/backups/x.zip/restore", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/backups/x.zip/restore",
+            Some("not-a-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // A valid record token that is not a superuser gets PocketBase's 403.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/x.zip/restore",
+            Some(&user),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 403,
+                "message": "The authorized record is not allowed to perform this action.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_restore_methods_and_unknown_routes_match_pocketbase() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        // PocketBase's GET/HEAD fallback is the static-file envelope. HEAD
+        // carries the status only (the HTTP server strips its body).
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/backups/x.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "File not found.");
+        let (status, body) = send(
+            &router,
+            Method::HEAD,
+            "/api/backups/x.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, Value::Null);
+
+        // Other methods hit the generic missing-route envelope.
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            let (status, body) =
+                send(&router, method, "/api/backups/x.zip/restore", Some(&token)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["message"], "The requested resource wasn't found.");
+        }
+
+        // CORS preflight is answered before auth, with and without a token.
+        for token in [Some(token.as_str()), None] {
+            let (status, _) = send(
+                &router,
+                Method::OPTIONS,
+                "/api/backups/x.zip/restore",
+                token,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+
+        // One extra path segment is not a registered POST route.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/x.zip/restore/extra",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "The requested resource wasn't found.");
+    }
+
+    #[tokio::test]
+    async fn backup_create_busy_slot_matches_go_400() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        let guard = app
+            .backups()
+            .begin_operation("restore-in-progress.zip")
+            .expect("reserve the operation slot");
+        let (status, body) = send(&router, Method::POST, "/api/backups", Some(&token)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 400,
+                "message": "Try again later - another backup/restore process has already been started.",
+                "data": {},
+            })
+        );
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn live_restore_swaps_the_data_directory_and_restarts() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let data_dir = app.config().data_dir.clone();
+
+        // Snapshot the fresh state (`meta.appName` is "Acme").
+        let key = create_backup(&router, &token).await;
+
+        // Mutate the live database after the snapshot.
+        let request = HttpRequest::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header(header::AUTHORIZATION, &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"meta":{"appName":"Mutated"}}"#))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(app.settings().meta.app_name, "Mutated");
+
+        // Replace the re-exec with an observer so the test process survives.
+        let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_restart_handler(Arc::new(move |outcome: &RestoreOutcome| {
+            let _ = outcome_tx.send(outcome.clone());
+        }));
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/backups/{key}/restore"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(15), outcome_rx.recv())
+            .await
+            .expect("restore background task finished")
+            .expect("restart outcome");
+        let report = match outcome {
+            RestoreOutcome::Restored(report) => report,
+            RestoreOutcome::Failed { error, .. } => panic!("restore failed: {error}"),
+        };
+        assert_eq!(report.backup, key);
+        assert!(report.files_restored >= 1);
+
+        // The process is quiesced: no further DB access is possible.
+        assert!(app.db().is_closed().await);
+
+        // The previous data directory is kept until the next bootstrap.
+        let temp = data_dir.join(".pb_temp_to_delete");
+        let old_data: Vec<String> = std::fs::read_dir(&temp)
+            .expect("restore scratch dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("old_pb_data_"))
+            .collect();
+        assert!(
+            !old_data.is_empty(),
+            "expected the old pb_data in {temp:?}, found {old_data:?}"
+        );
+
+        // Reopening the same directory proves the restored database is valid
+        // and holds the pre-mutation snapshot again.
+        let mut reopened = App::new(ferrobase_core::Config::new(
+            &data_dir,
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+        ));
+        reopened.bootstrap().await.expect("bootstrap restored dir");
+        assert_eq!(reopened.settings().meta.app_name, "Acme");
+        assert!(
+            !temp.exists(),
+            "bootstrap removes the restore scratch directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
