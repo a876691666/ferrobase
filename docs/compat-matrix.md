@@ -69,7 +69,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `GET .../auth-methods` | password/oauth2/mfa/otp | deep equal | ✅ |
 | `POST .../auth-with-password` | `200 {token,record}` / `400` | same (JWT header order only) | ✅ |
 | `POST .../auth-refresh` | refreshable token renewal | same | ✅ |
-| `ferrobase superuser ...` | create/update/upsert/delete | works | ✅ |
+| `ferrobase superuser ...` | create/update/upsert/delete/ips/otp | works; stdout matches Go | ✅ |
 | `POST /api/files/token` | short-lived file JWT | works | ✅ |
 | `GET /api/files/...` | bytes + headers + protected | works; Range/304 verified | ✅ |
 | Records `?expand=rel` | one-level/nested relation expansion | works | 🟡 |

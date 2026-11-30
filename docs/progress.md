@@ -580,3 +580,27 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Boundaries: `application/x-www-form-urlencoded` batch bodies, the
   `OnBatchRequest` hook, and deferring realtime broadcasts/file writes until
   the transaction commits remain unimplemented.
+
+## 2026-11-30 — M5 superuser ips and otp CLI
+
+- `ferrobase superuser ips [ip/cidr ...]` stores the exact space-separated
+  arguments in `settings.superuserIPs` (no arguments clears it) and prints Go's
+  success tree (`Successfully updated SuperuserIPs setting:` with `├─`/`└─`
+  lines, or `Successfully cleared SuperuserIPs setting!`).
+- `ferrobase superuser otp <email>` mirrors `cmd/superuser.go`: validates the
+  email with the same `is.EmailFormat` port used by the HTTP auth handlers,
+  finds the `_superusers` record, requires `collection.options.otp.enabled`,
+  generates `otp.length` digits over Go's `1234567890` alphabet, stores only
+  the bcrypt hash in `_otps` (`collectionRef`/`recordRef`/`password`, empty
+  `sentTo`, 15-char id) and prints the Go id/pass/valid block. Missing/invalid
+  email, unknown superuser, disabled OTP and insert failures exit non-zero with
+  Go's wording.
+- Diagnostics now go to stderr, so command stdout is exactly the Go success
+  output (logs previously polluted stdout for `superuser ...`).
+- Verification: `cargo test -p ferrobase-cli` (14 unit + 6 migrate + 4
+  superuser integration tests), `cargo check -p ferrobase-cli`, `cargo fmt
+  --all --check`; byte-for-byte stdout comparison against a locally built
+  PocketBase v0.42.3 binary for `ips` set/clear and `otp` success.
+- Known gap: OTP hashes are cost 10 (`ferrobase_auth::otp::hash_otp`, matching
+  the existing OTP API lanes) while Go's `_otps` password field uses cost 8;
+  bcrypt hashes verify interchangeably, only generation cost differs.
