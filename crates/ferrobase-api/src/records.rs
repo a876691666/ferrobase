@@ -338,13 +338,32 @@ async fn list(
     // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
     // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
     // explicitly so joined columns never leak into the serialized record.
+    //
+    // Any join (single relation, multi relation, back relation, `@collection`)
+    // makes Go call `updateQueryWithDeduplicateConstraint`, turning the page
+    // query into `SELECT DISTINCT base.* ... ORDER BY joined.field`. That is
+    // not cosmetic: a multi-valued relation or back-relation join produces one
+    // row per related record, so without DISTINCT a page is padded with
+    // duplicates of earlier base records while other base records are pushed
+    // past the LIMIT and never returned on any page at all.
+    //
+    // The sort key SQLite derives from the deduplicated row is Go's contract
+    // as well (a forward multi-relation orders by the first related record,
+    // i.e. the first id of the stored relation array; a back-relation orders
+    // by the aggregated related value), so reproducing the exact DISTINCT
+    // shape is what keeps ASC/DESC, multi-key and cross-page order identical.
+    let distinct_sql = if sort.joins.is_empty() {
+        ""
+    } else {
+        "DISTINCT "
+    };
     let order_sql = if sort.order_by.is_empty() {
         String::new()
     } else {
         format!(" ORDER BY {}", sort.order_by)
     };
     let select_sql = format!(
-        "SELECT {table}.* FROM {table}{}{where_sql}{order_sql} LIMIT {per_page} OFFSET {offset}",
+        "SELECT {distinct_sql}{table}.* FROM {table}{}{where_sql}{order_sql} LIMIT {per_page} OFFSET {offset}",
         sort.join_sql(),
     );
     // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
@@ -8973,6 +8992,587 @@ mod realtime_tests {
             .await
             .expect("superuser restricted join sort request");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Sorts through multi-valued relations and back-relations must match the
+    /// PocketBase v0.42.3 Go oracle and must never repeat or drop a base record.
+    ///
+    /// The fixture below (collections, fixed 15-char ids and values) was created
+    /// with the same public API on the Go oracle and these expected orders were
+    /// captured from it. They encode Go's contract:
+    ///
+    /// * a multi-valued relation orders by the **first** related record, i.e.
+    ///   the first id of the stored relation array (`tags.kind` uses the kind
+    ///   of `tags[0]`, not its MIN/MAX), with the empty relation sorting as
+    ///   `NULL` (first ASC, last DESC);
+    /// * a back-relation orders by the aggregated related value (`MIN(score)`),
+    ///   so a post with comment scores `7`/`-1` sorts as `-1`;
+    /// * every join makes Go run `SELECT DISTINCT base.* ...`, so a post with
+    ///   three tags still occupies exactly one slot and later pages keep moving
+    ///   forward instead of repeating the busiest records;
+    /// * ties fall through to the remaining sort keys (`-tags.label`) and then
+    ///   to the next field (`id`).
+    #[tokio::test]
+    async fn multi_valued_relation_sorts_match_go_and_paginate_without_duplicates() {
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_probe_authors",
+                vec![Field::text("name"), Field::number("rating")],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let tags = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_probe_tags",
+                vec![
+                    Field::text("label"),
+                    Field::select("kind", ["k1", "k2", "k3"], 1),
+                    Field::number("weight"),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_probe_posts",
+                vec![
+                    Field::text("title"),
+                    Field::select("status", ["draft", "published"], 1),
+                    Field::select("labels", ["red", "green", "blue"], 3),
+                    Field::relation("author", &authors.id, 1),
+                    Field::relation("reviewers", &authors.id, 4),
+                    Field::relation("tags", &tags.id, 5),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_probe_comments",
+                vec![
+                    Field::text("text"),
+                    Field::number("score"),
+                    Field::relation("post", &posts.id, 1),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let bulk = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_bulk_posts",
+                vec![Field::text("title"), Field::relation("tags", &tags.id, 3)],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        for (id, name, rating) in [
+            ("aualice00000001", "Alice", 1),
+            ("aubob0000000002", "Bob", 2),
+            ("aucarol00000003", "Carol", 3),
+        ] {
+            insert_record(
+                &app,
+                &authors,
+                json!({"id": id, "name": name, "rating": rating}),
+            )
+            .await;
+        }
+        for (id, label, kind, weight) in [
+            ("tagalpha0000001", "alpha", "k1", 10),
+            ("tagbeta00000002", "beta", "k2", 20),
+            ("taggamma0000003", "gamma", "k3", 30),
+            ("tagdelta0000004", "delta", "k1", 40),
+            ("tagepsil0000005", "epsilon", "k2", 50),
+        ] {
+            insert_record(
+                &app,
+                &tags,
+                json!({"id": id, "label": label, "kind": kind, "weight": weight}),
+            )
+            .await;
+        }
+        // `tags` arrays are deliberately not sorted by id/kind:
+        // `spost0000000001` starts with a `k3` tag although it also has a `k1`.
+        for (id, title, status, labels, tag_ids, reviewers, author) in [
+            (
+                "spost0000000001",
+                "one",
+                "draft",
+                vec!["red"],
+                vec!["taggamma0000003", "tagalpha0000001"],
+                vec!["aucarol00000003"],
+                "aualice00000001",
+            ),
+            (
+                "spost0000000002",
+                "two",
+                "published",
+                vec!["green"],
+                vec!["tagbeta00000002"],
+                vec!["aualice00000001", "aubob0000000002"],
+                "aubob0000000002",
+            ),
+            (
+                "spost0000000003",
+                "three",
+                "draft",
+                vec![],
+                vec![],
+                vec![],
+                "",
+            ),
+            (
+                "spost0000000004",
+                "four",
+                "published",
+                vec!["blue"],
+                vec!["tagalpha0000001", "taggamma0000003"],
+                vec!["aubob0000000002"],
+                "aubob0000000002",
+            ),
+            (
+                "spost0000000005",
+                "five",
+                "draft",
+                vec!["red", "green"],
+                vec!["tagdelta0000004", "tagepsil0000005", "tagbeta00000002"],
+                vec!["aucarol00000003", "aualice00000001"],
+                "aualice00000001",
+            ),
+            (
+                "spost0000000006",
+                "six",
+                "published",
+                vec!["green", "blue"],
+                vec!["tagepsil0000005", "tagalpha0000001"],
+                vec![],
+                "aucarol00000003",
+            ),
+            (
+                "spost0000000007",
+                "seven",
+                "draft",
+                vec!["blue", "red"],
+                vec!["taggamma0000003", "tagbeta00000002", "tagalpha0000001"],
+                vec!["aualice00000001"],
+                "aualice00000001",
+            ),
+            (
+                "spost0000000008",
+                "eight",
+                "published",
+                vec![],
+                vec!["tagbeta00000002", "tagdelta0000004"],
+                vec!["aubob0000000002", "aucarol00000003"],
+                "",
+            ),
+        ] {
+            insert_record(
+                &app,
+                &posts,
+                json!({
+                    "id": id,
+                    "title": title,
+                    "status": status,
+                    "labels": labels,
+                    "tags": tag_ids,
+                    "reviewers": reviewers,
+                    "author": author,
+                }),
+            )
+            .await;
+        }
+        // `spost0000000004` has scores 7 then -1 (insertion order) and
+        // `spost0000000001` has -5 then 100: Go's back-relation sort uses the
+        // aggregated value, not the first inserted related record.
+        for (id, text, post, score) in [
+            ("spcmt0000000001", "a", "spost0000000001", -5),
+            ("spcmt0000000002", "b", "spost0000000001", 100),
+            ("spcmt0000000003", "c", "spost0000000004", 7),
+            ("spcmt0000000004", "d", "spost0000000004", -1),
+            ("spcmt0000000005", "e", "spost0000000002", 42),
+        ] {
+            insert_record(
+                &app,
+                &comments,
+                json!({"id": id, "text": text, "post": post, "score": score}),
+            )
+            .await;
+        }
+
+        // 1000 rows, each joined to 2-3 tags: 10 pages of 100 must cover every
+        // record exactly once, with no duplicates and no omissions. Inserted
+        // before the router takes ownership of the app.
+        let bulk_tags = bulk.clone();
+        let tag_ids = [
+            "tagalpha0000001",
+            "tagbeta00000002",
+            "taggamma0000003",
+            "tagdelta0000004",
+            "tagepsil0000005",
+        ];
+        app.db()
+            .with_write(move |conn| {
+                for index in 0..1000usize {
+                    let count = 2 + (index % 2);
+                    let linked: Vec<Value> = (0..count)
+                        .map(|offset| json!(tag_ids[(index + offset * 2) % 5]))
+                        .collect();
+                    let data = json!({
+                        "id": format!("bp{index:013}"),
+                        "title": format!("bulk {index}"),
+                        "tags": linked,
+                    });
+                    let data = data.as_object().expect("bulk record object").clone();
+                    let sql = insert_sql(&bulk_tags, &data);
+                    let values = sql_values(&bulk_tags, &data);
+                    conn.execute(&sql, params_from_iter(values.iter()))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("insert bulk sort fixture");
+
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/sort_probe_posts/records";
+
+        // Orders captured from the Go v0.42.3 oracle over this exact fixture.
+        let tag_kind_asc = vec![
+            "spost0000000003",
+            "spost0000000004",
+            "spost0000000005",
+            "spost0000000002",
+            "spost0000000006",
+            "spost0000000008",
+            "spost0000000001",
+            "spost0000000007",
+        ];
+        for (sort, expected) in [
+            ("tags.kind,id", tag_kind_asc.clone()),
+            (
+                "-tags.kind,id",
+                vec![
+                    "spost0000000001",
+                    "spost0000000007",
+                    "spost0000000002",
+                    "spost0000000006",
+                    "spost0000000008",
+                    "spost0000000004",
+                    "spost0000000005",
+                    "spost0000000003",
+                ],
+            ),
+            (
+                "tags.label,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000004",
+                    "spost0000000002",
+                    "spost0000000008",
+                    "spost0000000005",
+                    "spost0000000006",
+                    "spost0000000001",
+                    "spost0000000007",
+                ],
+            ),
+            (
+                "-tags.label,id",
+                vec![
+                    "spost0000000001",
+                    "spost0000000007",
+                    "spost0000000006",
+                    "spost0000000005",
+                    "spost0000000002",
+                    "spost0000000008",
+                    "spost0000000004",
+                    "spost0000000003",
+                ],
+            ),
+            (
+                "tags.weight,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000004",
+                    "spost0000000002",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000007",
+                    "spost0000000005",
+                    "spost0000000006",
+                ],
+            ),
+            (
+                "-tags.weight,id",
+                vec![
+                    "spost0000000006",
+                    "spost0000000005",
+                    "spost0000000001",
+                    "spost0000000007",
+                    "spost0000000002",
+                    "spost0000000008",
+                    "spost0000000004",
+                    "spost0000000003",
+                ],
+            ),
+            (
+                "tags.kind,-tags.label,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000004",
+                    "spost0000000006",
+                    "spost0000000002",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000007",
+                ],
+            ),
+            (
+                "tags.kind,author.name,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000004",
+                    "spost0000000008",
+                    "spost0000000002",
+                    "spost0000000006",
+                    "spost0000000001",
+                    "spost0000000007",
+                ],
+            ),
+            (
+                "reviewers.name,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000006",
+                    "spost0000000002",
+                    "spost0000000007",
+                    "spost0000000004",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000005",
+                ],
+            ),
+            (
+                "-reviewers.name,id",
+                vec![
+                    "spost0000000001",
+                    "spost0000000005",
+                    "spost0000000004",
+                    "spost0000000008",
+                    "spost0000000002",
+                    "spost0000000007",
+                    "spost0000000003",
+                    "spost0000000006",
+                ],
+            ),
+            (
+                "author.name,-author.rating,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000005",
+                    "spost0000000007",
+                    "spost0000000002",
+                    "spost0000000004",
+                    "spost0000000006",
+                ],
+            ),
+            // Multi-select sorts by the raw JSON text, like Go (no join).
+            (
+                "labels,id",
+                vec![
+                    "spost0000000007",
+                    "spost0000000004",
+                    "spost0000000006",
+                    "spost0000000002",
+                    "spost0000000005",
+                    "spost0000000001",
+                    "spost0000000003",
+                    "spost0000000008",
+                ],
+            ),
+            (
+                "-labels,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000005",
+                    "spost0000000002",
+                    "spost0000000006",
+                    "spost0000000004",
+                    "spost0000000007",
+                ],
+            ),
+            (
+                "-sort_probe_comments_via_post.score,id",
+                vec![
+                    "spost0000000002",
+                    "spost0000000004",
+                    "spost0000000001",
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000006",
+                    "spost0000000007",
+                    "spost0000000008",
+                ],
+            ),
+            (
+                "sort_probe_comments_via_post.score,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000006",
+                    "spost0000000007",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000004",
+                    "spost0000000002",
+                ],
+            ),
+            (
+                "status,-sort_probe_comments_via_post.score,id",
+                vec![
+                    "spost0000000001",
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000007",
+                    "spost0000000002",
+                    "spost0000000004",
+                    "spost0000000006",
+                    "spost0000000008",
+                ],
+            ),
+        ] {
+            let uri = format!("{base}?perPage=100&sort={}", encode_query(sort));
+            assert_eq!(list_ids(&router, &uri, None).await, expected, "{sort}");
+        }
+
+        // Go never repeats a base record on a joined sort, also when the join
+        // would yield several rows for the same post.
+        for page in 1..=3 {
+            let uri = format!(
+                "{base}?perPage=3&page={page}&sort={}",
+                encode_query("tags.kind,id")
+            );
+            assert_eq!(
+                list_ids(&router, &uri, None).await,
+                tag_kind_asc[(page - 1) * 3..std::cmp::min(page * 3, tag_kind_asc.len())],
+                "tags.kind,id page {page}"
+            );
+        }
+
+        // Filter + sort: the filter itself must not duplicate or drop rows.
+        for (filter, sort, expected) in [
+            (
+                r#"status = "draft""#,
+                "tags.kind,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000001",
+                    "spost0000000007",
+                ],
+            ),
+            (
+                r#"author.name != "Bob""#,
+                "tags.kind,id",
+                vec![
+                    "spost0000000003",
+                    "spost0000000005",
+                    "spost0000000006",
+                    "spost0000000008",
+                    "spost0000000001",
+                    "spost0000000007",
+                ],
+            ),
+        ] {
+            let uri = format!(
+                "{base}?perPage=100&filter={}&sort={}",
+                encode_query(filter),
+                encode_query(sort)
+            );
+            assert_eq!(
+                list_ids(&router, &uri, None).await,
+                expected,
+                "filter={filter} sort={sort}"
+            );
+            use tower::ServiceExt;
+            let response = router
+                .clone()
+                .oneshot(http_request("GET", &uri, None, &[], None))
+                .await
+                .expect("filtered sort request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_response(response).await;
+            assert_eq!(
+                body["totalItems"],
+                json!(expected.len()),
+                "filter={filter} sort={sort} totalItems"
+            );
+        }
+
+        // Go orders by the kind of the first tag (`tags[0]`), then by id; the
+        // first tag cycles k1, k2, k3, k1, k2 for `bp{index}`.
+        let first_kind = |index: usize| match index % 5 {
+            0 | 3 => 0u8,
+            1 | 4 => 1,
+            _ => 2,
+        };
+        let mut expected_bulk: Vec<(u8, usize, String)> = (0..1000)
+            .map(|index| (first_kind(index), index, format!("bp{index:013}")))
+            .collect();
+        expected_bulk.sort();
+        let expected_bulk: Vec<String> = expected_bulk.into_iter().map(|(_, _, id)| id).collect();
+
+        let bulk_base = "/api/collections/sort_bulk_posts/records";
+        let mut seen: Vec<String> = Vec::with_capacity(1000);
+        for page in 1..=10 {
+            let uri = format!(
+                "{bulk_base}?perPage=100&page={page}&sort={}",
+                encode_query("tags.kind,id")
+            );
+            let page_ids = list_ids(&router, &uri, None).await;
+            assert_eq!(page_ids.len(), 100, "page {page} size");
+            let unique: std::collections::HashSet<&String> = page_ids.iter().collect();
+            assert_eq!(unique.len(), 100, "page {page} has duplicate ids");
+            seen.extend(page_ids);
+
+            if page == 1 {
+                use tower::ServiceExt;
+                let response = router
+                    .clone()
+                    .oneshot(http_request("GET", &uri, None, &[], None))
+                    .await
+                    .expect("bulk sort request");
+                let body = json_response(response).await;
+                assert_eq!(body["totalItems"], json!(1000));
+                assert_eq!(body["totalPages"], json!(10));
+            }
+        }
+        let unique: std::collections::HashSet<&String> = seen.iter().collect();
+        assert_eq!(unique.len(), 1000, "union of pages repeats records");
+        assert_eq!(seen, expected_bulk, "paged order differs from Go");
     }
 
     #[tokio::test]
