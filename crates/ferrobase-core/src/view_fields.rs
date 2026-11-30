@@ -51,6 +51,11 @@ pub fn derive_view_fields(
 ) -> Result<DerivedViewFields, String> {
     let query = normalize_select_query(select_query)?;
     let parsed = parse_identifiers(&query)?;
+    // Go's `parseQueryToFields` rejects wildcard projections before it touches
+    // the database (the error must win over a missing table).
+    if parsed.columns.iter().any(|column| column.alias == "*") {
+        return Err(WILDCARD_COLUMNS.to_owned());
+    }
 
     let probe_name = format!("_fb_view_fields_{}", random_string(8));
     conn.execute_batch(&format!(
@@ -381,6 +386,53 @@ struct ParsedQuery {
     tables: Vec<Identifier>,
 }
 
+/// Reproduces Go's tokenizer balance error.
+///
+/// `tools/tokenizer` reads one token at a time (separators `,`, space, `\n`,
+/// `\t`, quoting and parenthesis aware) and reports the unterminated token as
+/// `unbalanced parenthesis or quoted expression: %q`.
+fn unbalanced_expression(query: &str) -> Option<String> {
+    let mut token_start = 0usize;
+    let mut parens = 0i32;
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+
+    for (index, ch) in query.char_indices() {
+        let escaped = previous == Some('\\');
+        if !escaped {
+            if ch == '(' && quote.is_none() {
+                parens += 1;
+            } else if ch == ')' && quote.is_none() && parens > 0 {
+                parens -= 1;
+            } else if ch == '\'' || ch == '"' || ch == '`' {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                }
+            }
+        }
+
+        let separator =
+            matches!(ch, ',' | ' ' | '\n' | '\t') && parens == 0 && quote.is_none() && !escaped;
+        if separator {
+            token_start = index + ch.len_utf8();
+            previous = None;
+            continue;
+        }
+
+        previous = Some(ch);
+    }
+
+    if parens > 0 || quote.is_some() {
+        let token = &query[token_start..];
+        return Some(format!(
+            "unbalanced parenthesis or quoted expression: {token:?}"
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     None,
@@ -391,6 +443,9 @@ enum Part {
 
 fn parse_identifiers(query: &str) -> Result<ParsedQuery, String> {
     let query = strip_comments(query);
+    if let Some(error) = unbalanced_expression(&query) {
+        return Err(error);
+    }
     let tokens = tokenize(&query, &[',', ' ', '\n', '\t'], true);
 
     let mut select_parts = String::new();
@@ -744,6 +799,18 @@ mod tests {
         assert_eq!(cast_target("cast(1 as blob)"), Some("blob"));
         assert_eq!(cast_target("cast(1 as text"), None);
         assert_eq!(cast_target("1"), None);
+    }
+
+    #[test]
+    fn unbalanced_expressions_report_go_tokenizer_errors() {
+        assert_eq!(
+            parse_identifiers("SELECT ( FROM").unwrap_err(),
+            "unbalanced parenthesis or quoted expression: \"( FROM\""
+        );
+        assert_eq!(
+            parse_identifiers("SELECT 'abc").unwrap_err(),
+            "unbalanced parenthesis or quoted expression: \"'abc\""
+        );
     }
 
     #[test]

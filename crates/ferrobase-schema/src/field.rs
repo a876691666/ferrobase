@@ -961,20 +961,27 @@ impl Field {
         let system = take_bool(&mut options, "system");
         let hidden = take_bool(&mut options, "hidden");
         let presentable = take_bool(&mut options, "presentable");
+        // Go unmarshals each field into a type specific struct, so a `help`
+        // or `required` key on a type without the option (the `autodate`
+        // field) is silently dropped rather than preserved.
         let help = match options.remove("help") {
-            Some(value) => value.as_str().map(str::to_owned),
-            None => field_type.has_help().then(String::new),
+            Some(value) if field_type.has_help() => value.as_str().map(str::to_owned),
+            _ => field_type.has_help().then(String::new),
         };
         let required = match options.remove("required") {
-            Some(value) => value.as_bool(),
-            None => field_type.has_required().then_some(false),
+            Some(value) if field_type.has_required() => value.as_bool(),
+            _ => field_type.has_required().then_some(false),
         };
 
         // Missing type specific options fall back to PocketBase's zero values
         // (the Go field structs are flat with zero-initialized option fields).
+        // Options belonging to a different field type are dropped exactly like
+        // `encoding/json` drops unknown struct keys.
         let mut resolved = default_options(field_type);
         for (key, value) in options {
-            resolved.insert(key, value);
+            if supported_option_key(field_type, &key) {
+                resolved.insert(key, value);
+            }
         }
 
         Ok(Self {
@@ -1072,6 +1079,17 @@ fn default_options(field_type: FieldType) -> BTreeMap<String, Value> {
         Value::Object(map) => map.into_iter().collect(),
         _ => BTreeMap::new(),
     }
+}
+
+/// Returns `true` when the `key` is part of the Go field struct for
+/// `field_type`.
+///
+/// Go's field JSON is bound into a typed struct, so a `pattern` on a `bool`
+/// field or a `required` on an `autodate` field is silently ignored. The
+/// `unique` key is a Ferrobase extension used to materialize a unique index and
+/// is kept for compatibility with existing data directories.
+pub fn supported_option_key(field_type: FieldType, key: &str) -> bool {
+    key == "unique" || default_options(field_type).contains_key(key)
 }
 
 /// Validates a field name the same way PocketBase's
@@ -1250,7 +1268,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_preserved() {
+    fn options_of_other_field_types_are_dropped_like_go() {
+        // Go binds the field JSON into a type specific struct, so a `pattern`
+        // on a bool (or any future/unknown key) never reaches the model.
         let raw = json!({
             "type": "text",
             "id": "f1",
@@ -1267,12 +1287,54 @@ mod tests {
             "primaryKey": false,
             "futureOption": { "nested": [1, 2, 3] }
         });
-        let field: Field = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(&field).unwrap(),
-            raw,
-            "unknown option keys must survive a round-trip"
-        );
+        let field: Field = serde_json::from_value(raw).unwrap();
+        let value = serde_json::to_value(&field).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("futureOption"));
+
+        let bool_raw = json!({
+            "type": "bool",
+            "id": "f2",
+            "name": "flag",
+            "system": false,
+            "hidden": false,
+            "presentable": false,
+            "help": "",
+            "required": false,
+            "pattern": "^x$",
+            "min": 1,
+            "unique": true
+        });
+        let boolean: Field = serde_json::from_value(bool_raw).unwrap();
+        let value = serde_json::to_value(&boolean).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("pattern"));
+        assert!(!value.as_object().unwrap().contains_key("min"));
+        assert_eq!(value["unique"], json!(true));
+    }
+
+    #[test]
+    fn autodate_drops_required_help_and_other_type_options() {
+        let raw = json!({
+            "type": "autodate",
+            "id": "_pbf_autodate_ad_",
+            "name": "ad",
+            "system": false,
+            "hidden": false,
+            "presentable": false,
+            "required": true,
+            "help": "nope",
+            "min": 10,
+            "max": 20,
+            "onCreate": true,
+            "onUpdate": false
+        });
+        let field: Field = serde_json::from_value(raw).unwrap();
+        assert!(field.required.is_none());
+        assert!(field.help.is_none());
+        let value = serde_json::to_value(&field).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("min"));
+        assert!(!value.as_object().unwrap().contains_key("max"));
+        assert!(!value.as_object().unwrap().contains_key("required"));
+        assert!(!value.as_object().unwrap().contains_key("help"));
     }
 
     #[test]

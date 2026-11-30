@@ -943,6 +943,7 @@ impl Collection {
             ));
         }
         let mut index_names: Vec<String> = Vec::new();
+        let mut index_definitions: Vec<String> = Vec::new();
         for (index, raw) in self.indexes.iter().enumerate() {
             let parsed = IndexExpr::parse(raw);
             if !parsed.is_valid() {
@@ -966,6 +967,24 @@ impl Collection {
                 );
             }
             index_names.push(name_lower);
+
+            // Go compares the parsed definition after resetting the
+            // non-important schema/index names, so two differently named
+            // indexes over the same columns/WHERE are duplicates.
+            let mut normalized = parsed.clone();
+            normalized.schema_name = "validator".to_owned();
+            normalized.index_name = "validator".to_owned();
+            let definition = normalized.build();
+            if index_definitions.contains(&definition) {
+                errors.push(
+                    ValidationError::new(
+                        "validation_duplicated_index_definition",
+                        "The index definition already exists.",
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+            }
+            index_definitions.push(definition);
         }
 
         // view rules must be null
@@ -1152,6 +1171,20 @@ impl Collection {
     }
 }
 
+/// Returns `true` when `key` is a collection option of `collection_type`.
+///
+/// `base` collections have no options at all; `view` only has `viewQuery`; an
+/// `auth` collection has the flattened `AuthOptions` keys. Unknown collection
+/// types keep every key (the model is opaque).
+fn collection_option_key(collection_type: &CollectionType, key: &str) -> bool {
+    match collection_type {
+        CollectionType::Base => false,
+        CollectionType::View => key == "viewQuery",
+        CollectionType::Auth => is_auth_option_key(key),
+        CollectionType::Other(_) => true,
+    }
+}
+
 /// Auth-only flattened option keys. Go omits them from base/view collection
 /// responses; Ferrobase's permissive parser may keep them in `extra`.
 fn is_auth_option_key(key: &str) -> bool {
@@ -1308,6 +1341,13 @@ impl Collection {
                 options_map.insert(key, value);
             }
         }
+
+        // Go binds the payload into a type specific options struct: a
+        // `viewQuery` on a base collection, an `authRule` on a view, or any
+        // other option that belongs to a different type is silently dropped
+        // (and never persisted, because `DBExport` only stores the options of
+        // the matching type).
+        options_map.retain(|key, _| collection_option_key(&collection_type, key));
 
         let options = match &collection_type {
             CollectionType::Base => CollectionOptions::Base(

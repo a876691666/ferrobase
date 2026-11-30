@@ -565,27 +565,67 @@ fn validate_date(field: &Field, value: &Value, path: &str) -> Result<(), Validat
         );
     }
     let options = field.as_date().unwrap_or_default();
-    if !options.min.is_empty()
-        && crate::util::is_valid_timestamp(&options.min)
-        && date < options.min.as_str()
+    // Go validates with `validation.Min/Max(f.Min.Time())`; the threshold is a
+    // `time.Time` in both the code/params and the human readable message.
+    let value_time = parse_record_datetime(date);
+    if let (Some(value_time), true) = (value_time, !options.min.is_empty())
+        && let Some(min) = parse_record_datetime(&options.min)
+        && value_time < min
     {
         return Err(ValidationError::new(
-            "validation_min_date_constraint",
-            format!("Must be after {}.", options.min),
+            "validation_min_greater_equal_than_required",
+            format!("Must be no less than {}.", go_time_string(min)),
         )
+        .with_params([(
+            "threshold",
+            json!(min.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+        )])
         .at(path.to_owned()));
     }
-    if !options.max.is_empty()
-        && crate::util::is_valid_timestamp(&options.max)
-        && date > options.max.as_str()
+    if let (Some(value_time), true) = (value_time, !options.max.is_empty())
+        && let Some(max) = parse_record_datetime(&options.max)
+        && value_time > max
     {
         return Err(ValidationError::new(
-            "validation_max_date_constraint",
-            format!("Must be before {}.", options.max),
+            "validation_max_less_equal_than_required",
+            format!("Must be no greater than {}.", go_time_string(max)),
         )
+        .with_params([(
+            "threshold",
+            json!(max.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+        )])
         .at(path.to_owned()));
     }
     Ok(())
+}
+
+/// Parses a stored PocketBase date string (the same layout
+/// `types.DefaultDateLayout`, plus RFC3339 for externally created rows).
+fn parse_record_datetime(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.fZ", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(value, format) {
+            return Some(Utc.from_utc_datetime(&parsed));
+        }
+    }
+    None
+}
+
+/// `time.Time.String()` for a UTC instant: `2024-06-01 12:00:00 +0000 UTC`
+/// (fractional seconds trimmed of trailing zeros).
+fn go_time_string(value: chrono::DateTime<chrono::Utc>) -> String {
+    let base = value.format("%Y-%m-%d %H:%M:%S").to_string();
+    let nanos = value.timestamp_subsec_nanos();
+    let fraction = if nanos == 0 {
+        String::new()
+    } else {
+        let digits = format!("{nanos:09}");
+        format!(".{}", digits.trim_end_matches('0'))
+    };
+    format!("{base}{fraction} +0000 UTC")
 }
 
 fn validate_select(field: &Field, value: &Value, path: &str) -> Result<(), ValidationError> {

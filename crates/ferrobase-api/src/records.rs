@@ -606,11 +606,10 @@ async fn create(
     // record on create (`field-` therefore removes nothing / is a no-op).
     let empty = Map::new();
     let mut data = resolve_modifiers(&collection, &empty, raw.clone());
-    normalize_geo_point_values(&collection, &mut data);
-    // Go's model loader maps a JSON `null` to the field's zero value (empty
-    // string, 0, false, []); storing SQL NULL instead both breaks the NOT NULL
-    // columns and returns `null` where PocketBase returns the zero value.
-    coerce_null_values(&collection, &mut data);
+    // Go's `Record.Load` applies `Field.PrepareValue` before validation: the
+    // submitted value is coerced to the field type (JSON null included) and
+    // only then validated.
+    prepare_record_values(&collection, &mut data);
     // Go's `forms.RecordUpsert` reads the special auth password fields before
     // the record fields; the password stays in `data` (so the field validator
     // sees the plain text) while the two virtual fields are only form state.
@@ -692,28 +691,22 @@ async fn create(
         .into_response();
     }
     force_superuser_verified(&collection, &mut data);
-    let now = now_timestamp();
-    if collection.field("created").is_some() {
-        data.insert("created".to_owned(), json!(now));
-    }
-    if collection.field("updated").is_some() {
-        data.insert("updated".to_owned(), json!(now));
-    }
+    populate_autodate_values(&collection, &mut data, true);
 
-    let schema_errors = collection.validate_record_values(&data).err();
+    let mut errors = collection
+        .validate_record_values(&data)
+        .err()
+        .unwrap_or_default();
+    // Go's `Record.Validate` runs every field validator and collects all of
+    // their errors, so relation existence (a field validator) is reported
+    // alongside e.g. a text length error.
+    errors.extend(validate_storage_constraints(&app, &collection, &data, None).await);
     if !outcome.errors.is_empty() {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
-        let errors = combine_upload_errors(outcome.errors, schema_errors);
-        return validation_errors(errors, "Failed to create record.").into_response();
+        errors = combine_upload_errors(outcome.errors, Some(errors));
     }
-    if let Some(errors) = schema_errors {
+    if !errors.is_empty() {
         cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(errors, "Failed to create record.").into_response();
-    }
-    let constraint_errors = validate_storage_constraints(&app, &collection, &data, None).await;
-    if !constraint_errors.is_empty() {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
-        return validation_errors(constraint_errors, "Failed to create record.").into_response();
     }
     // Hash only after validation succeeded; a hash error must abort before the
     // write so a plain-text password can never be persisted. Every
@@ -867,7 +860,7 @@ async fn update(
     // Go resolves the `field+`/`+field`/`field-` form modifiers against the
     // already loaded record before the patch is applied.
     let mut patch = resolve_modifiers(&collection, &existing, raw.clone());
-    normalize_geo_point_values(&collection, &mut patch);
+    prepare_record_values(&collection, &mut patch);
     // `forms.RecordUpsert` reads the special auth password fields from the
     // submitted data (not from the merged record).
     let auth_form = take_auth_password_form(&collection, &mut patch);
@@ -876,6 +869,7 @@ async fn update(
     let submitted_passwords = submitted_password_fields(&collection, &patch);
 
     let original_record = existing.clone();
+    let submitted_id = patch.get("id").cloned();
     let existing_email = existing
         .get("email")
         .and_then(Value::as_str)
@@ -886,8 +880,8 @@ async fn update(
         merged.insert(key, value);
     }
     sanitize_input(&mut merged);
-    // A PATCH with an explicit `null` resets the field to its zero value in Go.
-    coerce_null_values(&collection, &mut merged);
+    // A PATCH with an explicit `null` was already coerced to the field's zero
+    // value by `prepare_record_values` (Go's `PrepareValue`).
     // `query_one` hides the auth `password`/`tokenKey` columns, but Go keeps
     // the loaded model values through the partial-update validation pass.
     // Restore them so an update without a password does not fail the required
@@ -898,9 +892,7 @@ async fn update(
         refresh_token_key_on_auth_change(&collection, raw, &mut merged);
     }
     merged.insert("id".to_owned(), json!(id));
-    if collection.field("updated").is_some() {
-        merged.insert("updated".to_owned(), json!(now_timestamp()));
-    }
+    populate_autodate_values(&collection, &mut merged, false);
 
     // `RecordUpsert.Submit` validates the special password fields before the
     // record fields. `oldPassword` is only required for a self-service change:
@@ -942,21 +934,28 @@ async fn update(
     };
     let saved_files = outcome.saved;
 
-    let schema_errors = collection.validate_record_values(&merged).err();
+    let mut schema_errors = collection.validate_record_values(&merged).err();
+    // Go's `TextField.ValidateValue` rejects a primary key change for an
+    // existing record (the submitted `id` reaches the model through
+    // `Record.Load`).
+    if let Some(submitted_id) = submitted_id.as_ref()
+        && cast_to_string(submitted_id) != id
+    {
+        let error = ferrobase_schema::ValidationError::new(
+            "validation_pk_change",
+            "The record primary key cannot be changed.",
+        )
+        .at("id");
+        schema_errors.get_or_insert_with(Vec::new).insert(0, error);
+    }
+    let mut errors = schema_errors.unwrap_or_default();
+    errors.extend(validate_storage_constraints(&app, &collection, &merged, Some(&id)).await);
     if !outcome.errors.is_empty() {
-        cleanup_uploads(&app, &collection, &id, &saved_files).await;
-        let errors = combine_upload_errors(outcome.errors, schema_errors);
-        return validation_errors(errors, "Failed to update record.").into_response();
+        errors = combine_upload_errors(outcome.errors, Some(errors));
     }
-    if let Some(errors) = schema_errors {
+    if !errors.is_empty() {
         cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return validation_errors(errors, "Failed to update record.").into_response();
-    }
-    let constraint_errors =
-        validate_storage_constraints(&app, &collection, &merged, Some(&id)).await;
-    if !constraint_errors.is_empty() {
-        cleanup_uploads(&app, &collection, &id, &saved_files).await;
-        return validation_errors(constraint_errors, "Failed to update record.").into_response();
     }
     // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
     // the email changes so previously issued JWTs (REST and realtime) die.
@@ -1073,7 +1072,7 @@ pub(crate) async fn create_record_internal(
     // the same map the record is loaded from).
     let body = data.clone();
     sanitize_input(&mut data);
-    normalize_geo_point_values(collection, &mut data);
+    prepare_record_values(collection, &mut data);
     let auth_form = take_auth_password_form(collection, &mut data);
     prepare_auth_values(collection, &mut data, true);
     let submitted_id = data
@@ -1127,23 +1126,15 @@ pub(crate) async fn create_record_internal(
         return Err(ApiError::bad_request("Failed to create record."));
     }
 
-    let now = now_timestamp();
-    if collection.field("created").is_some() {
-        data.insert("created".to_owned(), json!(now));
-    }
-    if collection.field("updated").is_some() {
-        data.insert("updated".to_owned(), json!(now));
-    }
+    populate_autodate_values(collection, &mut data, true);
 
-    if let Err(errors) = collection.validate_record_values(&data) {
+    let mut errors = collection
+        .validate_record_values(&data)
+        .err()
+        .unwrap_or_default();
+    errors.extend(validate_storage_constraints(app, collection, &data, None).await);
+    if !errors.is_empty() {
         return Err(validation_errors(errors, "Failed to create record."));
-    }
-    let constraint_errors = validate_storage_constraints(app, collection, &data, None).await;
-    if !constraint_errors.is_empty() {
-        return Err(validation_errors(
-            constraint_errors,
-            "Failed to create record.",
-        ));
     }
     let submitted_passwords = submitted_password_fields(collection, &data);
     hash_password_fields_before_write(
@@ -1350,7 +1341,7 @@ pub(crate) async fn update_record_internal(
     }
 
     let mut patch = patch;
-    normalize_geo_point_values(collection, &mut patch);
+    prepare_record_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
     let submitted_passwords = submitted_password_fields(collection, &patch);
     let mut merged = existing;
@@ -1358,25 +1349,20 @@ pub(crate) async fn update_record_internal(
         merged.insert(key, value);
     }
     sanitize_input(&mut merged);
-    coerce_null_values(collection, &mut merged);
     prepare_auth_values(collection, &mut merged, false);
     if let Some(raw) = &raw_auth {
         refresh_token_key_on_auth_change(collection, raw, &mut merged);
     }
     merged.insert("id".to_owned(), json!(id));
-    if collection.field("updated").is_some() {
-        merged.insert("updated".to_owned(), json!(now_timestamp()));
-    }
+    populate_autodate_values(collection, &mut merged, false);
 
-    if let Err(errors) = collection.validate_record_values(&merged) {
+    let mut errors = collection
+        .validate_record_values(&merged)
+        .err()
+        .unwrap_or_default();
+    errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
+    if !errors.is_empty() {
         return Err(validation_errors(errors, "Failed to update record."));
-    }
-    let constraint_errors = validate_storage_constraints(app, collection, &merged, Some(id)).await;
-    if !constraint_errors.is_empty() {
-        return Err(validation_errors(
-            constraint_errors,
-            "Failed to update record.",
-        ));
     }
     // Go's `onRecordSaveExecute` rotation applies to internal saves too (the
     // OAuth2 flow sets random passwords and links provider emails).
@@ -2568,15 +2554,18 @@ fn take_auth_password_form(
     collection: &Collection,
     data: &mut Map<String, Value>,
 ) -> AuthPasswordForm {
+    // Go only excludes `passwordConfirm`/`oldPassword` from `RecordUpsert.Load`
+    // for auth collections. On a base collection they are regular (possibly
+    // schema) fields and must reach the record like any other key.
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return AuthPasswordForm::default();
+    }
+
     let password = data.get("password").map(cast_string);
     let password_confirm = data.get("passwordConfirm").map(cast_string);
     let old_password = data.get("oldPassword").map(cast_string);
     data.remove("passwordConfirm");
     data.remove("oldPassword");
-
-    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        return AuthPasswordForm::default();
-    }
 
     AuthPasswordForm {
         password,
@@ -2816,8 +2805,6 @@ fn hash_password_fields_before_write(
 /// the error is set, and [`ensure_password_hashed`] enforces that.
 fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {
     if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        data.remove("passwordConfirm");
-        data.remove("oldPassword");
         return;
     }
     data.remove("passwordConfirm");
@@ -2844,6 +2831,11 @@ fn random_auth_token() -> String {
 
 /// Replaces explicit JSON `null` values with PocketBase's zero value for the
 /// field type, mirroring Go's `Record.Load` (which never stores NULL columns).
+///
+/// Production paths now use [`prepare_record_values`] (which also coerces
+/// non-null values); this narrower helper is kept for the unit test that pins
+/// the null mapping.
+#[cfg(test)]
 fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
     for (name, value) in data.iter_mut() {
         let Some(field) = collection.field(name) else {
@@ -2883,27 +2875,6 @@ fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
             FieldType::GeoPoint => GeoPoint::ZERO.to_json(),
             _ => continue,
         };
-    }
-}
-
-/// Normalizes every submitted `geoPoint` value the way Go's
-/// `Record.SetIfFieldExists` does.
-///
-/// Go calls `Field.PrepareValue` for a schema field key and ignores its error,
-/// so objects, JSON strings, `null`, arrays and scalars all become a
-/// `types.GeoPoint` (the zero point for unsupported input). Running this
-/// before validation and storage means a PATCH that submits a JSON string is
-/// accepted, a PATCH that omits the field keeps the loaded object, and the
-/// resulting row uses Go's canonical serialization.
-fn normalize_geo_point_values(collection: &Collection, data: &mut Map<String, Value>) {
-    for field in &collection.fields {
-        if field.field_type != FieldType::GeoPoint {
-            continue;
-        }
-        let Some(value) = data.get(&field.name).cloned() else {
-            continue;
-        };
-        data.insert(field.name.clone(), GeoPoint::from_input(&value).to_json());
     }
 }
 
@@ -4570,6 +4541,322 @@ fn number_value(value: &Value) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Applies Go's per-field `Field.PrepareValue` to every schema field value.
+///
+/// Go's `Record.Load`/`Record.Set` runs `PrepareValue` before validation, so a
+/// submitted JSON value is coerced first and validated second: a number field
+/// receiving `"abc"` becomes `0` (not `validation_unsupported_value_type`), a
+/// date field receiving `123` becomes the zero date, and a single file field
+/// receiving `[]` becomes `""`.
+fn prepare_record_values(collection: &Collection, data: &mut Map<String, Value>) {
+    for field in &collection.fields {
+        let Some(value) = data.get(&field.name).cloned() else {
+            continue;
+        };
+        if field.field_type == FieldType::Autodate {
+            // Go's `AutodateField.FindSetter` returns a noop setter; the
+            // interceptor fills the value on create/update instead.
+            data.remove(&field.name);
+            continue;
+        }
+        let prepared = prepare_field_value(field, &value);
+        data.insert(field.name.clone(), prepared);
+    }
+}
+
+/// `Field.PrepareValue` for one field type.
+fn prepare_field_value(field: &Field, value: &Value) -> Value {
+    match field.field_type {
+        FieldType::Text
+        | FieldType::Email
+        | FieldType::Url
+        | FieldType::Editor
+        | FieldType::Password => Value::String(cast_to_string(value)),
+        FieldType::Number => number_json_value(cast_to_f64(value)),
+        FieldType::Bool => Value::Bool(cast_to_bool(value)),
+        FieldType::Date => Value::String(datetime_string(value)),
+        FieldType::Autodate => value.clone(),
+        FieldType::Select | FieldType::File | FieldType::Relation => {
+            let values = unique_string_slice(value);
+            if field.is_multiple() {
+                Value::Array(values.into_iter().map(Value::String).collect())
+            } else {
+                Value::String(values.last().cloned().unwrap_or_default())
+            }
+        }
+        FieldType::Json => prepare_json_value(value),
+        FieldType::GeoPoint => GeoPoint::from_input(value).to_json(),
+    }
+}
+
+/// Fills the `onCreate`/`onUpdate` autodate fields with the current UTC
+/// timestamp, exactly like Go's `AutodateField.Intercept`.
+fn populate_autodate_values(
+    collection: &Collection,
+    data: &mut Map<String, Value>,
+    creating: bool,
+) {
+    let now = now_timestamp();
+    for field in &collection.fields {
+        if field.field_type != FieldType::Autodate {
+            continue;
+        }
+        let Ok(options) = field.as_autodate() else {
+            continue;
+        };
+        let set = if creating {
+            options.on_create
+        } else {
+            options.on_update
+        };
+        if set {
+            data.insert(field.name.clone(), json!(now));
+        }
+    }
+}
+
+/// `spf13/cast.ToString` for the JSON values a request can carry.
+fn cast_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(value) => value.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(number) => go_number_string(number),
+        // cast.ToString returns "" when the value cannot be converted.
+        Value::Array(_) | Value::Object(_) => String::new(),
+    }
+}
+
+/// `spf13/cast.ToString` for a JSON number (`strconv.FormatFloat(..., 'f', -1, 64)`).
+fn go_number_string(number: &serde_json::Number) -> String {
+    if let Some(value) = number.as_i64() {
+        return value.to_string();
+    }
+    if let Some(value) = number.as_u64() {
+        return value.to_string();
+    }
+    let Some(value) = number.as_f64() else {
+        return String::new();
+    };
+    go_float_string(value)
+}
+
+/// Go's `strconv.FormatFloat(value, 'f', -1, 64)`: shortest decimal
+/// representation without an exponent.
+fn go_float_string(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if value == value.trunc() && value.abs() <= 9_007_199_254_740_992.0 {
+        return format!("{}", value as i64);
+    }
+    let mut text = format!("{value}");
+    if let Some((mantissa, exponent)) = text.split_once(['e', 'E'])
+        && let Ok(exponent) = exponent.parse::<i32>()
+    {
+        let negative = mantissa.starts_with('-');
+        let mantissa = mantissa.trim_start_matches('-');
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits: String = format!("{integer}{fraction}");
+        let point = integer.len() as i32 + exponent;
+        let mut expanded = if point <= 0 {
+            format!("0.{}{}", "0".repeat((-point) as usize), digits)
+        } else if point as usize >= digits.len() {
+            format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
+        } else {
+            format!(
+                "{}.{}",
+                &digits[..point as usize],
+                &digits[point as usize..]
+            )
+        };
+        while expanded.ends_with('0') && expanded.contains('.') {
+            expanded.pop();
+        }
+        if expanded.ends_with('.') {
+            expanded.pop();
+        }
+        text = if negative {
+            format!("-{expanded}")
+        } else {
+            expanded
+        };
+    }
+    text
+}
+
+/// `spf13/cast.ToBool`.
+fn cast_to_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(value) => *value,
+        Value::Null => false,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(value) => {
+            matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True")
+        }
+        Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+/// `spf13/cast.ToFloat64`: strings are parsed, everything unsupported is `0`.
+fn cast_to_f64(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Bool(value) => {
+            if *value {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(number) => number.as_f64().unwrap_or(0.0),
+        Value::String(value) => {
+            if value.is_empty() {
+                0.0
+            } else {
+                value.parse::<f64>().unwrap_or(0.0)
+            }
+        }
+        Value::Array(_) | Value::Object(_) => 0.0,
+    }
+}
+
+/// Serializes a `number` field value like Go's `encoding/json` (whole floats
+/// stay integers on the wire).
+fn number_json_value(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// Go's `types.DateTime` serialization: the zero value is `""`, everything
+/// else is the UTC date with millisecond precision.
+fn datetime_string(value: &Value) -> String {
+    let text = match value {
+        Value::String(value) => value.clone(),
+        other => cast_to_string(other),
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    parse_go_datetime(&text)
+        .map(|value| {
+            value
+                .with_timezone(&chrono::Utc)
+                .format("%Y-%m-%d %H:%M:%S%.3fZ")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// `types.DateTime.Scan`'s supported string layouts.
+fn parse_go_datetime(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+
+    if let Ok(value) = DateTime::parse_from_rfc3339(text) {
+        return Some(value.with_timezone(&Utc));
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.fZ",
+        "%Y-%m-%dT%H:%M:%S%.fZ",
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%dT%H:%M:%S%z",
+    ] {
+        if let Ok(value) = DateTime::parse_from_str(text, format) {
+            return Some(value.with_timezone(&Utc));
+        }
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(value) = NaiveDateTime::parse_from_str(text, format) {
+            return Some(Utc.from_utc_datetime(&value));
+        }
+    }
+    if let Ok(value) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        return Some(Utc.from_utc_datetime(&value.and_hms_opt(0, 0, 0)?));
+    }
+    None
+}
+
+/// `list.ToUniqueStringSlice`: coerces a submitted value to a list of non-zero
+/// unique strings.
+fn unique_string_slice(value: &Value) -> Vec<String> {
+    let raw = match value {
+        Value::Null => Vec::new(),
+        Value::String(value) if value.is_empty() => Vec::new(),
+        Value::String(value) => {
+            if value.contains('[') {
+                match serde_json::from_str::<Value>(value) {
+                    Ok(Value::Array(items)) if items.iter().all(|item| item.as_str().is_some()) => {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    }
+                    // A JSON encoded array that is not a `[]string` (or is
+                    // invalid) is kept as the original single string.
+                    _ => vec![value.clone()],
+                }
+            } else {
+                vec![value.clone()]
+            }
+        }
+        Value::Array(items) => {
+            let mut result = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Array(_) | Value::Object(_) => return Vec::new(),
+                    other => result.push(cast_to_string(other)),
+                }
+            }
+            result
+        }
+        other => vec![cast_to_string(other)],
+    };
+
+    let mut unique = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item.is_empty() || unique.contains(&item) {
+            continue;
+        }
+        unique.push(item);
+    }
+    unique
+}
+
+/// Go's `JSONField.PrepareValue`: string values are normalized to JSON the way
+/// the dashboard/multipart binders send them.
+fn prepare_json_value(value: &Value) -> Value {
+    let Value::String(text) = value else {
+        return value.clone();
+    };
+    if text.is_empty() {
+        return Value::String(String::new());
+    }
+    match text.as_str() {
+        "null" => return Value::Null,
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    let first = text.as_bytes()[0];
+    if matches!(first, b'0'..=b'9' | b'-' | b'"' | b'[' | b'{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    {
+        return parsed;
+    }
+    Value::String(text.clone())
+}
+
 /// Resolves PocketBase form modifiers (`field+`, `+field`, `field-`) against
 /// the current record values.
 ///
@@ -4601,11 +4888,12 @@ fn resolve_modifiers(
         let name = field.name.clone();
 
         if modifier == FieldModifier::Set {
-            let value = if field.field_type == FieldType::GeoPoint {
-                GeoPoint::from_input(&value).to_json()
-            } else {
-                value
-            };
+            // Go's `AutodateField` exposes a noop setter, so a client-supplied
+            // autodate value is ignored (the interceptor fills it on save).
+            if field.field_type == FieldType::Autodate {
+                continue;
+            }
+            let value = prepare_field_value(field, &value);
             current.insert(name, value);
             continue;
         }
@@ -11932,6 +12220,314 @@ mod realtime_tests {
             .expect("unknown expand request");
         let body = json_response(response).await;
         assert!(body["items"][0].get("expand").is_none());
+    }
+
+    /// Go's `AutodateField` interceptor fills `onCreate` fields on create and
+    /// `onUpdate` fields on update, and the noop setter drops client-supplied
+    /// values. (Schema fuzz family 8: `AutoDate not populated`.)
+    #[tokio::test]
+    async fn autodate_fields_follow_go_create_and_update_semantics() {
+        let app = test_app().await;
+        save_collection(
+            &app,
+            base_collection(
+                "autodate_parity",
+                vec![
+                    Field::autodate("ad").with_option("onCreate", json!(true)),
+                    Field::autodate("au")
+                        .with_option("onCreate", json!(true))
+                        .with_option("onUpdate", json!(true)),
+                ],
+            ),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "autodate_su_001").await;
+
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/autodate_parity/records",
+                json!({
+                    "ad": "2020-01-01 00:00:00.000Z",
+                    "au": "2020-01-01 00:00:00.000Z",
+                }),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let created_ad = created["ad"].as_str().expect("ad").to_owned();
+        let created_au = created["au"].as_str().expect("au").to_owned();
+        for value in [&created_ad, &created_au] {
+            assert_eq!(value.len(), 24, "exact UTC millisecond format: {value}");
+            assert!(value.ends_with('Z'), "{value}");
+            assert_ne!(value, "2020-01-01 00:00:00.000Z");
+        }
+        let id = created["id"].as_str().expect("record id").to_owned();
+
+        // A millisecond boundary guarantees a visible `au` change.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (status, updated) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/autodate_parity/records/{id}"),
+                json!({
+                    "ad": "2020-01-01 00:00:00.000Z",
+                    "au": "2020-01-01 00:00:00.000Z",
+                }),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["ad"], json!(created_ad), "{updated:?}");
+        assert_ne!(updated["au"], json!(created_au), "{updated:?}");
+        assert!(
+            updated["au"]
+                .as_str()
+                .is_some_and(|value| value.len() == 24 && value.ends_with('Z'))
+        );
+    }
+
+    /// Family 14: a single `file` field receiving `[]` must serialize as `""`
+    /// (Go's `FileField.normalizeValue` returns the last selected file or "").
+    #[tokio::test]
+    async fn empty_file_arrays_normalize_to_go_zero_values() {
+        let app = test_app().await;
+        save_collection(
+            &app,
+            base_collection(
+                "empty_file_parity",
+                vec![
+                    Field::file("single", 0),
+                    Field::file("multi", 0).with_option("maxSelect", json!(3)),
+                ],
+            ),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "empty_file_su_001").await;
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/empty_file_parity/records",
+                json!({"single": [], "multi": []}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["single"], json!(""), "{body:?}");
+        assert_eq!(body["multi"], json!([]), "{body:?}");
+    }
+
+    /// Family 3: Go runs `Field.PrepareValue` before validation, so a
+    /// mismatched JSON type is coerced instead of rejected with
+    /// `validation_unsupported_value_type`.
+    #[tokio::test]
+    async fn record_values_are_coerced_like_go_prepare_value() {
+        let app = test_app().await;
+        let target = save_collection(&app, base_collection("coerce_target", vec![])).await;
+        save_collection(
+            &app,
+            base_collection(
+                "coerce_values",
+                vec![
+                    Field::number("num"),
+                    Field::bool("flag"),
+                    Field::date("dt"),
+                    Field::select("sel", ["a"], 1),
+                    Field::file("doc", 0),
+                    Field::relation("rel", target.id, 1),
+                    Field::json("js"),
+                    Field::editor("ed"),
+                    Field::text("txt"),
+                ],
+            ),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "coerce_su_001").await;
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/coerce_values/records",
+                json!({
+                    "num": "not-a-number",
+                    "flag": "not-a-bool",
+                    "dt": 123,
+                    "js": 5,
+                    "ed": 5,
+                    "txt": 123,
+                }),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["num"], json!(0), "{body:?}");
+        assert_eq!(body["flag"], json!(false), "{body:?}");
+        assert_eq!(body["dt"], json!(""), "{body:?}");
+        assert_eq!(body["js"], json!(5), "{body:?}");
+        assert_eq!(body["ed"], json!("5"), "{body:?}");
+        assert_eq!(body["txt"], json!("123"), "{body:?}");
+        assert!(
+            body.get("data").is_none(),
+            "no unsupported-value errors: {body:?}"
+        );
+
+        // `list.ToUniqueStringSlice(123)` is `["123"]`, so the select reports
+        // the coerced value rather than an unsupported value type.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/coerce_values/records",
+                json!({"sel": 123}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body["data"]["sel"]["code"], "validation_invalid_value");
+        assert_eq!(body["data"]["sel"]["params"]["value"], json!("123"));
+
+        // A relation id is coerced to its string form before the existence
+        // check runs.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/coerce_values/records",
+                json!({"rel": 123}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["rel"]["code"],
+            "validation_missing_rel_records"
+        );
+
+        // A file value is coerced to a file name, then rejected as an invalid
+        // new file (not as an unsupported value type).
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/coerce_values/records",
+                json!({"doc": 5}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body["data"]["doc"]["code"], "validation_invalid_file");
+        assert_eq!(body["data"]["doc"]["params"]["invalidFiles"], json!(["5"]));
+    }
+
+    /// Family 13: Go's primary-key text field rejects a PATCH that changes the
+    /// record id. Before the fix this was a 200 and corrupted follow-up auth
+    /// `emailVisibility`/`verified` comparisons.
+    #[tokio::test]
+    async fn record_primary_key_change_is_rejected() {
+        let app = test_app().await;
+        save_collection(
+            &app,
+            base_collection("pk_change_parity", vec![Field::text("title")]),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "pk_su_001").await;
+
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/pk_change_parity/records",
+                json!({"title": "one"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let id = created["id"].as_str().expect("id").to_owned();
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/pk_change_parity/records/{id}"),
+                json!({"id": "differentid12345", "title": "two"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body["data"]["id"]["code"], "validation_pk_change");
+        assert_eq!(
+            body["data"]["id"]["message"],
+            "The record primary key cannot be changed."
+        );
+
+        // Supplying the same id is a no-op, exactly like Go.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/pk_change_parity/records/{id}"),
+                json!({"id": id, "title": "two"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], json!("two"));
+    }
+
+    /// On a base collection `oldPassword`/`passwordConfirm` are ordinary
+    /// fields (Go only excludes them from `RecordUpsert.Load` for auth
+    /// collections).
+    #[tokio::test]
+    async fn base_collection_password_fields_are_regular_fields() {
+        let app = test_app().await;
+        save_collection(
+            &app,
+            base_collection(
+                "base_password_fields",
+                vec![Field::text("oldPassword"), Field::text("passwordConfirm")],
+            ),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "basepw_su_001").await;
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/base_password_fields/records",
+                json!({"oldPassword": "abc", "passwordConfirm": "def"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["oldPassword"], json!("abc"), "{body:?}");
+        assert_eq!(body["passwordConfirm"], json!("def"), "{body:?}");
     }
 }
 
