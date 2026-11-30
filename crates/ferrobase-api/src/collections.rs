@@ -296,21 +296,23 @@ fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) ->
 /// Builds PocketBase's nested `data` object from dotted validation paths.
 ///
 /// `options.authToken.secret` becomes
-/// `{"options":{"authToken":{"secret":{"code":...,"message":...}}}}`, which is
-/// the shape the dashboard's `app.store.errors` lookups expect.
+/// `{"authToken":{"secret":{"code":...,"message":...}}}`: Go validates the auth
+/// options as their own struct, so the `options` wrapper is not part of the
+/// public error keys (`collection_model_auth_options.go`).
 fn validation_error_data(errors: &[ValidationError]) -> Value {
     let mut root = serde_json::Map::new();
     for error in errors {
-        let path: Vec<&str> = error
+        let parts: Vec<&str> = error
             .path
             .split('.')
             .filter(|part| !part.is_empty())
             .collect();
+        let path: &[&str] = parts.strip_prefix(&["options"]).unwrap_or(&parts);
         if path.is_empty() {
             root.insert(String::new(), error.to_json());
             continue;
         }
-        insert_validation_error(&mut root, &path, error.to_json());
+        insert_validation_error(&mut root, path, error.to_json());
     }
     Value::Object(root)
 }

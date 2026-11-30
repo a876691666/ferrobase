@@ -180,11 +180,29 @@ pub(crate) async fn with_otp(
         .extensions()
         .get::<crate::auth::AuthContext>()
         .cloned();
+    // Go binds the OTP request context and passes the request info to the
+    // `authRule` check performed by `recordAuthResponse`.
+    let request_info =
+        crate::records::RequestInfo::from_http(&request, crate::records::REQUEST_CONTEXT_OTP);
+    // The inline OTP attempt limiter lives in the shared rate-limit store; the
+    // middleware exposes it through the request extensions.
+    let rate_limit = request
+        .extensions()
+        .get::<crate::rate_limit::RateLimitState>()
+        .cloned();
+    let client_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
+    let user_agent = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
 
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    let request_info = request_info.with_body(body.clone());
     let otp_id = body
         .get("otpId")
         .and_then(Value::as_str)
@@ -294,6 +312,20 @@ pub(crate) async fn with_otp(
         }
     };
 
+    // Go enforces an extra rate limit for OTP attempts as basic enumeration
+    // protection (5 attempts / 180s per record + real IP). The check consumes a
+    // token on every attempt, before the code comparison.
+    if let Some(state) = &rate_limit
+        && !state.consume_otp_attempt(&record_ref, &client_ip, ferrobase_auth::now_unix())
+    {
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts, please try again later with a new OTP.",
+            json!({}),
+        )
+        .into_response();
+    }
+
     let hash = otp
         .get("password")
         .and_then(Value::as_str)
@@ -320,6 +352,20 @@ pub(crate) async fn with_otp(
         tracing::warn!(%error, "failed to mark otp record as verified");
     }
 
+    // Go's `recordAuthResponse` enforces the collection `authRule` after the
+    // OTP was consumed and the record verified, before the MFA step.
+    if let Err(error) = crate::auth_api::ensure_auth_rule(
+        &app,
+        &collection,
+        &record_ref,
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
     // MFA: the OTP is the second factor when a matching `mfaId` is supplied;
     // otherwise PocketBase starts a new MFA session and answers `401 {mfaId}`.
     let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
@@ -341,6 +387,19 @@ pub(crate) async fn with_otp(
         }
         Ok(None) => {}
         Err(error) => return error.into_response(),
+    }
+
+    // Login alert for OTP auth (`authMethod = otp` in Go).
+    if let Err(error) = crate::auth_origins::track_auth_alert(
+        &app,
+        &collection,
+        &record_ref,
+        &client_ip,
+        &user_agent,
+    )
+    .await
+    {
+        tracing::warn!(%error, "failed to track auth origin");
     }
 
     match issue_response(&app, &collection, &record_ref, None).await {
@@ -544,36 +603,36 @@ async fn mark_verified(
     rotate_password: bool,
 ) -> Result<(), String> {
     let table = quote_identifier(&collection.name);
-    let now = now_timestamp();
-    let id = record_id.to_owned();
+    let mut assignments: Vec<(String, SqlValue)> =
+        vec![("verified".to_owned(), SqlValue::Integer(1))];
 
     if rotate_password {
         let password = ferrobase_auth::random::random_string(30);
         let hash = hash_otp(&password).map_err(|error| error.to_string())?;
         let token_key = ferrobase_auth::random::random_string(50);
-        let sql = format!(
-            "UPDATE {table} SET `verified` = 1, `password` = ?1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
-        );
-        let values = [
-            SqlValue::Text(hash),
-            SqlValue::Text(token_key),
-            SqlValue::Text(now),
-            SqlValue::Text(id),
-        ];
-        app.db()
-            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    } else {
-        let sql = format!("UPDATE {table} SET `verified` = 1, `updated` = ?1 WHERE `id` = ?2");
-        let values = [SqlValue::Text(now), SqlValue::Text(id)];
-        app.db()
-            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        assignments.push(("password".to_owned(), SqlValue::Text(hash)));
+        assignments.push(("tokenKey".to_owned(), SqlValue::Text(token_key)));
     }
+    // Auth collections are not required to declare the `updated` autodate
+    // field; the hard-coded column used to break every auth flow on such
+    // schemas (Go always resolves the value through the collection fields).
+    if collection.field("updated").is_some() {
+        assignments.push(("updated".to_owned(), SqlValue::Text(now_timestamp())));
+    }
+
+    let sets = assignments
+        .iter()
+        .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("UPDATE {table} SET {sets} WHERE `id` = ?");
+    let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
+    values.push(SqlValue::Text(record_id.to_owned()));
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {

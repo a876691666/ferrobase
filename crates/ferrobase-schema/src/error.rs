@@ -17,6 +17,10 @@ pub struct ValidationError {
     pub code: String,
     /// User facing error message.
     pub message: String,
+    /// Optional rule parameters (`{"threshold": 4}`), as Go's ozzo errors
+    /// expose them under `data.<field>.params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
 }
 
 impl ValidationError {
@@ -26,7 +30,15 @@ impl ValidationError {
             path: String::new(),
             code: code.into(),
             message: message.into(),
+            params: None,
         }
+    }
+
+    /// Returns a copy of the error with ozzo-style `params`.
+    #[must_use]
+    pub fn with_params(mut self, params: serde_json::Value) -> Self {
+        self.params = Some(params);
+        self
     }
 
     /// Returns a copy of the error with the given path.
@@ -42,7 +54,11 @@ impl ValidationError {
 
     /// Renders the error as PocketBase's `{"code": ..., "message": ...}` object.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "code": self.code, "message": self.message })
+        let mut value = serde_json::json!({ "code": self.code, "message": self.message });
+        if let (Some(params), Some(object)) = (&self.params, value.as_object_mut()) {
+            object.insert("params".to_owned(), params.clone());
+        }
+        value
     }
 }
 

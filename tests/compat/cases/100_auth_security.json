@@ -1,0 +1,632 @@
+{
+  "schema": 1,
+  "description": "Auth security blockers: password policy + confirmations enforced before any write (no >72-byte plaintext passwords), oldPassword on self-service changes, token-key rotation on password change (records + superusers), authRule enforcement on auth/refresh but not on generic record requests, verified/email self-service restrictions, and the Go OTP attempt limiter (5 per 180s per record+IP).",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "users_collection_id",
+      "method": "GET",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "users_id": "id"
+      }
+    },
+    {
+      "name": "create_self",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "sec_self@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "self_id": "id"
+      }
+    },
+    {
+      "name": "create_password_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "sec_pw@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "pw_id": "id"
+      }
+    },
+    {
+      "name": "create_managed_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "sec_managed@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "managed_id": "id"
+      }
+    },
+    {
+      "name": "login_self",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_self@example.com",
+        "password": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "self_token": "token"
+      }
+    },
+    {
+      "name": "login_password_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_pw@example.com",
+        "password": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "pw_token": "token"
+      }
+    },
+    {
+      "name": "login_managed_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_managed@example.com",
+        "password": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "managed_token": "token"
+      }
+    },
+    {
+      "name": "create_api_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "sec_api_superuser@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "api_su_id": "id"
+      }
+    },
+    {
+      "name": "login_api_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "sec_api_superuser@example.com",
+        "password": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "api_su_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "password.create_73_bytes_rejected",
+      "description": "bcrypt's 72-byte limit is enforced before the write: >72 bytes is validation_invalid_value (Go's discarded hash error), never a plaintext password.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_long73@example.com",
+        "password": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "passwordConfirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.create_72_runes_hits_max",
+      "description": "A 72-byte/72-rune password is valid for bcrypt but violates the collection's max=71 rune constraint.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_long72@example.com",
+        "password": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "passwordConfirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.create_below_min",
+      "description": "The collection password min (8) is applied on create.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_short@example.com",
+        "password": "1234567",
+        "passwordConfirm": "1234567"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.create_missing_both",
+      "description": "Auth creates require password and passwordConfirm.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_missing@example.com"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.create_mismatch",
+      "description": "passwordConfirm must equal password.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_mismatch@example.com",
+        "password": "password123",
+        "passwordConfirm": "password124"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.create_72_bytes_ok",
+      "description": "Exactly 72 bytes (24 CJK runes) is accepted and stored hashed (response never contains the password).",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_cjk24@example.com",
+        "password": "密密密密密密密密密密密密密密密密密密密密密密密密",
+        "passwordConfirm": "密密密密密密密密密密密密密密密密密密密密密密密密"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "password.create_72_bytes_ok_login",
+      "description": "The 72-byte password verifies against the stored bcrypt hash (proving it was hashed, not stored as plain text).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_cjk24@example.com",
+        "password": "密密密密密密密密密密密密密密密密密密密密密密密密"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "password.anonymous_signup_policy",
+      "description": "Guest signup on the auth create rule still enforces min length and the confirmation.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_anon@example.com",
+        "password": "x",
+        "passwordConfirm": "x"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.anonymous_signup_missing_confirm",
+      "description": "Guest signup without passwordConfirm is rejected.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_anon2@example.com",
+        "password": "password123"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.identity_field_invalid",
+      "description": "An identityField that is not in passwordAuth.identityFields returns Go's validation_in_invalid detail.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_self@example.com",
+        "password": "password123",
+        "identityField": "username"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.self_wrong_old_password",
+      "description": "A self-service password change requires the current password.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${pw_id}",
+      "headers": {
+        "Authorization": "Bearer ${pw_token}"
+      },
+      "body": {
+        "oldPassword": "wrong-password",
+        "password": "newpassword123",
+        "passwordConfirm": "newpassword123"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.self_missing_old_password",
+      "description": "A self-service password change without oldPassword is validation_required.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${pw_id}",
+      "headers": {
+        "Authorization": "Bearer ${pw_token}"
+      },
+      "body": {
+        "password": "newpassword123",
+        "passwordConfirm": "newpassword123"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "password.self_change_ok",
+      "description": "The correct oldPassword allows the change.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${pw_id}",
+      "headers": {
+        "Authorization": "Bearer ${pw_token}"
+      },
+      "body": {
+        "oldPassword": "password123",
+        "password": "newpassword123",
+        "passwordConfirm": "newpassword123"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "password.old_token_revoked_after_self_change",
+      "description": "Changing the password rotates tokenKey, so the token issued before the change cannot refresh.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-refresh",
+      "headers": {
+        "Authorization": "Bearer ${pw_token}"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "password.login_with_new_password",
+      "description": "The new password is the one stored.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_pw@example.com",
+        "password": "newpassword123"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "password.superuser_change_without_old",
+      "description": "Manage access (superuser) bypasses oldPassword, exactly like Go's HasManageAccess.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${managed_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "password": "superuser-set-123",
+        "passwordConfirm": "superuser-set-123"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "password.superuser_change_revokes_old_token",
+      "description": "A manage-access password change also rotates tokenKey and invalidates the record's old JWTs.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-refresh",
+      "headers": {
+        "Authorization": "Bearer ${managed_token}"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "password.login_after_superuser_change",
+      "description": "The superuser-set password works.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_managed@example.com",
+        "password": "superuser-set-123"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "authrule.set_verified_rule",
+      "description": "Setting authRule rotates the auth token secret (invalidating earlier tokens).",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "authRule": "verified = true"
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    },
+    {
+      "name": "authrule.old_token_invalidated",
+      "description": "Tokens issued before the authRule change fail closed with 401.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-refresh",
+      "headers": {
+        "Authorization": "Bearer ${self_token}"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "authrule.login_unverified_denied",
+      "description": "Password auth on an unverified record against authRule 'verified = true' is 403.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_self@example.com",
+        "password": "password123"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "authrule.verify_record",
+      "description": "Superuser verifies the record.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "verified": true
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "authrule.login_verified_allowed",
+      "description": "The same login now succeeds and issues a token.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_self@example.com",
+        "password": "password123"
+      },
+      "expected_status": 200,
+      "extract": {
+        "rule_token": "token"
+      }
+    },
+    {
+      "name": "authrule.unverify_record",
+      "description": "Superuser unverifies the record without changing its password/tokenKey.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "verified": false
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "authrule.refresh_unverified_denied",
+      "description": "auth-refresh re-evaluates authRule and rejects a token whose record no longer satisfies it.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-refresh",
+      "headers": {
+        "Authorization": "Bearer ${rule_token}"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "authrule.generic_view_not_enforced",
+      "description": "Go only enforces authRule on auth endpoints: an authenticated view of the record still works.",
+      "method": "GET",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${rule_token}"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "authrule.restore",
+      "description": "Restoring the empty authRule.",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "authRule": ""
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    },
+    {
+      "name": "authrule.login_after_restore",
+      "description": "The unverified record can log in again once the authRule is empty.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "sec_self@example.com",
+        "password": "password123"
+      },
+      "expected_status": 200,
+      "extract": {
+        "restored_token": "token"
+      }
+    },
+    {
+      "name": "selfservice.verified_change_rejected",
+      "description": "Without manage access an auth record cannot flip its own verified flag (otherwise it could satisfy 'verified = true' authRules).",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${restored_token}"
+      },
+      "body": {
+        "verified": true
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "selfservice.email_change_rejected",
+      "description": "Direct email changes require manage access (the email-change flow must be used).",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${restored_token}"
+      },
+      "body": {
+        "email": "sec_attacker@example.com"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "selfservice.same_email_update_ok",
+      "description": "Sending the current email back is a no-op and stays allowed.",
+      "method": "PATCH",
+      "path": "/api/collections/users/records/${self_id}",
+      "headers": {
+        "Authorization": "Bearer ${restored_token}"
+      },
+      "body": {
+        "email": "sec_self@example.com",
+        "name": "Sec Self"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "selfservice.create_verified_rejected",
+      "description": "A guest create cannot set verified: true (Go's Equal(original.Verified()) form rule).",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "sec_guest_verified@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123",
+        "verified": true
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "collections.otp_length_invalid",
+      "description": "Collection option validation errors use Go's key shape (no `options.` prefix).",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "otp": {
+          "enabled": true,
+          "length": 3
+        }
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "collections.superusers_oauth2_forced_off",
+      "description": "The _superusers collection save hook disables OAuth2 and forces password auth, so OAuth2 can never authenticate a superuser.",
+      "method": "PATCH",
+      "path": "/api/collections/_superusers",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "oauth2": {
+          "enabled": true,
+          "providers": [
+            {
+              "name": "github",
+              "clientId": "cid",
+              "clientSecret": "secret"
+            }
+          ]
+        }
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    },
+    {
+      "name": "superuser.api_created_is_verified",
+      "description": "Records created through the superusers API are forced verified (Go's _superusers save hook), so they can authenticate immediately.",
+      "method": "GET",
+      "path": "/api/collections/_superusers/records/${api_su_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "superuser.password_change_without_old_password",
+      "description": "Superusers have manage access, so a password change does not require oldPassword.",
+      "method": "PATCH",
+      "path": "/api/collections/_superusers/records/${api_su_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "password": "newsuperpass123",
+        "passwordConfirm": "newsuperpass123"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "superuser.old_token_revoked_after_password_change",
+      "description": "Superuser password changes rotate tokenKey too (the old JWT fails refresh with the _superusers collection).",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-refresh",
+      "headers": {
+        "Authorization": "Bearer ${api_su_token}"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "superuser.login_with_new_password",
+      "description": "The superuser can log in with the new password.",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "sec_api_superuser@example.com",
+        "password": "newsuperpass123"
+      },
+      "expected_status": 200
+    }
+  ]
+}

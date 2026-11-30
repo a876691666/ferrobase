@@ -455,8 +455,16 @@ async fn security_headers(request: Request, next: Next) -> Response {
         && request.uri().path() != "/api/files/token";
     let mut response = next.run(request).await;
     let served_file = is_served_file && response.extensions().get::<ServedFileHeaders>().is_some();
-    let headers = response.headers_mut();
+    apply_default_security_headers(&mut response, !served_file);
+    response
+}
 
+/// Adds PocketBase's default security headers to `response`.
+///
+/// `with_frame_options` is `false` for raw served files (Go skips
+/// `X-Frame-Options` for them).
+pub(crate) fn apply_default_security_headers(response: &mut Response, with_frame_options: bool) {
+    let headers = response.headers_mut();
     headers.insert(
         "x-xss-protection",
         HeaderValue::from_static("1; mode=block"),
@@ -465,15 +473,13 @@ async fn security_headers(request: Request, next: Next) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if !served_file {
+    if with_frame_options {
         headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     }
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),
     );
-
-    response
 }
 
 #[cfg(test)]

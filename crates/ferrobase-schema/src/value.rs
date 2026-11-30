@@ -22,6 +22,9 @@ pub const ERR_UNSUPPORTED_VALUE_TYPE: &str = "validation_unsupported_value_type"
 /// Validation error code for non-unique values.
 pub const ERR_NOT_UNIQUE: &str = "validation_not_unique";
 
+/// Hard bcrypt limit: Go's `bcrypt.ErrPasswordTooLong` boundary (72 bytes).
+pub const BCRYPT_MAX_PASSWORD_BYTES: usize = 72;
+
 /// Returns the effective maximum size of a `file` field (default 5MB).
 pub fn max_file_size(field: &Field) -> i64 {
     field
@@ -802,12 +805,23 @@ fn validate_password(field: &Field, value: &Value, path: &str) -> Result<(), Val
         return Ok(());
     }
 
+    // Go's `PasswordField` hashes the plain value while it is loaded and keeps
+    // the bcrypt error (`ErrPasswordTooLong` for >72 bytes) on the field value.
+    // `ValidateValue` surfaces that error *before* the rune length checks, and
+    // the API normalizes a plain Go error to `validation_invalid_value` /
+    // "Invalid value." (`tools/router/error.go`).
+    if password.len() > BCRYPT_MAX_PASSWORD_BYTES {
+        return Err(
+            ValidationError::new("validation_invalid_value", "Invalid value.").at(path.to_owned()),
+        );
+    }
+
     let options = field.as_password().unwrap_or_default();
     let length = password.chars().count() as i64;
     if length < options.min {
         return Err(ValidationError::new(
             "validation_min_text_constraint",
-            format!("Must be at least {} character(s)", options.min),
+            format!("Must be at least {} character(s).", options.min),
         )
         .at(path.to_owned()));
     }
@@ -819,7 +833,7 @@ fn validate_password(field: &Field, value: &Value, path: &str) -> Result<(), Val
     if length > max {
         return Err(ValidationError::new(
             "validation_max_text_constraint",
-            format!("Must be less than {max} character(s)"),
+            format!("Must be less than {max} character(s)."),
         )
         .at(path.to_owned()));
     }
@@ -829,7 +843,7 @@ fn validate_password(field: &Field, value: &Value, path: &str) -> Result<(), Val
             .unwrap_or(true);
         if !matches {
             return Err(
-                ValidationError::new("validation_invalid_format", "Invalid value format")
+                ValidationError::new("validation_invalid_format", "Invalid value format.")
                     .at(path.to_owned()),
             );
         }

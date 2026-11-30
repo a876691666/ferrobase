@@ -81,23 +81,47 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
         // `rejectUnknownToken`, so protected routes produce their own message.
         // Public routes fall through to the generic 401 below.
         Ok(None) | Err(_) => {
+            // Go's `RequireSameCollectionContextAuth` runs before the global
+            // unknown-token rejection for `auth-refresh`, so an invalid/revoked
+            // token gets the route-specific message. The handler performs no
+            // writes before that check, so it is safe to run.
+            if is_auth_refresh_path(request.uri().path()) {
+                return next.run(request).await;
+            }
             // Reject before handlers that may write: running the handler first
             // can persist a record and only then replace the response with 401.
             if !matches!(
                 *request.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
             ) {
-                return ApiError::unauthorized("Missing or invalid authentication.")
-                    .into_response();
+                return unauthorized_unknown_token();
             }
             let response = next.run(request).await;
             if response.status() == axum::http::StatusCode::UNAUTHORIZED {
                 response
             } else {
-                ApiError::unauthorized("Missing or invalid authentication.").into_response()
+                unauthorized_unknown_token()
             }
         }
     }
+}
+
+/// Go's `rejectUnknownToken` 401, including the security headers Go attaches
+/// (this middleware runs outside `security_headers`).
+fn unauthorized_unknown_token() -> Response {
+    let mut response = ApiError::unauthorized("Missing or invalid authentication.").into_response();
+    crate::router::apply_default_security_headers(&mut response, true);
+    response
+}
+
+/// `/api/collections/{collection}/auth-refresh`.
+fn is_auth_refresh_path(path: &str) -> bool {
+    let mut segments = path.trim_matches('/').split('/');
+    matches!(segments.next(), Some("api"))
+        && matches!(segments.next(), Some("collections"))
+        && segments.next().is_some_and(|name| !name.is_empty())
+        && matches!(segments.next(), Some("auth-refresh"))
+        && segments.next().is_none()
 }
 
 async fn load_record(app: &App, token: &str) -> Result<Option<AuthContext>, String> {

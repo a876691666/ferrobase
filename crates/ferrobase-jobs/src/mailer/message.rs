@@ -340,10 +340,12 @@ impl Message {
 
 /// Converts HTML to a rough plain text representation.
 ///
-/// This is intentionally a small, dependency-free approximation of
-/// PocketBase's `html2Text` helper: `<script>`/`<style>` blocks are dropped,
-/// block elements become line breaks, tags are stripped, the usual entities
-/// (plus numeric references) are decoded and whitespace is normalized.
+/// This is a small, dependency-free approximation of PocketBase's `html2Text`
+/// helper (`tools/mailer/html2text.go`): `<script>`/`<style>` blocks are
+/// dropped, block elements become line breaks, links are rendered as
+/// `[text](href)` (so verification/reset/email-change URLs survive the
+/// text/plain part), tags are stripped, the usual entities (plus numeric
+/// references) are decoded and whitespace is normalized.
 ///
 /// ```
 /// use ferrobase_jobs::mailer::html_to_text;
@@ -352,7 +354,8 @@ impl Message {
 /// assert_eq!(html_to_text("<div>a</div><div>b</div>"), "a\nb");
 /// ```
 pub fn html_to_text(html: &str) -> String {
-    let without_scripts = strip_script_style(html);
+    let linked = replace_links(html);
+    let without_scripts = strip_script_style(&linked);
     let mut text = String::with_capacity(without_scripts.len());
     let mut tag = String::new();
     let mut in_tag = false;
@@ -374,6 +377,116 @@ pub fn html_to_text(html: &str) -> String {
 
     let decoded = decode_entities(&text);
     normalize_whitespace(&decoded)
+}
+
+/// Rewrites every `<a href="...">inner</a>` as `[inner](href)` like Go.
+///
+/// Nested tags inside the anchor are flattened with the plain-text converter;
+/// an empty label becomes `LINK` and a missing href drops the parentheses.
+fn replace_links(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut result = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+
+    while let Some(open_start) = find_anchor_open(&lower, cursor) {
+        result.push_str(&html[cursor..open_start]);
+
+        let Some(open_end) = lower[open_start..].find('>') else {
+            result.push_str(&html[open_start..]);
+            return result;
+        };
+        let open_end = open_start + open_end;
+        let attributes = &html[open_start + 2..open_end];
+        let Some(close_offset) = lower[open_end..].find("</a") else {
+            // Unterminated anchor: keep the original markup and let the tag
+            // stripper drop it.
+            result.push_str(&html[open_start..]);
+            return result;
+        };
+        let close_start = open_end + close_offset;
+        let inner = &html[open_end + 1..close_start];
+        let label = plain_fragment(inner);
+
+        result.push('[');
+        result.push_str(if label.is_empty() { "LINK" } else { &label });
+        result.push(']');
+        if let Some(href) = href_attribute(attributes) {
+            result.push('(');
+            result.push_str(&href);
+            result.push(')');
+        }
+
+        cursor = match lower[close_start..].find('>') {
+            Some(end) => close_start + end + 1,
+            None => return result,
+        };
+    }
+
+    result.push_str(&html[cursor..]);
+    result
+}
+
+/// Finds the next real `<a` element start (ignoring `<abbr>`, `<area>`...).
+fn find_anchor_open(lower: &str, from: usize) -> Option<usize> {
+    let mut cursor = from;
+    while let Some(offset) = lower[cursor..].find("<a") {
+        let start = cursor + offset;
+        match lower.as_bytes().get(start + 2) {
+            None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r') => return Some(start),
+            _ => cursor = start + 2,
+        }
+    }
+    None
+}
+
+/// Extracts the `href` value from an anchor's attribute string.
+fn href_attribute(attributes: &str) -> Option<String> {
+    let lower = attributes.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(offset) = lower[search_from..].find("href") {
+        let start = search_from + offset + "href".len();
+        let rest = &attributes[start..];
+        let trimmed = rest.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('=') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                return rest.split('"').next().map(str::to_owned);
+            }
+            if let Some(rest) = rest.strip_prefix('\'') {
+                return rest.split('\'').next().map(str::to_owned);
+            }
+            let value = rest
+                .split(|ch: char| ch.is_whitespace() || ch == '>')
+                .next()
+                .unwrap_or_default();
+            return Some(value.to_owned());
+        }
+        search_from = start;
+    }
+    None
+}
+
+/// Flattens a small HTML fragment to text (used for anchor labels).
+fn plain_fragment(html: &str) -> String {
+    let without_scripts = strip_script_style(html);
+    let mut text = String::new();
+    let mut tag = String::new();
+    let mut in_tag = false;
+    for ch in without_scripts.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag.clear();
+            }
+            '>' if in_tag => {
+                in_tag = false;
+                append_tag_break(&tag, &mut text);
+            }
+            _ if in_tag => tag.push(ch),
+            _ => text.push(ch),
+        }
+    }
+    normalize_whitespace(&decode_entities(&text))
 }
 
 /// Removes `<script>` and `<style>` blocks (case-insensitive).

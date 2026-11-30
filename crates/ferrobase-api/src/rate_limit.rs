@@ -142,14 +142,44 @@ impl RateClient {
 /// Axum middleware entry point.
 pub async fn middleware(
     State(state): State<RateLimitState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if let Some(error) = check(&state, &request) {
         return error.into_response();
     }
 
+    // Handlers own request-scoped limiters (the OTP attempt limiter is checked
+    // inline like Go's `checkRateLimit(e, "@pb_otp_"+recordId, ...)`), so expose
+    // the shared store through the request extensions.
+    request.extensions_mut().insert(state.clone());
     next.run(request).await
+}
+
+/// The rule Go uses for `auth-with-otp` attempts (5 per 180s per record+IP).
+const OTP_ATTEMPT_RULE: RateLimitRule = RateLimitRule {
+    label: String::new(),
+    audience: String::new(),
+    duration: 180,
+    max_requests: 5,
+};
+
+impl RateLimitState {
+    /// Consumes one OTP auth attempt for `record_id` + `client_ip`.
+    ///
+    /// Mirrors Go's inline `checkRateLimit(e, "@pb_otp_"+record.Id,
+    /// core.RateLimitRule{MaxRequests: 5, Duration: 180})`: the limiter id is
+    /// the record id (shared across its OTPs) and the counter key is the real
+    /// client IP. This check ignores `settings.rateLimits.enabled` and the
+    /// excluded IP list, exactly like Go.
+    pub(crate) fn consume_otp_attempt(&self, record_id: &str, client_ip: &str, now: i64) -> bool {
+        if client_ip.is_empty() {
+            return true;
+        }
+        let settings = self.app.settings();
+        let limiter_id = format!("@pb_otp_{record_id}");
+        self.is_allowed(&settings, limiter_id, &OTP_ATTEMPT_RULE, client_ip, now)
+    }
 }
 
 /// Runs the Go rate-limit checks in upstream order.
@@ -642,6 +672,29 @@ mod tests {
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43123))));
         request
+    }
+
+    #[tokio::test]
+    async fn otp_attempt_limiter_allows_five_and_blocks_the_sixth_per_record_and_ip() {
+        let (app, _router) = app_with_rules(vec![], vec![], vec![]).await;
+        let state = RateLimitState::new(app);
+        let now = 1_700_000_000;
+
+        for attempt in 1..=5 {
+            assert!(
+                state.consume_otp_attempt("record1", "203.0.113.7", now),
+                "attempt {attempt} must be allowed"
+            );
+        }
+        // Go's inline limiter: 5 requests per 180s per record + real IP.
+        assert!(!state.consume_otp_attempt("record1", "203.0.113.7", now));
+
+        // A different record and a different IP have independent counters.
+        assert!(state.consume_otp_attempt("record2", "203.0.113.7", now));
+        assert!(state.consume_otp_attempt("record1", "203.0.113.8", now));
+
+        // The window slides after the 180s duration.
+        assert!(state.consume_otp_attempt("record1", "203.0.113.7", now + 180));
     }
 
     fn auth_record(superuser: bool) -> AuthRecord {

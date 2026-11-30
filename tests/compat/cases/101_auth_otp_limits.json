@@ -1,0 +1,172 @@
+{
+  "schema": 1,
+  "description": "Go enforces an extra OTP enumeration limiter (5 attempts per 180s per record + real IP). The 6th failed auth-with-otp attempt returns 429 with Go's exact message; a different OTP id for the same record shares the counter.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "users_collection_id",
+      "method": "GET",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "users_id": "id"
+      }
+    },
+    {
+      "name": "create_otp_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "otp_sec@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "otp_user_id": "id"
+      }
+    },
+    {
+      "name": "enable_otp",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "otp": {
+          "enabled": true
+        }
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "seed_otp_row",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "query": "INSERT INTO _otps (id, collectionRef, recordRef, created, updated, password, sentTo) VALUES ('otpsec000000001', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now'), strftime('%Y-%m-%d %H:%M:%fZ','now'), '$2a$10$abcdefghijklmnopqrstuv', 'otp_sec@example.com')"
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "otp.attempt_1",
+      "description": "OTP attempt 1/5 with a wrong code fails as usual (invalid attempts consume the allowance).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.attempt_2",
+      "description": "OTP attempt 2/5 with a wrong code fails as usual (invalid attempts consume the allowance).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.attempt_3",
+      "description": "OTP attempt 3/5 with a wrong code fails as usual (invalid attempts consume the allowance).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.attempt_4",
+      "description": "OTP attempt 4/5 with a wrong code fails as usual (invalid attempts consume the allowance).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.attempt_5",
+      "description": "OTP attempt 5/5 with a wrong code fails as usual (invalid attempts consume the allowance).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.attempt_6",
+      "description": "The 6th attempt within the 180s window is rate limited with Go's exact 429 message.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpsec000000001",
+        "password": "00000000"
+      },
+      "expected_status": 429
+    },
+    {
+      "name": "otp.unknown_id_not_limited",
+      "description": "An unknown OTP id (no record) never reaches the per-record limiter.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otpunknown00001",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp.disable",
+      "description": "Restores the users collection OTP setting.",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "otp": {
+          "enabled": false
+        }
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    }
+  ]
+}
