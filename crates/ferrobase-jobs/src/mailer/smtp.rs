@@ -264,100 +264,7 @@ impl SmtpMailer {
     /// generation, plain-text fallback and multipart/attachment assembly
     /// happen; it performs no I/O and is exercised by the tests.
     pub fn build_message(&self, message: &Message) -> Result<LettreMessage> {
-        message.validate_headers()?;
-
-        if message.from.address.trim().is_empty() {
-            return Err(JobsError::Mail(
-                "message From address is required".to_string(),
-            ));
-        }
-        if !message.has_recipients() {
-            return Err(JobsError::Mail(
-                "message must have at least one recipient".to_string(),
-            ));
-        }
-
-        let mut builder = LettreMessage::builder()
-            .from(to_mailbox(&message.from)?)
-            .subject(message.subject.clone());
-
-        for recipient in &message.to {
-            builder = builder.to(to_mailbox(recipient)?);
-        }
-        for recipient in &message.cc {
-            builder = builder.cc(to_mailbox(recipient)?);
-        }
-        for recipient in &message.bcc {
-            builder = builder.bcc(to_mailbox(recipient)?);
-        }
-
-        for (name, value) in &message.headers {
-            let header_name = HeaderName::new_from_ascii(name.clone())
-                .map_err(|_| JobsError::Mail(format!("invalid header name {name:?}")))?;
-            builder = builder.raw_header(HeaderValue::new(header_name, value.clone()));
-        }
-
-        if !message.has_message_id() {
-            // PocketBase adds `<random@from-domain>` when no Message-ID was
-            // supplied (tools/mailer/smtp.go).
-            let domain = message
-                .from
-                .domain()
-                .filter(|domain| !domain.is_empty())
-                .unwrap_or("localhost");
-            builder = builder.message_id(Some(format!("<{}@{}>", random_token(15), domain)));
-        }
-
-        let plain = message.plain_text_body();
-        let alternative = if message.html.is_empty() {
-            None
-        } else {
-            Some(MultiPart::alternative_plain_html(
-                plain.clone(),
-                message.html.clone(),
-            ))
-        };
-
-        let has_attachments =
-            !message.attachments.is_empty() || !message.inline_attachments.is_empty();
-
-        if !has_attachments {
-            return match alternative {
-                Some(part) => builder.multipart(part).map_err(JobsError::mail),
-                None => builder
-                    .header(ContentType::TEXT_PLAIN)
-                    .body(plain)
-                    .map_err(JobsError::mail),
-            };
-        }
-
-        let mut mixed = MultiPart::mixed().build();
-        mixed = match alternative {
-            Some(part) => mixed.multipart(part),
-            None => mixed.singlepart(SinglePart::plain(plain)),
-        };
-
-        for attachment in &message.attachments {
-            let content_type = ContentType::parse(&attachment.content_type)
-                .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
-            mixed = mixed.singlepart(
-                LettreAttachment::new(attachment.name.clone())
-                    .body(attachment.data.clone(), content_type),
-            );
-        }
-
-        for attachment in &message.inline_attachments {
-            let content_type = ContentType::parse(&attachment.content_type)
-                .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
-            mixed = mixed.singlepart(
-                SinglePart::builder()
-                    .header(content_type)
-                    .header(ContentDisposition::inline_with_name(&attachment.name))
-                    .body(attachment.data.clone()),
-            );
-        }
-
-        builder.multipart(mixed).map_err(JobsError::mail)
+        build_lettre_message(message)
     }
 
     /// Builds the async SMTP transport.
@@ -405,6 +312,107 @@ impl SmtpMailer {
 
         Ok(builder.build())
     }
+}
+
+/// Builds the `lettre` message without sending it.
+///
+/// Shared by the SMTP and sendmail transports so both produce the same
+/// validated MIME body (headers, Message-ID, plain-text fallback,
+/// multipart/attachments). Performs no I/O and never opens a connection.
+pub(crate) fn build_lettre_message(message: &Message) -> Result<LettreMessage> {
+    message.validate_headers()?;
+
+    if message.from.address.trim().is_empty() {
+        return Err(JobsError::Mail(
+            "message From address is required".to_string(),
+        ));
+    }
+    if !message.has_recipients() {
+        return Err(JobsError::Mail(
+            "message must have at least one recipient".to_string(),
+        ));
+    }
+
+    let mut builder = LettreMessage::builder()
+        .from(to_mailbox(&message.from)?)
+        .subject(message.subject.clone());
+
+    for recipient in &message.to {
+        builder = builder.to(to_mailbox(recipient)?);
+    }
+    for recipient in &message.cc {
+        builder = builder.cc(to_mailbox(recipient)?);
+    }
+    for recipient in &message.bcc {
+        builder = builder.bcc(to_mailbox(recipient)?);
+    }
+
+    for (name, value) in &message.headers {
+        let header_name = HeaderName::new_from_ascii(name.clone())
+            .map_err(|_| JobsError::Mail(format!("invalid header name {name:?}")))?;
+        builder = builder.raw_header(HeaderValue::new(header_name, value.clone()));
+    }
+
+    if !message.has_message_id() {
+        // PocketBase adds `<random@from-domain>` when no Message-ID was
+        // supplied (tools/mailer/smtp.go).
+        let domain = message
+            .from
+            .domain()
+            .filter(|domain| !domain.is_empty())
+            .unwrap_or("localhost");
+        builder = builder.message_id(Some(format!("<{}@{}>", random_token(15), domain)));
+    }
+
+    let plain = message.plain_text_body();
+    let alternative = if message.html.is_empty() {
+        None
+    } else {
+        Some(MultiPart::alternative_plain_html(
+            plain.clone(),
+            message.html.clone(),
+        ))
+    };
+
+    let has_attachments = !message.attachments.is_empty() || !message.inline_attachments.is_empty();
+
+    if !has_attachments {
+        return match alternative {
+            Some(part) => builder.multipart(part).map_err(JobsError::mail),
+            None => builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(plain)
+                .map_err(JobsError::mail),
+        };
+    }
+
+    let mut mixed = MultiPart::mixed().build();
+    mixed = match alternative {
+        Some(part) => mixed.multipart(part),
+        None => mixed.singlepart(SinglePart::plain(plain)),
+    };
+
+    for attachment in &message.attachments {
+        let content_type = ContentType::parse(&attachment.content_type)
+            .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
+        mixed = mixed.singlepart(
+            LettreAttachment::new(attachment.name.clone())
+                .body(attachment.data.clone(), content_type),
+        );
+    }
+
+    for attachment in &message.inline_attachments {
+        let content_type = ContentType::parse(&attachment.content_type)
+            .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
+        mixed = mixed.singlepart(
+            SinglePart::builder()
+                .header(content_type)
+                .header(ContentDisposition::inline_with_name(&attachment.name))
+                .body(attachment.data.clone()),
+        );
+    }
+
+    builder.multipart(mixed).map_err(JobsError::mail)
 }
 
 #[async_trait]

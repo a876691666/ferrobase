@@ -1,0 +1,422 @@
+//! `POST /api/settings/apple/generate-client-secret`.
+//!
+//! Ports `forms/apple_client_secret_create.go`: validates the Apple developer
+//! identifiers, parses the PKCS#8 EC private key and signs an ES256 JWT with
+//! `kid` set to the Apple key id.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use ferrobase_core::App;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::auth::require_superuser;
+use crate::error::ApiError;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+const VALIDATE_ERROR: &str = "Invalid client secret data.";
+const APPLE_AUDIENCE: &str = "https://appleid.apple.com";
+const MAX_DURATION: i64 = 15_777_000;
+
+/// `POST /api/settings/apple/generate-client-secret`
+pub(crate) async fn generate_client_secret(
+    State(_app): State<Arc<App>>,
+    request: Request,
+) -> Response {
+    if let Err(error) = require_superuser(&request) {
+        return error.into_response();
+    }
+
+    match *request.method() {
+        Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
+        Method::POST => {
+            let object = match read_object(request).await {
+                Ok(object) => object,
+                Err(error) => return error.into_response(),
+            };
+            generate(object)
+        }
+        _ => ApiError::not_found().into_response(),
+    }
+}
+
+fn generate(object: Map<String, Value>) -> Response {
+    let client_id = match required_string(&object, "clientId") {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let team_id = match required_string(&object, "teamId") {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let key_id = match required_string(&object, "keyId") {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let private_key = match required_string(&object, "privateKey") {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let duration = match required_integer(&object, "duration") {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+
+    let mut errors = Map::new();
+    if client_id.is_empty() {
+        errors.insert("clientId".to_owned(), required_error());
+    }
+    if team_id.is_empty() {
+        errors.insert("teamId".to_owned(), required_error());
+    } else if team_id.chars().count() != 10 {
+        errors.insert("teamId".to_owned(), length_error(10, 10));
+    }
+    if key_id.is_empty() {
+        errors.insert("keyId".to_owned(), required_error());
+    } else if key_id.chars().count() != 10 {
+        errors.insert("keyId".to_owned(), length_error(10, 10));
+    }
+    if private_key.is_empty() {
+        errors.insert("privateKey".to_owned(), required_error());
+    } else if !is_private_key(&private_key) {
+        errors.insert("privateKey".to_owned(), match_error());
+    }
+    if duration == 0 {
+        errors.insert("duration".to_owned(), required_error());
+    } else if duration < 1 {
+        errors.insert("duration".to_owned(), min_error(1));
+    } else if duration > MAX_DURATION {
+        errors.insert("duration".to_owned(), max_error(MAX_DURATION));
+    }
+
+    if !errors.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            VALIDATE_ERROR,
+            Value::Object(errors),
+        )
+        .into_response();
+    }
+
+    match sign(client_id, team_id, key_id, private_key, duration) {
+        Ok(secret) => Json(json!({ "secret": secret })).into_response(),
+        Err(error) => ApiError::bad_request(format!(
+            "Failed to generate client secret. Raw error: \n{error}"
+        ))
+        .into_response(),
+    }
+}
+
+fn sign(
+    client_id: String,
+    team_id: String,
+    key_id: String,
+    private_key: String,
+    duration: i64,
+) -> Result<String, String> {
+    let key = EncodingKey::from_ec_pem(private_key.trim().as_bytes())
+        .map_err(|error| error.to_string())?;
+
+    let now = chrono::Utc::now().timestamp();
+    let claims = AppleClaims {
+        aud: APPLE_AUDIENCE,
+        sub: client_id,
+        iss: team_id,
+        iat: now,
+        exp: now + duration,
+    };
+
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(key_id);
+    header.typ = Some("JWT".to_owned());
+
+    jsonwebtoken::encode(&header, &claims, &key).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Serialize)]
+struct AppleClaims<'a> {
+    aud: &'a str,
+    sub: String,
+    iss: String,
+    iat: i64,
+    exp: i64,
+}
+
+fn is_private_key(value: &str) -> bool {
+    let pattern = r"(?m)-----BEGIN PRIVATE KEY-----[\s\S]+-----END PRIVATE KEY-----";
+    regex::Regex::new(pattern)
+        .map(|regex| regex.is_match(value))
+        .unwrap_or(false)
+}
+
+async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
+    match serde_json::from_slice(&body) {
+        Ok(Value::Object(object)) => Ok(object),
+        _ => Err(ApiError::bad_request(LOAD_ERROR)),
+    }
+}
+
+fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
+    }
+}
+
+fn required_integer(object: &Map<String, Value>, key: &str) -> Result<i64, ApiError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| ApiError::bad_request(LOAD_ERROR)),
+        Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
+    }
+}
+
+fn validation_item(code: &str, message: &str) -> Value {
+    json!({ "code": code, "message": message })
+}
+
+fn required_error() -> Value {
+    validation_item("validation_required", "Cannot be blank.")
+}
+
+fn length_error(min: i64, max: i64) -> Value {
+    json!({
+        "code": "validation_length_out_of_range",
+        "message": format!("The length must be between {min} and {max}."),
+        "params": { "min": min, "max": max },
+    })
+}
+
+fn match_error() -> Value {
+    validation_item("validation_match_invalid", "Must be in a valid format.")
+}
+
+fn min_error(threshold: i64) -> Value {
+    json!({
+        "code": "validation_min_greater_equal_than_required",
+        "message": format!("Must be no less than {threshold}."),
+        "params": { "threshold": threshold },
+    })
+}
+
+fn max_error(threshold: i64) -> Value {
+    json!({
+        "code": "validation_max_less_equal_than_required",
+        "message": format!("Must be no greater than {threshold}."),
+        "params": { "threshold": threshold },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router;
+    use axum::body::Body;
+    use axum::http::{Request as HttpRequest, header};
+    use ferrobase_auth::jwt;
+    use http_body_util::BodyExt;
+    use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+    use tower::ServiceExt;
+
+    const TEST_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgunkpcZW/WUJ5cVt/
+et3oAK9WRihOx8PD3Lr4li/VEvyhRANCAAS9y2xRutaHhhVJQMu6IXFILAddf6Ru
+pEsKHh1y5Gd+bdN6qVuOG/4L3uxx40wR2VmzWrC7uNYiWB9TMjY9dorF
+-----END PRIVATE KEY-----"#;
+
+    const TEST_PUBLIC_KEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEvctsUbrWh4YVSUDLuiFxSCwHXX+k
+bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
+-----END PUBLIC KEY-----"#;
+
+    async fn test_app() -> (axum::Router, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-apple-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('su_test', '', 'tokenkey_test', 'su@example.com', 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let collection = app.collection("_superusers").expect("superusers");
+        let secret = collection
+            .options
+            .as_auth()
+            .unwrap()
+            .auth_token
+            .secret
+            .clone();
+        let claims = jwt::auth_claims("su_test", collection.id.clone());
+        let token = jwt::sign_for(
+            claims,
+            &format!("tokenkey_test{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+
+        let app = Arc::new(app);
+        (router(app), token)
+    }
+
+    fn post(token: &str, body: String) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/api/settings/apple/generate-client-secret")
+            .header(header::AUTHORIZATION, token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn validation_matches_go_form() {
+        let (router, token) = test_app().await;
+
+        let response = router
+            .clone()
+            .oneshot(post(&token, "{}".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert_eq!(value["message"], "Invalid client secret data.");
+        for field in ["clientId", "teamId", "keyId", "privateKey", "duration"] {
+            assert_eq!(
+                value["data"][field]["code"], "validation_required",
+                "{field}"
+            );
+        }
+
+        let body = json!({
+            "clientId": "com.example.app",
+            "teamId": "short",
+            "keyId": "short",
+            "privateKey": "not a key",
+            "duration": 15_777_001,
+        });
+        let response = router
+            .oneshot(post(&token, body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert_eq!(
+            value["data"]["teamId"]["code"],
+            "validation_length_out_of_range"
+        );
+        assert_eq!(
+            value["data"]["keyId"]["code"],
+            "validation_length_out_of_range"
+        );
+        assert_eq!(
+            value["data"]["privateKey"]["code"],
+            "validation_match_invalid"
+        );
+        assert_eq!(
+            value["data"]["duration"]["code"],
+            "validation_max_less_equal_than_required"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_pem_returns_raw_generation_error() {
+        let (router, token) = test_app().await;
+        let body = json!({
+            "clientId": "com.example.app",
+            "teamId": "TEAMID1234",
+            "keyId": "KEYID12345",
+            "privateKey": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "duration": 3600,
+        });
+        let response = router
+            .oneshot(post(&token, body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to generate client secret. Raw error: \n")
+        );
+    }
+
+    #[tokio::test]
+    async fn generates_verifiable_es256_jwt() {
+        let (router, token) = test_app().await;
+        let body = json!({
+            "clientId": "com.example.app",
+            "teamId": "TEAMID1234",
+            "keyId": "KEYID12345",
+            "privateKey": TEST_PRIVATE_KEY,
+            "duration": 3600,
+        });
+        let response = router
+            .oneshot(post(&token, body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body_json(response).await;
+        let secret = value["secret"].as_str().expect("secret").to_owned();
+
+        let header = decode_header(&secret).unwrap();
+        assert_eq!(header.alg, Algorithm::ES256);
+        assert_eq!(header.kid.as_deref(), Some("KEYID12345"));
+
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.validate_exp = false;
+        validation.set_audience(&[APPLE_AUDIENCE]);
+        let key = DecodingKey::from_ec_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap();
+        let decoded = decode::<Value>(&secret, &key, &validation).unwrap();
+        let claims = decoded.claims;
+        assert_eq!(claims["aud"], APPLE_AUDIENCE);
+        assert_eq!(claims["sub"], "com.example.app");
+        assert_eq!(claims["iss"], "TEAMID1234");
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            3600
+        );
+    }
+}

@@ -6,11 +6,12 @@
 //! collection cache reload, settings load and system migrations in the same
 //! order as `core/base.go`.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
+use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
 use ferrobase_schema::Collection;
 
@@ -67,6 +68,7 @@ pub struct App {
     settings: ArcSwap<Settings>,
     collections: CollectionsCache,
     realtime_broker: Arc<Broker>,
+    mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
     started_at: DateTime<Utc>,
 }
 
@@ -82,6 +84,7 @@ impl App {
             settings: ArcSwap::from_pointee(Settings::default()),
             collections: CollectionsCache::new(),
             realtime_broker: Arc::new(Broker::new()),
+            mailer_override: RwLock::new(None),
             started_at: Utc::now(),
         }
     }
@@ -229,6 +232,61 @@ impl App {
         Ok(())
     }
 
+    /// Returns the configured mail transport.
+    ///
+    /// Mirrors PocketBase's `App.NewMailClient`: SMTP when
+    /// `settings.smtp.enabled` is true, otherwise the local `sendmail`
+    /// fallback. Construction never opens a connection; I/O happens in
+    /// [`Mailer::send`].
+    #[must_use]
+    pub fn mailer(&self) -> Arc<dyn Mailer> {
+        if let Some(mailer) = self
+            .mailer_override
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return Arc::clone(mailer);
+        }
+
+        let settings = self.settings();
+        if settings.smtp.enabled {
+            Arc::new(SmtpMailer::new(SmtpConfig {
+                enabled: true,
+                host: settings.smtp.host.clone(),
+                port: settings.smtp.port,
+                username: settings.smtp.username.clone(),
+                password: settings.smtp.password.clone(),
+                tls: settings.smtp.tls,
+                local_name: (!settings.smtp.local_name.is_empty())
+                    .then(|| settings.smtp.local_name.clone()),
+                auth_method: SmtpAuthMethod::from_name(&settings.smtp.auth_method),
+            }))
+        } else {
+            Arc::new(SendmailMailer::new())
+        }
+    }
+
+    /// Replaces the mail transport (tests, plugins and offline development).
+    ///
+    /// The override survives settings saves; call
+    /// [`App::clear_mailer_override`] to restore the settings-derived
+    /// transport.
+    pub fn set_mailer_override(&self, mailer: Arc<dyn Mailer>) {
+        *self
+            .mailer_override
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mailer);
+    }
+
+    /// Removes a previously installed transport override.
+    pub fn clear_mailer_override(&self) {
+        *self
+            .mailer_override
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
     /// Returns the hooks registry.
     #[must_use]
     pub fn hooks(&self) -> &AppHooks {
@@ -262,6 +320,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use ferrobase_jobs::mailer::MemoryMailer;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingPlugin {
@@ -298,6 +357,18 @@ mod tests {
         assert_eq!(app.settings().meta.app_name, "Acme");
         assert_eq!(app.collections().len(), 6);
         assert!(app.collection("_superusers").is_some());
+
+        // Mail transport follows settings (sendmail is Go's disabled fallback)
+        // and can be overridden for tests.
+        assert_eq!(app.mailer().name(), "sendmail");
+        app.set_mailer_override(Arc::new(MemoryMailer::new()));
+        assert_eq!(app.mailer().name(), "memory");
+        app.clear_mailer_override();
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.smtp.enabled = true;
+        app.save_settings(settings).await.expect("save settings");
+        assert_eq!(app.mailer().name(), "smtp");
 
         app.shutdown();
         assert!(app.try_db().is_none());

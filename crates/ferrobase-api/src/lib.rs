@@ -5,6 +5,7 @@
 //! envelope (`status`, `message`, `data`). Collections, records and auth are
 //! added in later milestones.
 
+pub mod apple_secret;
 pub mod auth;
 pub mod auth_api;
 pub mod collections;
@@ -12,6 +13,7 @@ pub mod email_api;
 pub mod error;
 pub mod files;
 pub mod logs_api;
+pub mod mail_templates;
 pub mod mfa_api;
 pub mod oauth2_api;
 pub mod ops_api;
@@ -22,6 +24,7 @@ pub mod records;
 pub mod request_log;
 pub mod router;
 pub mod settings_api;
+pub mod settings_test;
 pub mod view_query;
 
 pub use error::ApiError;

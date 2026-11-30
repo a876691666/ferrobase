@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 ferrobase-db.workspace = true
+ferrobase-jobs.workspace = true
 ferrobase-plugin-api.workspace = true
 ferrobase-schema.workspace = true
 ferrobase-realtime.workspace = true

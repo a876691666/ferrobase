@@ -16,7 +16,7 @@ pub use app::{App, AppHooks, Plugin};
 pub use config::{Config, ConfigError, parse_http_addr};
 pub use error::{Error, Result};
 pub use hooks::{Handler, Hook};
-pub use settings::{Settings, SharedSettings};
+pub use settings::{S3Config, Settings, SharedSettings};
 pub use system::CollectionsCache;
 
 /// Ferrobase version reported by the CLI and the future `/api/health` payload.
