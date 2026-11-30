@@ -41,6 +41,33 @@ ferrobase serve --http=127.0.0.1:8090 --dir=pb_data --dev
 compile a Rust Plugin into the binary instead
 ```
 
+## Migrations
+
+Migrations are Rust functions compiled into the binary (there is no JavaScript
+migration loader), recorded in `_migrations` with PocketBase's file naming:
+
+```text
+ferrobase migrate up                  # apply pending migrations
+ferrobase migrate down [steps]        # revert the last registered migrations (default 1)
+ferrobase migrate history             # list the `_migrations` rows
+ferrobase migrate create add_widgets  # write a Rust stub to pb_migrations/
+```
+
+`--dir` is global, so `ferrobase migrate up --dir pb_data` and
+`ferrobase --dir pb_data migrate up` both work. `ferrobase migrate` without an
+action runs `up`, matching PocketBase.
+
+`migrate create` generates `<unix>_<name>.rs` under `--migrationsDir`
+(default `pb_migrations`), mirroring PocketBase's template. The stub is inert
+until it is registered in `crates/ferrobase-cli/src/migrations.rs` and the
+binary is rebuilt — that is the documented boundary of compile-time Rust
+migrations. Existing files are never overwritten.
+
+Because migration bodies live in the binary, `down` only reverts migrations the
+binary knows about. Go system migrations found in a real PocketBase `pb_data`
+(for example `1640988000_init.go`) are listed by `history` and reported by
+`down` instead of being faked.
+
 ## Workspace
 
 ```text
