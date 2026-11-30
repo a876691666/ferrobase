@@ -22,15 +22,34 @@
 //!   percent-decoded as Go's `url.PathUnescape` does. Upstream does **not**
 //!   append the HTTP status to the message; it lives in `data.status`.
 //!
-//! # Non-blocking writes
+//! # Non-blocking, batched writes
 //!
-//! Requests never touch SQLite: each log is pushed onto a bounded
-//! [`tokio::sync::mpsc`] channel and a single background writer task drains it,
-//! batches entries and inserts them via [`LogStore`]. When the channel is full
-//! the entry is dropped, matching PocketBase's fire-and-forget logger. The
-//! auxiliary database is opened lazily on the first write, and open/write
-//! errors are only reported through `tracing` (never re-entering the HTTP
-//! logger).
+//! Requests never touch SQLite: each accepted log is pushed onto a bounded
+//! [`tokio::sync::mpsc`] channel and a single background writer task drains it.
+//! The writer mirrors the cadence of PocketBase v0.42.3's `initLogger`
+//! (`core/base.go`) together with `logger.BatchHandler`
+//! (`tools/logger/batch_handler.go`):
+//!
+//! - the accumulated batch is written as soon as it reaches
+//!   [`WRITE_BATCH_SIZE`] (200, Go's `BatchSize`), otherwise
+//! - a [`LOG_FLUSH_INTERVAL`] (3s) timer flushes it. Go arms a `time.Ticker`
+//!   with that duration and calls `handler.WriteAll(ctx)` on every tick; the
+//!   ticker is reset in `BeforeAddFunc` for every accepted log, so an entry is
+//!   written ~3s after the *last* queued entry rather than on fixed 3s
+//!   boundaries.
+//! - on shutdown ([`RequestLogState::shutdown`]) or once every state clone has
+//!   been dropped, the pending tail is flushed before the writer exits
+//!   (Go's `OnBootstrapClear` handler calls `WriteAll` with `BlockKey`).
+//!
+//! Every flush is **one** auxiliary write transaction (Go's
+//! `AuxRunInTransaction` loop) and stays fire-and-forget for the request: the
+//! HTTP path only enqueues. When the channel is full the entry is dropped,
+//! matching PocketBase's fire-and-forget logger. The auxiliary database is
+//! opened lazily on the first write, and open/write errors are only reported
+//! through `tracing` (never re-entering the HTTP logger).
+//!
+//! [`RequestLogState::start_with_interval`] injects a custom cadence so tests
+//! can exercise the timer without waiting the real 3s.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -41,19 +60,29 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use chrono::Utc;
 use ferrobase_core::App;
 use ferrobase_core::settings::TrustedProxyConfig;
 use ferrobase_jobs::logs::{LogEntry, LogLevel, LogStore};
 use rusqlite::Connection;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::ErrorLogData;
 
 /// Maximum number of queued entries before new logs are dropped.
 pub const LOG_QUEUE_CAPACITY: usize = 1024;
 
-/// Maximum number of entries written in one background batch.
+/// Maximum number of entries written in one background batch
+/// (PocketBase's `BatchOptions.BatchSize: 200` in `core/base.go`).
 const WRITE_BATCH_SIZE: usize = 200;
+
+/// How long a queued entry may sit in the batch before the writer flushes it.
+///
+/// `initLogger` in Go's `core/base.go` arms a `time.Ticker` with this duration
+/// and calls `handler.WriteAll(ctx)` on every tick; the ticker is reset for
+/// every accepted log, so a lone entry is written ~3s after the *last* one was
+/// enqueued.
+pub const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 
 /// How long the writer waits for a concurrently locked auxiliary database.
 const AUXILIARY_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -67,12 +96,15 @@ const MAX_REFERER_LEN: usize = 2000;
 /// PocketBase caps `userAgent` at 2000 bytes.
 const MAX_USER_AGENT_LEN: usize = 2000;
 
-/// One queued row plus the `Settings.Logs.MaxDataSize` snapshot in effect when
-/// the request completed.
-#[derive(Debug)]
-struct PendingLog {
-    entry: LogEntry,
-    max_data_size: i64,
+/// A control message for the background writer.
+///
+/// Both variants carry a completion sender so [`RequestLogState::flush`] and
+/// [`RequestLogState::shutdown`] can await the write instead of racing with it.
+enum WriterControl {
+    /// Write the pending batch and keep running.
+    Flush(oneshot::Sender<()>),
+    /// Write the pending batch, acknowledge and exit the writer loop.
+    Shutdown(oneshot::Sender<()>),
 }
 
 /// Shared state for the request logging middleware.
@@ -82,7 +114,8 @@ struct PendingLog {
 #[derive(Clone)]
 pub struct RequestLogState {
     app: Arc<App>,
-    sender: mpsc::Sender<PendingLog>,
+    sender: mpsc::Sender<LogEntry>,
+    control: mpsc::UnboundedSender<WriterControl>,
 }
 
 impl RequestLogState {
@@ -93,22 +126,69 @@ impl RequestLogState {
     /// every entry is dropped (request handling itself never fails).
     #[must_use]
     pub fn start(app: Arc<App>) -> Self {
+        Self::start_with_interval(app, LOG_FLUSH_INTERVAL)
+    }
+
+    /// Starts the background writer with an explicit flush cadence.
+    ///
+    /// `flush_interval` replaces PocketBase's 3s ticker. Tests inject a short
+    /// interval so the timer path is exercised without a 3s wait; production
+    /// callers use [`LOG_FLUSH_INTERVAL`].
+    #[must_use]
+    pub fn start_with_interval(app: Arc<App>, flush_interval: Duration) -> Self {
         let (sender, receiver) = mpsc::channel(LOG_QUEUE_CAPACITY);
+        let (control, control_receiver) = mpsc::unbounded_channel();
         let data_dir = app.config().data_dir.clone();
+        let writer_app = Arc::clone(&app);
 
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(writer_loop(receiver, data_dir));
+                handle.spawn(writer_loop(
+                    receiver,
+                    control_receiver,
+                    writer_app,
+                    data_dir,
+                    flush_interval,
+                ));
             }
             Err(_) => {
                 tracing::warn!(
                     "request logging disabled: no tokio runtime available to start the writer"
                 );
                 drop(receiver);
+                drop(control_receiver);
             }
         }
 
-        Self { app, sender }
+        Self {
+            app,
+            sender,
+            control,
+        }
+    }
+
+    /// Writes every queued entry and waits for the write to complete.
+    ///
+    /// Used by tests and by callers that need a durable snapshot without
+    /// stopping the writer.
+    pub async fn flush(&self) {
+        let (done, wait) = oneshot::channel();
+        if self.control.send(WriterControl::Flush(done)).is_ok() {
+            let _ = wait.await;
+        }
+    }
+
+    /// Flushes pending entries, stops the writer and waits until it exited.
+    ///
+    /// Mirrors Go's `OnBootstrapClear` handler, which calls
+    /// `handler.WriteAll(ctx)` with `logger.BlockKey` set so the last batch is
+    /// committed before the app is released. Idempotent: once the writer is
+    /// gone the control channel is closed and this returns immediately.
+    pub async fn shutdown(&self) {
+        let (done, wait) = oneshot::channel();
+        if self.control.send(WriterControl::Shutdown(done)).is_ok() {
+            let _ = wait.await;
+        }
     }
 }
 
@@ -157,11 +237,7 @@ pub async fn middleware(
     }
 
     let entry = meta.into_entry(status, elapsed, level, log_error, &settings);
-    let queued = PendingLog {
-        entry,
-        max_data_size: settings.logs.max_data_size,
-    };
-    if enqueue(&state.sender, queued) {
+    if enqueue(&state.sender, entry) {
         tracing::trace!(status = status.as_u16(), "request log queued");
     }
 
@@ -172,8 +248,8 @@ pub async fn middleware(
 ///
 /// A full (or closed) channel never blocks the request; PocketBase's own batch
 /// logger is likewise fire-and-forget.
-fn enqueue(sender: &mpsc::Sender<PendingLog>, log: PendingLog) -> bool {
-    match sender.try_send(log) {
+fn enqueue(sender: &mpsc::Sender<LogEntry>, entry: LogEntry) -> bool {
+    match sender.try_send(entry) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(_)) => {
             tracing::debug!("request log dropped: queue is full");
@@ -184,50 +260,156 @@ fn enqueue(sender: &mpsc::Sender<PendingLog>, log: PendingLog) -> bool {
 }
 
 /// Drains the queue and persists batches to `auxiliary.db`.
-async fn writer_loop(mut receiver: mpsc::Receiver<PendingLog>, data_dir: PathBuf) {
+///
+/// Mirrors Go's `BatchHandler` plus the `initLogger` ticker: entries accumulate
+/// until the batch reaches [`WRITE_BATCH_SIZE`] or the flush timer — re-armed on
+/// every accepted entry — expires. Closing every sender, an explicit
+/// [`RequestLogState::shutdown`], and a queued [`RequestLogState::flush`] all
+/// write the pending tail before returning control to the caller.
+async fn writer_loop(
+    mut receiver: mpsc::Receiver<LogEntry>,
+    mut control: mpsc::UnboundedReceiver<WriterControl>,
+    app: Arc<App>,
+    data_dir: PathBuf,
+    flush_interval: Duration,
+) {
     let mut connection: Option<Connection> = None;
+    let mut batch: Vec<LogEntry> = Vec::with_capacity(WRITE_BATCH_SIZE);
+    let mut control_open = true;
+    let mut deadline: Option<Instant> = None;
 
-    while let Some(first) = receiver.recv().await {
-        let mut batch = vec![first];
-        while batch.len() < WRITE_BATCH_SIZE {
-            match receiver.try_recv() {
-                Ok(log) => batch.push(log),
-                Err(_) => break,
+    loop {
+        // Copy the deadline so the timer future does not borrow the slot the
+        // select branches update.
+        let timer_deadline = deadline;
+        let timer = async move {
+            match timer_deadline {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending::<()>().await,
             }
-        }
+        };
 
-        let max_data_size = batch[0].max_data_size;
-        let entries: Vec<LogEntry> = batch.into_iter().map(|pending| pending.entry).collect();
-
-        if connection.is_none() {
-            match open_auxiliary(&data_dir) {
-                Ok(opened) => connection = Some(opened),
-                Err(error) => {
-                    // Never re-enter the HTTP request logger from here.
-                    tracing::warn!(%error, "request logging: failed to open auxiliary database");
-                    continue;
+        tokio::select! {
+            message = control.recv(), if control_open => {
+                match message {
+                    Some(WriterControl::Flush(done)) => {
+                        deadline = None;
+                        drain_ready(&mut receiver, &mut batch);
+                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        let _ = done.send(());
+                    }
+                    Some(WriterControl::Shutdown(done)) => {
+                        drain_ready(&mut receiver, &mut batch);
+                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        let _ = done.send(());
+                        break;
+                    }
+                    // Every `RequestLogState` is gone; keep draining whatever
+                    // is still buffered on the entry channel until it closes.
+                    None => control_open = false,
                 }
             }
+            queued = receiver.recv() => {
+                match queued {
+                    Some(entry) => {
+                        batch.push(entry);
+                        deadline = Some(Instant::now() + flush_interval);
+                        if batch.len() >= WRITE_BATCH_SIZE {
+                            // Batch threshold reached: flush without waiting
+                            // for the tick, like Go's `Handle` -> `WriteAll`.
+                            deadline = None;
+                            flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        }
+                    }
+                    None => {
+                        // Every sender was dropped: write the tail before the
+                        // task ends so a dropped state never loses rows.
+                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        break;
+                    }
+                }
+            }
+            () = timer, if !batch.is_empty() => {
+                deadline = None;
+                // Go's ticker writes everything accumulated when it fires, not
+                // only what the writer drained so far.
+                drain_ready(&mut receiver, &mut batch);
+                flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+            }
         }
+    }
+}
 
-        let conn = connection.take().expect("connection was just checked");
-        let written = tokio::task::spawn_blocking(move || {
-            let result = LogStore::new(&conn)
-                .with_max_data_size(max_data_size)
-                .insert_batch(&entries);
-            (conn, result)
-        })
-        .await;
+/// Moves every already-queued entry into `batch`.
+///
+/// The entry and control channels are independent, so a flush/shutdown request
+/// can overtake entries that were enqueued but not yet observed by the writer.
+/// Draining first keeps [`RequestLogState::flush`]/[`RequestLogState::shutdown`]
+/// inclusive of everything enqueued before the call (Go appends to the batch
+/// synchronously, so `WriteAll` sees those entries too).
+fn drain_ready(receiver: &mut mpsc::Receiver<LogEntry>, batch: &mut Vec<LogEntry>) {
+    while let Ok(entry) = receiver.try_recv() {
+        batch.push(entry);
+    }
+}
 
-        match written {
-            Ok((conn, Ok(_))) => connection = Some(conn),
-            Ok((conn, Err(error))) => {
-                tracing::warn!(%error, "request logging: failed to write logs");
-                connection = Some(conn);
-            }
+/// Writes the accumulated entries as one auxiliary transaction.
+///
+/// `Settings` is read at write time — like Go, where `runLogsWrite` re-checks
+/// `Logs.MaxDays` and `Log.DBExport` applies `Logs.MaxDataSize` while saving:
+///
+/// - a batch queued before a `PATCH /api/settings` that disabled logging is
+///   discarded instead of resurrecting rows the settings save just purged;
+/// - the data-size cap applied to a queued entry is the one in effect when it
+///   reaches the database.
+///
+/// A failure to open or write is logged and never re-enters the HTTP logger.
+async fn flush_batch(
+    connection: &mut Option<Connection>,
+    data_dir: &Path,
+    app: &App,
+    batch: &mut Vec<LogEntry>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+
+    let settings = app.settings();
+    if settings.logs.max_days <= 0 {
+        batch.clear();
+        return;
+    }
+    let max_data_size = settings.logs.max_data_size;
+    let entries: Vec<LogEntry> = std::mem::take(batch);
+
+    if connection.is_none() {
+        match open_auxiliary(data_dir) {
+            Ok(opened) => *connection = Some(opened),
             Err(error) => {
-                tracing::warn!(%error, "request logging: writer task failed");
+                // Never re-enter the HTTP request logger from here.
+                tracing::warn!(%error, "request logging: failed to open auxiliary database");
+                return;
             }
+        }
+    }
+
+    let conn = connection.take().expect("connection was just checked");
+    let written = tokio::task::spawn_blocking(move || {
+        let result = LogStore::new(&conn)
+            .with_max_data_size(max_data_size)
+            .insert_batch(&entries);
+        (conn, result)
+    })
+    .await;
+
+    match written {
+        Ok((conn, Ok(_))) => *connection = Some(conn),
+        Ok((conn, Err(error))) => {
+            tracing::warn!(%error, "request logging: failed to write logs");
+            *connection = Some(conn);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "request logging: writer task failed");
         }
     }
 }
@@ -301,6 +483,11 @@ impl RequestMeta {
     /// `settings` is read after the handler ran, matching Go's `logRequest`
     /// (the `PATCH /api/settings` row therefore uses the new retention/log-IP
     /// config).
+    ///
+    /// `created` is stamped here (the event time) instead of letting SQLite's
+    /// column default run at flush time: Go's `logger.Log.Time` is the slog
+    /// record time, and `Log.DBExport` persists it, so ordering by `created`
+    /// keeps matching upstream even when several rows share one flush batch.
     fn into_entry(
         self,
         status: StatusCode,
@@ -316,6 +503,7 @@ impl RequestMeta {
         );
 
         let mut entry = LogEntry::new(level, message)
+            .with_created(Utc::now())
             .with_data("type", "request")
             .with_data("url", self.uri)
             .with_data("method", self.method)
@@ -537,6 +725,9 @@ mod tests {
         let exec_time = entry.data["execTime"].as_f64().expect("execTime float");
         assert!((exec_time - 12.5).abs() < f64::EPSILON, "{exec_time}");
         assert!(entry.id.is_empty(), "SQLite must assign the log id");
+        // Go's `logger.Log.Time` (event time) becomes `created`.
+        assert!(entry.created.ends_with('Z'), "{}", entry.created);
+        assert!(entry.created_at().is_some(), "{}", entry.created);
     }
 
     #[test]
@@ -687,24 +878,38 @@ mod tests {
     #[test]
     fn enqueue_drops_instead_of_blocking_when_full() {
         let (sender, _receiver) = mpsc::channel(1);
-        let log = || PendingLog {
-            entry: LogEntry::new(LogLevel::Info, "queued"),
-            max_data_size: 0,
-        };
+        let log = || LogEntry::new(LogLevel::Info, "queued");
 
         assert!(enqueue(&sender, log()));
         assert!(!enqueue(&sender, log()), "full queue must drop, not block");
     }
 
+    /// The production cadence is PocketBase's 3s ticker.
+    #[test]
+    fn default_flush_interval_matches_pocketbase() {
+        assert_eq!(LOG_FLUSH_INTERVAL, Duration::from_secs(3));
+        assert_eq!(WRITE_BATCH_SIZE, 200);
+    }
+
     // ---- integration: a real request becomes a readable `/api/logs` row ----
+
+    /// Flush cadence used by most integration tests: short enough that the
+    /// timer path is exercised without a real 3s wait.
+    const TEST_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
     struct TestApp {
         router: axum::Router,
         app: Arc<App>,
         token: String,
+        /// Kept alive (and optionally shut down/flushed) by tests.
+        request_log: RequestLogState,
     }
 
     async fn test_app() -> TestApp {
+        test_app_with_interval(TEST_FLUSH_INTERVAL).await
+    }
+
+    async fn test_app_with_interval(flush_interval: Duration) -> TestApp {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -752,8 +957,14 @@ mod tests {
         .unwrap();
 
         let app = Arc::new(app);
-        let router = crate::router(Arc::clone(&app));
-        TestApp { router, app, token }
+        let (router, request_log) =
+            crate::router::router_with_request_log(Arc::clone(&app), flush_interval);
+        TestApp {
+            router,
+            app,
+            token,
+            request_log,
+        }
     }
 
     async fn fetch_logs(app: &TestApp) -> Value {
@@ -762,7 +973,10 @@ mod tests {
             .clone()
             .oneshot(
                 HttpRequest::builder()
-                    .uri("/api/logs")
+                    // perPage=1000 keeps every row these tests enqueue in the
+                    // page so batch/ordering assertions can inspect them (the
+                    // endpoint's default page size is 30).
+                    .uri("/api/logs?perPage=1000")
                     .header(header::AUTHORIZATION, &app.token)
                     .body(Body::empty())
                     .unwrap(),
@@ -990,5 +1204,247 @@ mod tests {
         let logs = wait_for_logs(&app, 1).await;
         assert_eq!(logs["totalItems"], 1);
         assert_eq!(logs["items"][0]["message"], "PATCH /api/settings");
+    }
+
+    // ---- batching cadence: 200-entry threshold, timer flush, shutdown ----
+
+    async fn get_health(router: &axum::Router) {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("health response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// One queued entry is not written until the flush timer expires.
+    ///
+    /// 1s is injected instead of the real 3s: long enough to observe the row is
+    /// still pending, short enough to keep the suite fast.
+    #[tokio::test]
+    async fn entry_waits_for_the_flush_timer() {
+        let app = test_app_with_interval(Duration::from_secs(1)).await;
+        get_health(&app.router).await;
+
+        assert_eq!(
+            fetch_logs(&app).await["totalItems"],
+            0,
+            "queued entry must not be visible before the tick"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fetch_logs(&app).await["totalItems"],
+            0,
+            "the tick was re-armed when the entry was enqueued"
+        );
+
+        let logs = wait_for_logs(&app, 1).await;
+        assert_eq!(logs["items"][0]["message"], "GET /api/health");
+    }
+
+    /// The 200th entry flushes immediately; the timer is 60s away, so a timely
+    /// row can only come from the batch-size threshold.
+    #[tokio::test]
+    async fn batch_size_flushes_without_waiting_for_the_timer() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+        for _ in 0..WRITE_BATCH_SIZE {
+            get_health(&app.router).await;
+        }
+
+        let logs = wait_for_logs(&app, WRITE_BATCH_SIZE as u64).await;
+        assert_eq!(logs["totalItems"], WRITE_BATCH_SIZE);
+        assert_eq!(
+            logs["items"].as_array().unwrap().len(),
+            WRITE_BATCH_SIZE,
+            "one flush of exactly BatchSize rows"
+        );
+    }
+
+    /// The stored `created` is the event time, not the flush time: two entries
+    /// queued into one batch keep distinct timestamps, like Go's
+    /// `logger.Log.Time` (which `Log.DBExport` persists as `created`).
+    #[tokio::test]
+    async fn created_keeps_the_event_time_not_the_flush_time() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+        get_health(&app.router).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        get_health(&app.router).await;
+
+        app.request_log.flush().await;
+        let logs = fetch_logs(&app).await;
+        assert_eq!(logs["totalItems"], 2);
+        let first = logs["items"][0]["created"].as_str().unwrap();
+        let second = logs["items"][1]["created"].as_str().unwrap();
+        assert!(
+            first < second,
+            "created must advance with the event, not the flush: {first} vs {second}"
+        );
+    }
+
+    /// Splitting a stream across a full batch and a timer flush must preserve
+    /// insertion order and neither lose nor duplicate rows.
+    #[tokio::test]
+    async fn batched_writes_preserve_order_without_loss_or_duplication() {
+        let app = test_app_with_interval(Duration::from_millis(150)).await;
+        let total = WRITE_BATCH_SIZE + 50;
+        for index in 0..total {
+            app.router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(format!("/api/health?seq={index}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let logs = wait_for_logs(&app, total as u64).await;
+        assert_eq!(logs["totalItems"], total);
+        let messages: Vec<&str> = logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages.len(), total);
+        for (index, message) in messages.iter().enumerate() {
+            assert_eq!(*message, format!("GET /api/health?seq={index}"));
+        }
+        let unique: std::collections::HashSet<&str> = messages.iter().copied().collect();
+        assert_eq!(unique.len(), total, "no duplicated rows");
+    }
+
+    /// `OnBootstrapClear`-style shutdown writes the pending tail before the
+    /// writer stops.
+    #[tokio::test]
+    async fn shutdown_flushes_pending_entries() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+        for _ in 0..3 {
+            get_health(&app.router).await;
+        }
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+
+        app.request_log.shutdown().await;
+        let logs = fetch_logs(&app).await;
+        assert_eq!(logs["totalItems"], 3);
+        assert!(
+            logs["items"].as_array().unwrap().iter().all(|item| {
+                item["message"] == "GET /api/health" && item["data"]["status"] == 200
+            })
+        );
+
+        // Idempotent: the writer is already gone.
+        app.request_log.shutdown().await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 3);
+    }
+
+    /// Dropping every state clone (router included) closes both writer
+    /// channels; the task must flush the tail before it exits.
+    #[tokio::test]
+    async fn dropping_the_state_flushes_pending_entries() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+        for _ in 0..2 {
+            get_health(&app.router).await;
+        }
+
+        let TestApp {
+            router,
+            app,
+            token: _,
+            request_log,
+        } = app;
+        drop(router);
+        drop(request_log);
+
+        let path = app.config().data_dir.join("auxiliary.db");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let connection = Connection::open(&path).unwrap();
+            connection.busy_timeout(Duration::from_secs(2)).unwrap();
+            let total = LogStore::new(&connection).total().unwrap_or(0);
+            if total == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dropping the state did not flush the pending rows (total {total})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A `maxDays = 0` save purges the table; a batch queued before the save
+    /// must be discarded instead of resurrecting rows (Go's `runLogsWrite`
+    /// re-checks `Logs.MaxDays` at write time).
+    #[tokio::test]
+    async fn disabling_logs_before_the_timer_discards_the_pending_batch() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+        get_health(&app.router).await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"maxDays":0}}"#).await,
+            StatusCode::OK
+        );
+
+        app.request_log.flush().await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+    }
+
+    /// `Logs.MaxDataSize` is applied when the batch is written, like Go's
+    /// `Log.DBExport`, so a save that lowers the cap also truncates entries
+    /// already waiting in the queue.
+    #[tokio::test]
+    async fn flush_applies_the_current_max_data_size_cap() {
+        let app = test_app_with_interval(Duration::from_millis(50)).await;
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"maxDataSize":96}}"#).await,
+            StatusCode::OK
+        );
+
+        get_health(&app.router).await;
+        let logs = wait_for_logs(&app, 2).await;
+        let health = logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["message"] == "GET /api/health")
+            .expect("health log row");
+        assert_eq!(
+            health["data"]["__pb_truncated__"], true,
+            "expected truncated data, got {}",
+            health["data"]
+        );
+    }
+
+    /// Retention and `VACUUM` keep working against the auxiliary database
+    /// while the batch writer holds its connection open.
+    #[tokio::test]
+    async fn retention_and_vacuum_after_a_batched_flush() {
+        let app = test_app_with_interval(Duration::from_millis(50)).await;
+        for _ in 0..3 {
+            get_health(&app.router).await;
+        }
+        wait_for_logs(&app, 3).await;
+
+        let connection = Connection::open(app.app.config().data_dir.join("auxiliary.db")).unwrap();
+        connection.busy_timeout(Duration::from_secs(2)).unwrap();
+        let store = LogStore::new(&connection);
+        assert_eq!(store.total().unwrap(), 3);
+
+        // `maxDays = 0` is PocketBase's "keep nothing" retention rule.
+        assert_eq!(
+            store.delete_older_than_days(0, chrono::Utc::now()).unwrap(),
+            3
+        );
+        assert_eq!(store.total().unwrap(), 0);
+        store.vacuum().expect("VACUUM after a batched flush");
     }
 }
