@@ -195,6 +195,7 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
             .into_response();
         }
     };
+    preserve_auth_secrets(&old, &mut collection);
     collection.prepare_for_save();
 
     if let Err(error) = collection.validate_update(&old) {
@@ -247,6 +248,34 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
 async fn read_json(request: Request) -> Option<Value> {
     let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
     serde_json::from_slice(&body).ok()
+}
+
+/// API responses redact auth secrets; a PATCH must not wipe the stored ones.
+fn preserve_auth_secrets(old: &Collection, new: &mut Collection) {
+    let (Ok(old), Ok(new)) = (old.options.as_auth(), new.options.as_auth_mut()) else {
+        return;
+    };
+    new.auth_token.secret.clone_from(&old.auth_token.secret);
+    new.password_reset_token
+        .secret
+        .clone_from(&old.password_reset_token.secret);
+    new.email_change_token
+        .secret
+        .clone_from(&old.email_change_token.secret);
+    new.verification_token
+        .secret
+        .clone_from(&old.verification_token.secret);
+    new.file_token.secret.clone_from(&old.file_token.secret);
+
+    if let (Some(new_providers), Some(old_providers)) =
+        (&mut new.oauth2.providers, &old.oauth2.providers)
+    {
+        for provider in new_providers {
+            if let Some(previous) = old_providers.iter().find(|item| item.name == provider.name) {
+                provider.client_secret.clone_from(&previous.client_secret);
+            }
+        }
+    }
 }
 
 fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) -> ApiError {
@@ -352,4 +381,26 @@ pub(crate) async fn oauth2_providers(State(_app): State<Arc<App>>, request: Requ
     let providers: Value =
         serde_json::from_str(include_str!("oauth2_providers.json")).unwrap_or_else(|_| json!([]));
     Json(providers).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_preserves_redacted_auth_secrets() {
+        let old = Collection::new_auth("members");
+        let mut new = old.clone();
+        if let Ok(options) = new.options.as_auth_mut() {
+            options.auth_token.secret.clear();
+            options.verification_token.secret.clear();
+        }
+
+        preserve_auth_secrets(&old, &mut new);
+
+        let old = old.options.as_auth().unwrap();
+        let new = new.options.as_auth().unwrap();
+        assert_eq!(new.auth_token.secret, old.auth_token.secret);
+        assert_eq!(new.verification_token.secret, old.verification_token.secret);
+    }
 }
