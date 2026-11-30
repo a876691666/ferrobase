@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use ferrobase_core::App;
 use ferrobase_core::view_fields::{MISSING_ID_COLUMN, derive_view_fields};
-use ferrobase_schema::{Collection, ColumnInfo, Field, FieldType, quote_identifier};
+use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
@@ -331,39 +331,6 @@ fn json_each_expr(column: &str) -> String {
         "json_each(CASE WHEN iif(json_valid({column}), json_type({column}) = 'array', FALSE) \
          THEN {column} ELSE json_array({column}) END)"
     )
-}
-
-/// Wraps the query so a non-text `id` column is returned as text, matching
-/// `normalizeViewQueryId` in Go.
-fn normalize_id_cast(query: &str, parsed: &ParsedQuery, columns: &[ColumnInfo]) -> String {
-    let id_is_text = columns.iter().any(|column| {
-        column.name.eq_ignore_ascii_case("id") && column.column_type.eq_ignore_ascii_case("TEXT")
-    });
-    if id_is_text {
-        return query.to_owned();
-    }
-
-    let select = parsed
-        .columns
-        .iter()
-        .map(|column| {
-            if column.alias == "id" {
-                format!(
-                    "CAST({} AS TEXT) AS {}",
-                    quote_identifier(&column.alias),
-                    quote_identifier(&column.alias)
-                )
-            } else {
-                quote_identifier(&column.alias)
-            }
-        })
-        .collect::<Vec<_>>();
-
-    if select.is_empty() {
-        return query.to_owned();
-    }
-
-    format!("SELECT {} FROM ({query})", select.join(", "))
 }
 
 // ---------------------------------------------------------------------------
