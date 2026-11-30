@@ -34,12 +34,23 @@
 //! `request-verification` and `request-password-reset` always answer `204` for
 //! unknown emails, mirroring PocketBase.
 //!
+//! # Resend limiter
+//!
+//! Both request endpoints implement PocketBase's 2 minute limiter: after a
+//! send they store `@limitVerificationEmail_<collectionId><recordId>` (or
+//! `@limitPasswordResetEmail_<collectionId><recordId>`) in [`App::store`].
+//! A repeat request inside that window still answers `204` but sends nothing,
+//! so the token from the first email remains the current one. Verification
+//! arms the window even when delivery fails (Go logs the error and then calls
+//! `Store().Set` regardless); password reset arms it only after a successful
+//! send because Go returns early on failure.
+//!
 //! # Not implemented
 //!
-//! * the in-memory 2 minute resend limiter (PocketBase stores a resend key in
-//!   `app.Store()`; without it a client can request consecutive mails).
+//! * the `OnMailer*` / `OnRecord*Request*` hooks are not fired.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
@@ -79,6 +90,22 @@ const FAILED_SET_PASSWORD: &str = "Failed to set new password.";
 const FAILED_EMAIL_CHANGE: &str = "Failed to confirm email change.";
 const FAILED_VERIFICATION_SAVE: &str = "An error occurred while saving the verified state.";
 
+/// PocketBase's auth email resend window
+/// (`time.AfterFunc(2*time.Minute, ...)` in the Go request handlers).
+const AUTH_RESEND_TTL: Duration = Duration::from_secs(2 * 60);
+
+/// `getVerificationResendKey` in `apis/record_auth_verification_request.go`.
+///
+/// Go concatenates the collection id and the record id without a separator.
+fn verification_resend_key(collection_id: &str, record_id: &str) -> String {
+    format!("@limitVerificationEmail_{collection_id}{record_id}")
+}
+
+/// `getPasswordResetResendKey` in `apis/record_auth_password_reset_request.go`.
+fn password_reset_resend_key(collection_id: &str, record_id: &str) -> String {
+    format!("@limitPasswordResetEmail_{collection_id}{record_id}")
+}
+
 /// `POST /api/collections/{collection}/request-verification`
 pub(crate) async fn request_verification(
     State(app): State<Arc<App>>,
@@ -111,16 +138,28 @@ pub(crate) async fn request_verification(
     }
 
     // Unknown emails and already verified records are silent `204` responses in
-    // PocketBase (the email is only queued for unverified records).
+    // PocketBase. Only unverified records are emailed and rate limited.
     if let Some(record) = load_by_email(&app, &collection, &email).await
         && record.get("verified").and_then(Value::as_bool) != Some(true)
+        && let Some(record_id) = record.get("id").and_then(Value::as_str)
     {
+        let resend_key = verification_resend_key(&collection.id, record_id);
+        if app.store().has(&resend_key) {
+            // Go writes 204 eagerly and reports "try again later" through its
+            // error handler, keeping the response indistinguishable.
+            return StatusCode::NO_CONTENT.into_response();
+        }
+
         // Go fires this mail in the background and always answers 204; keep the
         // same response contract while delivering synchronously.
         if let Err(error) = record_mails::send_record_verification(&app, &collection, &record).await
         {
             tracing::warn!(%error, "failed to send verification email");
         }
+
+        // Go arms the limiter after the send attempt, even when it failed:
+        // `Store().Set` sits outside the `if err != nil` block.
+        app.store().set(resend_key, AUTH_RESEND_TTL);
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -225,13 +264,25 @@ pub(crate) async fn request_password_reset(
         return validation_error(data).into_response();
     }
 
-    if let Some(record) = load_by_email(&app, &collection, &email).await {
+    if let Some(record) = load_by_email(&app, &collection, &email).await
+        && let Some(record_id) = record.get("id").and_then(Value::as_str)
+    {
+        let resend_key = password_reset_resend_key(&collection.id, record_id);
+        if app.store().has(&resend_key) {
+            // Go writes 204 eagerly and reports "try again later" through its
+            // error handler, keeping the response indistinguishable.
+            return StatusCode::NO_CONTENT.into_response();
+        }
+
         // Go fires this mail in the background and always answers 204; keep the
         // same response contract while delivering synchronously.
-        if let Err(error) =
-            record_mails::send_record_password_reset(&app, &collection, &record).await
-        {
-            tracing::warn!(%error, "failed to send password reset email");
+        match record_mails::send_record_password_reset(&app, &collection, &record).await {
+            Ok(()) => app.store().set(resend_key, AUTH_RESEND_TTL),
+            Err(error) => {
+                // Go returns from the background goroutine before calling
+                // `Store().Set`, so a failed send starts no cooldown.
+                tracing::warn!(%error, "failed to send password reset email");
+            }
         }
     }
 
@@ -1570,6 +1621,233 @@ mod tests {
         assert!(verify_password("newpass1234", &hash));
     }
 
+    // ------------------------------------------------------------------
+    // resend limiter
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn resend_keys_match_pocketbase() {
+        // Go concatenates the collection id and record id without a separator.
+        assert_eq!(
+            verification_resend_key("col123", "rec456"),
+            "@limitVerificationEmail_col123rec456"
+        );
+        assert_eq!(
+            password_reset_resend_key("col123", "rec456"),
+            "@limitPasswordResetEmail_col123rec456"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_verification_is_limited_for_two_minutes() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "verify@example.com", false, "1234567890").await;
+        let resend_key = verification_resend_key(&users_id(&app), &user_id);
+
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert_eq!(mailer.count(), 1);
+
+        // The key is armed for the full Go window.
+        let ttl = app.store().ttl(&resend_key).expect("resend key");
+        assert!(ttl <= AUTH_RESEND_TTL);
+        assert!(ttl > AUTH_RESEND_TTL - Duration::from_secs(5));
+
+        // A second request inside the window is a silent 204: no mail and no
+        // tokenKey rotation, so the first emailed token remains valid.
+        let token_key_before = token_key(&app, "users", &user_id).await;
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert_eq!(mailer.count(), 1);
+        assert_eq!(token_key(&app, "users", &user_id).await, token_key_before);
+        assert!(app.store().has(&resend_key));
+    }
+
+    #[tokio::test]
+    async fn request_verification_limiter_expires() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "verify@example.com", false, "1234567890").await;
+        let resend_key = verification_resend_key(&users_id(&app), &user_id);
+
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(mailer.count(), 1);
+
+        // Shorten the window instead of waiting two minutes; the handler only
+        // consults the store deadline.
+        app.store().set(&resend_key, Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!app.store().has(&resend_key));
+
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(mailer.count(), 2);
+        assert!(app.store().has(&resend_key));
+    }
+
+    #[tokio::test]
+    async fn resend_limiter_is_per_record() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let first = seed_auth_record(&app, "users", "first@example.com", false, "1234567890").await;
+        let second =
+            seed_auth_record(&app, "users", "second@example.com", false, "1234567890").await;
+
+        for email in ["first@example.com", "second@example.com"] {
+            let (status, _, _) = post(
+                &router,
+                "/api/collections/users/request-verification",
+                &json!({ "email": email }).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(mailer.count(), 2);
+        assert!(
+            app.store()
+                .has(&verification_resend_key(&users_id(&app), &first))
+        );
+        assert!(
+            app.store()
+                .has(&verification_resend_key(&users_id(&app), &second))
+        );
+
+        // Limiting one record leaves the other record's window untouched.
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"first@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(mailer.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_password_reset_is_limited_for_two_minutes() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "reset@example.com", false, "1234567890").await;
+        let resend_key = password_reset_resend_key(&users_id(&app), &user_id);
+
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"reset@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert_eq!(mailer.count(), 1);
+        let ttl = app.store().ttl(&resend_key).expect("resend key");
+        assert!(ttl <= AUTH_RESEND_TTL);
+        assert!(ttl > AUTH_RESEND_TTL - Duration::from_secs(5));
+
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"reset@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert_eq!(mailer.count(), 1);
+        assert!(app.store().has(&resend_key));
+    }
+
+    #[tokio::test]
+    async fn failed_password_reset_send_does_not_arm_the_limiter() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "reset@example.com", false, "1234567890").await;
+        let resend_key = password_reset_resend_key(&users_id(&app), &user_id);
+
+        // Go's reset handler returns from the background goroutine before
+        // `Store().Set`, so a transport failure starts no cooldown.
+        mailer.fail_with("smtp down");
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"reset@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert!(mailer.is_empty());
+        assert!(!app.store().has(&resend_key));
+
+        // Once the transport recovers the next request sends immediately.
+        mailer.clear_failure();
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"reset@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(mailer.count(), 1);
+        assert!(app.store().has(&resend_key));
+    }
+
+    #[tokio::test]
+    async fn failed_verification_send_still_arms_the_limiter_like_go() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "verify@example.com", false, "1234567890").await;
+        let resend_key = verification_resend_key(&users_id(&app), &user_id);
+
+        // Go logs the send error but still executes `Store().Set` afterwards.
+        mailer.fail_with("smtp down");
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(mailer.is_empty());
+        assert!(app.store().has(&resend_key));
+
+        // The cooldown therefore also applies to the retry.
+        mailer.clear_failure();
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(mailer.is_empty());
+    }
+
     #[tokio::test]
     async fn request_email_change_sends_to_the_new_address() {
         let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
@@ -1669,6 +1947,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(mailer.is_empty());
+
+        // None of the skipped paths arms a resend limiter key.
+        assert!(app.store().is_empty());
     }
 
     #[tokio::test]

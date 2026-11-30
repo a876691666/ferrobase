@@ -21,6 +21,7 @@ use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
 use crate::settings::{Settings, SharedSettings};
+use crate::store::ExpiringStore;
 use crate::system::CollectionsCache;
 
 /// Event fired once after bootstrap completes.
@@ -71,6 +72,7 @@ pub struct App {
     collections: Arc<CollectionsCache>,
     cron: Scheduler,
     realtime_broker: Arc<Broker>,
+    store: ExpiringStore,
     mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
     started_at: DateTime<Utc>,
 }
@@ -88,6 +90,7 @@ impl App {
             collections: Arc::new(CollectionsCache::new()),
             cron: Scheduler::new(),
             realtime_broker: Arc::new(Broker::new()),
+            store: ExpiringStore::new(),
             mailer_override: RwLock::new(None),
             started_at: Utc::now(),
         }
@@ -229,6 +232,16 @@ impl App {
     #[must_use]
     pub fn realtime_broker(&self) -> Arc<Broker> {
         Arc::clone(&self.realtime_broker)
+    }
+
+    /// Returns the process-wide in-memory key store.
+    ///
+    /// Mirrors PocketBase's `app.Store()`. The auth email handlers keep their
+    /// two minute resend keys here; entries are never persisted and are gone
+    /// after a restart, like Go.
+    #[must_use]
+    pub fn store(&self) -> &ExpiringStore {
+        &self.store
     }
 
     /// Returns a snapshot of the current settings.
