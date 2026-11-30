@@ -941,3 +941,55 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (pre-existing; the request body is bound ready for it), joined collections'
   own `listRule` restrictions are not enforced when `allowHiddenFields=false`,
   and time macros other than `@now` remain unresolved.
+
+## 2026-11-30 — M5 S3 multipart uploads and retries
+
+- `ferrobase-files::s3` now ports Go's `s3.Uploader` chunked path: payloads at
+  or above the 6 MiB `defaultMinPartSize` (Go's switch threshold) use
+  `CreateMultipartUpload` (`POST ?uploads`, carrying `Content-Type` and
+  `x-amz-meta-*` so the completed object keeps them), `UploadPart`
+  (`PUT ?partNumber=N&uploadId=...`, 5 MiB S3 minimum for non-final parts,
+  ETag captured per part) and `CompleteMultipartUpload` (sorted
+  `<CompleteMultipartUpload><Part><PartNumber/><ETag/></Part>...` XML). Any
+  init/part/complete failure triggers a best-effort `AbortMultipartUpload`
+  (`DELETE ?uploadId=...`) so an upload never leaves orphaned parts; the
+  original error is still returned. Smaller payloads keep the single
+  `PUT Object` path. `S3Client::with_multipart_part_size` overrides the part
+  size/threshold (clamped to 5 MiB) and `S3Client::multipart_part_size()`
+  exposes it.
+- Retries: new `S3RetryPolicy` (default 4 attempts, 100 ms base delay,
+  doubling to a 2 s cap) retries idempotent requests only — single `PUT`,
+  `UploadPart`, `GET`/`HEAD`, `CopyObject`, `DELETE` — for transport errors,
+  `408`, `429`, `500`, `502`, `503`, `504` and the `InternalError` /
+  `SlowDown` / `ServiceUnavailable` / `RequestTimeout` codes. `4xx` responses
+  are permanent and never retried. Multipart initiate/complete are attempted
+  once because retrying them is not idempotent (a retried init can orphan an
+  upload id, a retried complete answers `NoSuchUpload` after a lost success).
+  `S3Error::is_transient()` exposes the classification.
+- `CopyObject` (and `CompleteMultipartUpload`) now treat HTTP `200` with an
+  embedded `<Error>` XML body as failure with Go's `ResponseError` text
+  (`"200 <Code>: <Message>\n(RAW: ...)"`); the complete path is what Go's
+  uploader explicitly checks.
+- Tests (no AWS/network): the mock S3 server gained multipart support
+  (init/parts/complete/abort plus plain PUT) and now covers a 7 MiB multipart
+  round trip (6 MiB + 1 MiB parts, content type/metadata on init, ETags in the
+  complete XML, every request's SigV4 signature), the default 6 MiB switch
+  (5 MiB + 1 B stays a single PUT, 6 MiB becomes a one-part multipart), the
+  exact 5 MiB–1 B single PUT / 5 MiB one-part boundary with an overridden part
+  size, a `400` part failure that aborts (and is not
+  retried), a `200`-with-`<Error>` complete failure that aborts, a `503` part
+  retried once then completed, a single `PUT` retried after `503`, `4xx`
+  permanent failure with exactly one request, `CopyObject` `200`-with-`<Error>`
+  and a normal `200` copy, plus unit tests for backoff/classification/XML
+  detection.
+- Verification: `cargo test -p ferrobase-files` (76 lib + 17 integration),
+  `cargo test -p ferrobase-api` (295; the settings `test/s3` 500 envelope test
+  now asserts the 4 retry attempts), `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked
+  -- -D warnings`.
+- Known gaps: parts are uploaded sequentially (Go uses 5 concurrent workers,
+  so large uploads are slower here); interrupted multipart uploads are not
+  resumed; multipart init/complete are deliberately not retried; retries are
+  fixed exponential backoff without jitter or `Retry-After` support; only
+  error paths abort an upload, so a process crash mid-upload relies on bucket
+  lifecycle rules to purge the orphaned parts.

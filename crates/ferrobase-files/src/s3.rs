@@ -4,8 +4,11 @@
 //! `tools/filesystem/internal/s3blob` and `tools/filesystem/internal/s3blob/s3`
 //! packages that Ferrobase needs:
 //!
-//! - [`S3Client::put_object`] — `PUT Object` (single request; multipart uploads
-//!   are not implemented yet);
+//! - [`S3Client::put_object`] — `PUT Object` for small payloads and a
+//!   `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` flow
+//!   (with `AbortMultipartUpload` on failure) for payloads at or above the
+//!   part size — Go's `s3.Uploader` switches at its 6 MiB `MinPartSize`
+//!   default and enforces S3's 5 MiB non-final part minimum;
 //! - [`S3Client::get_object`] / [`S3Client::head_object`] — `GET` / `HEAD`;
 //! - [`S3Client::delete_object`] — `DELETE Object`;
 //! - [`S3Client::list_objects`] — paginated `ListObjectsV2` (without delimiter,
@@ -29,7 +32,25 @@
 //!
 //! Error values follow Go's `s3.ResponseError`: an HTTP error is reported as
 //! `"<status> <Code>: <Message>\n(RAW: <body>)"`, which is what the settings
-//! endpoint surfaces after `"failed to upload a test file: "`.
+//! endpoint surfaces after `"failed to upload a test file: "`. `CopyObject`
+//! (and `CompleteMultipartUpload`) answers with HTTP `200` plus an embedded
+//! `<Error>` document when the provider fails after accepting the request;
+//! such bodies are reported as errors as well (Go's uploader checks the
+//! complete body for this).
+//!
+//! # Retries
+//!
+//! Every idempotent request (`GET`, `HEAD`, `PUT Object`, `PUT Object Part`,
+//! `CopyObject`, `DELETE`) is retried when it fails with a transient error:
+//! a network/transport failure, `408`, `429`, or a retryable `5xx`
+//! (`500`/`502`/`503`/`504`) as well as S3's `InternalError` / `SlowDown` /
+//! `ServiceUnavailable` / `RequestTimeout` codes. Retries are bounded by
+//! [`S3RetryPolicy`] (3 retries with exponential backoff by default). `4xx`
+//! responses are never retried. The two non-idempotent multipart calls
+//! (`CreateMultipartUpload` and `CompleteMultipartUpload`) are attempted once:
+//! retrying them could orphan an upload or turn a lost success into a
+//! spurious failure; the surrounding upload aborts the multipart upload on any
+//! permanent (or exhausted) part failure so no orphaned parts remain.
 //!
 //! # Async and blocking use
 //!
@@ -67,7 +88,68 @@ const META_PREFIX: &str = "x-amz-meta-";
 /// Default page size, matching Go's `s3blob` driver.
 const LIST_PAGE_SIZE: u32 = 1000;
 
+/// S3's minimum size for every multipart part except the last one.
+pub const S3_MIN_PART_SIZE: usize = 5 * 1024 * 1024;
+/// Go's `s3.defaultMinPartSize` (~6 MiB).
+///
+/// It is both the minimum payload size that triggers a multipart upload and
+/// the size of every part except the (possibly smaller) last one, matching
+/// `s3.Uploader`:
+///
+/// ```go
+/// if len(initPart) < u.MinPartSize {
+///     return u.singleUpload(...)
+/// }
+/// ```
+pub const DEFAULT_MULTIPART_PART_SIZE: usize = 6 << 20;
+/// S3's hard limit on the number of parts in one multipart upload.
+const MAX_MULTIPART_PARTS: usize = 10_000;
+
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Bounds and delays for automatic retries of transient failures.
+///
+/// The defaults (4 attempts, 100 ms base delay, 2 s cap) mirror the AWS SDK
+/// defaults and keep the total added latency of a failed upload under a
+/// second. Use [`S3Client::with_retry_policy`] to tune or disable them
+/// (`max_attempts: 1` disables retries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3RetryPolicy {
+    /// Total number of attempts, including the first one (at least 1).
+    pub max_attempts: u32,
+    /// Delay before the second attempt. Doubles after each failure.
+    pub base_delay: Duration,
+    /// Upper bound for the exponential backoff delay.
+    pub max_delay: Duration,
+}
+
+impl Default for S3RetryPolicy {
+    fn default() -> Self {
+        S3RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(2),
+        }
+    }
+}
+
+impl S3RetryPolicy {
+    /// Creates a policy that never retries.
+    pub fn none() -> Self {
+        S3RetryPolicy {
+            max_attempts: 1,
+            ..S3RetryPolicy::default()
+        }
+    }
+
+    /// Returns the backoff delay after the `failed_attempt`-th failed attempt
+    /// (1-based): `base_delay * 2^(n-1)`, clamped to `max_delay`.
+    fn delay_after(&self, failed_attempt: u32) -> Duration {
+        let exponent = failed_attempt.saturating_sub(1).min(20);
+        let factor = 1u32 << exponent;
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+}
 
 /// Options for a single `PUT Object` request.
 #[derive(Debug, Clone, Default)]
@@ -225,6 +307,34 @@ impl S3Error {
             _ => false,
         }
     }
+
+    /// Returns `true` when retrying the same request may succeed.
+    ///
+    /// Transient failures are network/transport errors, throttling (`429`),
+    /// request timeouts (`408`) and the retryable server errors S3 documents
+    /// (`500`, `502`, `503`, `504`, plus the `InternalError` / `SlowDown` /
+    /// `ServiceUnavailable` / `RequestTimeout` codes some providers only
+    /// convey in the XML body). Client errors (`4xx`) are permanent and never
+    /// retried.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            S3Error::Transport(_) => true,
+            S3Error::Response(error) => {
+                // A successful status with an embedded `<Error>` body (see
+                // `S3Response::embedded_error`) already reached the provider;
+                // it is not retried and must not be classified as transient.
+                if error.status < 400 {
+                    return false;
+                }
+                matches!(error.status, 408 | 429 | 500 | 502 | 503 | 504)
+                    || matches!(
+                        error.code.as_str(),
+                        "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout"
+                    )
+            }
+            S3Error::Config(_) | S3Error::Protocol(_) | S3Error::Internal(_) => false,
+        }
+    }
 }
 
 /// Parsed endpoint used to build request URLs.
@@ -243,6 +353,8 @@ pub struct S3Client {
     config: S3Config,
     endpoint: Endpoint,
     http: reqwest::Client,
+    retry: S3RetryPolicy,
+    multipart_part_size: usize,
 }
 
 impl fmt::Debug for S3Client {
@@ -252,6 +364,8 @@ impl fmt::Debug for S3Client {
             .field("region", &self.config.region)
             .field("endpoint", &self.config.endpoint)
             .field("force_path_style", &self.config.force_path_style)
+            .field("multipart_part_size", &self.multipart_part_size)
+            .field("retry", &self.retry)
             .finish_non_exhaustive()
     }
 }
@@ -297,6 +411,8 @@ impl S3Client {
             config,
             endpoint,
             http,
+            retry: S3RetryPolicy::default(),
+            multipart_part_size: DEFAULT_MULTIPART_PART_SIZE,
         })
     }
 
@@ -305,27 +421,62 @@ impl S3Client {
         &self.config
     }
 
+    /// Replaces the retry policy used for transient failures.
+    ///
+    /// Use `S3RetryPolicy::none()` (or `max_attempts: 1`) to disable retries.
+    pub fn with_retry_policy(mut self, retry: S3RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Overrides the multipart part size (defaults to Go's 6 MiB).
+    ///
+    /// The value is raised to S3's 5 MiB minimum because every part except
+    /// the last one must be at least that large. The part size is also the
+    /// payload size at which [`S3Client::put_object`] switches from a single
+    /// `PUT Object` to a multipart upload, matching Go's `s3.Uploader`.
+    pub fn with_multipart_part_size(mut self, part_size: usize) -> Self {
+        self.multipart_part_size = part_size.max(S3_MIN_PART_SIZE);
+        self
+    }
+
+    /// Returns the multipart part size currently configured.
+    pub fn multipart_part_size(&self) -> usize {
+        self.multipart_part_size
+    }
+
     /// Returns the URL of `key` (mostly useful for diagnostics and tests).
     pub fn url_for(&self, key: &str) -> Result<String, S3Error> {
         let path = self.object_path(key);
         self.build_url(&path, "")
     }
 
-    /// Uploads `data` to `key` with a single `PUT Object` request.
+    /// Uploads `data` to `key`, switching to a multipart upload for payloads
+    /// at or above the multipart part size (6 MiB by default, like Go's
+    /// `s3.Uploader`).
+    ///
+    /// Small payloads are a single retried `PUT Object`. Larger payloads use
+    /// `CreateMultipartUpload` + `UploadPart` + `CompleteMultipartUpload`;
+    /// if any step fails the upload is aborted (`AbortMultipartUpload`) so no
+    /// orphaned parts are left in the bucket. `Content-Type` and
+    /// `x-amz-meta-*` headers are applied to the multipart init request, which
+    /// is where S3 reads them for the final object.
+    ///
+    /// `checksum_sha256` / `content_md5` are only meaningful for a single
+    /// `PUT Object`; S3 rejects them on `CreateMultipartUpload`, so the
+    /// multipart path omits those headers (Go's uploader does the same).
     pub async fn put_object(
         &self,
         key: &str,
         data: &[u8],
         options: &S3PutOptions,
     ) -> Result<(), S3Error> {
+        if data.len() >= self.multipart_part_size {
+            return self.put_object_multipart(key, data, options).await;
+        }
+
         let path = self.object_path(key);
-        let mut headers = Vec::new();
-        if !options.content_type.is_empty() {
-            headers.push(("content-type".to_owned(), options.content_type.clone()));
-        }
-        for (name, value) in &options.metadata {
-            headers.push((format!("{META_PREFIX}{name}"), value.clone()));
-        }
+        let mut headers = self.object_headers(options);
         if options.checksum_sha256 {
             let digest = Sha256::digest(data);
             let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
@@ -336,6 +487,146 @@ impl S3Client {
         }
 
         self.execute(Method::PUT, &path, &[], &headers, data.to_vec())
+            .await
+            .map(|_| ())
+    }
+
+    /// `Content-Type` plus `x-amz-meta-*` headers for an object write.
+    fn object_headers(&self, options: &S3PutOptions) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if !options.content_type.is_empty() {
+            headers.push(("content-type".to_owned(), options.content_type.clone()));
+        }
+        for (name, value) in &options.metadata {
+            headers.push((format!("{META_PREFIX}{name}"), value.clone()));
+        }
+        headers
+    }
+
+    /// Performs a chunked upload mirroring Go's `s3.Uploader`.
+    async fn put_object_multipart(
+        &self,
+        key: &str,
+        data: &[u8],
+        options: &S3PutOptions,
+    ) -> Result<(), S3Error> {
+        let part_size = self.multipart_part_size.max(S3_MIN_PART_SIZE);
+        let part_count = data.len().div_ceil(part_size);
+        if part_count > MAX_MULTIPART_PARTS {
+            return Err(S3Error::Config(format!(
+                "object is too large for a multipart upload: {part_count} parts (max {MAX_MULTIPART_PARTS})"
+            )));
+        }
+
+        let path = self.object_path(key);
+        let upload_id = self
+            .create_multipart_upload(&path, &self.object_headers(options))
+            .await?;
+
+        let outcome = async {
+            let parts = self
+                .upload_multipart_parts(&path, &upload_id, data, part_size)
+                .await?;
+            self.complete_multipart_upload(&path, &upload_id, &parts)
+                .await
+        }
+        .await;
+
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Best effort: the original error is the one the caller cares
+                // about, but the abort must still happen so the bucket does
+                // not keep the uploaded parts forever.
+                let _ = self.abort_multipart_upload(&path, &upload_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// `CreateMultipartUpload`: `POST /key?uploads`.
+    ///
+    /// Not retried because a retry after a lost response would create a
+    /// second upload id and orphan the first one.
+    async fn create_multipart_upload(
+        &self,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> Result<String, S3Error> {
+        let query = vec![("uploads".to_owned(), String::new())];
+        let response = self
+            .execute_no_retry(Method::POST, path, &query, headers, Vec::new())
+            .await?;
+        let body = String::from_utf8_lossy(&response.body);
+        let upload_id = xml_tag(&body, "UploadId").unwrap_or_default();
+        if upload_id.is_empty() {
+            return Err(S3Error::Protocol(
+                "S3 CreateMultipartUpload response is missing UploadId".to_owned(),
+            ));
+        }
+        Ok(upload_id)
+    }
+
+    /// Uploads every part in order and returns the parts for the complete
+    /// request. Parts are retried: `PUT Object Part` is idempotent.
+    async fn upload_multipart_parts(
+        &self,
+        path: &str,
+        upload_id: &str,
+        data: &[u8],
+        part_size: usize,
+    ) -> Result<Vec<MultipartPart>, S3Error> {
+        let mut parts = Vec::with_capacity(data.len().div_ceil(part_size));
+        for (index, chunk) in data.chunks(part_size).enumerate() {
+            let part_number = index + 1;
+            let query = vec![
+                ("partNumber".to_owned(), part_number.to_string()),
+                ("uploadId".to_owned(), upload_id.to_owned()),
+            ];
+            let response = self
+                .execute(Method::PUT, path, &query, &[], chunk.to_vec())
+                .await?;
+            let etag = header_string(&response.headers, "etag");
+            if etag.is_empty() {
+                return Err(S3Error::Protocol(format!(
+                    "S3 UploadPart {part_number} response is missing the ETag header"
+                )));
+            }
+            parts.push(MultipartPart { part_number, etag });
+        }
+        Ok(parts)
+    }
+
+    /// `CompleteMultipartUpload`: `POST /key?uploadId=...` with the XML part
+    /// list.
+    ///
+    /// Not retried (a second complete would answer `NoSuchUpload` if the lost
+    /// first request actually succeeded). A `200` response with an embedded
+    /// `<Error>` body is reported as an error, like Go's uploader.
+    async fn complete_multipart_upload(
+        &self,
+        path: &str,
+        upload_id: &str,
+        parts: &[MultipartPart],
+    ) -> Result<(), S3Error> {
+        let query = vec![("uploadId".to_owned(), upload_id.to_owned())];
+        let body = complete_multipart_body(parts);
+        let response = self
+            .execute_no_retry(Method::POST, path, &query, &[], body.into_bytes())
+            .await?;
+        match response.embedded_error() {
+            Some(error) => Err(S3Error::Response(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// `AbortMultipartUpload`: `DELETE /key?uploadId=...`.
+    ///
+    /// Best effort. The request is idempotent so transient failures are
+    /// retried by [`S3Client::execute`].
+    async fn abort_multipart_upload(&self, path: &str, upload_id: &str) -> Result<(), S3Error> {
+        let query = vec![("uploadId".to_owned(), upload_id.to_owned())];
+        self.execute(Method::DELETE, path, &query, &[], Vec::new())
             .await
             .map(|_| ())
     }
@@ -418,6 +709,11 @@ impl S3Client {
     ///
     /// Uses a server-side `CopyObject` (`PUT` + `x-amz-copy-source`), which
     /// keeps the content type and user metadata.
+    ///
+    /// Some S3-compatible providers answer `CopyObject` with HTTP `200` and an
+    /// `<Error>` XML body when the copy fails asynchronously. Such a response
+    /// is treated as a failure (the Go driver's caller relies on `200` meaning
+    /// a completed copy).
     pub async fn copy_object(&self, source_key: &str, dest_key: &str) -> Result<(), S3Error> {
         let path = self.object_path(dest_key);
         let source = format!(
@@ -426,9 +722,13 @@ impl S3Client {
             source_key.trim_start_matches('/')
         );
         let headers = vec![("x-amz-copy-source".to_owned(), uri_encode(&source))];
-        self.execute(Method::PUT, &path, &[], &headers, Vec::new())
-            .await
-            .map(|_| ())
+        let response = self
+            .execute(Method::PUT, &path, &[], &headers, Vec::new())
+            .await?;
+        match response.embedded_error() {
+            Some(error) => Err(S3Error::Response(error)),
+            None => Ok(()),
+        }
     }
 
     /// Lists every object under `prefix` (recursively), following
@@ -521,6 +821,7 @@ impl S3Client {
         Ok(url)
     }
 
+    /// Sends an idempotent request, retrying transient failures.
     async fn execute(
         &self,
         method: Method,
@@ -528,6 +829,64 @@ impl S3Client {
         query: &[(String, String)],
         extra_headers: &[(String, String)],
         body: Vec<u8>,
+    ) -> Result<S3Response, S3Error> {
+        self.execute_with_retry(method, decoded_path, query, extra_headers, &body, true)
+            .await
+    }
+
+    /// Sends a request that must not be retried (the multipart init/complete
+    /// calls, whose retry semantics are not idempotent).
+    async fn execute_no_retry(
+        &self,
+        method: Method,
+        decoded_path: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<S3Response, S3Error> {
+        self.execute_with_retry(method, decoded_path, query, extra_headers, &body, false)
+            .await
+    }
+
+    async fn execute_with_retry(
+        &self,
+        method: Method,
+        decoded_path: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: &[u8],
+        retry_transient: bool,
+    ) -> Result<S3Response, S3Error> {
+        let max_attempts = if retry_transient {
+            self.retry.max_attempts.max(1)
+        } else {
+            1
+        };
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match self
+                .execute_once(method.clone(), decoded_path, query, extra_headers, body)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    if attempt >= max_attempts || !error.is_transient() {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(self.retry.delay_after(attempt)).await;
+                }
+            }
+        }
+    }
+
+    async fn execute_once(
+        &self,
+        method: Method,
+        decoded_path: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: &[u8],
     ) -> Result<S3Response, S3Error> {
         let mut ordered_query = query.to_vec();
         ordered_query.sort_by(|a, b| a.0.cmp(&b.0));
@@ -587,8 +946,8 @@ impl S3Client {
             .header("x-amz-content-sha256", UNSIGNED_PAYLOAD)
             .header("authorization", signed.authorization);
 
-        if method == Method::PUT {
-            request = request.body(body);
+        if method == Method::PUT || method == Method::POST {
+            request = request.body(body.to_vec());
         }
 
         let response = request
@@ -609,14 +968,100 @@ impl S3Client {
             return Err(S3Error::Response(S3ResponseError::from_body(status, raw)));
         }
 
-        Ok(S3Response { headers, body })
+        Ok(S3Response {
+            status,
+            headers,
+            body,
+        })
     }
+}
+
+/// A multipart part that has been uploaded successfully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MultipartPart {
+    part_number: usize,
+    etag: String,
+}
+
+/// Builds the `CompleteMultipartUpload` request body, mirroring Go's
+/// `s3.Uploader.multipartComplete` document.
+fn complete_multipart_body(parts: &[MultipartPart]) -> String {
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload>");
+    for part in parts {
+        xml.push_str("<Part><PartNumber>");
+        xml.push_str(&part.part_number.to_string());
+        xml.push_str("</PartNumber><ETag>");
+        xml.push_str(&xml_escape(&part.etag));
+        xml.push_str("</ETag></Part>");
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    xml
+}
+
+/// Escapes the five XML predefined entities in text content.
+fn xml_escape(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&apos;"),
+            _ => output.push(character),
+        }
+    }
+    output
 }
 
 /// Raw HTTP response returned by [`S3Client::execute`].
 struct S3Response {
+    status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+}
+
+impl S3Response {
+    /// Returns the `<Error>` document embedded in an otherwise successful
+    /// (`2xx`) response, if any.
+    ///
+    /// `CopyObject` and `CompleteMultipartUpload` are documented to answer
+    /// `200` with an `<Error>` body on some failures — notably when S3 has to
+    /// process the object asynchronously or when the provider proxies the
+    /// request. Go's uploader explicitly inspects the complete response body
+    /// for this ("we don't need the body but because S3 chunks processing can
+    /// fail with 200 we need to check for an error response").
+    fn embedded_error(&self) -> Option<S3ResponseError> {
+        if !self.status.is_success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&self.body);
+        if !is_error_document(&text) {
+            return None;
+        }
+        Some(S3ResponseError::from_body(self.status, text.into_owned()))
+    }
+}
+
+/// Returns `true` when `xml` is an S3 `<Error>` document (optionally preceded
+/// by an XML declaration and/or whitespace).
+fn is_error_document(xml: &str) -> bool {
+    let trimmed = xml.trim_start();
+    let after_declaration = match trimmed.strip_prefix("<?xml") {
+        Some(rest) => match rest.find("?>") {
+            Some(end) => rest[end + 2..].trim_start(),
+            None => return false,
+        },
+        None => trimmed,
+    };
+    match after_declaration.strip_prefix("<Error") {
+        Some(rest) => rest
+            .chars()
+            .next()
+            .is_some_and(|next| next == '>' || next.is_whitespace()),
+        None => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2078,5 +2523,653 @@ mod tests {
         assert!(!page.is_truncated);
 
         assert!(parse_list_page("").is_err());
+    }
+
+    // -----------------------------------------------------------------
+    // Multipart / retry / embedded-error tests
+    // -----------------------------------------------------------------
+
+    /// One in-flight multipart upload held by the mock server.
+    #[derive(Debug, Default)]
+    struct UploadBuffer {
+        content_type: String,
+        metadata: BTreeMap<String, String>,
+        parts: BTreeMap<u32, Vec<u8>>,
+    }
+
+    /// State of the mock server: uploaded parts, completed objects, faults to
+    /// inject and every event the assertions look at.
+    #[derive(Debug, Default)]
+    struct MultipartState {
+        next_upload_id: u32,
+        uploads: BTreeMap<String, UploadBuffer>,
+        object: Option<StoredObject>,
+        create_request: Option<MockRequest>,
+        complete_request: Option<MockRequest>,
+        complete_part_numbers: Vec<u32>,
+        completed_upload_ids: Vec<String>,
+        aborted_upload_ids: Vec<String>,
+        part_attempts: BTreeMap<u32, u32>,
+        part_sizes: BTreeMap<u32, usize>,
+        single_put_sizes: Vec<usize>,
+        /// `(part number, status, error code)` answered for every attempt of
+        /// that part (a permanent failure).
+        fail_part: Option<(u32, u16, String)>,
+        /// Number of transient `503` failures to answer per part before
+        /// accepting it.
+        transient_part_failures: BTreeMap<u32, u32>,
+        /// Answer `CompleteMultipartUpload` with HTTP 200 + `<Error>`.
+        fail_complete_with_200_error: bool,
+    }
+
+    fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+        query
+            .split('&')
+            .find_map(|pair| match pair.split_once('=') {
+                Some((key, value)) if key == name => Some(value),
+                _ => None,
+            })
+    }
+
+    /// Mime for the multipart mock: answers `CreateMultipartUpload`,
+    /// `UploadPart`, `CompleteMultipartUpload` and `AbortMultipartUpload`,
+    /// plus plain single `PUT Object`s. Keeps everything in memory so the
+    /// tests never need a real AWS account.
+    fn multipart_s3() -> (Handler, Arc<Mutex<MultipartState>>) {
+        let state: Arc<Mutex<MultipartState>> = Arc::new(Mutex::new(MultipartState::default()));
+        let handler_state = Arc::clone(&state);
+        let handler: Handler = Arc::new(move |request| {
+            let mut state = handler_state.lock().unwrap();
+            let method = request.method.as_str();
+            let query = percent_decode(request.query());
+
+            if method == "POST" && (query == "uploads" || query == "uploads=") {
+                state.next_upload_id += 1;
+                let upload_id = format!("upload-{}", state.next_upload_id);
+                let metadata = request
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        name.strip_prefix("x-amz-meta-")
+                            .map(|key| (key.to_owned(), value.clone()))
+                    })
+                    .collect();
+                state.uploads.insert(
+                    upload_id.clone(),
+                    UploadBuffer {
+                        content_type: request.header("content-type").unwrap_or("").to_owned(),
+                        metadata,
+                        parts: BTreeMap::new(),
+                    },
+                );
+                state.create_request = Some(request.clone());
+                return MockResponse::xml(
+                    200,
+                    format!(
+                        "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket>\
+                         <Key>big.bin</Key><UploadId>{upload_id}</UploadId>\
+                         </InitiateMultipartUploadResult>"
+                    ),
+                );
+            }
+
+            if method == "POST" && query_param(&query, "uploadId").is_some() {
+                let upload_id = query_param(&query, "uploadId")
+                    .unwrap_or_default()
+                    .to_owned();
+                if state.fail_complete_with_200_error {
+                    return MockResponse::xml(
+                        200,
+                        "<Error><Code>InternalError</Code>\
+                         <Message>complete failed</Message></Error>"
+                            .to_owned(),
+                    );
+                }
+                let raw = String::from_utf8_lossy(&request.body).into_owned();
+                let parts: Vec<(u32, String)> = xml_blocks(&raw, "Part")
+                    .into_iter()
+                    .map(|block| {
+                        (
+                            xml_tag(block, "PartNumber")
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(0),
+                            xml_tag(block, "ETag").unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let Some(buffer) = state.uploads.remove(&upload_id) else {
+                    return MockResponse::xml(
+                        404,
+                        "<Error><Code>NoSuchUpload</Code>\
+                         <Message>unknown upload</Message></Error>"
+                            .to_owned(),
+                    );
+                };
+                let mut data = Vec::new();
+                for (part_number, _) in &parts {
+                    let Some(part) = buffer.parts.get(part_number) else {
+                        return MockResponse::xml(
+                            400,
+                            "<Error><Code>InvalidPart</Code>\
+                             <Message>missing part</Message></Error>"
+                                .to_owned(),
+                        );
+                    };
+                    data.extend_from_slice(part);
+                }
+                state.complete_part_numbers = parts.iter().map(|(number, _)| *number).collect();
+                state.complete_request = Some(request.clone());
+                state.object = Some(StoredObject {
+                    data,
+                    content_type: buffer.content_type,
+                    metadata: buffer.metadata,
+                });
+                state.completed_upload_ids.push(upload_id);
+                return MockResponse::xml(
+                    200,
+                    "<CompleteMultipartUploadResult><ETag>\"done\"</ETag>\
+                     </CompleteMultipartUploadResult>"
+                        .to_owned(),
+                );
+            }
+
+            if method == "PUT" {
+                if let (Some(number), Some(upload_id)) = (
+                    query_param(&query, "partNumber").and_then(|value| value.parse::<u32>().ok()),
+                    query_param(&query, "uploadId").map(str::to_owned),
+                ) {
+                    let attempt = state.part_attempts.entry(number).or_insert(0);
+                    *attempt += 1;
+                    if let Some((fail_number, status, code)) = &state.fail_part
+                        && *fail_number == number
+                    {
+                        return MockResponse::xml(
+                            *status,
+                            format!(
+                                "<Error><Code>{code}</Code><Message>part failed</Message></Error>"
+                            ),
+                        );
+                    }
+                    if let Some(remaining) = state.transient_part_failures.get_mut(&number)
+                        && *remaining > 0
+                    {
+                        *remaining -= 1;
+                        return MockResponse::xml(
+                            503,
+                            "<Error><Code>ServiceUnavailable</Code>\
+                             <Message>try again</Message></Error>"
+                                .to_owned(),
+                        );
+                    }
+                    let Some(buffer) = state.uploads.get_mut(&upload_id) else {
+                        return MockResponse::xml(
+                            404,
+                            "<Error><Code>NoSuchUpload</Code>\
+                             <Message>unknown upload</Message></Error>"
+                                .to_owned(),
+                        );
+                    };
+                    buffer.parts.insert(number, request.body.clone());
+                    state.part_sizes.insert(number, request.body.len());
+                    let etag = format!("\"etag-{number}\"");
+                    return MockResponse::empty(200).with_header("etag", &etag);
+                }
+
+                // Plain single PUT Object.
+                let metadata = request
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        name.strip_prefix("x-amz-meta-")
+                            .map(|key| (key.to_owned(), value.clone()))
+                    })
+                    .collect();
+                state.single_put_sizes.push(request.body.len());
+                state.object = Some(StoredObject {
+                    data: request.body.clone(),
+                    content_type: request.header("content-type").unwrap_or("").to_owned(),
+                    metadata,
+                });
+                return MockResponse::empty(200);
+            }
+
+            if method == "DELETE"
+                && let Some(upload_id) = query_param(&query, "uploadId").map(str::to_owned)
+            {
+                state.uploads.remove(&upload_id);
+                state.aborted_upload_ids.push(upload_id);
+                return MockResponse::empty(204);
+            }
+
+            MockResponse::empty(400)
+        });
+
+        (handler, state)
+    }
+
+    fn fast_retry_client(endpoint: String) -> S3Client {
+        S3Client::new(test_config(endpoint, true))
+            .unwrap()
+            .with_retry_policy(S3RetryPolicy {
+                max_attempts: 4,
+                base_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(20),
+            })
+    }
+
+    #[test]
+    fn retry_policy_backs_off_exponentially_and_is_capped() {
+        let policy = S3RetryPolicy {
+            max_attempts: 5,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(25),
+        };
+        assert_eq!(policy.delay_after(1), Duration::from_millis(10));
+        assert_eq!(policy.delay_after(2), Duration::from_millis(20));
+        assert_eq!(policy.delay_after(3), Duration::from_millis(25));
+        assert_eq!(policy.delay_after(30), Duration::from_millis(25));
+        assert_eq!(S3RetryPolicy::none().max_attempts, 1);
+    }
+
+    #[test]
+    fn transient_errors_are_classified_and_client_errors_are_not() {
+        let response = |status: u16, code: &str| {
+            S3Error::Response(S3ResponseError {
+                status,
+                code: code.to_owned(),
+                message: String::new(),
+                raw: String::new(),
+            })
+        };
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(
+                response(status, "").is_transient(),
+                "status {status} must be transient"
+            );
+        }
+        for status in [400, 401, 403, 404, 409, 412] {
+            assert!(
+                !response(status, "").is_transient(),
+                "status {status} must not be transient"
+            );
+        }
+        assert!(response(400, "SlowDown").is_transient());
+        assert!(response(400, "InternalError").is_transient());
+        assert!(!response(400, "AccessDenied").is_transient());
+        assert!(S3Error::Transport("connection reset".to_owned()).is_transient());
+        assert!(!S3Error::Protocol("bad xml".to_owned()).is_transient());
+        assert!(!S3Error::Config("missing bucket".to_owned()).is_transient());
+    }
+
+    #[test]
+    fn embedded_error_documents_are_recognized() {
+        assert!(is_error_document("<Error><Code>X</Code></Error>"));
+        assert!(is_error_document(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>X</Code></Error>"
+        ));
+        assert!(is_error_document("  <Error xmlns=\"http://s3\"/>"));
+        assert!(!is_error_document(""));
+        assert!(!is_error_document("<CompleteMultipartUploadResult/>"));
+        assert!(!is_error_document("<Errors/>"));
+        assert!(!is_error_document("<Errorish/>"));
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_round_trips_above_the_part_size() {
+        let (handler, state) = multipart_s3();
+        let server = spawn_mock(handler).await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        // Twice the 5 MiB minimum, above Go's 6 MiB multipart threshold.
+        let data = vec![0x5a_u8; DEFAULT_MULTIPART_PART_SIZE + 1024 * 1024];
+        assert_eq!(data.len(), 7 * 1024 * 1024);
+
+        let options = S3PutOptions::new("application/octet-stream")
+            .with_metadata("original-filename", "big%20file.bin");
+        client
+            .put_object("coll/rec/big.bin", &data, &options)
+            .await
+            .unwrap();
+
+        {
+            let state = state.lock().unwrap();
+            let object = state.object.as_ref().expect("completed object");
+            assert_eq!(object.data.len(), data.len());
+            assert_eq!(object.data, data);
+            assert_eq!(object.content_type, "application/octet-stream");
+            assert_eq!(
+                object.metadata.get("original-filename").map(String::as_str),
+                Some("big%20file.bin")
+            );
+
+            assert_eq!(
+                state.part_sizes,
+                BTreeMap::from([(1, DEFAULT_MULTIPART_PART_SIZE), (2, 1024 * 1024)]),
+                "parts must use Go's 6 MiB size with a smaller final part"
+            );
+            assert_eq!(state.complete_part_numbers, vec![1, 2]);
+            assert_eq!(state.completed_upload_ids, vec!["upload-1".to_owned()]);
+            assert!(
+                state.aborted_upload_ids.is_empty(),
+                "a successful upload must not abort"
+            );
+            assert_eq!(state.part_attempts.get(&1), Some(&1));
+            assert_eq!(state.part_attempts.get(&2), Some(&1));
+
+            let create = state.create_request.as_ref().expect("create request");
+            assert_eq!(create.method, "POST");
+            assert_eq!(create.query(), "uploads=");
+            assert_eq!(create.body, b"");
+            assert_eq!(
+                create.header("content-type"),
+                Some("application/octet-stream")
+            );
+            assert_eq!(
+                create.header("x-amz-meta-original-filename"),
+                Some("big%20file.bin")
+            );
+
+            let complete = state.complete_request.as_ref().expect("complete request");
+            // ETag quotes may be XML-escaped (`&quot;`) like Go's
+            // `encoding/xml` does; unescape before asserting.
+            let body = xml_unescape(&String::from_utf8_lossy(&complete.body));
+            assert!(body.contains("<PartNumber>1</PartNumber>"), "{body}");
+            assert!(body.contains("<ETag>\"etag-1\"</ETag>"), "{body}");
+            assert!(body.contains("<PartNumber>2</PartNumber>"), "{body}");
+            assert!(body.contains("<ETag>\"etag-2\"</ETag>"), "{body}");
+        }
+
+        let requests = server.requests.lock().unwrap();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, vec!["POST", "PUT", "PUT", "POST"]);
+        assert!(requests[0].query() == "uploads=");
+        assert!(requests[1].query().contains("partNumber=1"));
+        assert!(requests[2].query().contains("partNumber=2"));
+        assert!(requests[3].query().contains("uploadId=upload-1"));
+        for request in requests.iter() {
+            verify_signature(request, SECRET_KEY, REGION).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_boundary_matches_go_threshold() {
+        let (handler, state) = multipart_s3();
+        let server = spawn_mock(handler).await;
+        let client =
+            fast_retry_client(server.endpoint.clone()).with_multipart_part_size(S3_MIN_PART_SIZE);
+        assert_eq!(client.multipart_part_size(), S3_MIN_PART_SIZE);
+
+        // One byte below the part size: a single PUT Object.
+        let small = vec![0x11_u8; S3_MIN_PART_SIZE - 1];
+        client
+            .put_object("small.bin", &small, &S3PutOptions::default())
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.single_put_sizes, vec![S3_MIN_PART_SIZE - 1]);
+            assert!(state.uploads.is_empty());
+        }
+
+        // Exactly the part size: Go's `< MinPartSize` check makes this a
+        // one-part multipart upload instead of a single PUT.
+        let exact = vec![0x22_u8; S3_MIN_PART_SIZE];
+        client
+            .put_object("exact.bin", &exact, &S3PutOptions::default())
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.single_put_sizes, vec![S3_MIN_PART_SIZE - 1]);
+            assert_eq!(state.part_sizes, BTreeMap::from([(1, S3_MIN_PART_SIZE)]));
+            assert_eq!(state.object.as_ref().unwrap().data, exact);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_multipart_threshold_is_go_six_mebibytes() {
+        let (handler, state) = multipart_s3();
+        let server = spawn_mock(handler).await;
+        let client = fast_retry_client(server.endpoint.clone());
+        assert_eq!(client.multipart_part_size(), DEFAULT_MULTIPART_PART_SIZE);
+
+        // Just above S3's 5 MiB part minimum but below Go's 6 MiB threshold:
+        // a single PUT Object, exactly like `s3.Uploader` (`len < MinPartSize`
+        // -> singleUpload).
+        let just_over_five = vec![0x66_u8; S3_MIN_PART_SIZE + 1];
+        client
+            .put_object("five.bin", &just_over_five, &S3PutOptions::default())
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.single_put_sizes, vec![S3_MIN_PART_SIZE + 1]);
+            assert!(state.uploads.is_empty());
+        }
+
+        // Exactly 6 MiB is the first multipart payload (`len >= MinPartSize`),
+        // as a single 6 MiB part.
+        let threshold = vec![0x77_u8; DEFAULT_MULTIPART_PART_SIZE];
+        client
+            .put_object("six.bin", &threshold, &S3PutOptions::default())
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.single_put_sizes, vec![S3_MIN_PART_SIZE + 1]);
+            assert_eq!(
+                state.part_sizes,
+                BTreeMap::from([(1, DEFAULT_MULTIPART_PART_SIZE)])
+            );
+            assert_eq!(state.object.as_ref().unwrap().data, threshold);
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_part_failure_aborts_the_upload() {
+        let (handler, state) = multipart_s3();
+        state.lock().unwrap().fail_part = Some((2, 400, "AccessDenied".to_owned()));
+        let server = spawn_mock(handler).await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        let data = vec![0x33_u8; DEFAULT_MULTIPART_PART_SIZE + 1024 * 1024];
+        let error = client
+            .put_object("coll/rec/big.bin", &data, &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with("400 AccessDenied"), "{error}");
+        assert!(!error.is_transient(), "a 4xx must not be retried");
+
+        let requests = server.requests.lock().unwrap();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        // Create, part 1, one part 2 attempt (no retry), abort.
+        assert_eq!(methods, vec!["POST", "PUT", "PUT", "DELETE"]);
+        let abort = &requests[3];
+        assert_eq!(abort.query(), "uploadId=upload-1");
+        verify_signature(abort, SECRET_KEY, REGION).unwrap();
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.part_attempts.get(&2), Some(&1));
+        assert_eq!(state.aborted_upload_ids, vec!["upload-1".to_owned()]);
+        assert!(state.completed_upload_ids.is_empty());
+        assert!(state.complete_request.is_none());
+        assert!(state.uploads.is_empty(), "abort must forget the upload");
+        assert!(state.object.is_none(), "no object must be completed");
+    }
+
+    #[tokio::test]
+    async fn multipart_complete_failure_aborts_the_upload() {
+        let (handler, state) = multipart_s3();
+        state.lock().unwrap().fail_complete_with_200_error = true;
+        let server = spawn_mock(handler).await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        let data = vec![0x44_u8; DEFAULT_MULTIPART_PART_SIZE + 1024 * 1024];
+        let error = client
+            .put_object("coll/rec/big.bin", &data, &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("200 InternalError: complete failed"),
+            "200-with-<Error> must be a failure: {error}"
+        );
+
+        let requests = server.requests.lock().unwrap();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, vec!["POST", "PUT", "PUT", "POST", "DELETE"]);
+        assert_eq!(requests[4].query(), "uploadId=upload-1");
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.aborted_upload_ids, vec!["upload-1".to_owned()]);
+        assert!(state.object.is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_part_failure_is_retried_then_succeeds() {
+        let (handler, state) = multipart_s3();
+        state.lock().unwrap().transient_part_failures.insert(2, 1);
+        let server = spawn_mock(handler).await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        let data = vec![0x55_u8; DEFAULT_MULTIPART_PART_SIZE + 1024 * 1024];
+        client
+            .put_object("coll/rec/big.bin", &data, &S3PutOptions::default())
+            .await
+            .unwrap();
+
+        let requests = server.requests.lock().unwrap();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec!["POST", "PUT", "PUT", "PUT", "POST"],
+            "the failed part must be retried once before completing"
+        );
+        assert_eq!(requests[2].query(), requests[3].query());
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.part_attempts.get(&2), Some(&2));
+        assert_eq!(state.object.as_ref().unwrap().data, data);
+        assert!(state.aborted_upload_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_put_failure_is_retried_then_succeeds() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_clone = Arc::clone(&calls);
+        let server = spawn_mock(Arc::new(move |_request| {
+            let mut count = calls_clone.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                MockResponse::xml(
+                    503,
+                    "<Error><Code>ServiceUnavailable</Code>\
+                     <Message>try again</Message></Error>"
+                        .to_owned(),
+                )
+            } else {
+                MockResponse::empty(200)
+            }
+        }))
+        .await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        client
+            .put_object("a.txt", b"hello", &S3PutOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_not_retried() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_clone = Arc::clone(&calls);
+        let server = spawn_mock(Arc::new(move |_request| {
+            *calls_clone.lock().unwrap() += 1;
+            MockResponse::xml(
+                400,
+                "<Error><Code>InvalidRequest</Code>\
+                 <Message>bad request</Message></Error>"
+                    .to_owned(),
+            )
+        }))
+        .await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        let error = client
+            .put_object("a.txt", b"hello", &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("400 InvalidRequest"),
+            "{error}"
+        );
+        assert_eq!(*calls.lock().unwrap(), 1, "4xx responses are permanent");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn copy_object_treats_a_200_error_body_as_failure() {
+        let server = spawn_mock(Arc::new(|request| {
+            assert_eq!(request.method, "PUT");
+            assert!(request.header("x-amz-copy-source").is_some());
+            MockResponse::xml(
+                200,
+                "<Error><Code>InternalError</Code>\
+                 <Message>copy failed</Message></Error>"
+                    .to_owned(),
+            )
+        }))
+        .await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        let error = client
+            .copy_object("coll/rec/a.txt", "coll/rec/b.txt")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("200 InternalError: copy failed"),
+            "{error}"
+        );
+        assert!(
+            !error.is_transient(),
+            "a 200 response is not retried even when its body is an error"
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn copy_object_accepts_a_normal_200_response() {
+        let server = spawn_mock(Arc::new(|_request| {
+            MockResponse::xml(
+                200,
+                "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>".to_owned(),
+            )
+        }))
+        .await;
+        let client = fast_retry_client(server.endpoint.clone());
+
+        client
+            .copy_object("coll/rec/a.txt", "coll/rec/b.txt")
+            .await
+            .unwrap();
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 }

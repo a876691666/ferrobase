@@ -118,7 +118,9 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 - **SMTP delivery** covers `settings/test/email` and the auth request/OTP
   emails (verification, reset, email-change, OTP) through the configured SMTP
   or sendmail fallback.
-- **S3** is connectivity-checked only (no signed upload/delete).
+- **S3** is a full object store (SigV4, Go's multipart path above the 6 MiB
+  threshold, bounded retries, 200-with-`<Error>` detection). The backups S3
+  destination stays separate from the record-file filesystem, as in Go.
 - **OAuth2** user-info mapping is generic (GitHub email fallback only);
   avatars are downloaded into mapped `file` fields (10s/10MiB, validated
   redirects, image-only) and stored as URL strings otherwise; provider-specific
@@ -128,7 +130,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   does not defer realtime broadcasts until commit.
 
 
-- **S3** has a working SigV4 client and object store, and `settings/test/s3` performs Go's signed upload/list/delete probe. Record-file handlers still open local storage; wiring points are listed in the latest `progress.md` entry, as are multipart uploads.
+- **S3** has a working SigV4 client and object store (used by record files and the backups destination), and `settings/test/s3` performs Go's signed upload/list/delete probe. Writes at or above Go's 6 MiB `defaultMinPartSize` use the chunked/multipart path (5 MiB part minimum, abort on failure), transient failures are retried with exponential backoff, and `CopyObject`/`CompleteMultipartUpload` 200-with-`<Error>` bodies are treated as failures.
 - **OAuth2** user-info mapping is generic (GitHub email fallback only), avatar
   download into `file` fields is skipped, and provider-specific edge fields are
   partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
@@ -184,7 +186,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
 | Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email; auth verification/reset/email-change/OTP mails) |
 | SQL endpoint | `apis/sql.go` | `ferrobase-api` | M4 |
-| S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (SigV4 client + `S3ObjectStore` + signed `test/s3` PUT/list/delete; record-file wiring + multipart pending) |
+| S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (SigV4 client + `S3ObjectStore` + signed `test/s3` PUT/list/delete + multipart ≥6 MiB with 5 MiB parts and abort + transient retries; no upload resume) |
 | Thumbnails | `tools/filesystem` + imaging | `ferrobase-files` | M5 |
 | JS hooks | `plugins/jsvm` | — | ❌ dropped |
 | Go plugins | `plugins/*` (Go) | `Plugin` trait | replaced |

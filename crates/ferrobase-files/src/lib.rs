@@ -140,7 +140,8 @@ pub use object_store::{
     ObjectStore, S3Config, S3ObjectStore, TEMP_FILE_PREFIX, WriteOptions,
 };
 pub use s3::{
-    S3Client, S3Error, S3HeadObject, S3ObjectData, S3ObjectInfo, S3PutOptions, S3ResponseError,
+    DEFAULT_MULTIPART_PART_SIZE, S3_MIN_PART_SIZE, S3Client, S3Error, S3HeadObject, S3ObjectData,
+    S3ObjectInfo, S3PutOptions, S3ResponseError, S3RetryPolicy,
 };
 pub use storage::{
     LocalOptions, MAX_STORED_ORIGINAL_NAME_BYTES, SaveOptions, Storage, StoredFile,
