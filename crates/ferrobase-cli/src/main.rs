@@ -120,9 +120,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let app = Arc::new(app);
     let router = ferrobase_api::router(Arc::clone(&app));
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Expose the peer address so request logs can record `remoteIP` like
+    // PocketBase does.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     if let Ok(mut app) = Arc::try_unwrap(app) {
         app.shutdown();

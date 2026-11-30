@@ -30,6 +30,9 @@ pub fn router(app: Arc<App>) -> Router {
         ui_options.cache = ferrobase_ui::CachePolicy::Development;
     }
     let ui = ferrobase_ui::router_with(ui_options);
+    // PocketBase's `activityLogger` runs after CORS (preflights are not
+    // counted) and before the auth token loader.
+    let request_log = crate::request_log::RequestLogState::start(Arc::clone(&app));
 
     Router::new()
         .route("/api/health", any(health_dispatch))
@@ -88,8 +91,12 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(ui)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(cors))
         .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
+        .layer(middleware::from_fn_with_state(
+            request_log,
+            crate::request_log::middleware,
+        ))
+        .layer(middleware::from_fn(cors))
 }
 
 #[derive(Debug, Serialize)]

@@ -14,6 +14,7 @@ pub mod logs_api;
 pub mod ops_api;
 pub mod realtime;
 pub mod records;
+pub mod request_log;
 pub mod router;
 pub mod settings_api;
 
