@@ -85,8 +85,10 @@ test.describe('Ferrobase admin logs', () => {
     ).toBe(1);
     expect(items[0].message).toContain(marker);
 
-    // The rendered page must only show the matching row too.
-    await expect(page.locator('.logs-table tbody tr[rid]')).toHaveCount(1);
+    // The rendered page must only show the matching row too. The dashboard
+    // sets the row id through the `rid` DOM property (not an attribute), so
+    // select the rendered data rows by their role instead.
+    await expect(page.locator('.logs-table tbody tr[role="button"]')).toHaveCount(1);
     await expect(page.locator('.logs-table')).toContainText(marker);
 
     await monitor.expectClean('logs filter');

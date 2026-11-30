@@ -190,6 +190,9 @@ fn parse_backup_name(body: &[u8]) -> Result<Option<String>, ApiError> {
         Value::Null => Ok(None),
         Value::Object(mut object) => match object.remove("name") {
             None | Some(Value::Null) => Ok(None),
+            // The dashboard always submits `{"name":""}`; Go treats a blank
+            // name like an omitted one and generates the archive name.
+            Some(Value::String(name)) if name.trim().is_empty() => Ok(None),
             Some(Value::String(name)) => Ok(Some(name)),
             Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
         },

@@ -130,7 +130,20 @@ async fn truncate(State(app): State<Arc<App>>, _request: Request) -> Response {
 /// for the controls we support.
 fn apply_filter(query: &mut LogQuery, filter: &str) {
     for raw in filter.split("&&") {
-        let clause = raw.trim();
+        // Go's admin UI groups every clause in parentheses,
+        // e.g. `(message~"x")&&(created <= "…")`; strip them before matching
+        // the prefix.
+        let mut clause = raw.trim();
+        loop {
+            let trimmed = clause
+                .strip_prefix('(')
+                .and_then(|value| value.strip_suffix(')'))
+                .map(str::trim);
+            match trimmed {
+                Some(inner) if !inner.is_empty() => clause = inner,
+                _ => break,
+            }
+        }
         if clause.is_empty() {
             continue;
         }

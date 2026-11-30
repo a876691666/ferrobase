@@ -338,7 +338,13 @@ async fn create(
     let empty = Map::new();
     let mut data = resolve_modifiers(&collection, &empty, raw.clone());
     prepare_auth_values(&collection, &mut data, true);
-    if !data.contains_key("id") {
+    // The admin UI always submits `"id": ""` for new records; Go generates
+    // an id when the submitted value is missing or blank.
+    if data
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
     }
     let record_id = data
@@ -560,7 +566,11 @@ pub(crate) async fn create_record_internal(
 ) -> Result<Map<String, Value>, ApiError> {
     sanitize_input(&mut data);
     prepare_auth_values(collection, &mut data, true);
-    if !data.contains_key("id") {
+    if data
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
         data.insert("id".to_owned(), json!(generate_id(collection)));
     }
     let record_id = data
