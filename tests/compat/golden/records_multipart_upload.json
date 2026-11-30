@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T09:31:52Z",
+  "case": "records.multipart_upload",
+  "description": "POST a record as multipart/form-data with a text field and one file part; 200 with title, file and id. The generated '<base>_<random>.<ext>' file name is volatile and normalized.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "POST",
+    "path": "/api/collections/compat_files/records"
+  },
+  "response": {
+    "body_text": "{\"collectionId\":\"pbc_1572752129\",\"collectionName\":\"compat_files\",\"file\":\"hello_37nqew9bf0.txt\",\"id\":\"l8q738ylfpilybx\",\"title\":\"Uploaded\"}",
+    "headers": {
+      "content-length": [
+        "137"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "description": "Multipart record file upload and file serving. Fixtures create a unique base collection with a single-value file field, then the case uploads a deterministic text file through multipart/form-data. The upload response normalizes the generated file name; the follow-up GET uses the per-side record id and file name and compares the served bytes plus content-type/content-disposition.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_files_collection",
+      "method": "DELETE",
+      "path": "/api/collections/compat_files",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_files_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_files",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "file",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "records.multipart_upload",
+      "description": "POST a record as multipart/form-data with a text field and one file part; 200 with title, file and id. The generated '<base>_<random>.<ext>' file name is volatile and normalized.",
+      "method": "POST",
+      "path": "/api/collections/compat_files/records",
+      "multipart": {
+        "fields": {
+          "title": "Uploaded"
+        },
+        "files": [
+          {
+            "field": "file",
+            "filename": "hello.txt",
+            "content": "hello from ferrobase compat\n",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expected_status": 200,
+      "normalize_keys": [
+        "id",
+        "created",
+        "updated",
+        "token",
+        "file"
+      ],
+      "golden": "records_multipart_upload.json",
+      "extract": {
+        "upload_record_id": "id",
+        "upload_file": "file"
+      },
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "records.multipart_file_get",
+      "description": "GET the uploaded file: 200 with the exact uploaded bytes, an attachment content-disposition and the right content-type. The generated file name is volatile and masked.",
+      "method": "GET",
+      "path": "/api/files/compat_files/${upload_record_id}/${upload_file}",
+      "expected_status": 200,
+      "compare_body": "text",
+      "compare_headers": [
+        "content-type",
+        "content-disposition"
+      ],
+      "golden": "records_multipart_file_get.json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "xfail": {
+        "reason": "Ferrobase serves text/plain without PocketBase's charset=utf-8 parameter for text/* files (same bytes otherwise).",
+        "expected_diff_kinds": [
+          "header:content-type"
+        ]
+      }
+    }
+  ]
+}

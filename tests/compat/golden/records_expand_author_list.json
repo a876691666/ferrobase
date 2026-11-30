@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T09:31:52Z",
+  "case": "records.expand_author_list",
+  "description": "List posts with ?expand=author&perPage=1: the relation value stays the author id and expand.author carries the full related record.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "GET",
+    "path": "/api/collections/compat_expand_posts/records?expand=author&perPage=1"
+  },
+  "response": {
+    "body_text": "{\"items\":[{\"author\":\"exffpo99mkzzttn\",\"collectionId\":\"pbc_2607549751\",\"collectionName\":\"compat_expand_posts\",\"expand\":{\"author\":{\"collectionId\":\"pbc_2774382156\",\"collectionName\":\"compat_expand_authors\",\"id\":\"exffpo99mkzzttn\",\"name\":\"Ada\"}},\"id\":\"rm6xlsccw438v19\",\"title\":\"Hello\"}],\"page\":1,\"perPage\":1,\"totalItems\":1,\"totalPages\":1}",
+    "headers": {
+      "content-length": [
+        "332"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}
