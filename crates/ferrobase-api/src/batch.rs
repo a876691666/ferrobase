@@ -588,6 +588,13 @@ async fn process(
         if let Some(auth) = auth.clone() {
             parts.extensions.insert(auth);
         }
+        // Go's batch processor stores `RequestInfoContextBatch` on every
+        // internal request event (`processInternalRequest`), so rules see
+        // `@request.context = "batch"` while `@request.method` and
+        // `@request.body` keep the internal item values.
+        parts.extensions.insert(records::RequestContextOverride(
+            records::REQUEST_CONTEXT_BATCH.to_owned(),
+        ));
         let request = Request::from_parts(parts, Body::from(body.bytes));
 
         let response = match target {
@@ -919,6 +926,29 @@ mod tests {
             .expect("save gated collection");
     }
 
+    /// A collection whose create/update rules assert Go's batch semantics:
+    /// `@request.context = "batch"`, the internal item method, and the item
+    /// payload as `@request.body`.
+    async fn create_context_collection(app: &App, name: &str) {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title").with_required(true));
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        collection.create_rule = Some(
+            "@request.context = 'batch' && @request.method = 'POST' \
+             && @request.body.title = 'ctx'"
+                .to_owned(),
+        );
+        collection.update_rule = Some(
+            "@request.context = 'batch' && @request.method = 'PATCH' \
+             && @request.body.title = 'changed'"
+                .to_owned(),
+        );
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save context collection");
+    }
+
     async fn test_server() -> TestServer {
         let dir = temp_dir("server");
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
@@ -929,6 +959,7 @@ mod tests {
         create_collection(&app, "batch_private", false).await;
         create_file_collection(&app, "batch_files", true).await;
         create_gated_collection(&app, "batch_gated").await;
+        create_context_collection(&app, "batch_context").await;
 
         let mut settings = (*app.settings()).clone();
         settings.batch.enabled = true;
@@ -1163,6 +1194,126 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body[0]["status"], 200);
         assert_eq!(body[0]["body"]["title"], "nope");
+    }
+
+    /// Sends a regular (non-batch) record request through the same router.
+    async fn send_record(
+        server: &TestServer,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let response = server
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("record request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn rules_see_batch_context_item_method_and_body() {
+        let server = test_server().await;
+
+        // Batch creates run under `@request.context = "batch"`, the internal
+        // POST method and the item payload as `@request.body`.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [create_request("batch_context", "ctx")]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let record_id = body[0]["body"]["id"]
+            .as_str()
+            .expect("created record id")
+            .to_owned();
+        assert_eq!(body[0]["body"]["title"], "ctx");
+
+        // A different body fails the create rule inside the batch item.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [create_request("batch_context", "other")]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["requests"]["0"]["response"]["message"],
+            "Failed to create record."
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_context", Some("other")).await,
+            0
+        );
+
+        // The same rule rejects a direct REST create: REST keeps the default
+        // `@request.context`, so only the batch path may create.
+        let (status, body) = send_record(
+            &server,
+            "POST",
+            "/api/collections/batch_context/records",
+            json!({"title": "ctx"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to create record.");
+        assert_eq!(
+            count_records(&server.app, "batch_context", Some("ctx")).await,
+            1
+        );
+
+        // Batch updates also see the batch context; the internal method is
+        // PATCH and the item payload is `@request.body`.
+        let update_uri = format!("/api/collections/batch_context/records/{record_id}");
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [{
+                "method": "PATCH",
+                "url": update_uri,
+                "body": {"title": "changed"},
+            }]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["body"]["title"], "changed");
+
+        // A non-matching update body is denied with Go's update-rule 404.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [{
+                "method": "PATCH",
+                "url": update_uri,
+                "body": {"title": "other"},
+            }]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["requests"]["0"]["response"]["status"], 404);
+
+        // Direct REST updates keep the default context and are denied by the
+        // same rule, proving the batch override does not leak into the REST
+        // handlers.
+        let (status, _) =
+            send_record(&server, "PATCH", &update_uri, json!({"title": "changed"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

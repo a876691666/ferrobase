@@ -119,6 +119,21 @@ pub struct CompiledFilter {
     pub params: Vec<Value>,
 }
 
+/// A resolved client `?sort=` field.
+///
+/// Mirrors Go's `search.SortField.BuildExpr` result: a plain SQL identifier
+/// (relation path leaves and JSON extraction expressions included) plus the
+/// `LEFT JOIN` steps the caller must add to its query for dotted relation
+/// paths. PocketBase's resolver appends these joins through
+/// `RecordFieldResolver.UpdateQuery`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledSortField {
+    /// SQLite sort expression (without the `ASC`/`DESC` direction).
+    pub sql: String,
+    /// `LEFT JOIN` steps required by a dotted relation path, in order.
+    pub joins: Vec<ferrobase_filter::RelationJoin>,
+}
+
 /// Compiles filter expressions against a collection schema.
 ///
 /// ```no_run
@@ -234,7 +249,71 @@ impl<'a> FilterCompiler<'a> {
     /// collections and paths deeper than [`MAX_NESTED_RELATIONS`].
     pub fn compile(&self, expression: &str) -> Result<CompiledFilter, FilterError> {
         let expr = parse(expression)?;
-        let mut resolver = RecordFilterResolver {
+        let mut resolver = self.resolver();
+        let compiled = expr.compile(&mut resolver)?;
+        Ok(CompiledFilter {
+            sql: compiled.sql,
+            params: compiled.params,
+        })
+    }
+
+    /// Resolves one client `?sort=` field like Go's `search.SortField.BuildExpr`.
+    ///
+    /// The returned SQL is the field resolver's identifier, so dotted relation
+    /// paths (`author.name`) and JSON/geoPoint paths (`data.x`) work exactly
+    /// like in a client `?filter=`. `joins` contains the `LEFT JOIN` steps the
+    /// caller must append to its query for relation paths (Go's
+    /// `RecordFieldResolver.UpdateQuery`).
+    ///
+    /// Following Go, a sort field that does not resolve to a plain column
+    /// identifier is rejected: bound parameters (`@now`, `@request.*`, plain
+    /// values) and `NULL` identifiers are invalid sort fields. Special keys
+    /// (`@random`, `@rowid`) are handled by the caller before this point.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FilterError`] for unknown/invalid fields, hidden fields when
+    /// hidden-field filtering is disabled, and relation joins rejected by the
+    /// hidden-field gate.
+    pub fn resolve_sort(&self, name: &str) -> Result<CompiledSortField, FilterError> {
+        let mut resolver = self.resolver();
+        let field = resolver.resolve(name)?;
+
+        // Go: `err != nil || len(result.Params) > 0 || result.Identifier == "" ||
+        // strings.EqualFold(result.Identifier, "null")`.
+        if !field.params().is_empty()
+            || field.sql().is_empty()
+            || field.sql().eq_ignore_ascii_case("null")
+        {
+            return Err(FilterError::UnresolvedIdentifier {
+                identifier: name.to_owned(),
+                offset: 0,
+            });
+        }
+
+        let joins = field
+            .relation_path()
+            .map(|path| path.joins.clone())
+            .unwrap_or_default();
+        // The joins generated for plain relation/JSON paths never bind
+        // parameters. A parameterized join would need its values interleaved
+        // before the caller's filter parameters, which no supported sort path
+        // produces.
+        if joins.iter().any(|join| !join.params.is_empty()) {
+            return Err(FilterError::Unsupported(
+                "sort fields with parameterized relation joins are not supported",
+            ));
+        }
+
+        Ok(CompiledSortField {
+            sql: field.sql().to_owned(),
+            joins,
+        })
+    }
+
+    /// Builds the resolver with the compiler's request data.
+    fn resolver(&self) -> RecordFilterResolver<'a> {
+        RecordFilterResolver {
             collections: self.collections,
             base: self.base,
             auth: self.auth.clone(),
@@ -245,12 +324,7 @@ impl<'a> FilterCompiler<'a> {
             query: self.query.clone(),
             body: self.body.clone(),
             allow_hidden_fields: self.allow_hidden_fields,
-        };
-        let compiled = expr.compile(&mut resolver)?;
-        Ok(CompiledFilter {
-            sql: compiled.sql,
-            params: compiled.params,
-        })
+        }
     }
 }
 

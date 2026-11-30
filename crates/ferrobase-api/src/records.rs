@@ -8,7 +8,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
-use ferrobase_filter::FilterError;
+use ferrobase_filter::{FilterError, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -37,6 +37,20 @@ const REQUEST_CONTEXT_REALTIME: &str = "realtime";
 pub(crate) const REQUEST_CONTEXT_PROTECTED_FILE: &str = "protectedFile";
 /// Go's `RequestInfoContextOAuth2`: set by the internal OAuth2 record create.
 pub(crate) const REQUEST_CONTEXT_OAUTH2: &str = "oauth2";
+/// Go's `RequestInfoContextBatch`: set for every internal request replayed by
+/// `POST /api/batch`.
+pub(crate) const REQUEST_CONTEXT_BATCH: &str = "batch";
+
+/// Overrides the `@request.context` of a request that is re-dispatched
+/// internally instead of arriving over HTTP.
+///
+/// PocketBase stores the context in the request event store
+/// (`RequestEventKeyInfoContext`), so the batch processor can run the regular
+/// record handlers under the `"batch"` context while the REST routes keep the
+/// default one. Ferrobase passes the same information as a request extension;
+/// [`RequestInfo::from_http`] reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestContextOverride(pub(crate) String);
 
 /// Go's default client-filter error message.
 ///
@@ -77,6 +91,12 @@ impl RequestInfo {
                 query.entry(key).or_insert(value);
             }
         }
+        // Internally re-dispatched requests (batch) override the default
+        // context; `@request.method` still comes from the internal request.
+        let context = request
+            .extensions()
+            .get::<RequestContextOverride>()
+            .map_or(context, |override_context| override_context.0.as_str());
         Self {
             method: Some(request.method().as_str().to_owned()),
             context: context.to_owned(),
@@ -265,15 +285,27 @@ async fn list(
     let skip_total = param(&params, "skipTotal")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let sort_param = param(&params, "sort").map(String::as_str);
-    let sort = match client_sort(&collection, sort_param, is_superuser(auth.as_ref())) {
+    let sort = match client_sort(
+        &collection,
+        collections.as_slice(),
+        sort_param,
+        is_superuser(auth.as_ref()),
+    ) {
         Ok(sort) => sort,
         Err(error) => return error.into_response(),
     };
     let offset = (page - 1).saturating_mul(per_page);
+    // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
+    // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
+    // explicitly so joined columns never leak into the serialized record.
     let select_sql = format!(
-        "SELECT * FROM {table}{where_sql} ORDER BY {sort} LIMIT {per_page} OFFSET {offset}"
+        "SELECT {table}.* FROM {table}{}{where_sql} ORDER BY {} LIMIT {per_page} OFFSET {offset}",
+        sort.join_sql(),
+        sort.order_by,
     );
-    let count_sql = format!("SELECT COUNT(*) FROM {table}{where_sql}");
+    // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
+    // stable when a multi-value relation sort duplicates rows.
+    let count_sql = format!("SELECT COUNT(DISTINCT {table}.id) FROM {table}{where_sql}");
 
     let page_values = values.clone();
     let collection_for_query = Arc::clone(&collection);
@@ -1319,6 +1351,14 @@ async fn record_satisfies_rule_with_options(
 /// with the same resolver as the collection rules and AND-ed with the record id
 /// lookup, so `@request.auth.*` macros see the subscription client's auth and
 /// `@request.headers.*` sees the subscription options.
+///
+/// Unlike collection rules, the subscription filter is always built with
+/// `allowHiddenFields=false` (`core.NewRecordFieldResolver(..., false)` in
+/// `realtimeCanAccessRecord`): a hidden field reference or a join to a
+/// collection without a `listRule` fails the compilation, so the event is
+/// denied for guests and superusers alike. This matches the REST client
+/// `?filter=`/`?sort=` gating, except that the realtime branch drops the event
+/// instead of returning the 400 envelope.
 async fn record_satisfies_filter(
     app: &App,
     collection: &Collection,
@@ -1329,13 +1369,16 @@ async fn record_satisfies_filter(
 ) -> Result<bool, String> {
     let collections = app.collections();
     let request_info = RequestInfo::from_subscription(options);
-    let (filter_sql, values) = compile_expression(
+    let (filter_sql, values) = compile_with_options(
         collection,
         collections.as_slice(),
         filter,
         auth,
         Some(&request_info),
-    )?;
+        REQUEST_CONTEXT_REALTIME,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
 
@@ -1439,6 +1482,28 @@ fn client_filter_error(_error: FilterError) -> ApiError {
     ApiError::bad_request(GENERIC_BAD_REQUEST)
 }
 
+/// A compiled client `?sort=` clause.
+struct ClientSort {
+    order_by: String,
+    joins: Vec<RelationJoin>,
+}
+
+impl ClientSort {
+    /// Renders the `LEFT JOIN` steps required by dotted relation sorts.
+    fn join_sql(&self) -> String {
+        let mut sql = String::new();
+        for join in &self.joins {
+            sql.push_str(" LEFT JOIN ");
+            sql.push_str(&join.table);
+            sql.push_str(" AS ");
+            sql.push_str(&quote_identifier(&join.alias));
+            sql.push_str(" ON ");
+            sql.push_str(&join.on);
+        }
+        sql
+    }
+}
+
 /// Builds the `ORDER BY` clause for a client `?sort=` parameter.
 ///
 /// Mirrors Go's `search.ParseSortFromString` + `SortField.BuildExpr`:
@@ -1448,20 +1513,30 @@ fn client_filter_error(_error: FilterError) -> ApiError {
 /// any other non-column identifier (`@now`, `when.foo`) makes Go return the
 /// generic 400 envelope; the parser/resolver detail is never exposed.
 ///
-/// Go additionally resolves dotted relation/JSON sort paths; Ferrobase rejects
-/// them instead of silently ignoring the requested order (documented gap).
+/// Dotted relation paths (`author.name`) and JSON/geoPoint paths (`data.x`)
+/// resolve like Go: the field expression is ordered and the relation joins are
+/// returned so the caller can append them to its query, deduplicated by alias
+/// across the whole multi-field sort.
 fn client_sort(
     collection: &Collection,
+    collections: &[Collection],
     sort: Option<&str>,
     superuser: bool,
-) -> Result<String, ApiError> {
+) -> Result<ClientSort, ApiError> {
     let Some(raw) = sort.filter(|value| !value.is_empty()) else {
         // Go's `Provider.Parse` skips empty `sort` params; Ferrobase keeps its
         // default `created DESC` order.
-        return Ok(default_record_sort(collection));
+        return Ok(ClientSort {
+            order_by: default_record_sort(collection),
+            joins: Vec::new(),
+        });
     };
 
+    let compiler = FilterCompiler::new(collections, collection).with_allow_hidden_fields(superuser);
     let mut parts = Vec::with_capacity(raw.split(',').count());
+    let mut joins: Vec<RelationJoin> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
     for field in raw.split(',') {
         let field = field.trim();
         let (descending, name) = if let Some(name) = field.strip_prefix('-') {
@@ -1477,17 +1552,24 @@ fn client_sort(
             "@random" => parts.push("RANDOM()".to_owned()),
             "@rowid" => parts.push(format!("\"_rowid_\" {direction}")),
             _ => {
-                let Some(field) = collection.field(name) else {
-                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
-                };
-                if field.hidden && !superuser {
-                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+                let resolved = compiler
+                    .resolve_sort(name)
+                    .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+                for join in resolved.joins {
+                    // Go's `registerJoin` replaces same-alias joins; keeping
+                    // the first registration preserves the shared path.
+                    if seen.insert(join.alias.clone()) {
+                        joins.push(join);
+                    }
                 }
-                parts.push(format!("{} {direction}", quote_identifier(name)));
+                parts.push(format!("{} {direction}", resolved.sql));
             }
         }
     }
-    Ok(parts.join(", "))
+    Ok(ClientSort {
+        order_by: parts.join(", "),
+        joins,
+    })
 }
 
 /// Default record list order when no `sort` is requested (Ferrobase's
@@ -3780,6 +3862,177 @@ mod realtime_tests {
     }
 
     #[tokio::test]
+    async fn subscription_filters_reject_hidden_fields_even_for_superusers() {
+        let app = test_app().await;
+
+        let feed = save_collection(&app, {
+            let mut collection = base_collection(
+                "filter_hidden_feed",
+                vec![
+                    Field::text("title"),
+                    Field::text("secret").with_hidden(true),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let show = insert_record(
+            &app,
+            &feed,
+            json!({"id": "filter_hidden_01", "title": "show", "secret": "classified"}),
+        )
+        .await;
+
+        // Go's `realtimeCanAccessRecord` builds the subscription filter
+        // resolver with `allowHiddenFields=false` (unconditionally), so hidden
+        // fields are rejected for guests and superusers alike.
+        let hidden_filter = options_subscription(
+            "filter_hidden_feed/*",
+            json!({"filter": "secret = 'classified'"}),
+        );
+        let mut guest = register_client(&app, std::slice::from_ref(&hidden_filter));
+        let mut superuser = register_client(&app, std::slice::from_ref(&hidden_filter));
+        authenticate_superuser(&superuser.client);
+
+        broadcast_record(&app, &feed, &show, RecordAction::Create).await;
+        assert!(
+            guest.drain().is_empty(),
+            "guest subscription filters must not reference hidden fields"
+        );
+        assert!(
+            superuser.drain().is_empty(),
+            "superuser subscription filters must not reference hidden fields either"
+        );
+
+        // A filter on a visible field keeps working.
+        let title_filter =
+            options_subscription("filter_hidden_feed/*", json!({"filter": "title = 'show'"}));
+        let mut visible = register_client(&app, &[title_filter]);
+        broadcast_record(&app, &feed, &show, RecordAction::Create).await;
+        assert_eq!(visible.drain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscription_rules_still_allow_hidden_fields() {
+        let app = test_app().await;
+
+        // The collection rule is compiled with `allowHiddenFields=true`, unlike
+        // the subscription `?filter=`, so it may gate on the hidden field.
+        let feed = save_collection(&app, {
+            let mut collection = base_collection(
+                "filter_rule_hidden",
+                vec![
+                    Field::text("title"),
+                    Field::text("secret").with_hidden(true),
+                ],
+            );
+            collection.list_rule = Some("secret = 'classified'".to_owned());
+            collection.view_rule = Some("secret = 'classified'".to_owned());
+            collection
+        })
+        .await;
+        let show = insert_record(
+            &app,
+            &feed,
+            json!({"id": "filter_rule_show", "title": "show", "secret": "classified"}),
+        )
+        .await;
+        let hide = insert_record(
+            &app,
+            &feed,
+            json!({"id": "filter_rule_hide", "title": "hide", "secret": "other"}),
+        )
+        .await;
+
+        let mut guest = register_client(&app, &["filter_rule_hidden/*".to_owned()]);
+        broadcast_record(&app, &feed, &show, RecordAction::Create).await;
+        assert_eq!(guest.drain().len(), 1);
+        broadcast_record(&app, &feed, &hide, RecordAction::Create).await;
+        assert!(
+            guest.drain().is_empty(),
+            "the rule must still reject records whose hidden field does not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_filters_gate_joins_without_a_list_rule() {
+        let app = test_app().await;
+
+        let mut private_authors = save_collection(&app, {
+            let collection = base_collection("filter_join_authors", vec![Field::text("name")]);
+            // `nil` list/view rules: superusers only.
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "filter_join_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &private_authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &private_authors,
+            json!({"id": "filter_join_author", "name": "Priv"}),
+        )
+        .await;
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({
+                "id": "filter_join_post",
+                "title": "joined",
+                "author": "filter_join_author",
+            }),
+        )
+        .await;
+
+        // Same resolver gate as a client `?filter=`: a relation whose joined
+        // collection has a nil listRule fails to compile, so the event is
+        // dropped for guests and superusers (the realtime resolver also uses
+        // allowHiddenFields=false for superusers).
+        let subscription = options_subscription(
+            "filter_join_posts/*",
+            json!({"filter": "author.name = 'Priv'"}),
+        );
+        let mut guest = register_client(&app, std::slice::from_ref(&subscription));
+        let mut superuser = register_client(&app, std::slice::from_ref(&subscription));
+        authenticate_superuser(&superuser.client);
+
+        broadcast_record(&app, &posts, &post, RecordAction::Create).await;
+        assert!(
+            guest.drain().is_empty(),
+            "nil listRule joins are rejected for guest subscription filters"
+        );
+        assert!(
+            superuser.drain().is_empty(),
+            "nil listRule joins are rejected for superuser subscription filters too"
+        );
+
+        // Once the joined collection has a defined (empty/public) listRule, the
+        // same filter compiles and both clients receive the event.
+        private_authors.list_rule = Some(String::new());
+        private_authors.view_rule = Some(String::new());
+        let private_authors_old = private_authors.clone();
+        app.save_collection(&mut private_authors, Some(&private_authors_old))
+            .await
+            .expect("save public author rules");
+
+        broadcast_record(&app, &posts, &post, RecordAction::Create).await;
+        assert_eq!(guest.drain().len(), 1);
+        assert_eq!(superuser.drain().len(), 1);
+    }
+
+    #[tokio::test]
     async fn superuser_bypasses_rules_but_not_own_filter() {
         let app = test_app().await;
 
@@ -6033,6 +6286,273 @@ mod realtime_tests {
             .collect();
         titles.sort();
         titles
+    }
+
+    async fn list_ids(
+        router: &axum::Router,
+        uri: &str,
+        authorization: Option<&str>,
+    ) -> Vec<String> {
+        use tower::ServiceExt;
+
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", uri, authorization, &[], None))
+            .await
+            .expect("list request");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = json_response(response).await;
+        body["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("record id").to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dotted_client_sorts_join_relations_and_extract_json() {
+        let app = test_app().await;
+        let authors = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_authors",
+                vec![Field::text("name"), Field::text("secret").with_hidden(true)],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_posts",
+                vec![
+                    Field::text("title"),
+                    Field::json("data"),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        for (id, name, secret) in [
+            ("sort_alice_00001", "Alice", "a"),
+            ("sort_bob_000003", "Bob", "b"),
+            ("sort_zed_000003", "Zed", "z"),
+        ] {
+            insert_record(
+                &app,
+                &authors,
+                json!({"id": id, "name": name, "secret": secret}),
+            )
+            .await;
+        }
+        // The empty author/data row sorts first asc and last desc, matching
+        // PocketBase's `LEFT JOIN` / `JSON_EXTRACT` NULL behavior.
+        for (id, title, data, author) in [
+            ("sort_post_zed01", "z", json!({"x": 3}), "sort_zed_000003"),
+            ("sort_post_alice", "a", json!({"x": 1}), "sort_alice_00001"),
+            ("sort_post_bob01", "m", json!({"x": 2}), "sort_bob_000003"),
+            ("sort_post_empty", "n", json!({}), ""),
+        ] {
+            insert_record(
+                &app,
+                &posts,
+                json!({"id": id, "title": title, "data": data, "author": author}),
+            )
+            .await;
+        }
+
+        let superuser = superuser_token(&app, "sort_su_0000001").await;
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/sort_posts/records";
+
+        // Relation path sort, descending, JSON extraction, and multi-field
+        // combinations all resolve like Go's `SortField.BuildExpr`.
+        for (sort, expected) in [
+            (
+                "author.name",
+                vec![
+                    "sort_post_empty",
+                    "sort_post_alice",
+                    "sort_post_bob01",
+                    "sort_post_zed01",
+                ],
+            ),
+            (
+                "-author.name",
+                vec![
+                    "sort_post_zed01",
+                    "sort_post_bob01",
+                    "sort_post_alice",
+                    "sort_post_empty",
+                ],
+            ),
+            (
+                "data.x",
+                vec![
+                    "sort_post_empty",
+                    "sort_post_alice",
+                    "sort_post_bob01",
+                    "sort_post_zed01",
+                ],
+            ),
+            (
+                "-data.x",
+                vec![
+                    "sort_post_zed01",
+                    "sort_post_bob01",
+                    "sort_post_alice",
+                    "sort_post_empty",
+                ],
+            ),
+            (
+                "author.name,-title",
+                vec![
+                    "sort_post_empty",
+                    "sort_post_alice",
+                    "sort_post_bob01",
+                    "sort_post_zed01",
+                ],
+            ),
+            (
+                "title,-id",
+                vec![
+                    "sort_post_alice",
+                    "sort_post_bob01",
+                    "sort_post_empty",
+                    "sort_post_zed01",
+                ],
+            ),
+        ] {
+            let uri = format!("{base}?perPage=50&sort={}", encode_query(sort));
+            assert_eq!(list_ids(&router, &uri, None).await, expected, "{sort}");
+        }
+
+        // Unknown dotted leaves and unknown intermediate fields keep Go's
+        // generic client-sort 400 for guests and superusers.
+        for sort in ["author.nope", "nope.name", "author.name desc"] {
+            let uri = format!("{base}?sort={}", encode_query(sort));
+            for authorization in [None, Some(superuser.as_str())] {
+                use tower::ServiceExt;
+                let response = router
+                    .clone()
+                    .oneshot(http_request("GET", &uri, authorization, &[], None))
+                    .await
+                    .expect("invalid dotted sort request");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{sort} authorization={authorization:?}"
+                );
+                assert_eq!(
+                    json_response(response).await,
+                    json!({
+                        "status": 400,
+                        "message": GENERIC_BAD_REQUEST,
+                        "data": {},
+                    })
+                );
+            }
+        }
+
+        // Hidden fields reached through a relation are rejected for guests but
+        // allowed for superusers, exactly like a plain hidden-field sort.
+        let hidden_join_sort = format!("{base}?sort={}", encode_query("author.secret"));
+        use tower::ServiceExt;
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", &hidden_join_sort, None, &[], None))
+            .await
+            .expect("hidden relation sort request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                &hidden_join_sort,
+                Some(&superuser),
+                &[],
+                None,
+            ))
+            .await
+            .expect("superuser hidden relation sort request");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dotted_client_sorts_gate_joins_without_a_list_rule() {
+        let app = test_app().await;
+        let private_authors = save_collection(&app, {
+            let collection = base_collection("sort_private_authors", vec![Field::text("name")]);
+            // `nil` list/view rules: superusers only.
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "sort_private_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &private_authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &private_authors,
+            json!({"id": "sort_priv_author", "name": "Priv"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({
+                "id": "sort_priv_post1",
+                "title": "private",
+                "author": "sort_priv_author",
+            }),
+        )
+        .await;
+
+        let superuser = superuser_token(&app, "sort_priv_su_001").await;
+        let router = crate::router(Arc::new(app));
+        let uri = format!(
+            "/api/collections/sort_private_posts/records?sort={}",
+            encode_query("author.name")
+        );
+
+        // Go's `registerJoin` treats a joined collection without a `listRule`
+        // like a hidden field for client sorts: generic 400 for guests.
+        use tower::ServiceExt;
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", &uri, None, &[], None))
+            .await
+            .expect("guest restricted join sort request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_response(response).await,
+            json!({
+                "status": 400,
+                "message": GENERIC_BAD_REQUEST,
+                "data": {},
+            })
+        );
+
+        // Client sorts are compiled with hidden fields enabled for superusers.
+        let response = router
+            .oneshot(http_request("GET", &uri, Some(&superuser), &[], None))
+            .await
+            .expect("superuser restricted join sort request");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
