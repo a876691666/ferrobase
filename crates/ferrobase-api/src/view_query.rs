@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use ferrobase_core::App;
 use ferrobase_core::view_fields::{MISSING_ID_COLUMN, derive_view_fields};
-use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
+use ferrobase_schema::{Collection, Field, FieldType, ValidationError, quote_identifier};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
@@ -54,6 +54,15 @@ pub(crate) async fn dry_run(
     let mut temp_collection = Collection::new_view(format!("temp_view_{}", random_string(5)));
     temp_collection.assign_generated_id();
     temp_collection.fields = derived.fields.clone();
+
+    // Go validates every generated field against a temporary view collection
+    // (`DryRunView`), which is how an invalid derived column name such as the
+    // `id:1` SQLite gives to a duplicated `id` projection is rejected.
+    for (index, field) in derived.fields.iter().enumerate() {
+        if let Err(errors) = field.validate_settings(&temp_collection) {
+            return Err(invalid_field_error(field, index, &errors));
+        }
+    }
 
     let sql = format!(
         "SELECT * FROM ({}) LIMIT {sample_size}",
@@ -107,6 +116,34 @@ fn sample_records(
     }
 
     Ok(sample)
+}
+
+/// Formats Go's `invalid field "<name>" (<index>): <validation error>`.
+fn invalid_field_error(field: &Field, index: usize, errors: &[ValidationError]) -> String {
+    let mut details = Vec::with_capacity(errors.len());
+    for error in errors {
+        let path = if error.path.is_empty() {
+            field.name.clone()
+        } else {
+            error.path.clone()
+        };
+        let message = lowercase_first(&error.message);
+        details.push(format!("{path}: {message}"));
+    }
+    format!(
+        "invalid field {:?} ({}): {}",
+        field.name,
+        index,
+        details.join("; ")
+    )
+}
+
+fn lowercase_first(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 fn empty_ids_error() -> String {

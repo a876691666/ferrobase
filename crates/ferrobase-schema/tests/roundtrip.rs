@@ -332,7 +332,7 @@ fn unknown_collection_type_is_preserved_but_not_valid() {
 }
 
 #[test]
-fn unknown_option_keys_are_preserved_for_fields_and_auth() {
+fn unknown_field_options_are_dropped_but_auth_extras_round_trip() {
     let field_raw = json!({
         "type": "text",
         "id": "f1",
@@ -349,8 +349,12 @@ fn unknown_option_keys_are_preserved_for_fields_and_auth() {
         "primaryKey": false,
         "futureFieldOption": {"nested": true}
     });
-    let field: Field = serde_json::from_value(field_raw.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&field).unwrap(), field_raw);
+    let field: Field = serde_json::from_value(field_raw).unwrap();
+    let value = serde_json::to_value(&field).unwrap();
+    assert!(
+        !value.as_object().unwrap().contains_key("futureFieldOption"),
+        "field options are bound into Go's typed struct, so unknown keys are dropped"
+    );
 
     let mut collection = Collection::new_auth("members");
     collection
@@ -368,6 +372,60 @@ fn unknown_option_keys_are_preserved_for_fields_and_auth() {
         collection.to_api_value()["futureAuthOption"],
         json!([1, 2, 3])
     );
+}
+
+#[test]
+fn collection_options_are_filtered_by_type_like_go() {
+    let base = Collection::from_api_value(json!({
+        "id": "pbc_base_options",
+        "name": "base_options",
+        "type": "base",
+        "fields": [],
+        "viewQuery": "select 1",
+        "authRule": "verified = true",
+        "manageRule": "verified = true"
+    }))
+    .expect("base collection");
+    assert!(base.to_api_value().get("viewQuery").is_none());
+    assert!(base.to_api_value().get("authRule").is_none());
+    assert!(
+        base.to_db_value()["options"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+
+    let view = Collection::from_api_value(json!({
+        "id": "pbc_view_options",
+        "name": "view_options",
+        "type": "view",
+        "fields": [],
+        "viewQuery": "select 1 as id",
+        "authRule": "verified = true"
+    }))
+    .expect("view collection");
+    assert_eq!(view.view_query(), "select 1 as id");
+    assert!(view.to_api_value().get("authRule").is_none());
+    assert_eq!(
+        view.to_db_value()["options"],
+        json!({"viewQuery": "select 1 as id"})
+    );
+
+    let auth = Collection::from_api_value(json!({
+        "id": "pbc_auth_options",
+        "name": "auth_options",
+        "type": "auth",
+        "fields": [],
+        "authRule": "verified = true",
+        "viewQuery": "select 1 as id"
+    }))
+    .expect("auth collection");
+    assert_eq!(
+        auth.to_api_value()["authRule"],
+        json!("verified = true"),
+        "auth options are kept"
+    );
+    assert!(auth.to_api_value().get("viewQuery").is_none());
 }
 
 #[test]
