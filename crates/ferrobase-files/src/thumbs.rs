@@ -18,18 +18,26 @@
 //!
 //! The resampling pipeline mirrors PocketBase's `disintegration/imaging`
 //! calls exactly: `imaging.Linear` (bilinear), `Fill`'s crop-first order for
-//! sources of at least 100x100 pixels, and the same aspect-ratio rounding.
-//! Encoders follow Go too: PNG is written as RGB when every pixel is opaque
-//! (Go's `image/png` drops the alpha channel), JPEG uses Go's 4:2:0 baseline
-//! encoder at quality 95, and GIF uses Go's `palette.Plan9` table with
-//! Floyd-Steinberg dithering. Output dimensions were already identical.
+//! sources of at least 100x100 pixels, and the same aspect-ratio rounding. The
+//! floating-point details that matter are in [`crate::resample`]: the weights
+//! are float64, but Go's arm64 compiler contracts three expressions into fused
+//! multiply-adds, and reproducing those contractions is what makes the decoded
+//! pixels identical rather than merely close.
 //!
-//! Two decoding differences remain on the input side: EXIF auto-orientation
-//! (`imaging.AutoOrientation(true)`) is not applied, so JPEGs carrying an EXIF
-//! orientation tag are not rotated before resizing; and JPEG sources are
-//! decoded by a different decoder than Go's `image/jpeg` (which upsamples
-//! 4:2:0 chroma with nearest-neighbour sampling), so thumbnails of JPEG
-//! sources land around 40-42 dB PSNR instead of being pixel-identical.
+//! Every thumbnail of a PNG or GIF source is **pixel-identical** to
+//! PocketBase's output for every size and anchor. The encoded *byte streams*
+//! can still differ because the encoders are not byte-for-byte ports: PNG uses
+//! the `image` crate's zlib writer (Go uses `compress/flate`) and the GIF
+//! header flags/palette packing differ, while the decoded images match
+//! exactly. JPEG output is byte-identical whenever the input pixels match,
+//! because the encoder is a direct port of Go's `image/jpeg`.
+//!
+//! One decoding difference remains on the input side: JPEG sources are decoded
+//! by a different decoder than Go's `image/jpeg` (which upsamples 4:2:0 chroma
+//! with nearest-neighbour sampling), so thumbnails of JPEG *sources* land
+//! around 35-57 dB PSNR instead of being pixel-identical. EXIF
+//! auto-orientation (`imaging.AutoOrientation(true)`) is also not applied, so
+//! JPEGs carrying an orientation tag are not rotated before resizing.
 
 use std::io::Cursor;
 
