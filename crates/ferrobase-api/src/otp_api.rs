@@ -4,8 +4,12 @@
 //! Flow:
 //!
 //! 1. `POST /request-otp` (PocketBase's canonical path) — generates a numeric
-//!    code, stores its bcrypt hash in `_otps` and responds `{"otpId":"..."}`.
-//!    Unknown emails receive a dummy id (enumeration protection).
+//!    code, stores its bcrypt hash in `_otps`, emails the plaintext code with
+//!    the collection's OTP template and responds `{"otpId":"..."}`. Unknown
+//!    emails receive a dummy id (enumeration protection) and no mail.
+//!    Delivery is synchronous: on a transport error the `_otps` row is deleted
+//!    (PocketBase deletes it in its background send failure path) before the
+//!    same `200 {"otpId":...}` response is returned.
 //! 2. `POST /auth-with-otp` — validates the `_otps` row, the collection ref,
 //!    the expiration and the code, deletes the one-time row and returns the
 //!    regular `{token, record}` auth response.
@@ -31,6 +35,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth_api::{auth_collection, issue_response, missing_auth_collection};
 use crate::error::ApiError;
+use crate::record_mails;
 use crate::records::{generate_id, now_timestamp, query_one, query_one_by_id};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -116,7 +121,32 @@ pub(crate) async fn request_otp(
     };
 
     match create_otp(&app, &collection, &record, duration, length).await {
-        Ok(otp_id) => Json(json!({ "otpId": otp_id })).into_response(),
+        Ok(IssuedOtp { id, code }) => {
+            // A reused OTP (`code == None`, Go's ">9 recent codes" path) is not
+            // emailed again; only a freshly created row is delivered.
+            if let Some(code) = code {
+                match record_mails::send_record_otp(&app, &collection, &record, &id, &code).await {
+                    Ok(()) => {
+                        let email = record
+                            .get("email")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if let Err(error) = assign_otp_sent_to(&app, &id, &email).await {
+                            tracing::warn!(%error, otp_id = %id, "failed to update OTP sentTo");
+                        }
+                    }
+                    Err(error) => {
+                        // Go deletes the OTP when its background send fails.
+                        tracing::warn!(%error, otp_id = %id, "failed to send OTP email");
+                        if let Err(error) = delete_otp(&app, &id).await {
+                            tracing::warn!(%error, otp_id = %id, "failed to delete undelivered OTP");
+                        }
+                    }
+                }
+            }
+            Json(json!({ "otpId": id })).into_response()
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -342,6 +372,13 @@ async fn find_auth_record_by_email(
         })
 }
 
+/// The outcome of [`create_otp`]: the row id plus the plaintext code when a new
+/// row was created. `code` is `None` for a reused row (already emailed).
+struct IssuedOtp {
+    id: String,
+    code: Option<String>,
+}
+
 /// Creates a new `_otps` row, or reuses the latest issued one once a record has
 /// more than 9 non-expired sessions (PocketBase's per-user creation limit).
 async fn create_otp(
@@ -350,7 +387,7 @@ async fn create_otp(
     record: &Map<String, Value>,
     duration: i64,
     length: i64,
-) -> Result<String, ApiError> {
+) -> Result<IssuedOtp, ApiError> {
     let Some(otp_collection) = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS) else {
         return Err(ApiError::internal(
             "Something went wrong while processing your request.",
@@ -368,7 +405,10 @@ async fn create_otp(
     if let Some(existing) =
         latest_non_expired_otp(app, &collection_ref, &record_ref, &cutoff).await?
     {
-        return Ok(existing);
+        return Ok(IssuedOtp {
+            id: existing,
+            code: None,
+        });
     }
 
     let length = if length < i64::try_from(MIN_OTP_LENGTH).unwrap_or(4) {
@@ -402,7 +442,29 @@ async fn create_otp(
             ApiError::internal("Something went wrong while processing your request.")
         })?;
 
-    Ok(otp_id)
+    Ok(IssuedOtp {
+        id: otp_id,
+        code: Some(code),
+    })
+}
+
+/// Stores the delivery address on the OTP row (`OTP.SetSentTo` + save), which
+/// `auth-with-otp` uses to decide whether the record becomes verified.
+async fn assign_otp_sent_to(app: &App, otp_id: &str, to: &str) -> Result<(), String> {
+    let sql = format!(
+        "UPDATE {} SET `sentTo` = ?1, `updated` = ?2 WHERE `id` = ?3 AND `sentTo` = ''",
+        quote_identifier(ferrobase_auth::COLLECTION_NAME_OTPS)
+    );
+    let values = [
+        SqlValue::Text(to.to_owned()),
+        SqlValue::Text(now_timestamp()),
+        SqlValue::Text(otp_id.to_owned()),
+    ];
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Returns the newest non-expired OTP id when the record already has more than
@@ -600,6 +662,17 @@ mod tests {
     }
 
     async fn test_app(enabled: bool) -> (Arc<App>, axum::Router) {
+        let (app, router, _mailer) = test_app_with_mailer(enabled).await;
+        (app, router)
+    }
+
+    async fn test_app_with_mailer(
+        enabled: bool,
+    ) -> (
+        Arc<App>,
+        axum::Router,
+        Arc<ferrobase_jobs::mailer::MemoryMailer>,
+    ) {
         let id = next_id();
         let dir = std::env::temp_dir().join(format!(
             "ferrobase-otp-test-{}-{}-{id}",
@@ -613,6 +686,8 @@ mod tests {
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
         let app = Arc::new(app);
+        let mailer = Arc::new(ferrobase_jobs::mailer::MemoryMailer::new());
+        app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn ferrobase_jobs::mailer::Mailer>);
 
         let mut collection = (*app.collection("users").expect("users")).clone();
         let old = collection.clone();
@@ -627,7 +702,7 @@ mod tests {
             .expect("enable otp");
 
         let router = crate::router::router(Arc::clone(&app));
-        (app, router)
+        (app, router, mailer)
     }
 
     async fn send(
@@ -871,12 +946,14 @@ mod tests {
         assert_eq!(row.0, collection.id);
         assert_eq!(row.1, user_id);
         assert!(row.2.starts_with("$2a$10$"));
-        assert_eq!(row.3, "");
+        // The synchronous send stores the delivery address (Go's
+        // `OTP.SetSentTo` after a successful mail).
+        assert_eq!(row.3, "test@example.com");
     }
 
     #[tokio::test]
     async fn request_otp_reuses_the_latest_after_ten_recent_codes() {
-        let (app, router) = test_app(true).await;
+        let (app, router, mailer) = test_app_with_mailer(true).await;
         let user_id = seed_user(&app, "test@example.com", false).await;
         let collection = app.collection("users").unwrap();
 
@@ -901,6 +978,109 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["otpId"], newest);
         assert_eq!(otp_count(&app).await, 10);
+        // A reused OTP was already emailed; Go does not send it again.
+        assert!(mailer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_otp_emails_the_generated_code() {
+        let (app, router, mailer) = test_app_with_mailer(true).await;
+        seed_user(&app, "test@example.com", false).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let otp_id = body["otpId"].as_str().expect("otpId").to_owned();
+        assert_eq!(mailer.count(), 1);
+        let message = mailer.last().expect("OTP email");
+        assert_eq!(message.to[0].address, "test@example.com");
+        assert_eq!(message.from.name, "Support");
+        assert_eq!(message.from.address, "support@example.com");
+        assert_eq!(message.subject, "OTP for Acme");
+        assert!(message.html.starts_with("<!DOCTYPE html"));
+        assert!(!message.html.contains("{OTP}"), "{}", message.html);
+
+        // The plaintext code from the email matches the stored bcrypt hash.
+        let start = message.html.find("<strong>").expect("code") + "<strong>".len();
+        let rest = &message.html[start..];
+        let end = rest.find("</strong>").expect("code end");
+        let code = &rest[..end];
+        assert_eq!(code.len(), 8, "code: {code}");
+        assert!(code.chars().all(|ch| ch.is_ascii_digit()));
+
+        let (hash, sent_to) = app
+            .db()
+            .with_conn({
+                let id = otp_id.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT password, sentTo FROM `_otps` WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                }
+            })
+            .await
+            .expect("otp row");
+        assert!(verify_otp(code, &hash));
+        assert_eq!(sent_to, "test@example.com");
+
+        // The emailed code authenticates the record.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &json!({ "otpId": otp_id, "password": code }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["record"]["email"], "test@example.com");
+    }
+
+    #[tokio::test]
+    async fn request_otp_send_failure_deletes_the_otp() {
+        let (app, router, mailer) = test_app_with_mailer(true).await;
+        seed_user(&app, "test@example.com", false).await;
+        mailer.fail_with("smtp down");
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        // Go answers 200 before its background send; the failure only removes
+        // the now undeliverable OTP row.
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["otpId"].as_str().is_some());
+        assert!(mailer.is_empty());
+        assert_eq!(otp_count(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn request_otp_sends_nothing_for_unknown_emails() {
+        let (app, router, mailer) = test_app_with_mailer(true).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["otpId"].as_str().map(str::len), Some(15));
+        assert!(mailer.is_empty());
+        assert_eq!(otp_count(&app).await, 0);
     }
 
     #[tokio::test]
