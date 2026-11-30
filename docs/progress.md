@@ -290,3 +290,23 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   list.
 - `GET /api/health` now emits `canBackup` / `realIP` / `possibleProxyHeader`
   for superusers, matching Go.
+
+## 2026-11-30 — MFA password auth flow
+
+- Implemented PocketBase v0.42.3's MFA state machine (`apis/record_helpers.go`
+  `checkMFA`) in the new `ferrobase-api::mfa_api` module: `mfa.enabled` +
+  `mfa.rule` + `mfa.duration` decide whether the first factor creates a
+  short-lived `_mfas` row and answers exactly `401 {"mfaId":"..."}`.
+- Wired it into `auth-with-password` (method `password`) and `auth-with-otp`
+  (method `otp`): a second factor must use a different method, is bound to the
+  record/collection, is consumed on success, and is rejected with Go's exact
+  messages for unknown/expired/mismatched/same-method ids. `mfaId` is accepted
+  from the query string first, then the JSON body.
+- `mfa.rule` is evaluated with the existing record rule compiler; evaluation
+  failures fail closed with `400 Failed to authenticate.`.
+- Verified: 10 new MFA tests (`mfa_api::tests`) cover disabled auth, the exact
+  401 body/session row, valid OTP second factor, wrong code, query-string id,
+  rule filtering, invalid rule, non-string id, expiry/binding/reuse, and
+  auth-methods flags; all 67 `ferrobase-api` tests pass.
+- Note: v0.42.3 has no `auth-with-mfa`/TOTP endpoint (TOTP is a Ferrobase-only
+  primitive); the compatible flow is a second call to an existing auth method.

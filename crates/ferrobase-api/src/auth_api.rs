@@ -99,6 +99,10 @@ pub(crate) async fn with_password(
     }
 
     let expand_spec = query_param(&request, "expand");
+    // PocketBase's `checkMFA` reads the id from the query string first and
+    // falls back to the body (which is parsed below).
+    let query_mfa_id = query_param(&request, "mfaId");
+    let auth = request.extensions().get::<AuthContext>().cloned();
     let Some(body) = read_json(request).await else {
         return ApiError::bad_request("An error occurred while loading the submitted data.")
             .into_response();
@@ -191,6 +195,29 @@ pub(crate) async fn with_password(
     };
     if !verify_password(password, &hash) {
         return ApiError::bad_request("Failed to authenticate.").into_response();
+    }
+
+    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, body) {
+        Ok(mfa_id) => mfa_id,
+        Err(error) => return error.into_response(),
+    };
+    match crate::mfa_api::check_mfa(
+        &app,
+        &collection,
+        &record_id,
+        ferrobase_auth::mfa::MFA_METHOD_PASSWORD,
+        mfa_id.as_deref(),
+        auth.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(mfa_id)) => {
+            // PocketBase writes this response eagerly and aborts the auth
+            // response, so the body contains *only* the `mfaId` field.
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error.into_response(),
     }
 
     match issue_response(&app, &collection, &record_id, expand_spec.as_deref()).await {
@@ -407,7 +434,7 @@ async fn read_json(request: Request) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-fn query_param(request: &Request, name: &str) -> Option<String> {
+pub(crate) fn query_param(request: &Request, name: &str) -> Option<String> {
     request.uri().query()?.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         (key == name).then(|| value.to_owned())
