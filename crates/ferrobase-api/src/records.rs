@@ -3334,9 +3334,13 @@ async fn read_record_body(
     if !is_multipart && !is_urlencoded {
         let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
-            .map_err(|_| invalid_format())?;
-        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid_format())?;
-        let object = value.as_object().cloned().ok_or_else(invalid_format)?;
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        let object = value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         return Ok((object, Vec::new()));
     }
 
