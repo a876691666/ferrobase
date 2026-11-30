@@ -39,6 +39,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/realtime", any(crate::realtime::dispatch))
         .route("/api/oauth2-redirect", any(crate::oauth2_api::redirect))
         .route("/api/settings", any(crate::settings_api::dispatch))
+        .route(
+            "/api/settings/test/email",
+            any(crate::settings_test::test_email),
+        )
+        .route("/api/settings/test/s3", any(crate::settings_test::test_s3))
+        .route(
+            "/api/settings/apple/generate-client-secret",
+            any(crate::apple_secret::generate_client_secret),
+        )
         .route("/api/collections", any(crate::collections::root))
         .route("/api/collections/import", any(crate::collections::import))
         .route(

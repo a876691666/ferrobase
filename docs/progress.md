@@ -348,3 +348,22 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `tokenKey`. No SMTP: request handlers generate the token but do not send mail.
 - Verified: 108 `ferrobase-api` tests, workspace green, Go differential
   **16/16**, live reset/verify/email-change guards.
+
+## 2026-11-30 — M4 SMTP mailer and settings test endpoints
+
+- `ferrobase-jobs::mailer`: kept the `lettre` (rustls) SMTP transport, extracted
+  the shared message builder and added PocketBase's `sendmail -i -t` fallback
+  (`App::mailer` selects SMTP when `settings.smtp.enabled`, otherwise sendmail).
+  `App` also exposes a mailer override for tests/offline development.
+- `POST /api/settings/test/email`: Go-compatible validation envelopes, all five
+  templates (`verification`, `password-reset`, `email-change`, `otp`,
+  `login-alert`), synthetic `__pb_test_*` record placeholders, real action
+  tokens, layout rendering and 204/400 responses.
+- `POST /api/settings/test/s3`: `filesystem` validation, Go's disabled-S3 raw
+  error and a 3s TCP reachability probe. Signed upload/delete remains a gap
+  (no S3 client in this build).
+- `POST /api/settings/apple/generate-client-secret`: Go-compatible validation
+  plus ES256 JWT signing with `kid`, `aud`, `sub`, `iss`, `iat` and `exp`.
+- Verification: `cargo test -p ferrobase-api` (125 tests),
+  `cargo test --workspace`, `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`.

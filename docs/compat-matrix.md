@@ -122,7 +122,7 @@ Known **expected** differences at M0/M1:
 | Health | `apis/health.go` | `ferrobase-api` | M0 ✅ |
 | Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 🟡 (basic CRUD; import/scaffolds pending) |
 | Physical schema sync | `core/collection_record_table_sync.go` | `ferrobase-core` | M1 |
-| Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core` | M1 🟡 (GET/PATCH done; test endpoints pending) |
+| Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core`, `ferrobase-api` | M1/M4 🟢 (GET/PATCH, test/email, test/s3, Apple secret) |
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
@@ -135,9 +135,9 @@ Known **expected** differences at M0/M1:
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
-| Mailer | `mails/`, `tools/mailer` | `ferrobase-mailer` | M4 |
+| Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email) |
 | SQL endpoint | `apis/sql.go` | `ferrobase-api` | M4 |
-| S3 | `core/s3.go` | `ferrobase-files` | M5 |
+| S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (`test/s3` validation/disabled path + bounded reachability probe; signed upload/delete pending) |
 | Thumbnails | `tools/filesystem` + imaging | `ferrobase-files` | M5 |
 | JS hooks | `plugins/jsvm` | — | ❌ dropped |
 | Go plugins | `plugins/*` (Go) | `Plugin` trait | replaced |

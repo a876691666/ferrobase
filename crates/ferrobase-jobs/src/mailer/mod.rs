@@ -4,8 +4,9 @@
 //!   `tools/mailer.Message`.
 //! - [`SmtpConfig`] mirrors `Settings.SMTP` (`enabled`, `host`, `port`,
 //!   `username`, `password`, `tls`, `authMethod`, `localName`).
-//! - [`Mailer`] is the transport trait; [`SmtpMailer`] sends through `lettre`
-//!   and [`MemoryMailer`] records messages for tests.
+//! - [`Mailer`] is the transport trait; [`SmtpMailer`] sends through `lettre`,
+//!   [`SendmailMailer`] covers PocketBase's local `sendmail` fallback and
+//!   [`MemoryMailer`] records messages for tests.
 //!
 //! ```no_run
 //! use ferrobase_jobs::mailer::{Mailer, Message, SmtpConfig, SmtpMailer};
@@ -35,8 +36,10 @@
 
 mod memory;
 mod message;
+mod sendmail;
 mod smtp;
 
 pub use memory::MemoryMailer;
 pub use message::{Attachment, MailAddress, Message, html_to_text};
+pub use sendmail::SendmailMailer;
 pub use smtp::{Mailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};

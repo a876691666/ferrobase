@@ -1067,7 +1067,7 @@ fn validation_error(data: Map<String, Value>) -> ApiError {
 
 /// Loose port of ozzo-validation's `is.EmailFormat` (govalidator `IsEmail`),
 /// identical to the one used by `request-otp`.
-fn is_valid_email(value: &str) -> bool {
+pub(crate) fn is_valid_email(value: &str) -> bool {
     if value.len() > 254 || value.chars().any(char::is_whitespace) {
         return false;
     }
