@@ -4778,12 +4778,10 @@ mod tests {
         let mut config = github_config();
         config.name = "apple".to_owned();
         config.user_info_url = String::new();
-        config.extra = Some(
-            json!({"jwksURL": format!("{base}/jwks")})
-                .as_object()
-                .cloned()
-                .expect("extra object"),
-        );
+        config.extra = json!({"jwksURL": format!("{base}/jwks")})
+            .as_object()
+            .cloned()
+            .expect("extra object");
         let provider = provider_from_config(&config).expect("apple provider");
         let token_for = |claims: Value| TokenResponse {
             access_token: "access".to_owned(),
@@ -6261,7 +6259,7 @@ xBIxbnKQPneuNsgnbv68Jhc=
         let mut config = github_config();
         config.name = "oidc".to_owned();
         config.user_info_url = String::new();
-        config.extra = extra.as_object().cloned();
+        config.extra = extra.as_object().cloned().unwrap_or_default();
         let _ = base;
         provider_from_config(&config).expect("oidc provider")
     }
