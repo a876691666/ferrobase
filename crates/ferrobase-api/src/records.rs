@@ -23,7 +23,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
 const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
-const MAX_PER_PAGE: usize = 500;
+/// Go's `search.MaxPerPage`.
+const MAX_PER_PAGE: usize = 1000;
 
 /// Go's `RequestInfoContextDefault`: the `@request.context` value of every
 /// normal API request.
@@ -157,6 +158,18 @@ fn missing_collection_context() -> Response {
     .into_response()
 }
 
+/// Go binds `POST /records` and `PATCH /records/{id}` with
+/// `dynamicCollectionBodyLimit`, which resolves the collection before the
+/// handler and reports `Missing or invalid collection context.`. The other
+/// methods reach the record handler's own `Missing collection context.` error.
+fn missing_collection_context_for(method: &Method) -> Response {
+    if matches!(*method, Method::POST | Method::PATCH) {
+        ApiError::not_found_with("Missing or invalid collection context.").into_response()
+    } else {
+        missing_collection_context()
+    }
+}
+
 /// `/api/collections/{collection}/records`
 pub(crate) async fn root(
     State(app): State<Arc<App>>,
@@ -164,7 +177,7 @@ pub(crate) async fn root(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return missing_collection_context();
+        return missing_collection_context_for(request.method());
     };
 
     match *request.method() {
@@ -182,7 +195,7 @@ pub(crate) async fn item(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return missing_collection_context();
+        return missing_collection_context_for(request.method());
     };
 
     match *request.method() {
@@ -207,14 +220,13 @@ async fn list(
     let query = request.uri().query().unwrap_or_default();
     let params = query_pairs(query);
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
-    let page: usize = param(&params, "page")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
-        .max(1);
-    let per_page: usize = param(&params, "perPage")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PER_PAGE)
-        .clamp(1, MAX_PER_PAGE);
+    // Go's `search.Provider.Parse` uses `strconv.Atoi`: a non-numeric `page`
+    // or `perPage` aborts the whole list request with the generic 400 envelope
+    // instead of silently falling back to the defaults.
+    let (page, per_page) = match parse_paging(&params) {
+        Ok(paging) => paging,
+        Err(error) => return error.into_response(),
+    };
 
     // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
     // not reference the superuser-only request macros.
@@ -298,10 +310,14 @@ async fn list(
     // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
     // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
     // explicitly so joined columns never leak into the serialized record.
+    let order_sql = if sort.order_by.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", sort.order_by)
+    };
     let select_sql = format!(
-        "SELECT {table}.* FROM {table}{}{where_sql} ORDER BY {} LIMIT {per_page} OFFSET {offset}",
+        "SELECT {table}.* FROM {table}{}{where_sql}{order_sql} LIMIT {per_page} OFFSET {offset}",
         sort.join_sql(),
-        sort.order_by,
     );
     // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
     // stable when a multi-value relation sort duplicates rows.
@@ -496,17 +512,20 @@ async fn create(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
-    if collection.create_rule.is_none() && !is_superuser(auth.as_ref()) {
-        return only_superusers().into_response();
-    }
-
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // Go's `recordCreate` calls `e.RequestInfo()` (which binds and therefore
+    // parses the request body) before the nil-rule gate and before the form is
+    // loaded. A malformed body is consequently a generic 400 even for guests
+    // that would otherwise receive the 403 `Only superusers ...` response.
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if collection.create_rule.is_none() && !superuser {
+        return only_superusers().into_response();
+    }
     // Go's `recordCreate` binds the submitted data to `RequestInfo.Body`
     // before evaluating the create rule.
     let request_info = request_info.with_body(raw.clone());
@@ -644,17 +663,18 @@ async fn update(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
-    if collection.update_rule.is_none() && !is_superuser(auth.as_ref()) {
-        return only_superusers().into_response();
-    }
-
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // Go's `recordUpdate` resolves `e.RequestInfo()` (body parse) before the
+    // nil update-rule gate, so malformed bodies win over the 403.
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if collection.update_rule.is_none() && !superuser {
+        return only_superusers().into_response();
+    }
     // Go's `recordUpdate` binds the submitted patch to `RequestInfo.Body`
     // before evaluating the update rule.
     let request_info = request_info.with_body(raw.clone());
@@ -1461,7 +1481,30 @@ pub(crate) fn validate_rule(
     collections: &[Collection],
     rule: &str,
 ) -> Result<(), String> {
-    compile_rule(collection, collections, rule, None, None).map(|_| ())
+    compile_with_options(
+        collection,
+        collections,
+        rule,
+        None,
+        None,
+        REQUEST_CONTEXT_DEFAULT,
+        true,
+    )
+    .map(|_| ())
+    .map_err(|error| go_rule_error(&error))
+}
+
+/// Renders a rule parse/resolve error the way Go's `fexpr` parser does.
+///
+/// Go's parser exposes `ErrEmpty` / `ErrIncomplete` verbatim inside
+/// `collectionValidator.checkRule`'s `Invalid rule. Raw error: ...` message;
+/// Ferrobase's parser reports the same situations with an extra byte offset.
+fn go_rule_error(error: &FilterError) -> String {
+    match error {
+        FilterError::Empty { .. } => "empty filter expression".to_owned(),
+        FilterError::UnexpectedEnd { .. } => "invalid or incomplete filter expression".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// Compiles a rule or `?filter=` expression with the schema-aware resolver.
@@ -1574,8 +1617,8 @@ fn client_sort(
     superuser: bool,
 ) -> Result<ClientSort, ApiError> {
     let Some(raw) = sort.filter(|value| !value.is_empty()) else {
-        // Go's `Provider.Parse` skips empty `sort` params; Ferrobase keeps its
-        // default `created DESC` order.
+        // Go's `Provider.Parse` skips empty `sort` params and leaves the query
+        // without an ORDER BY, so SQLite returns the natural rowid order.
         return Ok(ClientSort {
             order_by: default_record_sort(collection),
             joins: Vec::new(),
@@ -1622,13 +1665,16 @@ fn client_sort(
     })
 }
 
-/// Default record list order when no `sort` is requested (Ferrobase's
-/// pre-existing `created DESC` fallback).
+/// Default record list order when no `sort` is requested.
+///
+/// Go leaves the search query without an `ORDER BY`, so a table scan returns
+/// rows in insertion (`_rowid_`) order. Views have no `_rowid_`; Go's view
+/// query also has no default order, so it is left to SQLite there as well.
 fn default_record_sort(collection: &Collection) -> String {
-    if collection.field("created").is_some() {
-        "created DESC".to_owned()
+    if collection.is_view() {
+        String::new()
     } else {
-        "id DESC".to_owned()
+        "\"_rowid_\" ASC".to_owned()
     }
 }
 
@@ -2093,7 +2139,15 @@ fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
             | FieldType::Password => json!(""),
             FieldType::Number => json!(0),
             FieldType::Bool => json!(false),
-            FieldType::Select | FieldType::File | FieldType::Relation => json!([]),
+            // Go's single-value select/relation/file fields normalize to `""`
+            // (`Field.DriverValue`), while multi-value ones serialize `[]`.
+            FieldType::Select | FieldType::File | FieldType::Relation => {
+                if field.is_multiple() {
+                    json!([])
+                } else {
+                    json!("")
+                }
+            }
             _ => continue,
         };
     }
@@ -2137,6 +2191,30 @@ fn query_param(request: &Request, name: &str) -> Option<String> {
 
 fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Parses `?page=` / `?perPage=` exactly like Go's `search.Provider`.
+///
+/// `strconv.Atoi` errors abort the request with the generic 400 envelope. The
+/// provider then normalizes `page <= 0` to 1, `perPage <= 0` to the default 30
+/// and `perPage > 1000` to 1000.
+fn parse_paging(params: &[(String, String)]) -> Result<(usize, usize), ApiError> {
+    let parse = |name: &str| -> Result<Option<i64>, ApiError> {
+        match param(params, name).map(String::as_str) {
+            None | Some("") => Ok(None),
+            Some(raw) => raw
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST)),
+        }
+    };
+
+    let page = parse("page")?.filter(|value| *value > 0).unwrap_or(1) as usize;
+    let per_page = match parse("perPage")? {
+        Some(value) if value > 0 => value.min(MAX_PER_PAGE as i64) as usize,
+        _ => DEFAULT_PER_PAGE,
+    };
+    Ok((page, per_page))
 }
 
 fn query_pairs(query: &str) -> Vec<(String, String)> {
@@ -2183,10 +2261,8 @@ fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &s
     let mut data = Map::new();
     for error in errors {
         if !error.path.is_empty() {
-            data.insert(
-                error.path.clone(),
-                json!({"code": error.code, "message": error.message}),
-            );
+            // `to_json` renders Go's sentenized message and carries `params`.
+            data.insert(error.path.clone(), error.to_json());
         }
     }
     ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
@@ -2796,40 +2872,37 @@ async fn read_record_body(
     if !is_multipart {
         let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
-            .map_err(|_| {
-                ApiError::bad_request(
-                    "Failed to load the submitted data due to invalid formatting.",
-                )
-            })?;
-        let value: Value = serde_json::from_slice(&body).map_err(|_| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
-        let object = value.as_object().cloned().ok_or_else(|| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        let object = value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         return Ok((object, Vec::new()));
     }
 
-    let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| {
-        ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-    })?;
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
     let mut data = Map::new();
     let mut uploads = Vec::new();
     let mut json_payload: Option<Map<String, Value>> = None;
 
-    while let Some(field) = multipart.next_field().await.map_err(|_| {
-        ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?
+    {
         let Some(name) = field.name().map(str::to_owned) else {
             continue;
         };
         if let Some(filename) = field.file_name().map(str::to_owned) {
             let content_type = field.content_type().map(str::to_owned);
-            let bytes = field.bytes().await.map_err(|_| {
-                ApiError::bad_request(
-                    "Failed to load the submitted data due to invalid formatting.",
-                )
-            })?;
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
             let upload = ferrobase_files::Upload::new(bytes.to_vec(), filename);
             let upload = if let Some(content_type) = content_type {
                 upload.with_content_type(content_type)
@@ -2842,18 +2915,17 @@ async fn read_record_body(
             });
             continue;
         }
-        let text = field.text().await.map_err(|_| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
+        let text = field
+            .text()
+            .await
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         if name == JSON_PAYLOAD_KEY {
             // Go's `router.UnmarshalRequestData` scans a serialized json value
             // under `@jsonPayload` without normalization.
             match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Object(object)) => json_payload = Some(object),
                 _ => {
-                    return Err(ApiError::bad_request(
-                        "Failed to load the submitted data due to invalid formatting.",
-                    ));
+                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
                 }
             }
             continue;
@@ -3337,12 +3409,18 @@ mod realtime_tests {
                 Field::text("title"),
                 Field::number("count"),
                 Field::bool("flag"),
+                Field::select("status", ["a", "b"], 1),
                 Field::select("tags", ["a", "b"], 2),
-                Field::file("files", 1024),
+                Field::relation("owner", "_pb_users_auth_", 1),
+                Field::relation("members", "_pb_users_auth_", 2),
+                Field::file("doc", 1024),
+                Field::file("files", 1024).with_option("maxSelect", json!(2)),
             ],
         );
         let mut data = Map::new();
-        for name in ["title", "count", "flag", "tags", "files"] {
+        for name in [
+            "title", "count", "flag", "status", "tags", "owner", "members", "doc", "files",
+        ] {
             data.insert(name.to_owned(), Value::Null);
         }
         data.insert("unknown".to_owned(), Value::Null);
@@ -3352,7 +3430,13 @@ mod realtime_tests {
         assert_eq!(data["title"], json!(""));
         assert_eq!(data["count"], json!(0));
         assert_eq!(data["flag"], json!(false));
+        // Go-observed: single-value select/relation/file normalize to `""`,
+        // multi-value ones to `[]` (PATCH `{"status":null}` -> `"status":""`).
+        assert_eq!(data["status"], json!(""));
         assert_eq!(data["tags"], json!([]));
+        assert_eq!(data["owner"], json!(""));
+        assert_eq!(data["members"], json!([]));
+        assert_eq!(data["doc"], json!(""));
         assert_eq!(data["files"], json!([]));
         // Unknown/virtual keys (e.g. `passwordConfirm`) are left untouched.
         assert_eq!(data["unknown"], Value::Null);
@@ -7343,5 +7427,523 @@ mod realtime_tests {
         let body = json_response(response).await;
         assert_eq!(body["totalItems"], 1, "{body:?}");
         assert_eq!(body["items"][0]["id"], "join_post_01", "{body:?}");
+    }
+
+    /// Sends a request through the API router and returns the raw response so
+    /// headers can be asserted too.
+    async fn send_response(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        router.clone().oneshot(request).await.expect("request")
+    }
+
+    fn raw_json_request(
+        method: &str,
+        uri: &str,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json");
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_owned()))
+            .expect("request")
+    }
+
+    // -- PocketBase compatibility regressions (Go oracle fixtures) ----------
+
+    #[tokio::test]
+    async fn record_validation_envelope_includes_go_params_and_periods() {
+        let app = test_app().await;
+        let collection = save_collection(
+            &app,
+            base_collection(
+                "venv",
+                vec![
+                    Field::text("title").with_option("min", json!(3)),
+                    Field::number("score").with_option("min", json!(0)),
+                ],
+            ),
+        )
+        .await;
+        let token = superuser_token(&app, "su_venv").await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                &format!("/api/collections/{}/records", collection.name),
+                json!({"title": "ab", "score": -1}),
+                Some(&token),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["score"],
+            json!({
+                "code": "validation_min_number_constraint",
+                "message": "Must be greater or equal than 0.",
+                "params": {"min": 0},
+            })
+        );
+        assert_eq!(
+            body["data"]["title"],
+            json!({
+                "code": "validation_min_text_constraint",
+                "message": "Must be at least 3 character(s).",
+                "params": {"min": 3},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn record_list_defaults_to_insertion_order() {
+        let app = test_app().await;
+        let collection =
+            save_collection(&app, base_collection("worder", vec![Field::text("title")])).await;
+        let token = superuser_token(&app, "su_order").await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        // Insertion order deliberately differs from id and creation-time order.
+        for id in ["ord300000000000", "ord100000000000", "ord200000000000"] {
+            let (status, body) = send(
+                &router,
+                json_request(
+                    "POST",
+                    &format!("/api/collections/{}/records", collection.name),
+                    json!({"id": id, "title": id}),
+                    Some(&token),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+        }
+
+        for uri in [
+            format!("/api/collections/{}/records", collection.name),
+            format!("/api/collections/{}/records?sort=", collection.name),
+        ] {
+            let (status, body) = send(&router, get_request(uri, Some(&token))).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let ids: Vec<&str> = body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| item["id"].as_str().expect("id"))
+                .collect();
+            assert_eq!(
+                ids,
+                ["ord300000000000", "ord100000000000", "ord200000000000"],
+                "Go returns the natural rowid order: {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn record_list_paging_matches_go_provider() {
+        let app = test_app().await;
+        let collection =
+            save_collection(&app, base_collection("wpage", vec![Field::text("title")])).await;
+        let token = superuser_token(&app, "su_page").await;
+        let router = crate::router(std::sync::Arc::new(app));
+        let base = format!("/api/collections/{}/records", collection.name);
+
+        for (query, expected_per_page) in [
+            ("?perPage=0", 30),
+            ("?perPage=-1", 30),
+            ("?page=0&perPage=0", 30),
+            ("?perPage=1001", 1000),
+        ] {
+            let (status, body) =
+                send(&router, get_request(format!("{base}{query}"), Some(&token))).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body:?}");
+            assert_eq!(
+                body["perPage"],
+                json!(expected_per_page),
+                "{query}: {body:?}"
+            );
+            assert_eq!(body["page"], json!(1), "{query}: {body:?}");
+        }
+
+        for query in ["?page=abc", "?perPage=abc"] {
+            let (status, body) =
+                send(&router, get_request(format!("{base}{query}"), Some(&token))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body:?}");
+            assert_eq!(
+                body,
+                json!({
+                    "status": 400,
+                    "message": "Something went wrong while processing your request.",
+                    "data": {},
+                }),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_generic_bad_request_before_rule_denial() {
+        let app = test_app().await;
+        // New base collections have a nil create rule, so a guest would get a
+        // 403 if the body were not parsed first (Go parses it in RequestInfo).
+        let collection =
+            save_collection(&app, base_collection("wjson", vec![Field::text("title")])).await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let (status, body) = send(
+            &router,
+            raw_json_request(
+                "POST",
+                &format!("/api/collections/{}/records", collection.name),
+                "{bad",
+                None,
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Something went wrong while processing your request.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_null_single_value_fields_store_empty_strings() {
+        let app = test_app().await;
+        let collection = save_collection(
+            &app,
+            base_collection(
+                "wnull",
+                vec![
+                    Field::select("status", ["a", "b"], 1),
+                    Field::select("tags", ["a", "b"], 2),
+                    Field::relation("owner", "_pb_users_auth_", 1),
+                    Field::file("doc", 1024),
+                ],
+            ),
+        )
+        .await;
+        let token = superuser_token(&app, "su_null").await;
+        let router = crate::router(std::sync::Arc::new(app));
+        let uri = format!("/api/collections/{}/records", collection.name);
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                &uri,
+                json!({"id": "nullpatch000001", "status": "a", "tags": ["a", "b"]}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        let item_uri = format!("{uri}/nullpatch000001");
+        for (field, expected) in [
+            ("status", json!("")),
+            ("tags", json!([])),
+            ("owner", json!("")),
+            ("doc", json!("")),
+        ] {
+            let (status, body) = send(
+                &router,
+                json_request("PATCH", &item_uri, json!({field: null}), Some(&token)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{field}: {body:?}");
+            assert_eq!(body[field], expected, "{field}: {body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_rule_message_matches_go_and_is_not_persisted() {
+        let app = test_app().await;
+        let collection =
+            save_collection(&app, base_collection("wrule", vec![Field::text("title")])).await;
+        let token = superuser_token(&app, "su_rule").await;
+        let router = crate::router(std::sync::Arc::new(app));
+        let uri = format!("/api/collections/{}", collection.name);
+
+        let (status, body) = send(
+            &router,
+            json_request("PATCH", &uri, json!({"listRule": "title ="}), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["listRule"],
+            json!({
+                "code": "validation_invalid_rule",
+                "message": "Invalid rule. Raw error: invalid or incomplete filter expression.",
+            })
+        );
+
+        let (status, body) = send(&router, get_request(uri, Some(&token))).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["listRule"], Value::Null, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_collection_name_reports_name_field_error() {
+        let app = test_app().await;
+        save_collection(&app, base_collection("wtaken", vec![])).await;
+        let target = save_collection(&app, base_collection("wrename", vec![])).await;
+        let token = superuser_token(&app, "su_dup").await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        // Rename (case-insensitive collision).
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/{}", target.name),
+                json!({"name": "WTAKEN"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["name"],
+            json!({
+                "code": "validation_collection_name_exists",
+                "message": "Collection name must be unique (case insensitive).",
+            })
+        );
+
+        // Create with a duplicate name.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections",
+                json!({"name": "wtaken", "type": "base"}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["name"],
+            json!({
+                "code": "validation_collection_name_exists",
+                "message": "Collection name must be unique (case insensitive).",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn file_field_api_response_always_has_empty_arrays() {
+        let app = test_app().await;
+        let token = superuser_token(&app, "su_file").await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections",
+                json!({
+                    "name": "wfile",
+                    "type": "base",
+                    "fields": [{"name": "doc", "type": "file", "mimeTypes": null, "thumbs": null}],
+                }),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["fields"][1]["mimeTypes"], json!([]), "{body:?}");
+        assert_eq!(body["fields"][1]["thumbs"], json!([]), "{body:?}");
+
+        let (status, body) = send(
+            &router,
+            get_request("/api/collections/wfile".to_owned(), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["fields"][1]["mimeTypes"], json!([]), "{body:?}");
+        assert_eq!(body["fields"][1]["thumbs"], json!([]), "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn auth_route_404_and_401_messages_match_go() {
+        let app = test_app().await;
+        let base = save_collection(&app, base_collection("wauthmsg", vec![])).await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        for (method, uri, expected) in [
+            (
+                "GET",
+                "/api/collections/nope/auth-methods".to_owned(),
+                "Missing or invalid collection context.",
+            ),
+            (
+                "GET",
+                format!("/api/collections/{}/auth-methods", base.name),
+                "Missing or invalid auth collection context.",
+            ),
+            (
+                "POST",
+                "/api/collections/nope/auth-refresh".to_owned(),
+                "Missing or invalid collection context.",
+            ),
+            (
+                "POST",
+                format!("/api/collections/{}/auth-refresh", base.name),
+                "The request requires valid record authorization token.",
+            ),
+        ] {
+            let request = if method == "GET" {
+                get_request(uri.clone(), None)
+            } else {
+                raw_json_request(method, &uri, "", None)
+            };
+            let response = send_response(&router, request).await;
+            let status = response.status();
+            let body = json_response(response).await;
+            let expected_status = if expected.starts_with("The request requires") {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(status, expected_status, "{uri}: {body:?}");
+            assert_eq!(body["message"], expected, "{uri}: {body:?}");
+        }
+
+        // An invalid token is rejected by the route auth middleware (401)
+        // before the generic `rejectUnknownToken` message.
+        let response = send_response(
+            &router,
+            raw_json_request(
+                "POST",
+                "/api/collections/_superusers/auth-refresh",
+                "",
+                Some("garbage"),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = json_response(response).await;
+        assert_eq!(
+            body["message"], "The request requires valid record authorization token.",
+            "{body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_401_carries_security_headers() {
+        let app = test_app().await;
+        let base = save_collection(&app, base_collection("wheaders", vec![])).await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let response = send_response(
+            &router,
+            raw_json_request(
+                "POST",
+                &format!("/api/collections/{}/auth-refresh", base.name),
+                "",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let headers = response.headers();
+        assert_eq!(headers["x-xss-protection"], "1; mode=block");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+        assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+    }
+
+    #[tokio::test]
+    async fn settings_meta_validation_envelope_matches_go() {
+        let app = test_app().await;
+        let token = superuser_token(&app, "su_settings").await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                "/api/settings",
+                json!({"meta": {"senderAddress": "not-an-email"}}),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["meta"]["senderAddress"],
+            json!({
+                "code": "validation_is_email",
+                "message": "Must be a valid email address.",
+            })
+        );
+
+        // Not persisted.
+        let (status, body) = send(
+            &router,
+            get_request("/api/settings".to_owned(), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_ne!(body["meta"]["senderAddress"], "not-an-email", "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_records_collection_message_depends_on_method() {
+        let app = test_app().await;
+        let router = crate::router(std::sync::Arc::new(app));
+
+        // `dynamicCollectionBodyLimit` (POST/PATCH) resolves the collection
+        // before the handler; reads fall through to the handler's own message.
+        for (method, uri, expected) in [
+            (
+                "GET",
+                "/api/collections/nope/records".to_owned(),
+                "Missing collection context.",
+            ),
+            (
+                "POST",
+                "/api/collections/nope/records".to_owned(),
+                "Missing or invalid collection context.",
+            ),
+            (
+                "PATCH",
+                "/api/collections/nope/records/abcdefghijklmnop".to_owned(),
+                "Missing or invalid collection context.",
+            ),
+            (
+                "GET",
+                "/api/collections/nope/records/abcdefghijklmnop".to_owned(),
+                "Missing collection context.",
+            ),
+        ] {
+            let request = if method == "GET" {
+                get_request(uri.clone(), None)
+            } else {
+                raw_json_request(method, &uri, "{}", None)
+            };
+            let response = send_response(&router, request).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+            let body = json_response(response).await;
+            assert_eq!(body["message"], expected, "{method} {uri}: {body:?}");
+        }
     }
 }

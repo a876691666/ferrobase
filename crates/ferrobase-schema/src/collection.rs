@@ -702,6 +702,9 @@ impl Collection {
             {
                 field.id = existing.id.clone();
             }
+            // Go serializes a saved file field's `mimeTypes`/`thumbs` as `[]`
+            // even when the client posted `null` (observed on the Go oracle).
+            field.normalize_file_options();
             self.add_field(field);
         }
 
@@ -1100,7 +1103,11 @@ impl Collection {
             }
             CollectionOptions::Other(_) => {}
         }
-        Value::Object(map)
+        let mut value = Value::Object(map);
+        // Go serves `[]` for file option arrays even when the stored row (or
+        // a legacy data dir) holds `null`.
+        normalize_file_field_options(&mut value);
+        value
     }
 
     /// Returns the `_collections` row representation (raw options object,
@@ -1329,6 +1336,28 @@ impl<'de> Deserialize<'de> for Collection {
         // round-trip add random token secrets. The API handlers call
         // `from_api_value` explicitly when they need the overlay.
         Self::from_map(map, false).map_err(de::Error::custom)
+    }
+}
+
+/// Normalizes `file` field `mimeTypes`/`thumbs` to `[]` in a serialized
+/// collection value (Go's API representation never emits `null` there).
+fn normalize_file_field_options(value: &mut Value) {
+    let Some(fields) = value.get_mut("fields").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for field in fields {
+        let Some(object) = field.as_object_mut() else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) != Some("file") {
+            continue;
+        }
+        for key in ["mimeTypes", "thumbs"] {
+            let is_array = object.get(key).is_some_and(Value::is_array);
+            if !is_array {
+                object.insert(key.to_owned(), Value::Array(Vec::new()));
+            }
+        }
     }
 }
 

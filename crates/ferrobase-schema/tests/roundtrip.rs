@@ -527,3 +527,61 @@ fn from_json_string_accepts_both_shapes() {
     let db = Collection::from_json(&serde_json::to_string(&demo1_row()).unwrap()).unwrap();
     assert_eq!(db.field_names().len(), 17);
 }
+
+#[test]
+fn file_field_options_round_trip_as_empty_arrays() {
+    // Go-observed fixture: creating a file field without `mimeTypes`/`thumbs`
+    // writes `[]` to `_collections.fields` and returns `[]` from the API.
+    // Loading that DB row back must preserve the empty arrays, and a legacy
+    // row with `null` must be normalized on read.
+    let mut row = json!({
+        "id": "pbc_fileopts",
+        "system": false,
+        "type": "base",
+        "name": "files",
+        "fields": [
+            {"help":"","hidden":false,"id":"file1","maxSelect":1,"maxSize":0,"mimeTypes":[],"name":"doc","presentable":false,"protected":false,"required":false,"system":false,"thumbs":[],"type":"file"},
+            {"help":"","hidden":false,"id":"file2","maxSelect":0,"maxSize":0,"mimeTypes":null,"name":"legacy","presentable":false,"protected":false,"required":false,"system":false,"thumbs":null,"type":"file"}
+        ],
+        "indexes": [],
+        "listRule": null,
+        "viewRule": null,
+        "createRule": null,
+        "updateRule": null,
+        "deleteRule": null,
+        "options": {},
+        "created": "2026-11-30 10:00:00.000Z",
+        "updated": "2026-11-30 10:00:00.000Z"
+    });
+
+    let mut collection = Collection::from_db_value(row.clone()).unwrap();
+
+    // A legacy `null` stays `null` on a plain DB round-trip (Go leaves the
+    // column untouched when it merely loads/serves a row)...
+    let db_fields = collection.to_db_value()["fields"].clone();
+    assert_eq!(db_fields[0]["mimeTypes"], json!([]));
+    assert_eq!(db_fields[0]["thumbs"], json!([]));
+    assert_eq!(db_fields[1]["mimeTypes"], Value::Null);
+    assert_eq!(db_fields[1]["thumbs"], Value::Null);
+
+    // ...while the API representation of the same row is normalized to `[]`
+    // (verified against the Go oracle).
+    let api_fields = collection.to_api_value()["fields"].clone();
+    assert_eq!(api_fields[0]["mimeTypes"], json!([]));
+    assert_eq!(api_fields[1]["mimeTypes"], json!([]));
+    assert_eq!(api_fields[1]["thumbs"], json!([]));
+
+    // Saving through the collection API normalizes the stored row too.
+    collection.prepare_for_save();
+    let saved_fields = collection.to_db_value()["fields"].clone();
+    assert_eq!(saved_fields[1]["mimeTypes"], json!([]));
+    assert_eq!(saved_fields[1]["thumbs"], json!([]));
+
+    // Re-loading the normalized DB row is stable.
+    row["fields"] = saved_fields;
+    let reloaded = Collection::from_db_value(row).unwrap();
+    assert_eq!(
+        reloaded.to_db_value()["fields"],
+        reloaded.to_api_value()["fields"]
+    );
+}

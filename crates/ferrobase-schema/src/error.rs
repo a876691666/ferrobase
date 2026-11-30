@@ -1,13 +1,17 @@
 //! Typed errors for schema models, validation and physical table synchronization.
 
+use std::collections::BTreeMap;
 use std::fmt;
+
+use serde_json::Value;
 
 /// A single PocketBase-style validation error.
 ///
 /// The `path` is a dotted path into the offending model (`"name"`,
 /// `"fields.3.name"`, `"options.authToken.duration"`, ...), `code` matches the
 /// error code PocketBase returns in `data.<field>.code` and `message` matches
-/// its user facing text.
+/// its user facing text. `params` carries Go's `SafeErrorParamsResolver`
+/// values (e.g. `{"min": 0}` for `validation_min_number_constraint`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ValidationError {
     /// Dotted path of the invalid value.
@@ -17,6 +21,9 @@ pub struct ValidationError {
     pub code: String,
     /// User facing error message.
     pub message: String,
+    /// Optional template parameters PocketBase exposes in `data.<field>.params`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
 }
 
 impl ValidationError {
@@ -26,6 +33,7 @@ impl ValidationError {
             path: String::new(),
             code: code.into(),
             message: message.into(),
+            params: BTreeMap::new(),
         }
     }
 
@@ -35,15 +43,65 @@ impl ValidationError {
         self
     }
 
+    /// Attaches Go's `SetParams` map, exposed as `data.<field>.params`.
+    #[must_use]
+    pub fn with_params<K, V>(mut self, params: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<Value>,
+    {
+        self.params = params
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        self
+    }
+
     /// Shorthand for a `validation_required` error.
     pub fn required(path: impl Into<String>) -> Self {
         Self::new("validation_required", "Cannot be blank.").at(path)
     }
 
     /// Renders the error as PocketBase's `{"code": ..., "message": ...}` object.
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "code": self.code, "message": self.message })
+    ///
+    /// Go's `resolveSafeErrorItem` sentenizes the rendered message and only
+    /// adds `params` when the error exposes a non-empty parameter map.
+    pub fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("code".to_owned(), Value::String(self.code.clone()));
+        object.insert(
+            "message".to_owned(),
+            Value::String(sentenize(&self.message)),
+        );
+        if !self.params.is_empty() {
+            object.insert(
+                "params".to_owned(),
+                Value::Object(self.params.clone().into_iter().collect()),
+            );
+        }
+        Value::Object(object)
     }
+}
+
+/// Applies PocketBase's `inflector.Sentenize`: trim, capitalize the first
+/// character and terminate with `.`/`?`/`!` when there is no final punctuation.
+#[must_use]
+pub fn sentenize(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+
+    let mut result = String::with_capacity(value.len() + 1);
+    let mut chars = value.chars();
+    if let Some(first) = chars.next() {
+        result.extend(first.to_uppercase());
+        result.push_str(chars.as_str());
+    }
+    if !matches!(result.chars().last(), Some('.' | '?' | '!')) {
+        result.push('.');
+    }
+    result
 }
 
 impl fmt::Display for ValidationError {
@@ -146,5 +204,61 @@ impl From<Vec<ValidationError>> for SchemaError {
 impl From<SchemaError> for Vec<ValidationError> {
     fn from(err: SchemaError) -> Self {
         err.validation_errors()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn to_json_matches_go_safe_error_item() {
+        // Go-observed record validation envelopes (`POST .../records`):
+        // `{"code":"validation_min_number_constraint",
+        //   "message":"Must be greater or equal than 0.","params":{"min":0}}`
+        // and `{"code":"validation_invalid_value",
+        //   "message":"Invalid value nope.","params":{"value":"nope"}}`.
+        let number = ValidationError::new(
+            "validation_min_number_constraint",
+            "Must be greater or equal than 0",
+        )
+        .with_params([("min", json!(0))]);
+        assert_eq!(
+            number.to_json(),
+            json!({
+                "code": "validation_min_number_constraint",
+                "message": "Must be greater or equal than 0.",
+                "params": {"min": 0},
+            })
+        );
+
+        let select = ValidationError::new("validation_invalid_value", "Invalid value nope")
+            .with_params([("value", json!("nope"))]);
+        assert_eq!(
+            select.to_json(),
+            json!({
+                "code": "validation_invalid_value",
+                "message": "Invalid value nope.",
+                "params": {"value": "nope"},
+            })
+        );
+
+        // Errors without params keep the two-key shape.
+        assert_eq!(
+            ValidationError::required("title").to_json(),
+            json!({"code": "validation_required", "message": "Cannot be blank."})
+        );
+    }
+
+    #[test]
+    fn sentenize_matches_go_inflector() {
+        assert_eq!(sentenize("  lower case message!  "), "Lower case message!");
+        assert_eq!(sentenize("Already terminated?"), "Already terminated?");
+        assert_eq!(
+            sentenize("must be a valid email address"),
+            "Must be a valid email address."
+        );
+        assert_eq!(sentenize(""), "");
     }
 }

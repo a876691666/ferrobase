@@ -77,27 +77,73 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
             request.extensions_mut().insert(context);
             next.run(request).await
         }
-        // PocketBase's route auth middleware runs before the global
-        // `rejectUnknownToken`, so protected routes produce their own message.
-        // Public routes fall through to the generic 401 below.
+        // PocketBase's route auth middleware (priority 0) runs before the
+        // global `rejectUnknownToken` (priority 9999), so routes like
+        // `/api/settings` or `/auth-refresh` produce their own 401 message.
+        // Other routes fall back to the generic 401.
+        //
+        // Both classes run after `securityHeaders`, so the 401s produced here
+        // (outside the security-headers layer) must carry the headers
+        // explicitly; the superuser-IP 403 above intentionally does not
+        // (Go's `loadAuthToken` returns it before `securityHeaders`).
         Ok(None) | Err(_) => {
+            // `POST /auth-refresh` is bound with `RequireSameCollectionContextAuth`
+            // (priority 0): an invalid/expired token on an existing collection
+            // yields the route-specific 401. An unknown collection is rejected
+            // earlier by `collectionPathRateLimit` (404), so it falls through
+            // to the handler.
+            if is_auth_refresh_route(&request)
+                && auth_refresh_collection(&app, request.uri().path()).is_some()
+            {
+                return crate::router::with_security_headers(
+                    ApiError::unauthorized(
+                        "The request requires valid record authorization token.",
+                    )
+                    .into_response(),
+                );
+            }
             // Reject before handlers that may write: running the handler first
             // can persist a record and only then replace the response with 401.
             if !matches!(
                 *request.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
             ) {
-                return ApiError::unauthorized("Missing or invalid authentication.")
-                    .into_response();
+                return crate::router::with_security_headers(
+                    ApiError::unauthorized("Missing or invalid authentication.").into_response(),
+                );
             }
             let response = next.run(request).await;
             if response.status() == axum::http::StatusCode::UNAUTHORIZED {
                 response
             } else {
-                ApiError::unauthorized("Missing or invalid authentication.").into_response()
+                crate::router::with_security_headers(
+                    ApiError::unauthorized("Missing or invalid authentication.").into_response(),
+                )
             }
         }
     }
+}
+
+/// Returns `true` for `POST /api/collections/{collection}/auth-refresh`.
+fn is_auth_refresh_route(request: &Request) -> bool {
+    request.method() == axum::http::Method::POST
+        && auth_refresh_collection_name(request.uri().path()).is_some()
+}
+
+/// Returns the existing collection (auth or not) addressed by an auth-refresh
+/// path, matching Go's middleware order (unknown collection -> 404 first).
+fn auth_refresh_collection(app: &App, path: &str) -> Option<Arc<Collection>> {
+    let name = auth_refresh_collection_name(path)?;
+    app.collection(name)
+}
+
+/// Extracts the collection name from an `/api/collections/{name}/auth-refresh`
+/// path (the percent-decoded form is unnecessary: collection names are
+/// restricted to word characters).
+fn auth_refresh_collection_name(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/collections/")?
+        .strip_suffix("/auth-refresh")
+        .filter(|name| !name.is_empty() && !name.contains('/'))
 }
 
 async fn load_record(app: &App, token: &str) -> Result<Option<AuthContext>, String> {
