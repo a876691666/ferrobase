@@ -20,12 +20,23 @@ use crate::error::ApiError;
 /// M0 exposes `/api/health`; the fallback, CORS and security headers match
 /// PocketBase's defaults so the later route groups can be mounted unchanged.
 pub fn router(app: Arc<App>) -> Router {
+    let dev = app.config().dev;
+
+    // PocketBase serves the built dashboard at `/_/`. In dev it omits cache
+    // headers; otherwise reproduce the upstream 14-day policy exactly.
+    let mut ui_options = ferrobase_ui::UiOptions::pocketbase();
+    if dev {
+        ui_options.cache = ferrobase_ui::CachePolicy::Development;
+    }
+    let ui = ferrobase_ui::router_with(ui_options);
+
     Router::new()
         .route("/api/health", get(health).options(preflight))
         .fallback(not_found)
+        .with_state(app)
+        .merge(ui)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(cors))
-        .with_state(app)
 }
 
 #[derive(Debug, Serialize)]
@@ -147,16 +158,21 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, header};
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt;
 
+    static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
+
     async fn test_router() -> Router {
+        let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "ferrobase-api-test-{}-{}",
+            "ferrobase-api-test-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            id
         ));
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
         let mut app = App::new(config);
@@ -219,6 +235,37 @@ mod tests {
                 "data": {},
             })
         );
+    }
+
+    #[tokio::test]
+    async fn admin_ui_is_served_at_mount_root() {
+        let response = test_router()
+            .await
+            .oneshot(Request::builder().uri("/_/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&bytes);
+        assert!(html.contains("<!doctype html>"));
+        assert!(html.contains("<title>PocketBase</title>"));
+    }
+
+    #[tokio::test]
+    async fn admin_ui_bare_mount_redirects() {
+        let response = test_router()
+            .await
+            .oneshot(Request::builder().uri("/_").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/_/");
     }
 
     #[tokio::test]

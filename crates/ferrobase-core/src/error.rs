@@ -17,6 +17,9 @@ pub enum Error {
     /// Hook or plugin failure.
     #[error("hook error: {0}")]
     Hook(String),
+    /// Settings load/save failure.
+    #[error("settings error: {0}")]
+    Settings(String),
     /// Feature not yet implemented in the current milestone.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),

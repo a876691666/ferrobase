@@ -8,12 +8,14 @@
 
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
+use crate::settings::{Settings, SharedSettings};
 
 /// Event fired once after bootstrap completes.
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ pub struct App {
     db: Option<Database>,
     plugins: Vec<Arc<dyn Plugin>>,
     hooks: AppHooks,
+    settings: ArcSwap<Settings>,
     started_at: DateTime<Utc>,
 }
 
@@ -71,6 +74,7 @@ impl App {
             db: None,
             plugins: Vec::new(),
             hooks: AppHooks::default(),
+            settings: ArcSwap::from_pointee(Settings::default()),
             started_at: Utc::now(),
         }
     }
@@ -94,6 +98,9 @@ impl App {
         let db = Database::open(db_path).await?;
         db.ping().await?;
         self.db = Some(db);
+
+        let settings = Settings::load_or_create(self.db()).await?;
+        self.settings.store(Arc::new(settings));
 
         let plugins = self.plugins.clone();
         for plugin in &plugins {
@@ -141,6 +148,26 @@ impl App {
     #[must_use]
     pub fn try_db(&self) -> Option<&Database> {
         self.db.as_ref()
+    }
+
+    /// Returns a snapshot of the current settings.
+    #[must_use]
+    pub fn settings(&self) -> SharedSettings {
+        self.settings.load_full()
+    }
+
+    /// Reloads settings from `_params`, creating defaults when missing.
+    pub async fn reload_settings(&self) -> Result<SharedSettings> {
+        let settings = Arc::new(Settings::load_or_create(self.db()).await?);
+        self.settings.store(Arc::clone(&settings));
+        Ok(settings)
+    }
+
+    /// Persists settings and updates the in-memory snapshot.
+    pub async fn save_settings(&self, settings: Settings) -> Result<()> {
+        settings.save(self.db()).await?;
+        self.settings.store(Arc::new(settings));
+        Ok(())
     }
 
     /// Returns the hooks registry.
@@ -209,6 +236,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(dir.join("data.db").exists());
         assert!(app.try_db().is_some());
+        assert_eq!(app.settings().meta.app_name, "Acme");
 
         app.shutdown();
         assert!(app.try_db().is_none());

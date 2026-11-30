@@ -1,14 +1,21 @@
 //! SQLite access for Ferrobase.
 //!
 //! Uses native SQLite (via `rusqlite` + `bundled`) rather than a pure-Go
-//! implementation. The pool is intentionally explicit: PocketBase separates
-//! read and write connections, and later milestones mirror that with two
-//! pools. M0 exposes a single pool plus the bootstrap schema.
+//! implementation. The pool layout mirrors PocketBase: one serialized write
+//! connection plus a read pool. M0 shipped a single pool; M1 introduces the
+//! split because SQLite allows one writer but many concurrent readers under WAL.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, params};
+use tokio::sync::Mutex;
+
+/// Name of PocketBase's migration history table.
+pub const MIGRATIONS_TABLE: &str = "_migrations";
 
 /// Database errors.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +32,9 @@ pub enum Error {
     /// Pool construction error.
     #[error("sqlite pool build error: {0}")]
     Build(String),
+    /// Migration bookkeeping error.
+    #[error("migration error: {0}")]
+    Migration(String),
 }
 
 /// Result alias for this crate.
@@ -34,7 +44,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// `_migrations` tables.
 ///
 /// `IF NOT EXISTS` keeps an existing PocketBase `pb_data` directory openable.
-/// Field/collection table synchronization is implemented in M1.
+/// Field/collection table synchronization lives in `ferrobase-schema`.
 const BOOTSTRAP_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS _params (
     id      TEXT PRIMARY KEY DEFAULT ('r'||lower(hex(randomblob(7)))) NOT NULL,
@@ -102,11 +112,12 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// A clonable SQLite handle backed by a connection pool.
+/// A clonable SQLite handle with a serialized writer and a read pool.
 #[derive(Clone)]
 pub struct Database {
     path: PathBuf,
-    pool: Pool<SqliteManager>,
+    read_pool: Pool<SqliteManager>,
+    write: Arc<Mutex<Connection>>,
 }
 
 impl std::fmt::Debug for Database {
@@ -125,15 +136,21 @@ impl Database {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        let write_conn = Connection::open(&path)?;
+        configure(&write_conn)?;
+        write_conn.execute_batch(BOOTSTRAP_SCHEMA)?;
+
         let manager = SqliteManager { path: path.clone() };
-        let pool = Pool::builder(manager)
+        let read_pool = Pool::builder(manager)
             .max_size(8)
             .build()
             .map_err(|err| Error::Build(err.to_string()))?;
 
-        let db = Self { path, pool };
-        db.init_schema().await?;
-        Ok(db)
+        Ok(Self {
+            path,
+            read_pool,
+            write: Arc::new(Mutex::new(write_conn)),
+        })
     }
 
     /// Path of the SQLite file.
@@ -144,18 +161,38 @@ impl Database {
 
     /// Runs a short, blocking read against a pooled connection.
     ///
-    /// M1 moves long queries behind `spawn_blocking`; short bootstrap queries
-    /// are fine on the async worker during startup.
+    /// Long queries should be wrapped in `tokio::task::spawn_blocking` by the
+    /// caller; M1's record layer does that.
     pub async fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
         let conn = self
-            .pool
+            .read_pool
             .get()
             .await
             .map_err(|err| Error::Pool(err.to_string()))?;
         f(&conn).map_err(Error::Sqlite)
+    }
+
+    /// Runs a closure against the single serialized write connection.
+    pub async fn with_write<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.write.lock().await;
+        f(&mut conn).map_err(Error::Sqlite)
+    }
+
+    /// Runs a closure inside an immediate transaction on the write connection.
+    ///
+    /// The closure returns [`Result`]; an `Err` rolls the transaction back.
+    pub async fn transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.write.lock().await;
+        let tx = conn.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Returns the SQLite version string.
@@ -170,20 +207,179 @@ impl Database {
             .await?;
         Ok(())
     }
+}
 
-    async fn init_schema(&self) -> Result<()> {
-        self.with_conn(|conn| conn.execute_batch(BOOTSTRAP_SCHEMA))
-            .await
+/// One registered migration.
+///
+/// PocketBase's system migrations are Go functions; Ferrobase registers the
+/// equivalent Rust functions under the same file name so an existing
+/// `_migrations` history is not replayed.
+#[derive(Clone, Copy)]
+pub struct Migration {
+    /// File name recorded in `_migrations` (e.g. `1640988000_init.go`).
+    pub file: &'static str,
+    /// Forward migration.
+    pub up: fn(&Connection) -> rusqlite::Result<()>,
+    /// Reverse migration.
+    pub down: fn(&Connection) -> rusqlite::Result<()>,
+}
+
+impl std::fmt::Debug for Migration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Migration")
+            .field("file", &self.file)
+            .finish()
     }
+}
+
+/// Applies registered migrations in registration order.
+#[derive(Default)]
+pub struct MigrationsRunner {
+    migrations: Vec<Migration>,
+}
+
+impl MigrationsRunner {
+    /// Creates an empty runner.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a migration. Duplicate file names are ignored.
+    pub fn register(&mut self, migration: Migration) {
+        if self
+            .migrations
+            .iter()
+            .any(|existing| existing.file == migration.file)
+        {
+            return;
+        }
+        self.migrations.push(migration);
+    }
+
+    /// Registered migrations, in order.
+    #[must_use]
+    pub fn migrations(&self) -> &[Migration] {
+        &self.migrations
+    }
+
+    /// Returns the applied migration file names.
+    pub async fn applied(&self, db: &Database) -> Result<Vec<String>> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT file FROM {MIGRATIONS_TABLE} ORDER BY applied, file"
+            ))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// Applies all pending migrations in a single transaction per migration.
+    ///
+    /// Returns the file names that were applied.
+    pub async fn up(&self, db: &Database) -> Result<Vec<String>> {
+        let mut applied_names = Vec::new();
+        for migration in &self.migrations {
+            let exists: Option<i64> = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        &format!("SELECT applied FROM {MIGRATIONS_TABLE} WHERE file = ?1"),
+                        [migration.file],
+                        |row| row.get(0),
+                    )
+                    .map(Some)
+                    .or_else(|err| match err {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                        other => Err(other),
+                    })
+                })
+                .await?;
+
+            if exists.is_some() {
+                continue;
+            }
+
+            db.transaction(|tx| {
+                (migration.up)(tx)?;
+                tx.execute(
+                    &format!("INSERT INTO {MIGRATIONS_TABLE} (file, applied) VALUES (?1, ?2)"),
+                    params![migration.file, now_unix()],
+                )?;
+                Ok(())
+            })
+            .await?;
+            applied_names.push(migration.file.to_owned());
+        }
+        Ok(applied_names)
+    }
+
+    /// Reverts the last `steps` applied migrations (reverse registration order).
+    pub async fn down(&self, db: &Database, steps: usize) -> Result<Vec<String>> {
+        if steps == 0 {
+            return Ok(Vec::new());
+        }
+
+        let applied = self.applied(db).await?;
+        let mut reverted = Vec::new();
+
+        for migration in self.migrations.iter().rev() {
+            if reverted.len() >= steps {
+                break;
+            }
+            if !applied.iter().any(|file| file == migration.file) {
+                continue;
+            }
+
+            db.transaction(|tx| {
+                (migration.down)(tx)?;
+                tx.execute(
+                    &format!("DELETE FROM {MIGRATIONS_TABLE} WHERE file = ?1"),
+                    [migration.file],
+                )?;
+                Ok(())
+            })
+            .await?;
+            reverted.push(migration.file.to_owned());
+        }
+
+        Ok(reverted)
+    }
+
+    /// Returns the set of registered but unapplied file names.
+    pub async fn pending(&self, db: &Database) -> Result<Vec<String>> {
+        let applied: HashSet<String> = self.applied(db).await?.into_iter().collect();
+        Ok(self
+            .migrations
+            .iter()
+            .filter(|migration| !applied.contains(migration.file))
+            .map(|migration| migration.file.to_owned())
+            .collect())
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ferrobase-db-{name}-{}-{}",
+            std::process::id(),
+            now_unix()
+        ))
+    }
+
     #[tokio::test]
     async fn opens_and_creates_system_tables() {
-        let dir = std::env::temp_dir().join(format!("ferrobase-db-test-{}", std::process::id()));
+        let dir = temp_dir("open");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         let db = Database::open(dir.join("data.db")).await.expect("open db");
 
@@ -202,6 +398,100 @@ mod tests {
         assert!(tables.iter().any(|t| t == "_collections"));
         assert!(tables.iter().any(|t| t == "_migrations"));
         assert!(db.sqlite_version().await.expect("version").starts_with('3'));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn write_is_visible_to_read_pool() {
+        let dir = temp_dir("rw");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+
+        db.with_write(|conn| {
+            conn.execute(
+                "INSERT INTO _params (id, value) VALUES ('test', '{\"ok\":true}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert");
+
+        let value: String = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT value FROM _params WHERE id = 'test'", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .expect("read");
+        assert_eq!(value, "{\"ok\":true}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn create_a(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE TABLE mig_a (id INTEGER PRIMARY KEY)")
+    }
+
+    fn drop_a(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("DROP TABLE IF EXISTS mig_a")
+    }
+
+    fn create_b(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE TABLE mig_b (id INTEGER PRIMARY KEY)")
+    }
+
+    fn drop_b(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("DROP TABLE IF EXISTS mig_b")
+    }
+
+    fn failing(_conn: &Connection) -> rusqlite::Result<()> {
+        Err(rusqlite::Error::ExecuteReturnedResults)
+    }
+
+    #[tokio::test]
+    async fn migrations_apply_once_in_order_and_rollback_on_failure() {
+        let dir = temp_dir("migrations");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+
+        let mut runner = MigrationsRunner::new();
+        runner.register(Migration {
+            file: "1_init.go",
+            up: create_a,
+            down: drop_a,
+        });
+        runner.register(Migration {
+            file: "2_b.go",
+            up: create_b,
+            down: drop_b,
+        });
+
+        assert_eq!(
+            runner.pending(&db).await.unwrap(),
+            vec!["1_init.go", "2_b.go"]
+        );
+        assert_eq!(runner.up(&db).await.unwrap(), vec!["1_init.go", "2_b.go"]);
+        assert!(runner.up(&db).await.unwrap().is_empty());
+        assert_eq!(runner.applied(&db).await.unwrap().len(), 2);
+
+        assert_eq!(runner.down(&db, 1).await.unwrap(), vec!["2_b.go"]);
+        assert_eq!(runner.applied(&db).await.unwrap(), vec!["1_init.go"]);
+
+        // A failing migration must not be recorded.
+        runner.register(Migration {
+            file: "3_bad.go",
+            up: failing,
+            down: |_| Ok(()),
+        });
+        assert!(runner.up(&db).await.is_err());
+        // 2_b was re-applied before 3_bad failed; the failed migration is not recorded.
+        assert_eq!(
+            runner.applied(&db).await.unwrap(),
+            vec!["1_init.go", "2_b.go"]
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -30,8 +30,10 @@ ferrobase-core = { path = "crates/ferrobase-core" }
 ferrobase-db = { path = "crates/ferrobase-db" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }
 ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
+ferrobase-ui = { path = "crates/ferrobase-ui" }
 
 anyhow = "1"
+arc-swap = "1"
 axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
