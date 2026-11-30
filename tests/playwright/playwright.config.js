@@ -1,12 +1,23 @@
-// Playwright config for the optional Ferrobase admin-UI smoke test.
+// Playwright config for the optional Ferrobase admin-UI smoke suite.
 //
-// The test expects an already-running Ferrobase (or PocketBase) server:
+// The suite expects an already-running Ferrobase (or PocketBase) server with
+// the admin UI mounted:
 //
-//   FERROBASE_URL=http://127.0.0.1:8091 npx playwright test
+//   cd tests/playwright
+//   FERROBASE_URL=http://127.0.0.1:8091 \
+//   CHROMIUM_PATH="/path/to/Google Chrome for Testing" \
+//   npx playwright test
 //
-// No webServer block on purpose: this harness must not build or start servers,
-// and the Rust server currently only exposes /api/health (M0).
+// No webServer block on purpose: the Rust server lifecycle belongs to the
+// caller (scripts/compat/oracle.sh, CI, or a local shell), and CI should be able
+// to point this suite at any already-running server.
 const { defineConfig, devices } = require('@playwright/test');
+
+// Playwright and the cached Chromium build do not have to come from the same
+// release. Setting CHROMIUM_PATH makes the suite launch an existing Chrome for
+// Testing binary via `executablePath` instead of downloading the exact browser
+// revision that the installed @playwright/test expects.
+const chromiumExecutablePath = process.env.CHROMIUM_PATH || undefined;
 
 module.exports = defineConfig({
   testDir: './tests',
@@ -22,7 +33,12 @@ module.exports = defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: chromiumExecutablePath
+          ? { executablePath: chromiumExecutablePath }
+          : {},
+      },
     },
   ],
 });
