@@ -38,6 +38,12 @@ pub fn system_collections() -> Result<Vec<Collection>> {
 /// Creates the bootstrap collection rows and their SQL tables when
 /// `_collections` is empty. Existing PocketBase data is left untouched; missing
 /// tables are recreated (so an interrupted first bootstrap is recoverable).
+///
+/// After the schema exists it also records PocketBase v0.42.3's built-in
+/// migration history (`_migrations` rows), so a data directory created by
+/// Ferrobase can be opened by the Go binary without replaying `init`. Existing
+/// Go histories are not modified; see
+/// [`ferrobase_db::seed_pocketbase_system_migrations`].
 pub async fn bootstrap(db: &Database) -> Result<()> {
     let collections = system_collections()?;
 
@@ -71,7 +77,12 @@ pub async fn bootstrap(db: &Database) -> Result<()> {
         Ok(())
     })
     .await
-    .map_err(Error::Db)
+    .map_err(Error::Db)?;
+
+    ferrobase_db::seed_pocketbase_system_migrations(db)
+        .await
+        .map_err(Error::Db)?;
+    Ok(())
 }
 
 /// Loads all collections ordered by name.

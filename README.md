@@ -87,6 +87,15 @@ binary knows about. Go system migrations found in a real PocketBase `pb_data`
 (for example `1640988000_init.go`) are listed by `history` and reported by
 `down` instead of being faked.
 
+Bootstrap also records PocketBase v0.42.3's eight built-in system migrations in
+`_migrations` (with Unix-microsecond `applied` values), because Ferrobase
+materialises the same schema directly instead of running the Go functions. This
+makes a Ferrobase-created `pb_data` — and its backups — openable by the Go
+binary; without those rows Go replays `1640988000_init.go` and fails with
+`table '_params' already exists`. Existing Go histories are left untouched, and
+files under `pb_migrations/` are never marked applied by bootstrap. Verify the
+reverse direction with `scripts/compat/go_boot_rust_dir.sh`.
+
 ## Workspace
 
 ```text
