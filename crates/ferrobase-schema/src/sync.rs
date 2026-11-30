@@ -1,0 +1,860 @@
+//! Physical SQLite synchronization for collection record tables and views.
+//!
+//! This is a Rust port of PocketBase's
+//! `core/collection_record_table_sync.go` plus the table/view primitives from
+//! `core/db_builder.go` and `core/view.go`:
+//!
+//! - create the records table and its indexes on collection create;
+//! - on update: rename the table, drop removed columns, add new columns,
+//!   rename columns (via temporary names to avoid swap collisions), normalize
+//!   single <-> multiple value conversions, then recreate the indexes;
+//! - on delete: drop the table;
+//! - for `view` collections: (re)create a SQLite `VIEW` from the query.
+//!
+//! All mutations run in a transaction and every action is recorded in a
+//! [`SyncReport`] for tests/logging.
+
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+use crate::collection::{Collection, CollectionType};
+use crate::error::SchemaError;
+use crate::field::Field;
+use crate::field_type::FieldType;
+use crate::index::IndexExpr;
+use crate::util::pseudorandom_string;
+
+/// Maximum length of a generated index name (SQLite's limit).
+const MAX_INDEX_NAME_LENGTH: usize = 64;
+
+/// A single physical schema change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOperation {
+    /// A records table was created.
+    CreateTable {
+        /// Table name.
+        table: String,
+        /// Column names, sorted alphabetically (PocketBase sorts them too).
+        columns: Vec<String>,
+    },
+    /// A records table was renamed (collection rename).
+    RenameTable {
+        /// Previous table name.
+        from: String,
+        /// New table name.
+        to: String,
+    },
+    /// A column was dropped.
+    DropColumn {
+        /// Table name.
+        table: String,
+        /// Dropped column name.
+        column: String,
+    },
+    /// A column was added (with a temporary name before the final rename).
+    AddColumn {
+        /// Table name.
+        table: String,
+        /// Final column name.
+        column: String,
+        /// SQL column definition.
+        column_type: String,
+    },
+    /// A column was renamed.
+    RenameColumn {
+        /// Table name.
+        table: String,
+        /// Previous column name.
+        from: String,
+        /// New column name.
+        to: String,
+    },
+    /// Existing values were normalized after a single/multiple change.
+    NormalizeValues {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+        /// Whether the field now stores multiple values.
+        to_multiple: bool,
+        /// Number of updated rows.
+        rows_affected: usize,
+    },
+    /// An index was dropped.
+    DropIndex {
+        /// Index name.
+        name: String,
+    },
+    /// An index was created.
+    CreateIndex {
+        /// Index name.
+        name: String,
+        /// Full `CREATE INDEX` SQL.
+        sql: String,
+    },
+    /// A view was created or replaced.
+    CreateView {
+        /// View name.
+        view: String,
+    },
+    /// A view was dropped.
+    DropView {
+        /// View name.
+        view: String,
+    },
+}
+
+/// Report of the operations applied by [`sync_table`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Applied operations, in execution order.
+    pub operations: Vec<SyncOperation>,
+}
+
+impl SyncReport {
+    /// Returns `true` when no operation was applied.
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
+    /// Returns the number of applied operations.
+    pub fn len(&self) -> usize {
+        self.operations.len()
+    }
+
+    fn push(&mut self, operation: SyncOperation) {
+        self.operations.push(operation);
+    }
+}
+
+/// A column as reported by `PRAGMA table_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    /// Column name.
+    pub name: String,
+    /// Declared SQL type.
+    pub column_type: String,
+    /// Whether the column has a `NOT NULL` constraint.
+    pub not_null: bool,
+    /// Declared default value.
+    pub default_value: Option<String>,
+    /// Whether the column is part of the primary key.
+    pub primary_key: bool,
+}
+
+/// An index as reported by `PRAGMA index_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableIndexInfo {
+    /// Index name.
+    pub name: String,
+    /// Whether the index is unique.
+    pub unique: bool,
+    /// Index origin (`c` created, `u` unique constraint, `pk` primary key).
+    pub origin: String,
+    /// The original `CREATE INDEX` SQL, when available.
+    pub sql: Option<String>,
+}
+
+/// Quotes a SQL identifier with backticks (PocketBase's `dbx` quoting).
+pub fn quote_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Ensures that `name` is a non-empty identifier suitable for a table name.
+pub fn validate_identifier(name: &str) -> Result<(), SchemaError> {
+    if name.is_empty() || name.contains('\0') || name.contains('.') {
+        return Err(SchemaError::InvalidIdentifier(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Synchronizes the physical table/view backing `new` with the previously
+/// persisted `old` collection.
+///
+/// Passing `None` as `old` creates the table (or view). For existing tables the
+/// diff is applied: renamed table/columns, added/removed columns, single <->
+/// multiple value normalization and index recreation.
+pub fn sync_table(
+    conn: &Connection,
+    old: Option<&Collection>,
+    new: &Collection,
+) -> Result<SyncReport, SchemaError> {
+    validate_identifier(&new.name)?;
+
+    if new.is_view() {
+        return sync_view(conn, old, new);
+    }
+
+    if !new.collection_type.is_known() {
+        return Err(SchemaError::UnknownCollectionType(
+            new.collection_type.to_string(),
+        ));
+    }
+
+    // PocketBase rejects field type changes during validation; detect them here
+    // as well so we never silently leave a stale column type behind.
+    if let Some(old) = old {
+        for new_field in &new.fields {
+            if let Some(old_field) = old.field_by_id(&new_field.id)
+                && old_field.field_type != new_field.field_type
+            {
+                return Err(SchemaError::InvalidFieldType(format!(
+                    "field {:?} cannot change type from {} to {}",
+                    new_field.name, old_field.field_type, new_field.field_type
+                )));
+            }
+        }
+    }
+
+    let mut report = SyncReport::default();
+
+    let create = match old {
+        None => true,
+        Some(old) => !table_exists(conn, &old.name)?,
+    };
+
+    if create {
+        let tx = conn.unchecked_transaction()?;
+        create_table(&tx, new, &mut report)?;
+        create_indexes(&tx, new, &mut report)?;
+        tx.commit()?;
+        run_optimize(conn);
+        return Ok(report);
+    }
+
+    let old = old.ok_or_else(|| {
+        SchemaError::InvalidCollection("missing old collection for table update".to_owned())
+    })?;
+
+    let need_indexes_update = !old.name.eq_ignore_ascii_case(&new.name)
+        || old.fields != new.fields
+        || old.indexes != new.indexes;
+
+    let tx = conn.unchecked_transaction()?;
+
+    if need_indexes_update {
+        drop_collection_indexes(&tx, old, &mut report)?;
+    }
+
+    if !old.name.eq_ignore_ascii_case(&new.name) {
+        let sql = format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quote_identifier(&old.name),
+            quote_identifier(&new.name)
+        );
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::RenameTable {
+            from: old.name.clone(),
+            to: new.name.clone(),
+        });
+    }
+
+    // Drop removed columns (matched by stable field id).
+    for old_field in &old.fields {
+        if new.field_by_id(&old_field.id).is_some() {
+            continue;
+        }
+        let sql = format!(
+            "ALTER TABLE {} DROP COLUMN {}",
+            quote_identifier(&new.name),
+            quote_identifier(&old_field.name)
+        );
+        tx.execute_batch(&sql).map_err(SchemaError::Sqlite)?;
+        report.push(SyncOperation::DropColumn {
+            table: new.name.clone(),
+            column: old_field.name.clone(),
+        });
+    }
+
+    // Add new columns and rename existing ones through temporary names so that
+    // column name swaps (e.g. "name","title" -> "title","name") are unambiguous.
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for field in &new.fields {
+        let old_field = old.field_by_id(&field.id);
+        match old_field {
+            None => {
+                let temp_name = format!("{}{}", field.name, pseudorandom_string(5));
+                let column_type = field.column_type()?;
+                let sql = format!(
+                    "ALTER TABLE {} ADD COLUMN {} {}",
+                    quote_identifier(&new.name),
+                    quote_identifier(&temp_name),
+                    column_type
+                );
+                tx.execute_batch(&sql)?;
+                report.push(SyncOperation::AddColumn {
+                    table: new.name.clone(),
+                    column: field.name.clone(),
+                    column_type,
+                });
+                renames.push((temp_name, field.name.clone()));
+            }
+            Some(old_field) if old_field.name != field.name => {
+                let temp_name = format!("{}{}", field.name, pseudorandom_string(5));
+                let sql = format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    quote_identifier(&new.name),
+                    quote_identifier(&old_field.name),
+                    quote_identifier(&temp_name)
+                );
+                tx.execute_batch(&sql)?;
+                renames.push((temp_name, field.name.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+
+    for (temp_name, actual_name) in renames {
+        let sql = format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            quote_identifier(&new.name),
+            quote_identifier(&temp_name),
+            quote_identifier(&actual_name)
+        );
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::RenameColumn {
+            table: new.name.clone(),
+            from: temp_name,
+            to: actual_name,
+        });
+    }
+
+    normalize_single_vs_multiple(&tx, old, new, &mut report)?;
+
+    if need_indexes_update {
+        create_indexes(&tx, new, &mut report)?;
+    }
+
+    tx.commit()?;
+    run_optimize(conn);
+
+    Ok(report)
+}
+
+fn create_table(
+    tx: &Transaction<'_>,
+    collection: &Collection,
+    report: &mut SyncReport,
+) -> Result<(), SchemaError> {
+    if collection.fields.is_empty() {
+        return Err(SchemaError::InvalidCollection(format!(
+            "cannot create table {:?}: collection has no fields",
+            collection.name
+        )));
+    }
+
+    let mut columns: Vec<(&str, String)> = Vec::with_capacity(collection.fields.len());
+    for field in &collection.fields {
+        columns.push((field.name.as_str(), field.column_type()?));
+    }
+    columns.sort_by(|left, right| left.0.cmp(right.0));
+
+    let definitions = columns
+        .iter()
+        .map(|(name, column_type)| format!("{} {}", quote_identifier(name), column_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let sql = format!(
+        "CREATE TABLE {} ({})",
+        quote_identifier(&collection.name),
+        definitions
+    );
+    tx.execute_batch(&sql)?;
+
+    report.push(SyncOperation::CreateTable {
+        table: collection.name.clone(),
+        columns: columns.iter().map(|(name, _)| (*name).to_owned()).collect(),
+    });
+
+    Ok(())
+}
+
+fn create_indexes(
+    tx: &Transaction<'_>,
+    collection: &Collection,
+    report: &mut SyncReport,
+) -> Result<(), SchemaError> {
+    if collection.is_view() {
+        return Ok(());
+    }
+
+    for raw in &collection.indexes {
+        let mut parsed = IndexExpr::parse(raw);
+        parsed.table_name = collection.name.clone();
+        if !parsed.is_valid() {
+            return Err(SchemaError::InvalidIndex(raw.clone()));
+        }
+        let sql = parsed.build();
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::CreateIndex {
+            name: parsed.index_name.clone(),
+            sql,
+        });
+    }
+
+    // Honor the optional `unique: true` field flag (not part of Go's model, but
+    // accepted for client compatibility) by materializing a unique index.
+    for field in &collection.fields {
+        if !field.is_unique() {
+            continue;
+        }
+        if collection.unique_index_for(&field.name).is_some() {
+            continue;
+        }
+        let mut name = format!("idx_{}_{}", field.name, collection.id);
+        if name.len() > MAX_INDEX_NAME_LENGTH {
+            name.truncate(MAX_INDEX_NAME_LENGTH);
+        }
+        let sql = format!(
+            "CREATE UNIQUE INDEX {} ON {} ({})",
+            quote_identifier(&name),
+            quote_identifier(&collection.name),
+            quote_identifier(&field.name)
+        );
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::CreateIndex { name, sql });
+    }
+
+    Ok(())
+}
+
+fn drop_collection_indexes(
+    tx: &Transaction<'_>,
+    collection: &Collection,
+    report: &mut SyncReport,
+) -> Result<(), SchemaError> {
+    if collection.is_view() {
+        return Ok(());
+    }
+
+    for raw in &collection.indexes {
+        let parsed = IndexExpr::parse(raw);
+        if parsed.index_name.is_empty() {
+            return Err(SchemaError::InvalidIndex(raw.clone()));
+        }
+        let sql = format!(
+            "DROP INDEX IF EXISTS {}",
+            quote_identifier(&parsed.index_name)
+        );
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::DropIndex {
+            name: parsed.index_name,
+        });
+    }
+
+    // Drop generated unique-field indexes as well.
+    for field in &collection.fields {
+        if !field.is_unique() || collection.unique_index_for(&field.name).is_some() {
+            continue;
+        }
+        let mut name = format!("idx_{}_{}", field.name, collection.id);
+        if name.len() > MAX_INDEX_NAME_LENGTH {
+            name.truncate(MAX_INDEX_NAME_LENGTH);
+        }
+        let sql = format!("DROP INDEX IF EXISTS {}", quote_identifier(&name));
+        tx.execute_batch(&sql)?;
+        report.push(SyncOperation::DropIndex { name });
+    }
+
+    Ok(())
+}
+
+/// Converts existing values when a field switches between single and multiple.
+fn normalize_single_vs_multiple(
+    tx: &Transaction<'_>,
+    old: &Collection,
+    new: &Collection,
+    report: &mut SyncReport,
+) -> Result<(), SchemaError> {
+    if new.is_view() {
+        return Ok(());
+    }
+
+    let mut views: Vec<(String, String)> = Vec::new();
+    let mut statement =
+        tx.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        views.push(row?);
+    }
+    drop(statement);
+
+    let mut views_dropped = false;
+
+    for new_field in &new.fields {
+        let Some(old_field) = old.field_by_id(&new_field.id) else {
+            continue;
+        };
+        if !new_field.field_type.supports_multiple() || !old_field.field_type.supports_multiple() {
+            continue;
+        }
+        let old_multiple = old_field.is_multiple();
+        let new_multiple = new_field.is_multiple();
+        if old_multiple == new_multiple {
+            continue;
+        }
+
+        // Drop all views to prevent "error in view" during the column swap.
+        if !views_dropped {
+            for (name, _) in &views {
+                tx.execute_batch(&format!("DROP VIEW IF EXISTS {}", quote_identifier(name)))?;
+            }
+            views_dropped = true;
+        }
+
+        let column = &new_field.name;
+        let temp_name = format!("_{}{}", new_field.name, pseudorandom_string(5));
+
+        let sql = format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            quote_identifier(&new.name),
+            quote_identifier(column),
+            quote_identifier(&temp_name)
+        );
+        tx.execute_batch(&sql)?;
+
+        let column_type = new_field.column_type()?;
+        let sql = format!(
+            "ALTER TABLE {} ADD COLUMN {} {}",
+            quote_identifier(&new.name),
+            quote_identifier(column),
+            column_type
+        );
+        tx.execute_batch(&sql)?;
+
+        let copy_sql = if !old_multiple && new_multiple {
+            format!(
+                "UPDATE {} SET {} = (
+                    CASE
+                        WHEN COALESCE({}, '') = ''
+                        THEN '[]'
+                        ELSE (
+                            CASE
+                                WHEN json_valid({}) AND json_type({}) = 'array'
+                                THEN {}
+                                ELSE json_array({})
+                            END
+                        )
+                    END
+                )",
+                quote_identifier(&new.name),
+                quote_identifier(column),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+            )
+        } else {
+            format!(
+                "UPDATE {} SET {} = (
+                    CASE
+                        WHEN COALESCE({}, '[]') = '[]'
+                        THEN ''
+                        ELSE (
+                            CASE
+                                WHEN json_valid({}) AND json_type({}) = 'array'
+                                THEN COALESCE(json_extract({}, '$[#-1]'), '')
+                                ELSE {}
+                            END
+                        )
+                    END
+                )",
+                quote_identifier(&new.name),
+                quote_identifier(column),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+                quote_identifier(&temp_name),
+            )
+        };
+        let rows_affected = tx.execute(&copy_sql, [])?;
+
+        let sql = format!(
+            "ALTER TABLE {} DROP COLUMN {}",
+            quote_identifier(&new.name),
+            quote_identifier(&temp_name)
+        );
+        tx.execute_batch(&sql)?;
+
+        report.push(SyncOperation::NormalizeValues {
+            table: new.name.clone(),
+            column: column.clone(),
+            to_multiple: new_multiple,
+            rows_affected,
+        });
+    }
+
+    if views_dropped {
+        for (_, sql) in views {
+            tx.execute_batch(&sql)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn sync_view(
+    conn: &Connection,
+    old: Option<&Collection>,
+    new: &Collection,
+) -> Result<SyncReport, SchemaError> {
+    let query = new.view_query();
+    crate::collection::validate_view_query(query).map_err(SchemaError::InvalidViewQuery)?;
+    let query = query.trim().trim_end_matches(';').trim();
+
+    let mut report = SyncReport::default();
+    let tx = conn.unchecked_transaction()?;
+
+    if let Some(old) = old
+        && old.is_view()
+        && !old.name.eq_ignore_ascii_case(&new.name)
+    {
+        tx.execute_batch(&format!(
+            "DROP VIEW IF EXISTS {}",
+            quote_identifier(&old.name)
+        ))?;
+        report.push(SyncOperation::DropView {
+            view: old.name.clone(),
+        });
+    }
+
+    tx.execute_batch(&format!(
+        "DROP VIEW IF EXISTS {}",
+        quote_identifier(&new.name)
+    ))?;
+
+    let sql = format!(
+        "CREATE VIEW {} AS SELECT * FROM ({})",
+        quote_identifier(&new.name),
+        query
+    );
+    tx.execute_batch(&sql)?;
+    report.push(SyncOperation::CreateView {
+        view: new.name.clone(),
+    });
+
+    tx.commit()?;
+    Ok(report)
+}
+
+/// Drops the physical table or view backing a collection.
+///
+/// Views are dropped with `DROP VIEW`, tables with `DROP TABLE IF EXISTS`.
+pub fn delete_table(conn: &Connection, name: &str) -> Result<(), SchemaError> {
+    validate_identifier(name)?;
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1) LIMIT 1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let sql = match kind.as_deref() {
+        Some("view") => format!("DROP VIEW IF EXISTS {}", quote_identifier(name)),
+        _ => format!("DROP TABLE IF EXISTS {}", quote_identifier(name)),
+    };
+    conn.execute_batch(&sql)?;
+    Ok(())
+}
+
+/// Deletes all rows from the collection table (`DELETE FROM`).
+pub fn truncate_table(conn: &Connection, name: &str) -> Result<usize, SchemaError> {
+    validate_identifier(name)?;
+    let sql = format!("DELETE FROM {}", quote_identifier(name));
+    Ok(conn.execute(&sql, [])?)
+}
+
+/// Checks whether a table or view with the given name exists (case
+/// insensitive).
+pub fn table_exists(conn: &Connection, name: &str) -> Result<bool, SchemaError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1) LIMIT 1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+/// Returns the columns of a table or view.
+pub fn table_columns(conn: &Connection, name: &str) -> Result<Vec<ColumnInfo>, SchemaError> {
+    let mut statement =
+        conn.prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)")?;
+    let rows = statement.query_map([name], |row| {
+        Ok(ColumnInfo {
+            name: row.get(0)?,
+            column_type: row.get(1)?,
+            not_null: row.get::<_, i64>(2)? != 0,
+            default_value: row.get(3)?,
+            primary_key: row.get::<_, i64>(4)? != 0,
+        })
+    })?;
+
+    let mut columns = Vec::new();
+    for row in rows {
+        columns.push(row?);
+    }
+    Ok(columns)
+}
+
+/// Returns the indexes of a table.
+pub fn table_indexes(conn: &Connection, name: &str) -> Result<Vec<TableIndexInfo>, SchemaError> {
+    let mut statement = conn.prepare(
+        "SELECT il.name, il.\"unique\", il.origin, sm.sql
+         FROM pragma_index_list(?1) AS il
+         LEFT JOIN sqlite_master AS sm ON sm.name = il.name AND sm.type = 'index'",
+    )?;
+    let rows = statement.query_map([name], |row| {
+        Ok(TableIndexInfo {
+            name: row.get(0)?,
+            unique: row.get::<_, i64>(1)? != 0,
+            origin: row.get(2)?,
+            sql: row.get(3)?,
+        })
+    })?;
+
+    let mut indexes = Vec::new();
+    for row in rows {
+        indexes.push(row?);
+    }
+    Ok(indexes)
+}
+
+/// Derives a view collection's fields from the actual SQLite view schema.
+///
+/// PocketBase derives the exact original field types by parsing the query
+/// against the collections cache. Without an app here, this helper maps the
+/// SQLite declared column types to fields and falls back to a `json` field
+/// (PocketBase's `defaultViewField`).
+///
+/// The `id` column becomes the required text primary key field.
+pub fn materialize_view_fields(
+    conn: &Connection,
+    collection: &mut Collection,
+) -> Result<(), SchemaError> {
+    let query = collection.view_query().trim().trim_end_matches(';').trim();
+    crate::collection::validate_view_query(query).map_err(SchemaError::InvalidViewQuery)?;
+
+    let temp_name = format!("_fb_view_{}", pseudorandom_string(6));
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "CREATE VIEW {} AS SELECT * FROM ({})",
+        quote_identifier(&temp_name),
+        query
+    ))?;
+    let columns = table_columns(&tx, &temp_name)?;
+    tx.execute_batch(&format!(
+        "DROP VIEW IF EXISTS {}",
+        quote_identifier(&temp_name)
+    ))?;
+    tx.commit()?;
+
+    let mut fields = Vec::with_capacity(columns.len());
+    for column in columns {
+        let mut field = view_field_for_column(&column);
+        field.id = crate::util::field_id_checksum(field.field_type.as_str(), &column.name);
+        fields.push(field);
+    }
+    collection.fields = fields;
+    Ok(())
+}
+
+fn view_field_for_column(column: &ColumnInfo) -> Field {
+    if column.name == "id" {
+        return Field::text("id")
+            .with_system(true)
+            .with_required(true)
+            .with_option("primaryKey", serde_json::json!(true))
+            .with_option(
+                "pattern",
+                serde_json::json!(crate::collection::DEFAULT_RECORD_ID_PATTERN),
+            );
+    }
+
+    let declared = column.column_type.to_ascii_uppercase();
+    if declared.contains("INT") {
+        Field::number(&column.name).with_option("onlyInt", serde_json::json!(true))
+    } else if declared.contains("REAL") || declared.contains("FLOA") || declared.contains("DOUB") {
+        Field::number(&column.name)
+    } else if declared.contains("BOOL") {
+        Field::bool(&column.name)
+    } else if declared.contains("JSON") {
+        Field::json(&column.name)
+    } else if declared.contains("TEXT") || declared.contains("CHAR") || declared.contains("CLOB") {
+        Field::text(&column.name)
+    } else if declared.contains("BLOB") {
+        Field::json(&column.name)
+    } else {
+        // PocketBase's `defaultViewField` fallback.
+        Field::json(&column.name)
+    }
+}
+
+fn run_optimize(conn: &Connection) {
+    // Matches PocketBase's post-sync `PRAGMA optimize`; failures are harmless.
+    let _ = conn.execute_batch("PRAGMA optimize");
+}
+
+/// Returns the SQL DDL that [`sync_table`] would create for a fresh collection.
+///
+/// Useful for tests and diagnostics; it does not touch the database.
+pub fn create_table_sql(collection: &Collection) -> Result<String, SchemaError> {
+    if collection.is_view() {
+        return Ok(format!(
+            "CREATE VIEW {} AS SELECT * FROM ({})",
+            quote_identifier(&collection.name),
+            collection.view_query().trim().trim_end_matches(';').trim()
+        ));
+    }
+
+    let mut columns: Vec<(&str, String)> = Vec::with_capacity(collection.fields.len());
+    for field in &collection.fields {
+        columns.push((field.name.as_str(), field.column_type()?));
+    }
+    columns.sort_by(|left, right| left.0.cmp(right.0));
+    let definitions = columns
+        .iter()
+        .map(|(name, column_type)| format!("{} {}", quote_identifier(name), column_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "CREATE TABLE {} ({})",
+        quote_identifier(&collection.name),
+        definitions
+    ))
+}
+
+/// The `FieldType`s supported by the physical sync.
+pub fn is_supported_field_type(field_type: FieldType) -> bool {
+    matches!(
+        field_type,
+        FieldType::Text
+            | FieldType::Number
+            | FieldType::Bool
+            | FieldType::Email
+            | FieldType::Url
+            | FieldType::Date
+            | FieldType::Autodate
+            | FieldType::Select
+            | FieldType::File
+            | FieldType::Relation
+            | FieldType::Json
+            | FieldType::Editor
+            | FieldType::GeoPoint
+            | FieldType::Password
+    )
+}
+
+/// Returns `true` when the collection uses a physical SQL table.
+pub fn has_records_table(collection: &Collection) -> bool {
+    matches!(
+        collection.collection_type,
+        CollectionType::Base | CollectionType::Auth
+    )
+}
