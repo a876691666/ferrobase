@@ -12,6 +12,7 @@ use ferrobase_realtime::{
 };
 use serde_json::json;
 
+use crate::auth::AuthContext;
 use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -19,15 +20,23 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Dispatches GET (SSE), POST (subscribe) and OPTIONS.
 pub(crate) async fn dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
     match *request.method() {
-        Method::GET => connect(State(app)).await,
+        Method::GET => connect(State(app), request).await,
         Method::POST => subscribe(State(app), request).await,
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
 }
 
-async fn connect(State(app): State<Arc<App>>) -> Response {
+async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
     let client = Arc::new(Client::new());
+    if let Some(auth) = request.extensions().get::<AuthContext>() {
+        client.set_auth_id(Some(auth.record.id.clone()));
+        client.set_metadata("fbSuperuser", serde_json::json!(auth.record.is_superuser()));
+        client.set_metadata(
+            "fbAuthCollection",
+            serde_json::json!(auth.record.collection_id),
+        );
+    }
 
     match RealtimeSse::connect(app.realtime_broker(), client) {
         Ok(stream) => {
@@ -44,6 +53,10 @@ async fn connect(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
+    let auth_id = request
+        .extensions()
+        .get::<AuthContext>()
+        .map(|auth| auth.record.id.clone());
     let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
         Ok(body) => body,
         Err(_) => return bad_request().into_response(),
@@ -62,7 +75,7 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     match app.realtime_broker().update_subscriptions(
         validated.client_id(),
         validated.subscriptions(),
-        None,
+        auth_id,
     ) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(BrokerError::ClientNotFound { .. }) => ApiError::new(

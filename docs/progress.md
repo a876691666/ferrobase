@@ -177,3 +177,19 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `Last-Modified`, `If-Modified-Since` (`304`) and advertises `Accept-Ranges`.
 - Verified: multipart create/update of `docs.attachment` saves and serves the
   file; `Range: bytes=0-4` returns `206` with `Content-Range: bytes 0-4/15`.
+
+## 2026-11-30 — realtime record broadcasts
+
+- `GET /api/realtime` now binds the connection's auth record (id, collection,
+  superuser flag) to the realtime client; `POST /api/realtime` passes the same
+  auth to the broker, so switching subscriptions with a different auth matches
+  PocketBase's `403` "authorization don't match" behavior.
+- Record create/update/delete broadcast `{"record":...,"action":...}` to matching
+  exact/wildcard/deprecated topics, gated by the collection view rule per client
+  (superusers bypass; anonymous clients only get public rules for the specific
+  record).
+- Verified live: superuser SSE receives `posts2/*` create; anonymous SSE
+  receives `pubnotes/*` create for `viewRule=""`; anonymous SSE gets no event for
+  a private `viewRule=null` collection.
+- Known gaps: wildcard subscriptions are filtered with the view rule (not list
+  rule); `?filter=`/`?expand=`/`?fields=` subscription options are not applied.

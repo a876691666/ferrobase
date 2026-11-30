@@ -215,6 +215,13 @@ async fn view(
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
             }
+            broadcast_record(
+                &app,
+                &collection,
+                &record,
+                ferrobase_realtime::RecordAction::Update,
+            )
+            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -304,6 +311,13 @@ async fn create(
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
             }
+            broadcast_record(
+                &app,
+                &collection,
+                &record,
+                ferrobase_realtime::RecordAction::Create,
+            )
+            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::internal("Something went wrong while processing your request.")
@@ -413,6 +427,13 @@ async fn update(
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
             }
+            broadcast_record(
+                &app,
+                &collection,
+                &record,
+                ferrobase_realtime::RecordAction::Update,
+            )
+            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -448,15 +469,49 @@ async fn delete(
     }
 
     let table = quote_identifier(&collection.name);
+    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
+    let id_for_query = id.clone();
+    let collection_for_query = Arc::clone(&collection);
+    let existing = app
+        .db()
+        .with_conn(move |conn| {
+            query_one(
+                conn,
+                &select_sql,
+                &[SqlValue::Text(id_for_query)],
+                &collection_for_query,
+            )
+        })
+        .await;
+    let existing = match existing {
+        Ok(Some(record)) => record,
+        Ok(None) => return ApiError::not_found().into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "load record for delete failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+
     let sql = format!("DELETE FROM {table} WHERE id = ?1");
+    let id_for_delete = id.clone();
     let result = app
         .db()
-        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id)]))
+        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id_for_delete)]))
         .await;
 
     match result {
         Ok(0) => ApiError::not_found().into_response(),
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            broadcast_record(
+                &app,
+                &collection,
+                &existing,
+                ferrobase_realtime::RecordAction::Delete,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, "delete record failed");
             ApiError::bad_request("Failed to delete record.").into_response()
@@ -1012,6 +1067,78 @@ fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &s
         }
     }
     ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
+}
+
+async fn broadcast_record(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    action: ferrobase_realtime::RecordAction,
+) {
+    let Ok(message) =
+        ferrobase_realtime::Message::record("", action, Value::Object(record.clone()))
+    else {
+        return;
+    };
+    let prefixes = ferrobase_realtime::topic::record_broadcast_prefixes(
+        &collection.id,
+        &collection.name,
+        record.get("id").and_then(Value::as_str).unwrap_or_default(),
+    );
+    let broker = app.realtime_broker();
+
+    for prefix in prefixes {
+        for client in broker.clients().values() {
+            if !client_can_view(app, collection, record, client).await {
+                continue;
+            }
+            for subscription in client
+                .subscriptions_matching(&[prefix.as_str()])
+                .into_keys()
+            {
+                let _ = client.send(ferrobase_realtime::Message {
+                    name: subscription,
+                    data: message.data.clone(),
+                });
+            }
+        }
+    }
+}
+
+async fn client_can_view(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    client: &ferrobase_realtime::Client,
+) -> bool {
+    if client
+        .metadata("fbSuperuser")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    let auth_context = client.auth_id().map(|id| AuthContext {
+        record: crate::auth::AuthRecord {
+            id,
+            collection_id: client
+                .metadata("fbAuthCollection")
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            collection_name: String::new(),
+        },
+        token: String::new(),
+    });
+    match collection.view_rule.as_deref() {
+        None => false,
+        Some("") => true,
+        Some(rule) => {
+            let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+            record_satisfies_rule(app, collection, id, rule, auth_context.as_ref())
+                .await
+                .unwrap_or(false)
+        }
+    }
 }
 
 async fn expand_record(
