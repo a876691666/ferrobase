@@ -440,3 +440,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   matches Go byte-for-byte.
 - `ferrobase-api` now has **190 tests**; workspace and Go differential
   **16/16** remain green.
+
+## 2026-11-30 — admin UI Range support
+
+- `ferrobase-ui` now honors a single HTTP `Range` for embedded dashboard
+  assets: `206` + `Content-Range`/`Accept-Ranges`, suffix/open ranges, and full
+  `200` responses advertise `Accept-Ranges: bytes`. Verified
+  `/_/libs/shablon/shablon.iife.js` with `bytes=0-9` → `206`, 10 bytes,
+  `bytes 0-9/8007`.

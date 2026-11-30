@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use tower_http::compression::CompressionLayer;
@@ -179,6 +179,12 @@ impl Ui {
     /// a custom prefix or through a non-axum router.
     #[must_use]
     pub fn response(&self, path: &str) -> Response {
+        self.response_with_headers(path, &HeaderMap::new())
+    }
+
+    /// Like [`Ui::response`], but honors a single HTTP `Range` request.
+    #[must_use]
+    pub fn response_with_headers(&self, path: &str, headers: &HeaderMap) -> Response {
         let raw = path.trim_start_matches('/');
         let trailing_slash = raw.is_empty() || raw.ends_with('/');
         let Some(normalized) = normalize_relative(raw) else {
@@ -209,7 +215,7 @@ impl Ui {
             // Only directories that actually contain an index.html are
             // servable (PocketBase's dist has one, at the root only).
             if let Some(asset) = Assets::get(&format!("{normalized}/{INDEX_FILE}")) {
-                return self.asset_response(&asset);
+                return self.asset_response_range(&asset, header_str(headers, "range"));
             }
             return self.fallback_or_not_found(&normalized);
         }
@@ -223,7 +229,7 @@ impl Ui {
             if let Some(dir) = normalized.strip_suffix(INDEX_FILE) {
                 return self.redirect_permanent(&format!("{MOUNT_PATH}/{dir}"), &normalized);
             }
-            return self.asset_response(&asset);
+            return self.asset_response_range(&asset, header_str(headers, "range"));
         }
 
         self.fallback_or_not_found(&normalized)
@@ -306,16 +312,50 @@ impl Ui {
     /// Serve one embedded file with its `Content-Type` and cache headers.
     #[must_use]
     pub fn asset_response(&self, asset: &Asset) -> Response {
+        self.asset_response_range(asset, None)
+    }
+
+    fn asset_response_range(&self, asset: &Asset, range: Option<&str>) -> Response {
         let is_index = asset.path == INDEX_FILE;
-        let body = match &asset.bytes {
+        let len = asset.bytes.len();
+        let slice = match range.and_then(|value| parse_range(value, len)) {
+            Some((start, end)) => {
+                let bytes = asset.bytes[start..=end].to_vec();
+                Some((
+                    StatusCode::PARTIAL_CONTENT,
+                    bytes,
+                    format!("bytes {start}-{end}/{len}"),
+                    start,
+                    end,
+                ))
+            }
+            None => None,
+        };
+
+        let (status, bytes, start, end) = if let Some((status, bytes, _, start, end)) = slice {
+            (status, Cow::Owned(bytes), start, end)
+        } else {
+            (
+                StatusCode::OK,
+                asset.bytes.clone(),
+                0,
+                len.saturating_sub(1),
+            )
+        };
+        let body = match bytes {
             Cow::Borrowed(bytes) => Body::from(Bytes::from_static(bytes)),
-            Cow::Owned(bytes) => Body::from(bytes.clone()),
+            Cow::Owned(bytes) => Body::from(bytes),
         };
 
         let mut builder = self
-            .base(StatusCode::OK)
+            .base(status)
             .header(header::CONTENT_TYPE, asset.content_type.as_str())
-            .header(header::CONTENT_LENGTH, asset.bytes.len());
+            .header(header::CONTENT_LENGTH, end.saturating_sub(start) + 1)
+            .header(header::ACCEPT_RANGES, "bytes");
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+        }
 
         if let Some(cache) = self.cache_control(&asset.path, is_index) {
             builder = builder.header(header::CACHE_CONTROL, cache);
@@ -451,8 +491,43 @@ async fn handle_mount_root(State(ui): State<Ui>) -> Response {
     ui.response("")
 }
 
-async fn handle_asset(State(ui): State<Ui>, Path(path): Path<String>) -> Response {
-    ui.response(&path)
+async fn handle_asset(
+    State(ui): State<Ui>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    ui.response_with_headers(&path, &headers)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// Parses `bytes=start-end` / `bytes=start-` / `bytes=-suffix`.
+fn parse_range(value: &str, len: usize) -> Option<(usize, usize)> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let suffix: usize = end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(suffix);
+        return Some((start, len - 1));
+    }
+    let start: usize = start.parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        end.parse::<usize>().ok()?.min(len - 1)
+    };
+    (end >= start).then_some((start, end))
 }
 
 #[cfg(test)]
@@ -468,6 +543,15 @@ mod tests {
         assert!(!is_spa_route("assets/missing"));
         assert!(!is_spa_route("fonts/ibm-plex-sans/README"));
         assert!(!is_spa_route("images/oauth2/github"));
+    }
+
+    #[test]
+    fn range_parser_handles_common_forms() {
+        assert_eq!(parse_range("bytes=0-3", 10), Some((0, 3)));
+        assert_eq!(parse_range("bytes=4-", 10), Some((4, 9)));
+        assert_eq!(parse_range("bytes=-3", 10), Some((7, 9)));
+        assert_eq!(parse_range("bytes=40-50", 10), None);
+        assert_eq!(parse_range("bytes=3-1", 10), None);
     }
 
     #[test]
