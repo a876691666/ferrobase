@@ -539,8 +539,11 @@ mod tests {
         assert!(stub.contains("pub fn down(conn: &Connection)"));
         assert!(stub.contains(file));
 
-        // Same name within the same second must not overwrite the stub.
-        assert!(create_migration(&dir.join("pb_migrations"), "hello_world").is_err());
+        // Same name within the same second must not overwrite the stub; a
+        // later second legitimately creates a second timestamped file.
+        if let Ok(second) = create_migration(&dir.join("pb_migrations"), "hello_world") {
+            assert_ne!(second, path, "same-second create must not overwrite");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
