@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::to_bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
@@ -245,17 +245,9 @@ async fn create(
     }
 
     let expand_spec = query_param(&request, "expand");
-    let Some(body) = read_json(request).await else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
-    };
-    let Some(mut data) = body.as_object().cloned() else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
+    let (mut data, uploads) = match read_record_body(request, &collection).await {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
     };
 
     sanitize_input(&mut data);
@@ -263,6 +255,15 @@ async fn create(
     if !data.contains_key("id") {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
     }
+    let record_id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let saved_files = match apply_uploads(&app, &collection, &record_id, &mut data, uploads).await {
+        Ok(saved) => saved,
+        Err(error) => return error.into_response(),
+    };
     let now = now_timestamp();
     if collection.field("created").is_some() {
         data.insert("created".to_owned(), json!(now));
@@ -272,10 +273,12 @@ async fn create(
     }
 
     if let Err(errors) = collection.validate_record_values(&data) {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(errors, "Failed to create record.").into_response();
     }
     let constraint_errors = validate_storage_constraints(&app, &collection, &data, None).await;
     if !constraint_errors.is_empty() {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(constraint_errors, "Failed to create record.").into_response();
     }
 
@@ -307,6 +310,7 @@ async fn create(
             .into_response(),
         Err(error) => {
             tracing::warn!(%error, "create record failed");
+            cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
             ApiError::bad_request("Failed to create record.").into_response()
         }
     }
@@ -324,17 +328,9 @@ async fn update(
     }
 
     let expand_spec = query_param(&request, "expand");
-    let Some(body) = read_json(request).await else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
-    };
-    let Some(patch) = body.as_object().cloned() else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
+    let (patch, uploads) = match read_record_body(request, &collection).await {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
     };
 
     let table = quote_identifier(&collection.name);
@@ -385,6 +381,10 @@ async fn update(
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
     }
+    let saved_files = match apply_uploads(&app, &collection, &id, &mut merged, uploads).await {
+        Ok(saved) => saved,
+        Err(error) => return error.into_response(),
+    };
 
     if let Err(errors) = collection.validate_record_values(&merged) {
         return validation_errors(errors, "Failed to update record.").into_response();
@@ -418,6 +418,7 @@ async fn update(
         Ok(None) => ApiError::not_found().into_response(),
         Err(error) => {
             tracing::warn!(%error, "update record failed");
+            cleanup_uploads(&app, &collection, &id, &saved_files).await;
             ApiError::bad_request("Failed to update record.").into_response()
         }
     }
@@ -1111,7 +1112,191 @@ async fn expand_record(
     }
 }
 
-async fn read_json(request: Request) -> Option<Value> {
-    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
-    serde_json::from_slice(&body).ok()
+struct UploadPart {
+    field: String,
+    upload: ferrobase_files::Upload,
+}
+
+async fn read_record_body(
+    request: Request,
+    collection: &Collection,
+) -> Result<(Map<String, Value>, Vec<UploadPart>), ApiError> {
+    let is_multipart = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        });
+    if !is_multipart {
+        let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
+            .await
+            .map_err(|_| {
+                ApiError::bad_request(
+                    "Failed to load the submitted data due to invalid formatting.",
+                )
+            })?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
+        })?;
+        let object = value.as_object().cloned().ok_or_else(|| {
+            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
+        })?;
+        return Ok((object, Vec::new()));
+    }
+
+    let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| {
+        ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
+    })?;
+    let mut data = Map::new();
+    let mut uploads = Vec::new();
+
+    while let Some(field) = multipart.next_field().await.map_err(|_| {
+        ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
+    })? {
+        let Some(name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(filename) = field.file_name().map(str::to_owned) {
+            let content_type = field.content_type().map(str::to_owned);
+            let bytes = field.bytes().await.map_err(|_| {
+                ApiError::bad_request(
+                    "Failed to load the submitted data due to invalid formatting.",
+                )
+            })?;
+            let upload = ferrobase_files::Upload::new(bytes.to_vec(), filename);
+            let upload = if let Some(content_type) = content_type {
+                upload.with_content_type(content_type)
+            } else {
+                upload
+            };
+            uploads.push(UploadPart {
+                field: name,
+                upload,
+            });
+            continue;
+        }
+        let text = field.text().await.map_err(|_| {
+            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
+        })?;
+        let value = multipart_value(collection, &name, &text);
+        insert_or_append(&mut data, &name, value);
+    }
+
+    Ok((data, uploads))
+}
+
+fn multipart_value(collection: &Collection, name: &str, text: &str) -> Value {
+    let field = collection.field(name);
+    if let Some(field) = field {
+        if field.field_type == FieldType::Number {
+            if let Ok(value) = text.parse::<i64>() {
+                return json!(value);
+            }
+            if let Ok(value) = text.parse::<f64>() {
+                return json!(value);
+            }
+        }
+        if field.field_type == FieldType::Bool {
+            return json!(text == "true" || text == "1");
+        }
+        if field.field_type == FieldType::Json || is_multi_field(field) {
+            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                return value;
+            }
+        }
+    }
+    Value::String(text.to_owned())
+}
+
+fn insert_or_append(data: &mut Map<String, Value>, name: &str, value: Value) {
+    match data.get_mut(name) {
+        Some(Value::Array(values)) => values.push(value),
+        Some(existing) => {
+            let previous = existing.take();
+            *existing = Value::Array(vec![previous, value]);
+        }
+        None => {
+            data.insert(name.to_owned(), value);
+        }
+    }
+}
+
+async fn apply_uploads(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    data: &mut Map<String, Value>,
+    uploads: Vec<UploadPart>,
+) -> Result<Vec<(String, String)>, ApiError> {
+    if uploads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let storage = ferrobase_files::Storage::local(&app.config().data_dir)
+        .map_err(|_| ApiError::internal("Failed to save file."))?;
+    let mut saved: Vec<(String, String)> = Vec::new();
+
+    for part in uploads {
+        let Some(field) = collection.field(&part.field) else {
+            continue;
+        };
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        let Ok(options) = field.as_file() else {
+            continue;
+        };
+        let max_size = if options.max_size > 0 {
+            options.max_size
+        } else {
+            ferrobase_files::DEFAULT_MAX_FILE_SIZE
+        };
+        let save_options = ferrobase_files::SaveOptions {
+            max_size: Some(max_size),
+            allowed_mime_types: options.mime_types.clone().unwrap_or_default(),
+        };
+        let stored = match storage.save(&collection.id, record_id, part.upload, &save_options) {
+            Ok(stored) => stored,
+            Err(error) => {
+                cleanup_uploads(app, collection, record_id, &saved).await;
+                tracing::warn!(%error, "file upload rejected");
+                return Err(ApiError::bad_request("Failed to upload file."));
+            }
+        };
+
+        let multiple = options.max_select > 1;
+        if multiple {
+            let mut values = match data.remove(&part.field) {
+                Some(Value::Array(values)) => values,
+                Some(Value::String(value)) if !value.is_empty() => vec![Value::String(value)],
+                _ => Vec::new(),
+            };
+            values.push(Value::String(stored.name.clone()));
+            data.insert(part.field.clone(), Value::Array(values));
+        } else {
+            data.insert(part.field.clone(), Value::String(stored.name.clone()));
+        }
+        saved.push((part.field, stored.name));
+    }
+
+    Ok(saved)
+}
+
+async fn cleanup_uploads(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    saved: &[(String, String)],
+) {
+    if saved.is_empty() {
+        return;
+    }
+    let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) else {
+        return;
+    };
+    for (_, name) in saved {
+        let _ = storage.delete(&collection.id, record_id, name);
+    }
 }

@@ -173,13 +173,83 @@ pub(crate) async fn serve(
     let content_type = mime::serve_content_type(&filename, &file.content_type);
     let force_download = query_param(&request, "download").is_some();
     let disposition = mime::content_disposition(&filename, force_download, &content_type);
+
+    if let Some(modified) = file.modified {
+        if let Some(since) = request
+            .headers()
+            .get(header::IF_MODIFIED_SINCE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
+        {
+            let modified: chrono::DateTime<chrono::Utc> = modified.into();
+            if modified <= since.with_timezone(&chrono::Utc) {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::NOT_MODIFIED;
+                return response;
+            }
+        }
+    }
+
+    let mut start = 0usize;
+    let mut end = file.data.len();
+    let mut partial = false;
+    if let Some(range) = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes="))
+    {
+        let range = range.split(',').next().unwrap_or_default().trim();
+        if let Some((from, to)) = range.split_once('-') {
+            let parsed_from = from.trim().parse::<usize>().ok();
+            let parsed_to = to.trim().parse::<usize>().ok();
+            match (parsed_from, parsed_to) {
+                (Some(from), None) if from < file.data.len() => {
+                    start = from;
+                    partial = true;
+                }
+                (Some(from), Some(to)) if from <= to && from < file.data.len() => {
+                    start = from;
+                    end = (to + 1).min(file.data.len());
+                    partial = true;
+                }
+                (None, Some(suffix)) if suffix > 0 => {
+                    start = file.data.len().saturating_sub(suffix);
+                    partial = true;
+                }
+                _ => {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    let _ = response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&format!("bytes */{}", file.data.len())).unwrap(),
+                    );
+                    return response;
+                }
+            }
+        }
+    }
+
+    let data = file.data[start..end].to_vec();
     let body = if request.method() == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(file.data.clone())
+        Body::from(data.clone())
     };
 
     let mut response = Response::new(body);
+    if partial {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!(
+                "bytes {start}-{}/{total}",
+                end.saturating_sub(1),
+                total = file.data.len()
+            ))
+            .unwrap(),
+        );
+    }
     let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, value);
@@ -198,8 +268,17 @@ pub(crate) async fn serve(
     }
     headers.insert(
         header::CONTENT_LENGTH,
-        HeaderValue::from_str(&file.data.len().to_string()).unwrap(),
+        HeaderValue::from_str(&data.len().to_string()).unwrap(),
     );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(modified) = file.modified {
+        let modified: chrono::DateTime<chrono::Utc> = modified.into();
+        if let Ok(value) =
+            HeaderValue::from_str(&modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+        {
+            headers.insert(header::LAST_MODIFIED, value);
+        }
+    }
     headers.remove("x-frame-options");
     response
 }

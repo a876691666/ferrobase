@@ -165,3 +165,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `data.email.code = validation_not_unique` and `"Value must be unique."`.
 - Auth record create now also generates `tokenKey` and hashes `password`
   (creates and updates), so records created through the API can log in.
+
+## 2026-11-30 — multipart record uploads and HTTP range serving
+
+- `POST/PATCH /api/collections/{collection}/records` accept
+  `multipart/form-data`: text parts are coerced using the target field type
+  (number/bool/json/multi-select) and file parts are stored through
+  `ferrobase-files` with the field's `maxSize`/`mimeTypes`; stored names are
+  written back to the record. Failed validation/DB writes remove the new files.
+- File serving now handles `Range` (`206` + correct `Content-Range`), `HEAD`,
+  `Last-Modified`, `If-Modified-Since` (`304`) and advertises `Accept-Ranges`.
+- Verified: multipart create/update of `docs.attachment` saves and serves the
+  file; `Range: bytes=0-4` returns `206` with `Content-Range: bytes 0-4/15`.
