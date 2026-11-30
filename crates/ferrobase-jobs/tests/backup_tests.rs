@@ -1,0 +1,513 @@
+//! End-to-end backup/restore tests over the public API.
+//!
+//! Every test builds a throwaway `pb_data` directory with `tempfile`, so no
+//! test touches the repository or the network.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use ferrobase_jobs::JobsError;
+use ferrobase_jobs::backup::{
+    AUTO_BACKUP_NAME_PREFIX, BackupManager, RestoreOptions, create_zip_from_dir,
+    validate_backup_name,
+};
+use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+/// Builds a `pb_data`-like directory with the usual runtime directories.
+fn sample_data_dir() -> TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+
+    fs::create_dir_all(data.join("storage/abc123")).unwrap();
+    fs::create_dir_all(data.join("backups")).unwrap();
+    fs::create_dir_all(data.join(".pb_temp_to_delete")).unwrap();
+    fs::create_dir_all(data.join(".notify")).unwrap();
+    fs::create_dir_all(data.join("lost+found")).unwrap();
+
+    fs::write(data.join("data.db"), b"v1").unwrap();
+    fs::write(data.join("data.db-wal"), b"wal").unwrap();
+    fs::write(data.join("data.db-shm"), b"shm").unwrap();
+    fs::write(data.join("auxiliary.db"), b"aux").unwrap();
+    fs::write(data.join("settings.json"), br#"{"meta":{}}"#).unwrap();
+    fs::write(data.join("storage/abc123/photo.png"), b"png-bytes").unwrap();
+    fs::write(data.join("backups/old.zip"), b"old-backup").unwrap();
+    fs::write(data.join(".notify/state.json"), b"{}").unwrap();
+    fs::write(data.join("lost+found/orphan"), b"?").unwrap();
+    fs::write(data.join(".pb_temp_to_delete/scratch"), b"scratch").unwrap();
+
+    temp
+}
+
+fn zip_entry_names(path: &Path) -> Vec<String> {
+    let file = File::open(path).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    (0..archive.len())
+        .map(|index| archive.by_index(index).unwrap().name().to_string())
+        .collect()
+}
+
+/// Writes a hand-crafted archive with the given entries.
+fn write_archive(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = File::create(path).unwrap();
+    let mut writer = ZipWriter::new(file);
+    for (name, content) in entries {
+        writer
+            .start_file(*name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn create_archives_data_excludes_runtime_dirs_and_sqlite_sidecars() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path()).with_app_name("Acme");
+
+    let info = manager.create(Some("manual.zip")).unwrap();
+    assert_eq!(info.key, "manual.zip");
+    assert!(info.size > 0);
+    assert!(info.modified.timestamp() > 0);
+
+    let names = zip_entry_names(&manager.path("manual.zip").unwrap());
+
+    // Data files are archived relative to the pb_data root.
+    for expected in [
+        "data.db",
+        "auxiliary.db",
+        "settings.json",
+        "storage/abc123/photo.png",
+    ] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "{expected} missing from {names:?}"
+        );
+    }
+
+    // Excluded: backups, temp, notify, autocert, lost+found and db sidecars.
+    for unexpected_prefix in ["backups/", ".pb_temp_to_delete/", ".notify/", "lost+found/"] {
+        assert!(
+            !names.iter().any(|name| name.starts_with(unexpected_prefix)),
+            "{unexpected_prefix} leaked into {names:?}"
+        );
+    }
+    for sidecar in [
+        "data.db-wal",
+        "data.db-shm",
+        "auxiliary.db-wal",
+        "auxiliary.db-shm",
+    ] {
+        assert!(!names.contains(&sidecar.to_string()), "{sidecar} leaked");
+    }
+
+    // No wrapping directory and forward slashes only.
+    assert!(names.iter().all(|name| !name.starts_with("./")));
+    assert!(names.iter().all(|name| !name.contains('\\')));
+}
+
+#[test]
+fn create_generates_pocketbase_style_names() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path()).with_app_name("My Blog");
+
+    let info = manager.create(None).unwrap();
+    assert!(
+        info.key.starts_with("pb_backup_my_blog_"),
+        "unexpected key {}",
+        info.key
+    );
+    assert!(info.key.ends_with(".zip"));
+    let stamp = &info.key["pb_backup_my_blog_".len()..info.key.len() - 4];
+    assert_eq!(stamp.len(), 14, "timestamp stamp: {stamp}");
+    assert!(stamp.chars().all(|ch| ch.is_ascii_digit()));
+
+    // Autobackup prefix (used by the backup cron) keeps the @ and is accepted
+    // by the library but not by the API name validator.
+    let auto = manager.generate_backup_name(AUTO_BACKUP_NAME_PREFIX);
+    assert!(auto.starts_with("@auto_pb_backup_my_blog_"));
+    assert_eq!(manager.create(Some(&auto)).unwrap().key, auto);
+    assert!(!ferrobase_jobs::backup::is_valid_api_backup_name(&auto));
+    assert!(ferrobase_jobs::backup::is_valid_api_backup_name(&info.key));
+}
+
+#[test]
+fn create_replaces_existing_archive_atomically() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    let first = manager.create(Some("same.zip")).unwrap();
+    fs::write(temp.path().join("data.db"), b"v2").unwrap();
+    let second = manager.create(Some("same.zip")).unwrap();
+
+    assert_eq!(first.key, second.key);
+    let entries = manager.list().unwrap();
+    assert_eq!(
+        entries.iter().filter(|info| info.key == "same.zip").count(),
+        1,
+        "must replace, not duplicate"
+    );
+
+    // The replaced archive contains the latest content.
+    let file = File::open(manager.path("same.zip").unwrap()).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    let mut data_db = archive.by_name("data.db").unwrap();
+    let mut content = Vec::new();
+    std::io::copy(&mut data_db, &mut content).unwrap();
+    assert_eq!(content, b"v2");
+
+    // The scratch directory keeps temporary archives out of the final path.
+    let leftovers: Vec<_> = fs::read_dir(manager.temp_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        leftovers.iter().all(|name| !name.starts_with("pb_backup_")),
+        "temp zip was not cleaned: {leftovers:?}"
+    );
+}
+
+#[test]
+fn create_with_live_database_snapshot_stores_a_queryable_copy() {
+    let temp = sample_data_dir();
+    let data_db = temp.path().join("data.db");
+    fs::remove_file(&data_db).unwrap();
+
+    {
+        let connection = rusqlite::Connection::open(&data_db).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT);
+                 INSERT INTO items VALUES ('one', 'first');",
+            )
+            .unwrap();
+    }
+
+    let connection = rusqlite::Connection::open(&data_db).unwrap();
+    let manager = BackupManager::new(temp.path());
+    manager
+        .create_with_snapshot(Some("snapshot.zip"), &connection, None)
+        .unwrap();
+    drop(connection);
+
+    // Extract `data.db` from the archive and query it.
+    let archive_path = manager.path("snapshot.zip").unwrap();
+    let file = File::open(&archive_path).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    assert!(
+        archive.by_name("data.db-wal").is_err(),
+        "WAL must not be archived next to a VACUUM INTO copy"
+    );
+
+    let extracted = temp.path().join("extracted.db");
+    {
+        let mut entry = archive.by_name("data.db").unwrap();
+        let mut output = File::create(&extracted).unwrap();
+        std::io::copy(&mut entry, &mut output).unwrap();
+    }
+
+    let extracted = rusqlite::Connection::open(&extracted).unwrap();
+    let name: String = extracted
+        .query_row("SELECT name FROM items WHERE id = 'one'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(name, "first");
+}
+
+#[test]
+fn list_stat_delete_and_name_validation() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    manager.create(Some("b.zip")).unwrap();
+    manager.create(Some("a.zip")).unwrap();
+
+    let listed = manager.list().unwrap();
+    let mut keys: Vec<&str> = listed.iter().map(|info| info.key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["a.zip", "b.zip", "old.zip"],
+        "list must include every backup file, sorted by key"
+    );
+
+    assert!(manager.exists("a.zip"));
+    assert_eq!(manager.stat("a.zip").unwrap().size, listed[0].size);
+
+    manager.delete("a.zip").unwrap();
+    assert!(!manager.exists("a.zip"));
+    assert!(matches!(
+        manager.delete("a.zip"),
+        Err(JobsError::BackupNotFound(_))
+    ));
+    assert!(matches!(
+        manager.stat("missing.zip"),
+        Err(JobsError::BackupNotFound(_))
+    ));
+
+    // Non-zip files that appear in the backups directory can be addressed too
+    // (PocketBase deletes whatever key the backups filesystem reports).
+    fs::write(temp.path().join("backups/notes.txt"), b"x").unwrap();
+    manager.delete("notes.txt").unwrap();
+    assert!(!temp.path().join("backups/notes.txt").exists());
+
+    // Path traversal attempts never reach the filesystem.
+    for invalid in ["../a.zip", "sub/a.zip", "a\\b.zip", ".."] {
+        assert!(
+            validate_backup_name(invalid).is_err(),
+            "{invalid:?} should be rejected"
+        );
+        assert!(matches!(
+            manager.delete(invalid),
+            Err(JobsError::InvalidBackupName(_, _))
+        ));
+    }
+}
+
+#[test]
+fn restore_round_trip_recovers_the_backed_up_state() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    manager.create(Some("t1.zip")).unwrap();
+
+    // Mutate: change the database, delete a file, add a new file.
+    fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+    fs::write(temp.path().join("settings.json"), b"mutated-settings").unwrap();
+    fs::remove_file(temp.path().join("storage/abc123/photo.png")).unwrap();
+    fs::write(temp.path().join("storage/new.txt"), b"new").unwrap();
+
+    let report = manager.restore("t1.zip").unwrap();
+    assert_eq!(report.backup, "t1.zip");
+    assert!(
+        report.files_restored >= 4,
+        "files: {}",
+        report.files_restored
+    );
+
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+    assert_eq!(
+        fs::read(temp.path().join("settings.json")).unwrap(),
+        br#"{"meta":{}}"#
+    );
+    assert_eq!(
+        fs::read(temp.path().join("storage/abc123/photo.png")).unwrap(),
+        b"png-bytes"
+    );
+    assert!(
+        !temp.path().join("storage/new.txt").exists(),
+        "files created after the backup must disappear"
+    );
+
+    // The previous state is preserved for rollback and the backups dir survived.
+    let old_data_dir = report.old_data_dir.expect("old data dir");
+    assert_eq!(fs::read(old_data_dir.join("data.db")).unwrap(), b"mutated");
+    assert!(temp.path().join("backups/t1.zip").is_file());
+
+    manager.cleanup_temp().unwrap();
+    assert!(!old_data_dir.exists());
+    assert!(!manager.temp_dir().exists());
+}
+
+#[test]
+fn restore_rejects_zip_slip_and_leaves_data_untouched() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    let archive_path = temp.path().join("evil.zip");
+    write_archive(
+        &archive_path,
+        &[
+            ("data.db", b"evil"),
+            ("../escaped.txt", b"pwned"),
+            ("storage/../../escaped2.txt", b"pwned"),
+        ],
+    );
+
+    let err = manager
+        .restore_archive(&archive_path, &RestoreOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, JobsError::PathTraversal(_)), "got {err:?}");
+
+    assert!(!temp.path().join("escaped.txt").exists());
+    assert!(!temp.path().parent().unwrap().join("escaped.txt").exists());
+    assert!(
+        !temp.path().parent().unwrap().join("escaped2.txt").exists(),
+        "no file may escape the extraction root"
+    );
+    // Nothing was swapped: the live data directory is intact.
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+}
+
+#[test]
+fn restore_requires_a_data_db_entry() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    let archive_path = temp.path().join("nodatabase.zip");
+    write_archive(&archive_path, &[("settings.json", b"{}")]);
+
+    let err = manager
+        .restore_archive(&archive_path, &RestoreOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, JobsError::InvalidArchive(_, _)),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+
+    // `require_data_db: false` allows extracting a data-less archive.
+    let options = RestoreOptions {
+        require_data_db: false,
+        ..RestoreOptions::default()
+    };
+    // Without data.db the old database is moved away, so this "restore" is
+    // destructive — but it must not fail.
+    let report = manager.restore_archive(&archive_path, &options).unwrap();
+    assert_eq!(report.files_restored, 1);
+}
+
+#[test]
+fn restore_skips_excluded_entries_from_foreign_archives() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    let archive_path = temp.path().join("foreign.zip");
+    write_archive(
+        &archive_path,
+        &[
+            ("data.db", b"restored"),
+            ("storage/restored.txt", b"ok"),
+            ("backups/injected.zip", b"should be ignored"),
+        ],
+    );
+
+    manager
+        .restore_archive(&archive_path, &RestoreOptions::default())
+        .unwrap();
+
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"restored");
+    assert!(temp.path().join("storage/restored.txt").is_file());
+    assert!(
+        !temp.path().join("backups/injected.zip").exists(),
+        "an archive must never be able to write into backups/"
+    );
+    assert!(
+        temp.path().join("backups/old.zip").is_file(),
+        "the live backups directory must be preserved"
+    );
+
+    manager.cleanup_temp().unwrap();
+}
+
+#[test]
+fn restore_handles_uploaded_archives_with_limits() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    // Uploaded archives are stored outside pb_data (they are not part of the
+    // data directory that the restore swaps).
+    let uploads = tempfile::tempdir().unwrap();
+    let archive_path = uploads.path().join("upload.zip");
+    write_archive(
+        &archive_path,
+        &[("data.db", b"uploaded"), ("storage/file.txt", b"x")],
+    );
+
+    // Restoring from an arbitrary path works (the upload endpoint flow).
+    let report = manager
+        .restore_archive(&archive_path, &RestoreOptions::uploaded())
+        .unwrap();
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"uploaded");
+    assert!(report.files_restored >= 2);
+
+    // A too-small entry limit rejects the archive before touching pb_data.
+    fs::write(temp.path().join("data.db"), b"keep-me").unwrap();
+    let limited = RestoreOptions {
+        limits: ferrobase_jobs::backup::ExtractLimits {
+            max_entries: 1,
+            max_total_bytes: 0,
+        },
+        ..RestoreOptions::default()
+    };
+    let err = manager
+        .restore_archive(&archive_path, &limited)
+        .unwrap_err();
+    assert!(
+        matches!(err, JobsError::InvalidArchive(_, _)),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"keep-me");
+}
+
+#[test]
+fn restore_unknown_backup_is_reported() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    assert!(matches!(
+        manager.restore("nope.zip"),
+        Err(JobsError::BackupNotFound(_))
+    ));
+}
+
+#[test]
+fn prune_auto_backups_keeps_only_the_newest_n() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+
+    // Four automatic backups with distinct (embedded) timestamps + a manual one.
+    for second in 1..=4 {
+        let name = format!("{AUTO_BACKUP_NAME_PREFIX}acme_2026010100000{second}.zip");
+        manager.create(Some(&name)).unwrap();
+    }
+    manager.create(Some("manual.zip")).unwrap();
+
+    let auto = manager.list_with_prefix(AUTO_BACKUP_NAME_PREFIX).unwrap();
+    assert_eq!(auto.len(), 4);
+
+    // CronMaxKeep = 2 -> the two oldest auto backups are removed.
+    let deleted = manager.prune_auto_backups(2).unwrap();
+    assert_eq!(deleted.len(), 2);
+    let remaining: Vec<String> = manager
+        .list_with_prefix(AUTO_BACKUP_NAME_PREFIX)
+        .unwrap()
+        .into_iter()
+        .map(|info| info.key)
+        .collect();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining[0].ends_with("000003.zip"));
+    assert!(remaining[1].ends_with("000004.zip"));
+
+    // Manual backups are never touched by the auto-backup retention.
+    assert!(manager.exists("manual.zip"));
+
+    // max_keep = 0 means "no limit" in PocketBase.
+    assert!(manager.prune_auto_backups(0).unwrap().is_empty());
+    assert_eq!(
+        manager
+            .list_with_prefix(AUTO_BACKUP_NAME_PREFIX)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn archive_helper_is_usable_standalone() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("src");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("a.txt"), b"a").unwrap();
+    fs::write(source.join("nested/b.txt"), b"b").unwrap();
+
+    let zip_path = temp.path().join("out.zip");
+    create_zip_from_dir(&source, &zip_path, &[]).unwrap();
+    let mut names = zip_entry_names(&zip_path);
+    names.sort();
+    assert_eq!(names, vec!["a.txt", "nested/b.txt"]);
+}
