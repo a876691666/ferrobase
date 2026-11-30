@@ -42,6 +42,10 @@ pub enum Error {
     /// Feature not yet implemented in the current milestone.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// Collection schema validation failed while persisting a collection
+    /// (PocketBase renders these as the nested `data` validation object).
+    #[error("validation failed: {0:?}")]
+    Validation(Vec<ferrobase_schema::ValidationError>),
 }
 
 /// Result alias for core operations.

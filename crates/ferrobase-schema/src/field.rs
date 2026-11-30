@@ -647,26 +647,18 @@ impl Field {
             }
         }
 
-        if options.min < 0 || options.min > (1 << 53) {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid minimum.")
-                    .at("min"),
-            );
+        // Go's TextField.ValidateSettings:
+        //   validation.Field(&f.Min, validation.Min(0), validation.Max(maxSafeJSONInt))
+        //   validation.Field(&f.Max, validation.Min(f.Min), validation.Max(maxSafeJSONInt))
+        if options.min < 0 {
+            errors.push(min_threshold_error("min", 0));
+        } else if options.min > (1 << 53) {
+            errors.push(max_threshold_error("min", 1 << 53));
         }
-        if options.max < 0 || options.max > (1 << 53) {
-            errors.push(
-                ValidationError::new("validation_max_number_constraint", "Invalid maximum.")
-                    .at("max"),
-            );
-        }
-        if options.max > 0 && options.max < options.min {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    format!("Must be greater or equal than {}.", options.min),
-                )
-                .at("max"),
-            );
+        if options.max < options.min {
+            errors.push(min_threshold_error("max", options.min));
+        } else if options.max > (1 << 53) {
+            errors.push(max_threshold_error("max", 1 << 53));
         }
         if let Err(err) = validate_regex(&options.pattern) {
             errors.push(err.at("pattern"));
@@ -802,19 +794,17 @@ impl Field {
         if options.values.is_empty() {
             errors.push(ValidationError::required("values"));
         }
+        // Go caps `maxSelect` at the number of values (default 1 when the
+        // values list is empty) with `Min(0)`/`Max(max)`.
+        let max = if options.values.is_empty() {
+            1
+        } else {
+            options.values.len() as i64
+        };
         if options.max_select < 0 {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid value.")
-                    .at("maxSelect"),
-            );
-        } else if !options.values.is_empty() && options.max_select > options.values.len() as i64 {
-            errors.push(
-                ValidationError::new(
-                    "validation_max_number_constraint",
-                    format!("Must be less or equal than {}.", options.values.len()),
-                )
-                .at("maxSelect"),
-            );
+            errors.push(min_threshold_error("maxSelect", 0));
+        } else if options.max_select > max {
+            errors.push(max_threshold_error("maxSelect", max));
         }
     }
 
@@ -823,17 +813,15 @@ impl Field {
             errors.push(invalid_options_error(self));
             return;
         };
-        if !(0..=(1 << 53)).contains(&options.max_size) {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid size.")
-                    .at("maxSize"),
-            );
+        if options.max_size < 0 {
+            errors.push(min_threshold_error("maxSize", 0));
+        } else if options.max_size > (1 << 53) {
+            errors.push(max_threshold_error("maxSize", 1 << 53));
         }
-        if !(0..=(1 << 53)).contains(&options.max_select) {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid value.")
-                    .at("maxSelect"),
-            );
+        if options.max_select < 0 {
+            errors.push(min_threshold_error("maxSelect", 0));
+        } else if options.max_select > (1 << 53) {
+            errors.push(max_threshold_error("maxSelect", 1 << 53));
         }
         for (index, thumb) in options.thumbs.unwrap_or_default().iter().enumerate() {
             if !is_valid_thumb(thumb) {
@@ -1030,6 +1018,28 @@ fn invalid_options_error(field: &Field) -> ValidationError {
             field.field_type, field.name
         ),
     )
+}
+
+/// PocketBase's `validation.Min(threshold)` error (ozzo-validation
+/// `ErrMinGreaterEqualThanRequired`).
+fn min_threshold_error(path: &str, threshold: i64) -> ValidationError {
+    ValidationError::new(
+        "validation_min_greater_equal_than_required",
+        format!("Must be no less than {threshold}."),
+    )
+    .with_params([("threshold", threshold)])
+    .at(path)
+}
+
+/// PocketBase's `validation.Max(threshold)` error (ozzo-validation
+/// `ErrMaxLessEqualThanRequired`).
+fn max_threshold_error(path: &str, threshold: i64) -> ValidationError {
+    ValidationError::new(
+        "validation_max_less_equal_than_required",
+        format!("Must be no greater than {threshold}."),
+    )
+    .with_params([("threshold", threshold)])
+    .at(path)
 }
 
 fn default_options(field_type: FieldType) -> BTreeMap<String, Value> {
@@ -1368,5 +1378,48 @@ mod tests {
         let value = serde_json::to_value(&field).unwrap();
         assert_eq!(value["mimeTypes"], json!([]));
         assert_eq!(value["thumbs"], json!([]));
+    }
+
+    /// Go validates numeric field options with ozzo-validation's `Min`/`Max`
+    /// rules, so a violated bound keeps the `validation_*_than_required` code
+    /// and exposes the bound as `params.threshold`.
+    #[test]
+    fn option_bounds_use_ozzo_min_max_codes() {
+        let collection = Collection::new_base("bounds");
+
+        let text = Field::text("body")
+            .with_option("min", json!(10))
+            .with_option("max", json!(5));
+        let errors = text.validate_settings(&collection).unwrap_err();
+        let max = errors
+            .iter()
+            .find(|error| error.path == "max" && error.code.contains("min_greater"))
+            .expect("text max < min error");
+        assert_eq!(max.code, "validation_min_greater_equal_than_required");
+        assert_eq!(max.to_json()["message"], "Must be no less than 10.");
+        assert_eq!(max.params["threshold"], json!(10));
+
+        let select = Field::select("status", ["a"], 3);
+        let errors = select.validate_settings(&collection).unwrap_err();
+        let max_select = errors
+            .iter()
+            .find(|error| error.path == "maxSelect")
+            .expect("select maxSelect error");
+        assert_eq!(max_select.code, "validation_max_less_equal_than_required");
+        assert_eq!(
+            max_select.to_json()["message"],
+            "Must be no greater than 1."
+        );
+        assert_eq!(max_select.params["threshold"], json!(1));
+
+        let file = Field::file("doc", -1);
+        let errors = file.validate_settings(&collection).unwrap_err();
+        let max_size = errors
+            .iter()
+            .find(|error| error.path == "maxSize")
+            .expect("file maxSize error");
+        assert_eq!(max_size.code, "validation_min_greater_equal_than_required");
+        assert_eq!(max_size.to_json()["message"], "Must be no less than 0.");
+        assert_eq!(max_size.params["threshold"], json!(0));
     }
 }

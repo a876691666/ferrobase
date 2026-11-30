@@ -756,8 +756,10 @@ fn invalid_relation_fields_are_rejected() {
 
     // `probe_authors_via_author` is not a back relation of posts.
     let error = fixture.ids_for_error("probe_posts", "probe_authors_via_author.name ?= \"x\"");
+    // Go's `resolveTokenizedExpr` wraps the resolver failure:
+    // `invalid left operand "<literal>" - unknown field "<name>"`.
     assert!(
-        error.contains("Unresolved") || error.contains("unresolved"),
+        error.contains("invalid left operand") && error.contains("unknown field"),
         "unexpected error: {error}"
     );
 

@@ -87,6 +87,7 @@ pub(crate) async fn truncate(
 fn list(app: &App, query: &str) -> Response {
     let mut page = 1usize;
     let mut per_page = DEFAULT_PER_PAGE;
+    let mut sort: Vec<(String, bool)> = Vec::new();
 
     for (key, value) in form_urlencoded_pairs(query) {
         match key.as_str() {
@@ -97,11 +98,31 @@ fn list(app: &App, query: &str) -> Response {
                     .unwrap_or(DEFAULT_PER_PAGE)
                     .clamp(1, MAX_PER_PAGE);
             }
+            "sort" => match parse_collection_sort(&value) {
+                Some(parsed) => sort = parsed,
+                None => return ApiError::bad_request("").into_response(),
+            },
             _ => {}
         }
     }
 
-    let collections = app.collections();
+    let mut collections = app.collections().as_ref().clone();
+    if !sort.is_empty() {
+        collections.sort_by(|left, right| {
+            for (field, descending) in &sort {
+                let ordering =
+                    collection_sort_key(left, field).cmp(&collection_sort_key(right, field));
+                if ordering != std::cmp::Ordering::Equal {
+                    return if *descending {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
     let total = collections.len();
     let total_pages = total.div_ceil(per_page);
     let start = (page - 1).saturating_mul(per_page).min(total);
@@ -120,6 +141,53 @@ fn list(app: &App, query: &str) -> Response {
         "items": items,
     }))
     .into_response()
+}
+
+/// Parses Go's collection-list sort syntax (`name`, `-created,type`, ...).
+///
+/// Go's `collectionsList` uses a `SimpleFieldResolver` restricted to
+/// `id`, `created`, `updated`, `name`, `system`, `type`; any other field aborts
+/// the request with a 400.
+fn parse_collection_sort(raw: &str) -> Option<Vec<(String, bool)>> {
+    let mut fields = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, descending) = match part.strip_prefix('-') {
+            Some(rest) => (rest, true),
+            None => (part.strip_prefix('+').unwrap_or(part), false),
+        };
+        if name.is_empty()
+            || !matches!(
+                name,
+                "id" | "created" | "updated" | "name" | "system" | "type"
+            )
+        {
+            return None;
+        }
+        fields.push((name.to_owned(), descending));
+    }
+    Some(fields)
+}
+
+/// Returns the text SQLite orders by for one collection sort field.
+fn collection_sort_key(collection: &Collection, field: &str) -> String {
+    match field {
+        "id" => collection.id.clone(),
+        "created" => collection.created.clone(),
+        "updated" => collection.updated.clone(),
+        "system" => {
+            if collection.system {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            }
+        }
+        "type" => collection.collection_type.to_string(),
+        _ => collection.name.clone(),
+    }
 }
 
 fn view(app: &App, name: &str) -> Response {
@@ -438,8 +506,11 @@ fn submitted_secret(patch: &Value, option: &str) -> bool {
     direct.or(nested).is_some_and(|secret| !secret.is_null())
 }
 
-fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) -> ApiError {
+fn collection_error(message: &str, error: ferrobase_core::Error, _app: &App) -> ApiError {
     tracing::debug!(%error, message);
+    if let ferrobase_core::Error::Validation(errors) = error {
+        return collection_validation_error(message, errors);
+    }
     ApiError::bad_request(message)
 }
 
@@ -1222,6 +1293,146 @@ mod tests {
 
         let app = Arc::new(app);
         (router(Arc::clone(&app)), app, token)
+    }
+
+    /// Go's `/api/collections` returns collections in `rowid` (creation) order
+    /// when no `?sort` is given, and honours the sort parameter otherwise.
+    #[tokio::test]
+    async fn collection_list_uses_creation_order_and_honours_sort() {
+        let (router, _app, superuser) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections",
+            Some(&superuser),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let names: Vec<&str> = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "_mfas",
+                "_otps",
+                "_externalAuths",
+                "_authOrigins",
+                "_superusers",
+                "users"
+            ],
+            "default order is PocketBase's rowid order"
+        );
+
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections?sort=name",
+            Some(&superuser),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let sorted: Vec<String> = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["name"].as_str().expect("name").to_owned())
+            .collect();
+        let mut expected = sorted.clone();
+        expected.sort();
+        assert_eq!(sorted, expected, "?sort=name must be name-ascending");
+
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections?sort=nosuchfield",
+            Some(&superuser),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// An index whose SQL fails on the physical table (unknown column) is a
+    /// nested `data.indexes.<i>` validation error, not a bare 400.
+    #[tokio::test]
+    async fn index_on_unknown_column_is_a_nested_validation_error() {
+        let (router, _app, superuser) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&superuser),
+            Some(json!({
+                "name": "index_unknown_column",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+                "indexes": [
+                    "CREATE INDEX `idx_unknown_col` ON `index_unknown_column` (`nope`)"
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        let error = &body["data"]["indexes"]["0"];
+        assert_eq!(
+            error["code"], "validation_invalid_index_expression",
+            "{body:?}"
+        );
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("no such column: nope") && message.contains("(1)"),
+            "{message}"
+        );
+        // The failed save must not leave the collection behind.
+        assert!(_app.collection("index_unknown_column").is_none());
+    }
+
+    /// A rule referencing an unknown field renders Go's operand wrapper
+    /// (`invalid left operand "x" - unknown field "x"`).
+    #[tokio::test]
+    async fn unknown_rule_field_reports_go_operand_error() {
+        let (router, _app, superuser) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&superuser),
+            Some(json!({
+                "name": "rule_error_field",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/rule_error_field",
+            Some(&superuser),
+            Some(json!({"createRule": "nosuchfield = 1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["createRule"]["code"],
+            "validation_invalid_rule"
+        );
+        assert_eq!(
+            body["data"]["createRule"]["message"],
+            "Invalid rule. Raw error: invalid left operand \"nosuchfield\" - unknown field \"nosuchfield\".",
+            "{body:?}"
+        );
     }
 
     /// M2: an explicitly submitted `authToken.secret` is persisted (Go binds

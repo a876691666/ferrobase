@@ -16,6 +16,42 @@ use crate::{Compiled, ExprNode, FilterError};
 /// Maximum depth accepted while rendering a composed expression tree.
 const MAX_RENDER_DEPTH: usize = 2_048;
 
+/// Text of an operand as written, for Go's `invalid <side> operand "<literal>"`
+/// error wrapper.
+fn operand_literal(operand: &Operand) -> String {
+    match operand {
+        Operand::Field(field) => field.identifier(),
+        Operand::Macro(mac) => mac.canonical(),
+        Operand::String(value) => {
+            serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
+        }
+        Operand::Number(number) => number.as_str().to_owned(),
+        Operand::Bool { value, .. } => value.to_string(),
+        Operand::Null { .. } => "null".to_owned(),
+        Operand::Function(call) => call.name.clone(),
+    }
+}
+
+/// Wraps an operand resolution failure the way Go's `resolveTokenizedExpr`
+/// does (`invalid left operand "x" - unknown field "x"`).
+///
+/// Only unknown identifiers are wrapped: the more specific typed errors
+/// (`NonFilterableField`, `Unsupported`, ...) keep their variant so callers
+/// can still match on them.
+fn operand_error(side: &'static str, operand: &Operand, error: FilterError) -> FilterError {
+    let reason = match &error {
+        FilterError::UnresolvedIdentifier { identifier, .. } => {
+            format!("unknown field {identifier:?}")
+        }
+        _ => return error,
+    };
+    FilterError::InvalidOperand {
+        side,
+        literal: operand_literal(operand),
+        reason,
+    }
+}
+
 /// A SQL fragment with its bound parameters, in placeholder order.
 #[derive(Debug, Default)]
 struct Frag {
@@ -215,8 +251,12 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         }
         match filter {
             Filter::Comparison(comparison) => {
-                let left = self.resolve_operand(&comparison.left)?;
-                let right = self.resolve_operand(&comparison.right)?;
+                let left = self
+                    .resolve_operand(&comparison.left)
+                    .map_err(|error| operand_error("left", &comparison.left, error))?;
+                let right = self
+                    .resolve_operand(&comparison.right)
+                    .map_err(|error| operand_error("right", &comparison.right, error))?;
                 self.render_cmp(comparison.op, left, right)
             }
             Filter::Logical { op, left, right } => {

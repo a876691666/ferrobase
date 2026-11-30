@@ -306,6 +306,19 @@ pub enum FilterError {
         /// Joined collection name.
         name: String,
     },
+    /// An operand could not be resolved while rendering a comparison.
+    ///
+    /// Go's `resolveTokenizedExpr` wraps the resolver error with the operand
+    /// side and literal: `invalid left operand "x" - unknown field "x"`.
+    #[error("invalid {side} operand {literal:?} - {reason}")]
+    InvalidOperand {
+        /// `left` or `right`.
+        side: &'static str,
+        /// Operand text as written.
+        literal: String,
+        /// Underlying resolution failure.
+        reason: String,
+    },
 }
 
 impl FilterError {
@@ -327,7 +340,8 @@ impl FilterError {
             Self::UnsupportedFunction { .. }
             | Self::Unsupported(_)
             | Self::NonFilterableField { .. }
-            | Self::NonFilterableCollection { .. } => None,
+            | Self::NonFilterableCollection { .. }
+            | Self::InvalidOperand { .. } => None,
         }
     }
 
