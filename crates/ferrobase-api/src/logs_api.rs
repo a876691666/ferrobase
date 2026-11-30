@@ -7,6 +7,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_filter::{FilterError, NullFallback, ResolvedField, Resolver};
 use ferrobase_jobs::logs::{LogOrder, LogQuery, LogStore};
 use serde_json::json;
 
@@ -64,9 +65,11 @@ async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
         .clamp(1, 500);
     let order = match param(params, "sort").as_deref() {
         Some("created") => LogOrder::CreatedAsc,
+        Some("-created") => LogOrder::CreatedDesc,
         Some("level") => LogOrder::LevelAsc,
         Some("-level") => LogOrder::LevelDesc,
-        _ => LogOrder::CreatedDesc,
+        // Go's `search.Provider` has no default sort and keeps `rowid` order.
+        _ => LogOrder::Natural,
     };
 
     let mut query = LogQuery {
@@ -76,7 +79,11 @@ async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
         ..LogQuery::default()
     };
     if let Some(filter) = param(params, "filter") {
-        apply_filter(&mut query, &filter);
+        match compile_log_filter(&filter) {
+            Ok(predicate) => query.predicate = predicate,
+            // Go's `logsList` wraps the parse error with `BadRequestError("", err)`.
+            Err(_) => return ApiError::bad_request("").into_response(),
+        }
     }
     let (total, items) = match with_store(&app, |store| {
         Ok((store.count(&query)?, store.list(&query)?))
@@ -99,7 +106,11 @@ async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
     let params = request.uri().query().unwrap_or_default();
     let mut query = LogQuery::default();
     if let Some(filter) = param(params, "filter") {
-        apply_filter(&mut query, &filter);
+        match compile_log_filter(&filter) {
+            Ok(predicate) => query.predicate = predicate,
+            // Go's `logsStats` uses an explicit `Invalid filter format.` message.
+            Err(_) => return ApiError::bad_request("Invalid filter format.").into_response(),
+        }
     }
     match with_store(&app, |store| store.stats(&query)) {
         Ok(stats) => Json(stats).into_response(),
@@ -122,78 +133,82 @@ async fn truncate(State(app): State<Arc<App>>, _request: Request) -> Response {
     }
 }
 
-/// Translates the common admin-dashboard log filters onto [`LogQuery`].
+/// Compiles a `?filter=` expression with the full PocketBase DSL.
 ///
-/// The dashboard sends `level>=N`, `message~"..."`, `created>=...` and
-/// `data.auth!='_superusers'`, combined with `&&`. Unknown clauses are ignored
-/// rather than returning an error, matching PocketBase's tolerant filter API
-/// for the controls we support.
-fn apply_filter(query: &mut LogQuery, filter: &str) {
-    for raw in filter.split("&&") {
-        // Go's admin UI groups every clause in parentheses,
-        // e.g. `(message~"x")&&(created <= "…")`; strip them before matching
-        // the prefix.
-        let mut clause = raw.trim();
-        loop {
-            let trimmed = clause
-                .strip_prefix('(')
-                .and_then(|value| value.strip_suffix(')'))
-                .map(str::trim);
-            match trimmed {
-                Some(inner) if !inner.is_empty() => clause = inner,
-                _ => break,
+/// Go's `search.FilterData(filter)` is rendered against the log field
+/// resolver, so `&&`, `||`, parentheses and modifiers all behave like the
+/// record filters. The compiled predicate is patched over `_logs` columns and
+/// `json_extract(data, ...)` for `data.*` paths.
+fn compile_log_filter(
+    filter: &str,
+) -> std::result::Result<Option<(String, Vec<serde_json::Value>)>, FilterError> {
+    if filter.trim().is_empty() {
+        return Ok(None);
+    }
+    let expression = ferrobase_filter::parse(filter)?;
+    let mut resolver = LogFilterResolver;
+    let compiled = expression.compile(&mut resolver)?;
+    Ok(Some((compiled.sql, compiled.params)))
+}
+
+/// Resolver for the log filter fields (`id`, `created`, `level`, `message`,
+/// `data` and `data.<path>`) accepted by PocketBase's `logFilterFields`.
+struct LogFilterResolver;
+
+impl Resolver for LogFilterResolver {
+    fn resolve(&mut self, identifier: &str) -> std::result::Result<ResolvedField, FilterError> {
+        match identifier {
+            "id" | "created" | "level" | "message" => Ok(ResolvedField::column(identifier)),
+            "data" => {
+                Ok(ResolvedField::expression("`data`").with_null_fallback(NullFallback::Disabled))
             }
-        }
-        if clause.is_empty() {
-            continue;
-        }
-        let lower = clause.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("level>=") {
-            if let Ok(level) = value.trim().parse::<i32>() {
-                query.min_level = Some(level);
+            _ if identifier.starts_with("data.") => {
+                let path =
+                    log_json_path(identifier).ok_or_else(|| FilterError::UnresolvedIdentifier {
+                        identifier: identifier.to_owned(),
+                        offset: 0,
+                    })?;
+                Ok(
+                    ResolvedField::expression(format!("JSON_EXTRACT(`data`, '{path}')"))
+                        .with_null_fallback(NullFallback::Disabled),
+                )
             }
-        } else if let Some(value) = lower.strip_prefix("level>") {
-            if let Ok(level) = value.trim().parse::<i32>() {
-                query.min_level = Some(level.saturating_add(1));
-            }
-        } else if let Some(value) = lower.strip_prefix("level<=") {
-            if let Ok(level) = value.trim().parse::<i32>() {
-                query.max_level = Some(level);
-            }
-        } else if let Some(value) = lower.strip_prefix("level<") {
-            if let Ok(level) = value.trim().parse::<i32>() {
-                query.max_level = Some(level.saturating_sub(1));
-            }
-        } else if let Some(value) = lower.strip_prefix("level=") {
-            if let Ok(level) = value.trim().parse::<i32>() {
-                query.level = Some(level);
-            }
-        } else if let Some(value) = clause.strip_prefix("message~") {
-            query.search = Some(unquote(value.trim()).to_owned());
-        } else if let Some(value) = lower.strip_prefix("created>=") {
-            if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
-                query.created_from = Some(parsed);
-            }
-        } else if let Some(value) = lower.strip_prefix("created<=") {
-            if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
-                query.created_to = Some(parsed);
-            }
-        } else if let Some(value) = clause.strip_prefix("data.auth!=") {
-            query.auth_not = Some(unquote(value.trim()).to_owned());
+            _ => Err(FilterError::UnresolvedIdentifier {
+                identifier: identifier.to_owned(),
+                offset: 0,
+            }),
         }
     }
 }
 
-fn unquote(value: &str) -> &str {
-    let value = value.trim();
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
+/// Builds a SQLite JSON path from `data.a.b` (`$.a.b`, numeric parts become
+/// `[n]`), matching Go's `SimpleFieldResolver`.
+fn log_json_path(identifier: &str) -> Option<String> {
+    let mut path = String::from("$");
+    for (index, part) in identifier.split('.').enumerate() {
+        if index == 0 {
+            if part != "data" {
+                return None;
+            }
+            continue;
+        }
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+        {
+            return None;
+        }
+        if part.chars().all(|c| c.is_ascii_digit()) {
+            path.push('[');
+            path.push_str(part);
+            path.push(']');
+        } else {
+            path.push('.');
+            path.push_str(part);
+        }
     }
+    Some(path)
 }
 
 fn with_store<T>(
@@ -247,5 +262,53 @@ fn hex(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_json_path_matches_go_simple_field_resolver() {
+        assert_eq!(log_json_path("data.auth").as_deref(), Some("$.auth"));
+        assert_eq!(
+            log_json_path("data.request.headers.x_compat").as_deref(),
+            Some("$.request.headers.x_compat")
+        );
+        assert_eq!(
+            log_json_path("data.items.0.id").as_deref(),
+            Some("$.items[0].id")
+        );
+        assert_eq!(log_json_path("data."), None);
+        assert_eq!(log_json_path("other.auth"), None);
+    }
+
+    #[test]
+    fn compiled_filter_reuses_the_record_dsl() {
+        let (sql, params) = compile_log_filter("(level>=8)||(message~\"boom\")")
+            .unwrap()
+            .unwrap();
+        assert!(sql.contains(" OR "), "unexpected SQL: {sql}");
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0], serde_json::json!(8));
+        assert_eq!(params[1], serde_json::json!("%boom%"));
+
+        let (sql, params) = compile_log_filter("data.auth='_superusers'")
+            .unwrap()
+            .unwrap();
+        assert!(
+            sql.contains("JSON_EXTRACT(`data`, '$.auth')"),
+            "unexpected SQL: {sql}"
+        );
+        assert_eq!(params, vec![serde_json::json!("_superusers")]);
+    }
+
+    #[test]
+    fn invalid_filters_are_errors() {
+        assert!(compile_log_filter("level>=").is_err());
+        assert!(compile_log_filter("data.auth=1").is_ok());
+        assert!(compile_log_filter("nope.field=1").is_err());
+        assert_eq!(compile_log_filter("   ").unwrap(), None);
     }
 }

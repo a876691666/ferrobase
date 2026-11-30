@@ -42,7 +42,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 const VALIDATE_ERROR: &str = "An error occurred while validating the submitted data.";
-const INVALID_OTP: &str = "Invalid or expired OTP";
+const INVALID_OTP: &str = "Invalid or expired OTP.";
 const OTP_DISABLED: &str = "The collection is not configured to allow OTP authentication.";
 
 /// `POST /api/collections/{collection}/request-otp`
@@ -1172,7 +1172,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(body["message"], "Invalid or expired OTP.");
 
         let otp_id = seed_otp(
             &app,
@@ -1191,7 +1191,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(body["message"], "Invalid or expired OTP.");
         assert_eq!(otp_count(&app).await, 1);
     }
 
@@ -1218,7 +1218,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(body["message"], "Invalid or expired OTP.");
 
         let wrong = seed_otp(
             &app,
@@ -1237,7 +1237,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(body["message"], "Invalid or expired OTP.");
         assert_eq!(otp_count(&app).await, 2);
     }
 

@@ -1,0 +1,52 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "files.protected_token_head",
+  "description": "Valid file token + HEAD: 200 without a body.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {},
+    "method": "HEAD",
+    "path": "/api/files/compat_serve_priv/${priv_record_id}/${priv_file}?token=${file_token}"
+  },
+  "response": {
+    "body_text": "",
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "max-age=2592000, stale-while-revalidate=86400"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"serve_5onn993aqc.txt\""
+      ],
+      "content-length": [
+        "64"
+      ],
+      "content-security-policy": [
+        "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "last-modified": [
+        "Mon, 30 Nov 2026 12:13:01 GMT"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

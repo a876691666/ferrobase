@@ -89,13 +89,13 @@ fn insert_query_and_stats_flow() {
     assert_eq!(entry.level_enum(), Some(LogLevel::Debug));
     assert_eq!(entry.data["type"], "request");
 
-    // default order is newest first
+    // default order is insertion (`rowid`) order, matching Go's absent sort
     let all = store.list(&LogQuery::default()).unwrap();
     assert_eq!(
         all.iter()
             .map(|entry| entry.message.as_str())
             .collect::<Vec<_>>(),
-        vec!["boom", "slow query", "boot"]
+        vec!["boot", "slow query", "boom"]
     );
 
     // level filters + search
@@ -210,7 +210,13 @@ fn retention_policy_applies_days_levels_and_row_caps() {
         .unwrap();
     assert_eq!(store.total().unwrap(), 2);
     let remaining = store.list(&LogQuery::default()).unwrap();
-    assert_eq!(remaining[0].message, "day 10");
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        vec!["day 8", "day 10"]
+    );
 }
 
 #[test]

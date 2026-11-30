@@ -1,0 +1,37 @@
+{
+  "captured_at": "2026-11-30T12:13:09Z",
+  "case": "cors.preflight_collections",
+  "description": "Preflight echoes the requested method/headers.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Access-Control-Request-Headers": "content-type,authorization",
+      "Access-Control-Request-Method": "POST",
+      "Origin": "https://compat.example"
+    },
+    "method": "OPTIONS",
+    "path": "/api/collections/users/records"
+  },
+  "response": {
+    "body_text": "",
+    "headers": {
+      "access-control-allow-headers": [
+        "content-type,authorization"
+      ],
+      "access-control-allow-methods": [
+        "GET,HEAD,PUT,PATCH,POST,DELETE"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "vary": [
+        "Origin",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers"
+      ]
+    },
+    "status": 204
+  },
+  "schema": 1
+}

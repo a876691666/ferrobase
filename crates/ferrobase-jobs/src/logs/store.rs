@@ -32,36 +32,45 @@ use crate::logs::model::{
 };
 
 /// Sort order for [`LogStore::list`].
+///
+/// Go's `search.Provider` emits no `ORDER BY` when `?sort=` is absent, so
+/// SQLite returns rows in `rowid` (insertion) order; with an explicit `level`
+/// sort it scans the `level` index, whose equal-level entries are ordered by
+/// `rowid` in the same direction as the scan. The variants below reproduce both
+/// behaviors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogOrder {
-    /// Newest first (PocketBase's default `-created`).
+    /// No explicit sort: insertion order (`rowid` ascending).
     #[default]
+    Natural,
+    /// Newest first (`sort=-created`).
     CreatedDesc,
-    /// Oldest first.
+    /// Oldest first (`sort=created`).
     CreatedAsc,
-    /// Highest level first, newest first as a tie-breaker.
+    /// Highest level first (`sort=-level`).
     LevelDesc,
-    /// Lowest level first, newest first as a tie-breaker.
+    /// Lowest level first (`sort=level`).
     LevelAsc,
 }
 
 impl LogOrder {
     fn sql(self) -> &'static str {
         match self {
-            Self::CreatedDesc => "`created` DESC, `id` DESC",
-            Self::CreatedAsc => "`created` ASC, `id` ASC",
-            Self::LevelDesc => "`level` DESC, `created` DESC, `id` DESC",
-            Self::LevelAsc => "`level` ASC, `created` DESC, `id` DESC",
+            Self::Natural => "`rowid` ASC",
+            Self::CreatedDesc => "`created` DESC, `rowid` DESC",
+            Self::CreatedAsc => "`created` ASC, `rowid` ASC",
+            Self::LevelDesc => "`level` DESC, `rowid` DESC",
+            Self::LevelAsc => "`level` ASC, `rowid` ASC",
         }
     }
 }
 
 /// A simple, bound-parameter log query.
 ///
-/// PocketBase's `/api/logs` accepts the full filter DSL; `ferrobase-api` can
-/// translate the common parts onto this struct or run the raw filter through
-/// `ferrobase-filter`. All values are bound, never interpolated.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// PocketBase's `/api/logs` accepts the full filter DSL; `ferrobase-api`
+/// compiles it with `ferrobase-filter` and stores the rendered predicate in
+/// [`LogQuery::predicate`]. All values are bound, never interpolated.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LogQuery {
     /// Exact level match.
     pub level: Option<i32>,
@@ -77,6 +86,9 @@ pub struct LogQuery {
     pub created_from: Option<DateTime<Utc>>,
     /// Upper bound on `created` (inclusive).
     pub created_to: Option<DateTime<Utc>>,
+    /// Raw `?filter=` predicate compiled to SQL (already parenthesized, with
+    /// `?` placeholders) and its bound values, in placeholder order.
+    pub predicate: Option<(String, Vec<Value>)>,
     /// Page size (`None` = no limit).
     pub limit: Option<u32>,
     /// Page offset.
@@ -131,36 +143,44 @@ impl LogQuery {
 
     /// Builds the `WHERE` fragment and its bound parameters.
     fn filter(&self) -> (String, Vec<SqlValue>) {
-        let mut clauses: Vec<&str> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<SqlValue> = Vec::new();
 
         if let Some(level) = self.level {
-            clauses.push("`level` = ?");
+            clauses.push("`level` = ?".to_owned());
             params.push(SqlValue::Integer(i64::from(level)));
         }
         if let Some(min_level) = self.min_level {
-            clauses.push("`level` >= ?");
+            clauses.push("`level` >= ?".to_owned());
             params.push(SqlValue::Integer(i64::from(min_level)));
         }
         if let Some(max_level) = self.max_level {
-            clauses.push("`level` <= ?");
+            clauses.push("`level` <= ?".to_owned());
             params.push(SqlValue::Integer(i64::from(max_level)));
         }
         if let Some(search) = self.search.as_ref().filter(|term| !term.is_empty()) {
-            clauses.push("`message` LIKE ?");
+            clauses.push("`message` LIKE ?".to_owned());
             params.push(SqlValue::Text(format!("%{search}%")));
         }
         if let Some(auth) = self.auth_not.as_ref().filter(|value| !value.is_empty()) {
-            clauses.push("json_extract(`data`, '$.auth') IS NOT ?");
+            clauses.push("json_extract(`data`, '$.auth') IS NOT ?".to_owned());
             params.push(SqlValue::Text(auth.clone()));
         }
         if let Some(from) = self.created_from {
-            clauses.push("`created` >= ?");
+            clauses.push("`created` >= ?".to_owned());
             params.push(SqlValue::Text(datetime::format_datetime(&from)));
         }
         if let Some(to) = self.created_to {
-            clauses.push("`created` <= ?");
+            clauses.push("`created` <= ?".to_owned());
             params.push(SqlValue::Text(datetime::format_datetime(&to)));
+        }
+        if let Some((sql, values)) = self
+            .predicate
+            .as_ref()
+            .filter(|(sql, _)| !sql.trim().is_empty())
+        {
+            clauses.push(format!("({sql})"));
+            params.extend(values.iter().map(json_to_sql_value));
         }
 
         let where_sql = if clauses.is_empty() {
@@ -170,6 +190,21 @@ impl LogQuery {
         };
 
         (where_sql, params)
+    }
+}
+
+/// Converts a filter parameter to a bound SQLite value.
+fn json_to_sql_value(value: &Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
+        Value::Number(number) => number
+            .as_i64()
+            .map(SqlValue::Integer)
+            .or_else(|| number.as_f64().map(SqlValue::Real))
+            .unwrap_or(SqlValue::Null),
+        Value::String(text) => SqlValue::Text(text.clone()),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
     }
 }
 
@@ -598,10 +633,21 @@ mod tests {
             store.insert(entry).unwrap();
         }
 
-        // Default: newest first.
+        // Default: no ORDER BY, i.e. insertion (`rowid`) order like Go.
         let all = store.list(&LogQuery::default()).unwrap();
         assert_eq!(
             all.iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha debug", "beta info", "gamma warn", "delta error"]
+        );
+
+        // Newest first.
+        let desc = store
+            .list(&LogQuery::default().with_order(LogOrder::CreatedDesc))
+            .unwrap();
+        assert_eq!(
+            desc.iter()
                 .map(|entry| entry.message.as_str())
                 .collect::<Vec<_>>(),
             vec!["delta error", "gamma warn", "beta info", "alpha debug"]
@@ -651,7 +697,7 @@ mod tests {
             .list(&LogQuery::default().with_limit(2).with_offset(2))
             .unwrap();
         assert_eq!(page.len(), 2);
-        assert_eq!(page[0].message, "beta info");
+        assert_eq!(page[0].message, "gamma warn");
 
         // Counts ignore limit/offset.
         assert_eq!(store.count(&LogQuery::default().with_limit(1)).unwrap(), 4);
@@ -726,7 +772,13 @@ mod tests {
         store.delete_all_but_newest(3).unwrap();
         assert_eq!(store.total().unwrap(), 3);
         let remaining = store.list(&LogQuery::default()).unwrap();
-        assert_eq!(remaining[0].message, "row 9");
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["row 7", "row 8", "row 9"]
+        );
 
         // max_days = 0 wipes everything (PocketBase MaxDays=0 semantics).
         store

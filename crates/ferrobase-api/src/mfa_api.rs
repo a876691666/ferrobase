@@ -46,7 +46,7 @@ pub(crate) fn mfa_id_from_body(body: &Map<String, Value>) -> Result<Option<Strin
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if value.is_empty() => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(ApiError::bad_request("Failed to read MFA Id")),
+        Some(_) => Err(ApiError::bad_request("Failed to read MFA Id.")),
     }
 }
 
@@ -566,7 +566,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(body["message"], "Invalid or expired OTP.");
         assert_eq!(mfa_count(&app).await, 1);
         assert_eq!(otp_count(&app).await, 1);
 
@@ -777,7 +777,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["message"], "Failed to read MFA Id");
+        assert_eq!(body["message"], "Failed to read MFA Id.");
         assert_eq!(mfa_count(&app).await, 0);
     }
 

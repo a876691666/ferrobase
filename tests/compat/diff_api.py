@@ -43,6 +43,7 @@ import difflib
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -155,6 +156,9 @@ class Fixture:
     expect_status: Tuple[int, ...]
     extract: Dict[str, str]
     group: int
+    #: Milliseconds to sleep before (or instead of) this fixture request. Used
+    #: to wait for PocketBase's 3s batched log writer before reading `/api/logs`.
+    pause_ms: int = 0
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -201,6 +205,9 @@ class Case:
     compare_body: str
     normalize_keys: Tuple[str, ...]
     normalizers: Tuple[str, ...]
+    #: Compare the automatic Content-Length header. Disable when the body is
+    #: legitimately normalized (masked paths) or the oracle streams chunked.
+    compare_content_length: bool
     xfail: Optional[Dict[str, Any]]
     golden: Optional[str]
     description: str
@@ -484,7 +491,20 @@ def _fixture_from_dict(
         raise CaseError("{}: 'name' is required".format(where))
     where = "{} ({})".format(where, name)
 
-    method, path, headers, body, multipart = _request_parts(entry, where)
+    pause_ms = entry.get("pause_ms", 0)
+    if isinstance(pause_ms, bool) or not isinstance(pause_ms, int) or pause_ms < 0:
+        raise CaseError("{}: 'pause_ms' must be a non-negative integer".format(where))
+
+    if "method" not in entry and "path" not in entry:
+        if pause_ms <= 0:
+            raise CaseError(
+                "{}: a fixture needs 'method'/'path' or a positive 'pause_ms'".format(
+                    where
+                )
+            )
+        method, path, headers, body, multipart = "", "", {}, None, None
+    else:
+        method, path, headers, body, multipart = _request_parts(entry, where)
 
     expected = entry.get("expect_status")
     if expected is None:
@@ -510,6 +530,7 @@ def _fixture_from_dict(
         expect_status=expect_status,
         extract=_parse_extract(entry.get("extract"), where),
         group=group,
+        pause_ms=pause_ms,
     )
 
 
@@ -568,6 +589,10 @@ def _case_from_dict(
     if "normalizers" in merged:
         normalizers = _as_str_tuple(merged.get("normalizers"), "normalizers", where)
 
+    compare_content_length = merged.get("compare_content_length", True)
+    if not isinstance(compare_content_length, bool):
+        raise CaseError("{}: 'compare_content_length' must be a boolean".format(where))
+
     xfail = _parse_xfail(merged.get("xfail"), where)
 
     golden = merged.get("golden")
@@ -590,6 +615,7 @@ def _case_from_dict(
         compare_body=compare_body,
         normalize_keys=normalize_keys,
         normalizers=normalizers,
+        compare_content_length=compare_content_length,
         xfail=xfail,
         golden=golden,
         description=description,
@@ -779,6 +805,30 @@ def _mask_jwt(value: str) -> str:
     return "<jwt>" if _JWT_RE.match(value) else value
 
 
+#: PocketBase-normalized upload name: snake-cased stem + `_<10 [a-z0-9]>` + ext,
+#: e.g. `hello_world_ab12cd34ef.txt`.
+_FILE_NAME_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*_[a-z0-9]{10}\.[a-z0-9]+$")
+
+#: Absolute `<...>/backups/<key>` prefix inside Go's local blob driver errors.
+_BACKUP_PATH_RE = re.compile(r"/[^\s\"]*/backups/")
+
+#: Random suffix inserted by Go's `normalizeName` before the extension; it is
+#: visible in the backup-upload validation message.
+_UPLOAD_SUFFIX_RE = re.compile(r"_[a-z0-9]{10}(?=\.zip)")
+
+
+def _mask_file_names(value: str) -> str:
+    return "<file>" if _FILE_NAME_RE.match(value) else value
+
+
+def _mask_backup_paths(value: str) -> str:
+    return _BACKUP_PATH_RE.sub("<data>/backups/", value)
+
+
+def _mask_upload_suffix(value: str) -> str:
+    return _UPLOAD_SUFFIX_RE.sub("_<random>", value)
+
+
 def _apply_normalizer(value: Any, spec: str) -> Any:
     name, _, argument = spec.partition(":")
     if name == "drop_keys":
@@ -792,6 +842,12 @@ def _apply_normalizer(value: Any, spec: str) -> Any:
         return _transform_strings(value, _mask_timestamps)
     if name == "mask_jwt":
         return _transform_strings(value, _mask_jwt)
+    if name == "mask_file_names":
+        return _transform_strings(value, _mask_file_names)
+    if name == "mask_backup_paths":
+        return _transform_strings(value, _mask_backup_paths)
+    if name == "mask_upload_suffix":
+        return _transform_strings(value, _mask_upload_suffix)
     raise CaseError("unknown normalizer {!r}".format(spec))
 
 
@@ -944,6 +1000,11 @@ class FixtureRunner:
         variables: Dict[str, str] = dict(builtins)
         error: Optional[str] = None
         for step in fixtures:
+            if step.pause_ms > 0:
+                time.sleep(step.pause_ms / 1000.0)
+            if not step.method:
+                # Sleep-only fixture (e.g. waiting for the batched log writer).
+                continue
             response = perform_request(base_url, step, self.timeout, variables)
             if response.error:
                 error = "fixture {!r} failed: {}".format(step.name, response.error)
@@ -1074,7 +1135,8 @@ def compare_responses(
 
     # Content-Length is only meaningful when both sides actually sent a body.
     if (
-        "content-length" not in case.compare_headers
+        case.compare_content_length
+        and "content-length" not in case.compare_headers
         and case.method != "HEAD"
         and reference.body
         and candidate.body

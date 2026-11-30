@@ -16,9 +16,11 @@ use ferrobase_schema::{FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
-use crate::auth::{AuthContext, load_token_key};
+use crate::auth::{AuthContext, AuthRecord, load_token_key};
 use crate::error::ApiError;
-use crate::records::query_one;
+use crate::records::{
+    REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, record_satisfies_rule,
+};
 
 /// `POST /api/files/token`
 pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -95,7 +97,9 @@ pub(crate) async fn serve(
     }
 
     let Some(collection) = app.collection(&collection_name) else {
-        return ApiError::not_found().into_response();
+        // The file route runs PocketBase's `collectionPathRateLimit`
+        // middleware, whose lookup failure uses this specific 404 message.
+        return ApiError::not_found_with("Missing or invalid collection context.").into_response();
     };
     let table = quote_identifier(&collection.name);
     let sql = format!("SELECT * FROM {table} WHERE id = ?1");
@@ -108,17 +112,19 @@ pub(crate) async fn serve(
 
     let record = match record {
         Ok(Some(record)) => record,
-        Ok(None) => return ApiError::file_not_found().into_response(),
+        Ok(None) => return ApiError::not_found().into_response(),
         Err(error) => {
             tracing::warn!(%error, "file record lookup failed");
-            return ApiError::file_not_found().into_response();
+            return ApiError::not_found().into_response();
         }
     };
 
     let Some(field) = collection.fields.iter().find(|field| {
         field.field_type == FieldType::File && file_field_contains(field, &record, &filename)
     }) else {
-        return ApiError::file_not_found().into_response();
+        // Go's `download` reports a missing record/file-field with
+        // `NotFoundError("", ...)`, i.e. the generic 404 message.
+        return ApiError::not_found().into_response();
     };
 
     let protected = field
@@ -126,33 +132,28 @@ pub(crate) async fn serve(
         .map(|options| options.protected)
         .unwrap_or(false);
     if protected {
+        // Mirrors Go's `file.Download`: protected files ignore the request
+        // bearer token entirely and authorize only through the short-lived
+        // `?token=` file JWT, whose *own* record becomes `@request.auth` when
+        // the record's `viewRule` is evaluated.
         let token = query_value(&request, "token");
-        // `row_to_record` redacts `tokenKey` for auth collections (it is a
-        // hidden system field), so read it directly like `POST /api/files/token`
-        // does. Without this every protected file token fails verification.
-        let token_key = load_token_key(&app, &collection, &record_id)
-            .await
-            .unwrap_or_default();
-        let authorized = token
-            .as_deref()
-            .and_then(|token| {
-                collection.options.as_auth().ok().and_then(|options| {
-                    ferrobase_auth::file_token::verify_file_token(
-                        token,
-                        &token_key,
-                        &options.file_token.secret,
-                        ferrobase_auth::now_unix(),
-                    )
-                    .ok()
-                })
-            })
-            .is_some_and(|claims| {
-                ferrobase_auth::file_token::file_token_authorizes(
-                    &claims,
-                    &record_id,
-                    &collection.id,
-                )
-            });
+        let auth = match token.as_deref() {
+            Some(token) => file_token_auth(&app, token).await,
+            None => None,
+        };
+        // Capture the request-derived data before the rule evaluation await:
+        // `Request` is not `Sync`, so a `&Request` must not live across it.
+        let info = RequestInfo::from_http(&request, REQUEST_CONTEXT_PROTECTED_FILE);
+        let superuser_ip_ok = crate::auth::superuser_ip_allowed(&app, &request);
+        let authorized = protected_file_authorized(
+            &app,
+            &collection,
+            &record_id,
+            auth.as_ref(),
+            &info,
+            superuser_ip_ok,
+        )
+        .await;
         if !authorized {
             // PocketBase hides protected files: `CanAccessRecord` failure is
             // reported as the generic 404, not 403.
@@ -760,6 +761,76 @@ fn go_parse_bool(value: &str) -> Option<bool> {
         _ => None,
     }
 }
+
+/// Resolves a `?token=` file JWT to the auth record it was minted for.
+///
+/// Mirrors Go's `App.FindAuthRecordByToken(token, core.TokenTypeFile)`: the
+/// claims name the *auth* record (not the file's owning record), and the
+/// signature uses that record's `tokenKey` plus its collection's
+/// `fileToken.secret`.
+async fn file_token_auth(app: &App, token: &str) -> Option<AuthContext> {
+    let now = ferrobase_auth::now_unix();
+    let unverified = ferrobase_auth::jwt::verify_unverified(token, now).ok()?;
+    unverified.validate_record_claims().ok()?;
+
+    let record_id = unverified.id.clone();
+    let collection_id = unverified.collection_id.clone()?;
+    let collection = app.collection(&collection_id)?;
+    if !collection.is_auth() {
+        return None;
+    }
+    let options = collection.options.as_auth().ok()?;
+    // `row_to_record` redacts `tokenKey`, so read the column directly.
+    let token_key = load_token_key(app, &collection, &record_id).await.ok()?;
+    ferrobase_auth::file_token::verify_file_token(
+        token,
+        &token_key,
+        &options.file_token.secret,
+        now,
+    )
+    .ok()?;
+
+    Some(AuthContext {
+        record: AuthRecord {
+            id: record_id,
+            collection_id,
+            collection_name: collection.name.clone(),
+        },
+        token: token.to_owned(),
+    })
+}
+
+/// Reproduces Go's `CanAccessRecord(record, requestInfo, record.ViewRule)` for a
+/// protected file download: superusers always pass, a `null` rule denies, an
+/// empty rule allows everyone and anything else is compiled against the file
+/// record with the file-token auth context.
+async fn protected_file_authorized(
+    app: &App,
+    collection: &ferrobase_schema::Collection,
+    record_id: &str,
+    auth: Option<&AuthContext>,
+    info: &RequestInfo,
+    superuser_ip_ok: bool,
+) -> bool {
+    // Go resets a superuser file-token auth when its IP is not whitelisted.
+    let auth = auth.filter(|context| !context.record.is_superuser() || superuser_ip_ok);
+
+    if auth.is_some_and(|context| context.record.is_superuser()) {
+        return true;
+    }
+
+    let Some(rule) = collection.view_rule.as_deref() else {
+        return false;
+    };
+    if rule.is_empty() {
+        return true;
+    }
+
+    record_satisfies_rule(app, collection, record_id, rule, auth, Some(info))
+        .await
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1345,7 +1416,21 @@ mod tests {
     #[tokio::test]
     async fn protected_files_check_auth_before_validators() {
         let server = test_server("protected").await;
-        let collection = create_collection(&server.app, "docs_protected", true, true, &[]).await;
+        let old =
+            (*create_collection(&server.app, "docs_protected", true, true, &[]).await).clone();
+        // An empty viewRule allows everyone (even for protected files); use a
+        // non-empty rule so the no-token requests are actually rejected.
+        let mut collection = old.clone();
+        collection.view_rule = Some("@request.auth.id != \"\"".to_owned());
+        server
+            .app
+            .save_collection(&mut collection, Some(&old))
+            .await
+            .expect("save view rule");
+        let collection = server
+            .app
+            .collection("docs_protected")
+            .expect("persisted collection");
         let record_id = "rec_prot_0000001";
         let token_key = "tokey_protected_0000000000000000000000000001";
         let filename = save_file(

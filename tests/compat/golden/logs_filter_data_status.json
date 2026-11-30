@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T12:13:09Z",
+  "case": "logs.filter_data_status",
+  "description": "data.status is resolved through json_extract.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "GET",
+    "path": "/api/logs?sort=created&filter=data.status%3D404"
+  },
+  "response": {
+    "body_text": "{\"items\":[{\"id\":\"n0zfs6pjr0er00e\",\"created\":\"2026-11-30 12:13:05.858Z\",\"data\":{\"auth\":\"\",\"details\":null,\"error\":\"File not found.\",\"execTime\":0.045917,\"method\":\"GET\",\"referer\":\"\",\"remoteIP\":\"127.0.0.1\",\"status\":404,\"type\":\"request\",\"url\":\"/api/nope\",\"userAgent\":\"Python-urllib/3.9\",\"userIP\":\"127.0.0.1\"},\"message\":\"GET /api/nope\",\"level\":8}],\"page\":1,\"perPage\":30,\"totalItems\":1,\"totalPages\":1}",
+    "headers": {
+      "content-length": [
+        "393"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

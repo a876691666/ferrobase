@@ -37,7 +37,7 @@ pub(crate) async fn crons(State(app): State<Arc<App>>, request: Request) -> Resp
 ///
 /// Matches `apis/cron.go`'s `cronRun`: the job runs fire-and-forget and an
 /// unknown id produces PocketBase's 404 with
-/// `"Missing or invalid cron job"`.
+/// `"Missing or invalid cron job."`.
 pub(crate) async fn cron_run(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -56,7 +56,7 @@ pub(crate) async fn cron_run(
     match app.cron().spawn_now(&id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(JobsError::JobNotFound(_)) => {
-            ApiError::not_found_with("Missing or invalid cron job").into_response()
+            ApiError::not_found_with("Missing or invalid cron job.").into_response()
         }
         Err(error) => {
             tracing::warn!(%error, job = %id, "failed to run cron job");
@@ -243,15 +243,17 @@ pub(crate) async fn backup_upload(State(app): State<Arc<App>>, request: Request)
         .unwrap_or_else(|| "backup.zip".to_owned());
 
     // Go validates the *content* type (`UploadedFileMimeType`), not the
-    // extension: an empty or non-zip body is rejected.
+    // extension: an empty or non-zip body is rejected. The message uses
+    // `f.Name` (the randomized stored name), not the original upload name.
     let detected = ferrobase_files::mime::detect_content_type(&data);
     if !ferrobase_files::mime::mime_type_matches(&detected, "application/zip") {
+        let normalized = ferrobase_files::name::normalize_filename(&key);
         return validation_error(
             "file",
             json!({
                 "code": "validation_invalid_mime_type",
                 "message": format!(
-                    "{key:?} mime type must be one of: application/zip.",
+                    "{normalized:?} mime type must be one of: application/zip.",
                 ),
             }),
         )
@@ -312,6 +314,18 @@ pub(crate) async fn backup_item(
             let result = tokio::task::spawn_blocking(move || manager.delete(&request_key)).await;
             match result {
                 Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+                Ok(Err(JobsError::BackupNotFound(missing))) => {
+                    // Go's local blob driver reports `os.Remove`'s error joined
+                    // with `blob.ErrNotFound`: `[key: <key>] remove <path>: no
+                    // such file or directory\nresource not found.`
+                    let path = app.config().data_dir.join("backups").join(&missing);
+                    ApiError::bad_request(format!(
+                        "Invalid or already deleted backup file. Raw error: \n\
+                         [key: {missing}] remove {}: no such file or directory\nresource not found.",
+                        path.display()
+                    ))
+                    .into_response()
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "delete backup failed");
                     ApiError::bad_request(format!(
@@ -739,7 +753,7 @@ mod tests {
             body,
             serde_json::json!({
                 "status": 404,
-                "message": "Missing or invalid cron job",
+                "message": "Missing or invalid cron job.",
                 "data": {},
             })
         );

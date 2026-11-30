@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "description": "Health/CORS/routing parity for the remaining public surface: superuser-only health fields, CORS preflight with requested headers and simple-origin GET, plus 404s for /api/version and POST /api/health.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "health.superuser",
+      "description": "Superuser health adds canBackup/realIP/possibleProxyHeader.",
+      "method": "GET",
+      "path": "/api/health",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "health.superuser_origin",
+      "description": "Superuser health with a CORS Origin.",
+      "method": "GET",
+      "path": "/api/health",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Origin": "https://compat.example"
+      }
+    },
+    {
+      "name": "cors.preflight_collections",
+      "description": "Preflight echoes the requested method/headers.",
+      "method": "OPTIONS",
+      "path": "/api/collections/users/records",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Origin": "https://compat.example",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,authorization"
+      }
+    },
+    {
+      "name": "cors.simple_origin",
+      "description": "Simple GET with Origin: ACAO * and Vary: Origin.",
+      "method": "GET",
+      "path": "/api/health",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Origin": "https://compat.example"
+      }
+    },
+    {
+      "name": "routing.version_not_found",
+      "description": "There is no /api/version route in PocketBase v0.42.",
+      "method": "GET",
+      "path": "/api/version",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "routing.health_post_not_allowed",
+      "description": "POST /api/health is not a route (404 envelope).",
+      "method": "POST",
+      "path": "/api/health",
+      "expected_status": 404,
+      "compare_body": "json"
+    }
+  ]
+}

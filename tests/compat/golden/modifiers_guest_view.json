@@ -1,0 +1,40 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "modifiers.guest_view",
+  "description": "The final record is guest-viewable and keeps all modifier results.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/api/collections/compat_mods/records/${mod_record_id}"
+  },
+  "response": {
+    "body_text": "{\"collectionId\":\"pbc_918271813\",\"collectionName\":\"compat_mods\",\"count\":3,\"files\":[\"two_l4fpitjrok.txt\"],\"id\":\"toqq7dg1l7s48k2\",\"note\":\"orig\",\"tags\":[\"c\"],\"title\":\"T\"}",
+    "headers": {
+      "content-length": [
+        "166"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

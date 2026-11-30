@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "superuser_ip.patch_whitelist",
+  "description": "Enable a trusted proxy header and whitelist a single superuser IP.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/json"
+    },
+    "method": "PATCH",
+    "path": "/api/settings"
+  },
+  "response": {
+    "body_text": "{\"superuserIPs\":[\"203.0.113.7\"],\"smtp\":{\"enabled\":false,\"port\":587,\"host\":\"smtp.example.com\",\"username\":\"\",\"authMethod\":\"\",\"tls\":false,\"localName\":\"\"},\"backups\":{\"cron\":\"\",\"cronMaxKeep\":3,\"s3\":{\"enabled\":false,\"bucket\":\"\",\"region\":\"\",\"endpoint\":\"\",\"accessKey\":\"\",\"forcePathStyle\":false}},\"s3\":{\"enabled\":false,\"bucket\":\"\",\"region\":\"\",\"endpoint\":\"\",\"accessKey\":\"\",\"forcePathStyle\":false},\"meta\":{\"accentColor\":\"#1055c9\",\"appName\":\"Acme\",\"appURL\":\"http://localhost:8090\",\"senderName\":\"Support\",\"senderAddress\":\"support@example.com\",\"hideControls\":false},\"rateLimits\":{\"rules\":[{\"label\":\"*:auth\",\"audience\":\"\",\"duration\":3,\"maxRequests\":2},{\"label\":\"*:create\",\"audience\":\"\",\"duration\":5,\"maxRequests\":20},{\"label\":\"/api/batch\",\"audience\":\"\",\"duration\":1,\"maxRequests\":3},{\"label\":\"/api/\",\"audience\":\"\",\"duration\":10,\"maxRequests\":300}],\"excludedIPs\":[],\"enabled\":false},\"trustedProxy\":{\"headers\":[\"x-compat-ip\"],\"useLeftmostIP\":true},\"batch\":{\"enabled\":true,\"maxRequests\":2,\"timeout\":3,\"maxBodySize\":0},\"logs\":{\"maxDataSize\":0,\"maxDays\":5,\"minLevel\":0,\"logIP\":true,\"logAuthId\":false}}",
+    "headers": {
+      "content-length": [
+        "1081"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

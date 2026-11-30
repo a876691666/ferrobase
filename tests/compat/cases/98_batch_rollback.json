@@ -1,0 +1,195 @@
+{
+  "schema": 1,
+  "description": "Batch transactional parity: a failing sub-request rolls back every sibling create, while successful batches commit atomically; the collection is read back after each batch to prove the rollback.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_tx",
+      "method": "DELETE",
+      "path": "/api/collections/compat_tx",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_tx",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_tx",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text",
+            "required": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "enable_batch",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "batch": {
+          "enabled": true,
+          "maxRequests": 5,
+          "timeout": 3
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "batch.rollback_required",
+      "description": "One invalid create rolls back the whole transaction.",
+      "method": "POST",
+      "path": "/api/batch",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {
+              "name": "one"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {}
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch.rollback_verify_empty",
+      "description": "Nothing from the rolled-back batch was persisted.",
+      "method": "GET",
+      "path": "/api/collections/compat_tx/records",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "batch.success_two",
+      "description": "Two valid creates commit together.",
+      "method": "POST",
+      "path": "/api/batch",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {
+              "name": "a"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {
+              "name": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch.success_verify_two",
+      "description": "Both committed records are visible.",
+      "method": "GET",
+      "path": "/api/collections/compat_tx/records?sort=name",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "batch.rollback_after_commit",
+      "description": "A later failing batch leaves the existing rows untouched.",
+      "method": "POST",
+      "path": "/api/batch",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {
+              "name": "c"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_tx/records",
+            "body": {
+              "name": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch.rollback_verify_still_two",
+      "description": "Still exactly the two committed rows.",
+      "method": "GET",
+      "path": "/api/collections/compat_tx/records?sort=name",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ]
+}

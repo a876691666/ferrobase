@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "backups.create_duplicate",
+  "description": "Creating the same backup name again: validation_backup_name_exists.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/api/backups"
+  },
+  "response": {
+    "body_text": "{\"data\":{\"name\":{\"code\":\"validation_backup_name_exists\",\"message\":\"The backup file name is invalid or already exists.\"}},\"message\":\"An error occurred while validating the submitted data.\",\"status\":400}",
+    "headers": {
+      "content-length": [
+        "201"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 400
+  },
+  "schema": 1
+}

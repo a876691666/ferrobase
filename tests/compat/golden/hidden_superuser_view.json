@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "hidden.superuser_view",
+  "description": "Superuser view exposes the hidden field.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "GET",
+    "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}"
+  },
+  "response": {
+    "body_text": "{\"collectionId\":\"pbc_933777293\",\"collectionName\":\"compat_hidden_users\",\"email\":\"hidden-bob@example.com\",\"emailVisibility\":false,\"id\":\"tsqluc45p10sib3\",\"name\":\"Bob\",\"secret\":\"s3cr3t\",\"verified\":false}",
+    "headers": {
+      "content-length": [
+        "199"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

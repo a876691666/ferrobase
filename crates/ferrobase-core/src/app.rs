@@ -354,9 +354,15 @@ impl App {
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
         // PocketBase validates the model in `App.Save`; the API layer checks
         // `Settings::validate` first so it can return field-level errors.
-        settings
-            .validate()
-            .map_err(|error| Error::Settings(error.to_string()))?;
+        settings.validate().map_err(|errors| {
+            Error::Settings(
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
         settings
             .save(self.db(), &self.config.settings_encryption())
             .await?;

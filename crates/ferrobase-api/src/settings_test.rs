@@ -816,7 +816,7 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(
             value["message"],
-            "Failed to send the test email. Raw error: \nsmtp down"
+            "Failed to send the test email. Raw error: \nsmtp down."
         );
         assert_eq!(value["data"], json!({}));
     }
@@ -854,7 +854,7 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(
             value["message"],
-            "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled"
+            "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled."
         );
         assert_eq!(value["data"], json!({}));
     }
@@ -1000,7 +1000,7 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(
             value["message"],
-            "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled"
+            "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled."
         );
 
         let server = spawn_s3_mock(Arc::new(|request| {
@@ -1078,7 +1078,7 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(
             value["message"],
-            "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)"
+            "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)."
         );
         assert_eq!(value["data"], json!({}));
         assert_eq!(server.requests.lock().unwrap().len(), 1);

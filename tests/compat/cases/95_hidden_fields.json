@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "description": "Hidden-field and emailVisibility parity: guest/superuser list+view shaping, hidden-field filter rejection, superuser emailVisibility PATCH, and an owner partial update that must not disturb the stored password (the earlier auth-record regression).",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_hidden_users",
+      "method": "DELETE",
+      "path": "/api/collections/compat_hidden_users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_hidden_users",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_hidden_users",
+        "type": "auth",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          },
+          {
+            "name": "secret",
+            "type": "text",
+            "hidden": true
+          }
+        ],
+        "updateRule": "id = @request.auth.id"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_hidden_user",
+      "method": "POST",
+      "path": "/api/collections/compat_hidden_users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "hidden-bob@example.com",
+        "password": "bob-pass-123",
+        "passwordConfirm": "bob-pass-123",
+        "name": "Bob",
+        "secret": "s3cr3t"
+      },
+      "expect_status": 200,
+      "extract": {
+        "hidden_user_id": "id"
+      }
+    },
+    {
+      "name": "login_hidden_user",
+      "method": "POST",
+      "path": "/api/collections/compat_hidden_users/auth-with-password",
+      "body": {
+        "identity": "hidden-bob@example.com",
+        "password": "bob-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "hidden_user_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "hidden.guest_list",
+      "description": "Guest list omits the hidden field and the unverified email.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "hidden.superuser_list",
+      "description": "Superusers see both the hidden field and email.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "hidden.guest_view",
+      "description": "Guest view omits the hidden field.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "hidden.superuser_view",
+      "description": "Superuser view exposes the hidden field.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "hidden.hidden_filter_forbidden",
+      "description": "Filtering by a hidden field is rejected with the generic message.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records?filter=secret%3D%22s3cr3t%22",
+      "expected_status": 400,
+      "compare_body": "json"
+    },
+    {
+      "name": "hidden.patch_email_visibility",
+      "description": "Superuser PATCH flips emailVisibility without touching auth columns.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "emailVisibility": true
+      }
+    },
+    {
+      "name": "hidden.guest_list_after_visibility",
+      "description": "emailVisibility=true exposes the email to guests.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "hidden.own_patch",
+      "description": "The owner updates their own name via the auth updateRule.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${hidden_user_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "Bob2"
+      }
+    },
+    {
+      "name": "hidden.login_after_patch",
+      "description": "The password still works after the partial update.",
+      "method": "POST",
+      "path": "/api/collections/compat_hidden_users/auth-with-password",
+      "expected_status": 200,
+      "compare_body": "json",
+      "body": {
+        "identity": "hidden-bob@example.com",
+        "password": "bob-pass-123"
+      }
+    },
+    {
+      "name": "hidden.guest_view_after_patch",
+      "description": "The updated record still hides the hidden field.",
+      "method": "GET",
+      "path": "/api/collections/compat_hidden_users/records/${hidden_user_id}",
+      "expected_status": 200,
+      "compare_body": "json"
+    }
+  ]
+}

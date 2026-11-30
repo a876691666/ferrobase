@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "modifiers.number_plus",
+  "description": "count+ adds to the stored number.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/json"
+    },
+    "method": "PATCH",
+    "path": "/api/collections/compat_mods/records/${mod_record_id}"
+  },
+  "response": {
+    "body_text": "{\"collectionId\":\"pbc_918271813\",\"collectionName\":\"compat_mods\",\"count\":5,\"files\":[],\"id\":\"toqq7dg1l7s48k2\",\"note\":\"orig\",\"tags\":[\"c\"],\"title\":\"T\"}",
+    "headers": {
+      "content-length": [
+        "146"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

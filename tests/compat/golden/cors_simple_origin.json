@@ -1,0 +1,45 @@
+{
+  "captured_at": "2026-11-30T12:13:09Z",
+  "case": "cors.simple_origin",
+  "description": "Simple GET with Origin: ACAO * and Vary: Origin.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Origin": "https://compat.example"
+    },
+    "method": "GET",
+    "path": "/api/health"
+  },
+  "response": {
+    "body_text": "{\"message\":\"API is healthy.\",\"code\":200,\"data\":{}}",
+    "headers": {
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "50"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}
