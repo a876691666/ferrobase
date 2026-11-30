@@ -27,6 +27,30 @@ struct Cli {
 enum Command {
     /// Starts the HTTP server (default command).
     Serve(ServeArgs),
+    /// Manage superusers.
+    Superuser(SuperuserArgs),
+}
+
+#[derive(Debug, Args)]
+struct SuperuserArgs {
+    /// Data directory (PocketBase-compatible, defaults to pb_data).
+    #[arg(long, default_value = "pb_data", value_name = "DIR")]
+    dir: PathBuf,
+
+    #[command(subcommand)]
+    action: SuperuserAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SuperuserAction {
+    /// Creates a superuser.
+    Create { email: String, password: String },
+    /// Changes an existing superuser's password.
+    Update { email: String, password: String },
+    /// Creates the superuser, or updates the password when the email exists.
+    Upsert { email: String, password: String },
+    /// Deletes a superuser by email.
+    Delete { email: String },
 }
 
 #[derive(Debug, Args)]
@@ -68,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
 
     match command {
         Command::Serve(args) => serve(args).await,
+        Command::Superuser(args) => superuser(args).await,
     }
 }
 
@@ -103,6 +128,130 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         app.shutdown();
     }
     Ok(())
+}
+
+async fn superuser(args: SuperuserArgs) -> anyhow::Result<()> {
+    init_tracing(false);
+    let addr: SocketAddr = parse_http_addr("127.0.0.1:0")?;
+    let mut app = App::new(Config::new(&args.dir, addr, false));
+    app.bootstrap().await?;
+    let db = app.db();
+
+    match args.action {
+        SuperuserAction::Create { email, password } => {
+            ensure_absent(db, &email).await?;
+            insert_superuser(db, &email, &password).await?;
+            println!("Successfully created superuser {email}");
+        }
+        SuperuserAction::Update { email, password } => {
+            ensure_present(db, &email).await?;
+            update_password(db, &email, &password).await?;
+            println!("Successfully updated superuser {email}");
+        }
+        SuperuserAction::Upsert { email, password } => {
+            if exists(db, &email).await? {
+                update_password(db, &email, &password).await?;
+            } else {
+                insert_superuser(db, &email, &password).await?;
+            }
+            println!("Successfully upserted superuser {email}");
+        }
+        SuperuserAction::Delete { email } => {
+            ensure_present(db, &email).await?;
+            db.with_write(|conn| {
+                conn.execute("DELETE FROM `_superusers` WHERE email = ?1", [&email])?;
+                Ok(())
+            })
+            .await?;
+            println!("Successfully deleted superuser {email}");
+        }
+    }
+    app.shutdown();
+    Ok(())
+}
+
+async fn exists(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<bool> {
+    let email = email.to_owned();
+    let count = db
+        .with_conn(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM `_superusers` WHERE email = ?1",
+                [email],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await?;
+    Ok(count > 0)
+}
+
+async fn ensure_absent(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
+    if exists(db, email).await? {
+        anyhow::bail!("superuser with email {email} already exists");
+    }
+    Ok(())
+}
+
+async fn ensure_present(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
+    if !exists(db, email).await? {
+        anyhow::bail!("superuser with email {email} doesn't exist");
+    }
+    Ok(())
+}
+
+async fn update_password(
+    db: &ferrobase_db::Database,
+    email: &str,
+    password: &str,
+) -> anyhow::Result<()> {
+    let hash = ferrobase_auth::password::hash_password(password)?;
+    let email = email.to_owned();
+    let now = now_timestamp();
+    db.with_write(move |conn| {
+        conn.execute(
+            "UPDATE `_superusers` SET password = ?1, updated = ?2 WHERE email = ?3",
+            rusqlite::params![hash, now, email],
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+async fn insert_superuser(
+    db: &ferrobase_db::Database,
+    email: &str,
+    password: &str,
+) -> anyhow::Result<()> {
+    let id = random_alnum(15);
+    let token_key = random_alnum(50);
+    let hash = ferrobase_auth::password::hash_password(password)?;
+    let now = now_timestamp();
+    let email = email.to_owned();
+    db.with_write(move |conn| {
+        conn.execute(
+            "INSERT INTO `_superusers`
+                (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+             VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
+            rusqlite::params![id, hash, token_key, email, now],
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+fn random_alnum(length: usize) -> String {
+    ferrobase_auth::random::random_string_with_alphabet(
+        length,
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    .unwrap_or_else(|_| "x".repeat(length))
+}
+
+fn now_timestamp() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S%.3fZ")
+        .to_string()
 }
 
 fn init_tracing(dev: bool) {
@@ -147,6 +296,7 @@ mod tests {
                 assert_eq!(args.dir, PathBuf::from("/tmp/fb"));
                 assert!(args.dev);
             }
+            Command::Superuser(_) => panic!("expected serve command"),
         }
     }
 

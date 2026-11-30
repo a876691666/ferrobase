@@ -130,7 +130,7 @@ async fn load_record(app: &App, token: &str) -> Result<Option<AuthContext>, Stri
     }))
 }
 
-async fn load_token_key(
+pub(crate) async fn load_token_key(
     app: &App,
     collection: &Collection,
     record_id: &str,

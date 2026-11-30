@@ -1,0 +1,333 @@
+//! Record auth endpoints: password login, token refresh and auth methods.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use ferrobase_auth::jwt;
+use ferrobase_auth::password::verify_password;
+use ferrobase_core::App;
+use ferrobase_schema::{Collection, quote_identifier};
+use serde_json::{Value, json};
+
+use crate::auth::{AuthContext, load_token_key};
+use crate::error::ApiError;
+use crate::records::query_one_by_id;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// `GET /api/collections/{collection}/auth-methods`
+pub(crate) async fn methods(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() != Method::GET {
+        return if request.method() == Method::OPTIONS {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            ApiError::not_found().into_response()
+        };
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+
+    let identity_fields = if options.password_auth.enabled {
+        options.password_auth.identity_fields.clone()
+    } else {
+        Vec::new()
+    };
+    let password_enabled = options.password_auth.enabled;
+
+    Json(json!({
+        "password": {
+            "identityFields": identity_fields,
+            "enabled": password_enabled,
+        },
+        "oauth2": {
+            "providers": [],
+            "enabled": false,
+        },
+        "mfa": {
+            "enabled": options.mfa.enabled,
+            "duration": if options.mfa.enabled { options.mfa.duration } else { 0 },
+        },
+        "otp": {
+            "enabled": options.otp.enabled,
+            "duration": if options.otp.enabled { options.otp.duration } else { 0 },
+        },
+        "authProviders": [],
+        "usernamePassword": password_enabled && identity_fields.iter().any(|f| f == "username"),
+        "emailPassword": password_enabled && identity_fields.iter().any(|f| f == "email"),
+    }))
+    .into_response()
+}
+
+/// `POST /api/collections/{collection}/auth-with-password`
+pub(crate) async fn with_password(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+    if !options.password_auth.enabled {
+        return ApiError::forbidden(
+            "The collection is not configured to allow password authentication.",
+        )
+        .into_response();
+    }
+
+    let Some(body) = read_json(request).await else {
+        return ApiError::bad_request("An error occurred while loading the submitted data.")
+            .into_response();
+    };
+    let Some(body) = body.as_object() else {
+        return ApiError::bad_request("An error occurred while loading the submitted data.")
+            .into_response();
+    };
+
+    let identity = body
+        .get("identity")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let identity_field = body
+        .get("identityField")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let mut data = serde_json::Map::new();
+    if identity.is_empty() {
+        data.insert(
+            "identity".to_owned(),
+            json!({"code": "validation_required", "message": "Cannot be blank."}),
+        );
+    }
+    if password.is_empty() {
+        data.insert(
+            "password".to_owned(),
+            json!({"code": "validation_required", "message": "Cannot be blank."}),
+        );
+    }
+    if !data.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "An error occurred while validating the submitted data.",
+            Value::Object(data),
+        )
+        .into_response();
+    }
+
+    let mut identity_fields = options.password_auth.identity_fields.clone();
+    if !identity_field.is_empty() {
+        if !identity_fields.iter().any(|field| field == identity_field) {
+            return ApiError::bad_request("An error occurred while validating the submitted data.")
+                .into_response();
+        }
+        identity_fields = vec![identity_field.to_owned()];
+    } else if identity_fields.len() > 1
+        && identity_fields.first().map(String::as_str) != Some("email")
+    {
+        identity_fields.sort_by_key(|field| if field == "email" { 0 } else { 1 });
+    }
+
+    let table = quote_identifier(&collection.name);
+    let mut found: Option<(String, String)> = None;
+    for field in &identity_fields {
+        let sql = format!("SELECT id, password FROM {table} WHERE {field} = ?1 LIMIT 1");
+        let value = identity.to_owned();
+        let row = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(&sql, [value], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+            })
+            .await;
+        match row {
+            Ok(Some(found_row)) => {
+                found = Some(found_row);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "auth lookup failed");
+            }
+        }
+    }
+
+    let Some((record_id, hash)) = found else {
+        return ApiError::bad_request("Failed to authenticate.").into_response();
+    };
+    if !verify_password(password, &hash) {
+        return ApiError::bad_request("Failed to authenticate.").into_response();
+    }
+
+    match issue_response(&app, &collection, &record_id).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/collections/{collection}/auth-refresh`
+pub(crate) async fn refresh(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+
+    let Some(auth) = request.extensions().get::<AuthContext>().cloned() else {
+        return ApiError::unauthorized("The request requires valid record authorization token.")
+            .into_response();
+    };
+    if auth.record.collection_id != collection.id {
+        return ApiError::forbidden(format!(
+            "The request requires auth record from {} collection.",
+            collection.name
+        ))
+        .into_response();
+    }
+
+    let token = auth.token.clone();
+    let refreshable = jwt::verify_unverified(&token, ferrobase_auth::now_unix())
+        .ok()
+        .and_then(|claims| claims.refreshable)
+        .unwrap_or(false);
+
+    let token = if refreshable {
+        match issue_token(&app, &collection, &auth.record.id).await {
+            Ok(token) => token,
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        token
+    };
+
+    match record_response(&app, &collection, &auth.record.id, token).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn issue_response(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Result<Response, ApiError> {
+    let token = issue_token(app, collection, record_id).await?;
+    record_response(app, collection, record_id, token).await
+}
+
+async fn issue_token(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Result<String, ApiError> {
+    let options = collection
+        .options
+        .as_auth()
+        .map_err(|_| ApiError::internal("Failed to create auth token."))?;
+    let token_key = load_token_key(app, collection, record_id)
+        .await
+        .map_err(|_| ApiError::internal("Failed to create auth token."))?;
+    let duration = if options.auth_token.duration > 0 {
+        options.auth_token.duration as u64
+    } else {
+        432_000
+    };
+
+    let claims = jwt::auth_claims(record_id.to_owned(), collection.id.clone());
+    jwt::sign_for(
+        claims,
+        &format!("{token_key}{}", options.auth_token.secret),
+        Duration::from_secs(duration),
+        ferrobase_auth::now_unix(),
+    )
+    .map_err(|_| ApiError::internal("Failed to create auth token."))
+}
+
+async fn record_response(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    token: String,
+) -> Result<Response, ApiError> {
+    let id = record_id.to_owned();
+    let collection_for_query = Arc::new(collection.clone());
+    let record = app
+        .db()
+        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &id))
+        .await
+        .map_err(|_| ApiError::internal("Something went wrong while processing your request."))?;
+
+    let Some(mut record) = record else {
+        return Err(ApiError::not_found());
+    };
+    record.insert("collectionId".to_owned(), json!(collection.id));
+    record.insert("collectionName".to_owned(), json!(collection.name));
+
+    Ok(Json(json!({
+        "token": token,
+        "record": Value::Object(record),
+    }))
+    .into_response())
+}
+
+fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> {
+    let collection = app.collection(name)?;
+    if !matches!(
+        collection.collection_type,
+        ferrobase_schema::CollectionType::Auth
+    ) {
+        return None;
+    }
+    Some(collection)
+}
+
+fn missing_auth_collection() -> Response {
+    ApiError::not_found_with("Missing or invalid auth collection context.").into_response()
+}
+
+async fn read_json(request: Request) -> Option<Value> {
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
+    serde_json::from_slice(&body).ok()
+}

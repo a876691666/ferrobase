@@ -99,3 +99,18 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Full workspace tests pass.
 - Known gaps: relation expand, `@request.body` rules, unique/relation checks,
   create/update rule nuances, file fields (next).
+
+## 2026-11-30 — M3 password auth, refresh, methods and superuser CLI
+
+- `POST /api/collections/{collection}/auth-with-password` (email/username
+  identity fields, bcrypt verification, validation and generic failure
+  messages), `POST /auth-refresh` (refreshable claim, same-collection guard)
+  and `GET /auth-methods`.
+- Auth response is `{token, record}`; `password`/`tokenKey` are never exposed in
+  record JSON.
+- `ferrobase superuser create|update|upsert|delete` CLI with PocketBase-style
+  bcrypt hashes, 15-char ids and 50-char token keys.
+- Live Go/Rust comparison on fresh data dirs: `auth-methods` **deep equal** for
+  `_superusers` and `users`; login/refresh/error envelopes and record keys
+  equal; only the JWT header key order differs (`alg`/`typ`), which is not
+  semantically significant.

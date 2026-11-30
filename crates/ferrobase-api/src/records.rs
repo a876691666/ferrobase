@@ -568,7 +568,7 @@ fn query_one(
         .transpose()
 }
 
-fn query_one_by_id(
+pub(crate) fn query_one_by_id(
     conn: &Connection,
     collection: &Collection,
     id: &str,
@@ -580,7 +580,7 @@ fn query_one_by_id(
     query_one(conn, &sql, &[SqlValue::Text(id.to_owned())], collection)
 }
 
-fn row_to_record(
+pub(crate) fn row_to_record(
     collection: &Collection,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Map<String, Value>> {
@@ -588,6 +588,13 @@ fn row_to_record(
     let columns = row.as_ref().column_count();
     for index in 0..columns {
         let name = row.as_ref().column_name(index)?.to_owned();
+        if matches!(
+            collection.collection_type,
+            ferrobase_schema::CollectionType::Auth
+        ) && matches!(name.as_str(), "password" | "tokenKey")
+        {
+            continue;
+        }
         let value = match row.get_ref(index)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(value) => {

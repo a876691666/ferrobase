@@ -31,6 +31,12 @@ impl ApiError {
         }
     }
 
+    /// PocketBase's 404 payload with a custom message.
+    #[must_use]
+    pub fn not_found_with(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message, json!({}))
+    }
+
     /// PocketBase's default 404 payload for resource lookups.
     #[must_use]
     pub fn not_found() -> Self {

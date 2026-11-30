@@ -44,6 +44,18 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::collections::item),
         )
         .route(
+            "/api/collections/{collection}/auth-methods",
+            any(crate::auth_api::methods),
+        )
+        .route(
+            "/api/collections/{collection}/auth-with-password",
+            any(crate::auth_api::with_password),
+        )
+        .route(
+            "/api/collections/{collection}/auth-refresh",
+            any(crate::auth_api::refresh),
+        )
+        .route(
             "/api/collections/{collection}/records",
             any(crate::records::root),
         )

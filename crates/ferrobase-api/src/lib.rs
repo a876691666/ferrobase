@@ -6,6 +6,7 @@
 //! added in later milestones.
 
 pub mod auth;
+pub mod auth_api;
 pub mod collections;
 pub mod error;
 pub mod realtime;

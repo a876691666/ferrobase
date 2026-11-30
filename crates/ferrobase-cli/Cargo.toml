@@ -12,6 +12,10 @@ path = "src/main.rs"
 [dependencies]
 ferrobase-api.workspace = true
 ferrobase-core.workspace = true
+ferrobase-auth.workspace = true
+ferrobase-db.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true

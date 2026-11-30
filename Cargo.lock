@@ -851,9 +851,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "ferrobase-api",
+ "ferrobase-auth",
  "ferrobase-core",
+ "ferrobase-db",
+ "rusqlite",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -66,6 +66,10 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `/api/collections` CRUD | create/view/update/delete/truncate | works | 🟡 basic parity |
 | Records list/create/view/patch/delete | paginated + filter/sort/rules | works | 🟡 basic parity |
 | Guest `users` records list | `200` empty envelope | same | ✅ |
+| `GET .../auth-methods` | password/oauth2/mfa/otp | deep equal | ✅ |
+| `POST .../auth-with-password` | `200 {token,record}` / `400` | same (JWT header order only) | ✅ |
+| `POST .../auth-refresh` | refreshable token renewal | same | ✅ |
+| `ferrobase superuser ...` | create/update/upsert/delete | works | ✅ |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
