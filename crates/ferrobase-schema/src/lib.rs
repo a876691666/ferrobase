@@ -69,6 +69,7 @@ pub mod collection;
 pub mod error;
 pub mod field;
 pub mod field_type;
+pub mod filter;
 pub mod index;
 pub mod options;
 pub mod sync;
@@ -88,6 +89,7 @@ pub use field::{
     validate_field_id, validate_field_name,
 };
 pub use field_type::{FieldType, UnknownFieldType};
+pub use filter::{CompiledFilter, FilterAuth, FilterCompiler, RecordFilterResolver};
 pub use index::{IndexColumn, IndexExpr, find_single_column_unique_index};
 pub use options::{
     AuthAlertConfig, AuthOptions, BaseOptions, EmailTemplate, MfaConfig, OAuth2Config,

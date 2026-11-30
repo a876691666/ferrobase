@@ -8,7 +8,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
-use ferrobase_filter::{SimpleResolver, parse};
+use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
@@ -91,6 +91,18 @@ async fn list(
         .unwrap_or(DEFAULT_PER_PAGE)
         .clamp(1, MAX_PER_PAGE);
 
+    // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
+    // not reference the superuser-only request macros.
+    if !is_superuser(auth.as_ref()) {
+        for field in ["@collection.", "@request."] {
+            if param(&params, "filter").is_some_and(|value| value.contains(field)) {
+                return ApiError::forbidden(format!("Only superusers can filter by {field}"))
+                    .into_response();
+            }
+        }
+    }
+
+    let collections = app.collections();
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<SqlValue> = Vec::new();
 
@@ -100,7 +112,7 @@ async fn list(
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match compile_rule(&collection, rule, auth.as_ref()) {
+        match compile_rule(&collection, collections.as_slice(), rule, auth.as_ref()) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
@@ -110,7 +122,7 @@ async fn list(
     }
 
     if let Some(filter) = param(&params, "filter").filter(|value| !value.is_empty()) {
-        match compile_expression(&collection, filter, auth.as_ref()) {
+        match compile_expression(&collection, collections.as_slice(), filter, auth.as_ref()) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
@@ -226,7 +238,13 @@ async fn view(
     let (where_sql, values) = if is_superuser(auth.as_ref()) {
         ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
     } else {
-        match rule_clause(&collection, collection.view_rule.as_deref(), auth.as_ref()) {
+        let collections = app.collections();
+        match rule_clause(
+            &collection,
+            collections.as_slice(),
+            collection.view_rule.as_deref(),
+            auth.as_ref(),
+        ) {
             Ok((sql, params)) => {
                 if sql.is_empty() {
                     ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
@@ -827,7 +845,8 @@ pub(crate) async fn record_satisfies_rule(
     rule: &str,
     auth: Option<&AuthContext>,
 ) -> Result<bool, String> {
-    let (rule_sql, values) = compile_expression(collection, rule, auth)?;
+    let collections = app.collections();
+    let (rule_sql, values) = compile_expression(collection, collections.as_slice(), rule, auth)?;
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
 }
 
@@ -843,7 +862,9 @@ async fn record_satisfies_filter(
     filter: &str,
     auth: Option<&AuthContext>,
 ) -> Result<bool, String> {
-    let (filter_sql, values) = compile_expression(collection, filter, auth)?;
+    let collections = app.collections();
+    let (filter_sql, values) =
+        compile_expression(collection, collections.as_slice(), filter, auth)?;
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
 
@@ -871,18 +892,26 @@ async fn record_satisfies_expression(
 
 fn compile_rule(
     collection: &Collection,
+    collections: &[Collection],
     rule: &str,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    compile_expression(collection, rule, auth)
+    compile_expression(collection, collections, rule, auth)
 }
 
+/// Compiles a rule or `?filter=` expression with the schema-aware resolver.
+///
+/// Relation paths (`author.name`), back relations (`comments_via_post.text`),
+/// `@collection.*` joins and `@request.auth.*` relation paths are compiled to
+/// correlated `EXISTS` subqueries, so the surrounding query needs no extra
+/// joins and returns no duplicate rows.
 fn compile_expression(
     collection: &Collection,
+    collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    compile_expression_with_context(collection, expression, auth, "")
+    compile_expression_with_context(collection, collections, expression, auth, "")
 }
 
 /// Compiles a filter/rule expression, binding `@request.context` to the
@@ -893,51 +922,36 @@ fn compile_expression(
 /// expansion (see `expandFetch` in `apis/record_helpers.go`).
 fn compile_expression_with_context(
     collection: &Collection,
+    collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
     request_context: &str,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    let expr = parse(expression).map_err(|err| err.to_string())?;
-    let mut resolver = SimpleResolver::new();
-    for field in &collection.fields {
-        if field.field_type == FieldType::Json
-            || matches!(
-                field.field_type,
-                FieldType::Select | FieldType::Relation | FieldType::File
-            ) && is_multi_field(field)
-        {
-            resolver =
-                resolver.with_multi_column(field.name.clone(), quote_identifier(&field.name));
-        } else {
-            resolver = resolver.with_column(field.name.clone(), quote_identifier(&field.name));
-        }
-    }
-    resolver = resolver
-        .bind_macro(
-            "@request.auth.id",
-            auth.map(|a| a.record.id.as_str()).unwrap_or_default(),
-        )
-        .bind_macro(
-            "@request.auth.collectionId",
-            auth.map(|a| a.record.collection_id.as_str())
-                .unwrap_or_default(),
-        )
-        .bind_macro("@request.context", request_context)
-        .bind_macro("@now", now_timestamp());
-
-    let (sql, params) = expr.to_sql(&mut resolver).map_err(|err| err.to_string())?;
-    Ok((sql, params.into_iter().map(json_to_sql).collect()))
+    let auth = auth.map(|auth| FilterAuth {
+        collection_id: auth.record.collection_id.clone(),
+        record_id: auth.record.id.clone(),
+    });
+    let compiled = FilterCompiler::new(collections, collection)
+        .with_auth(auth)
+        .with_context(request_context)
+        .compile(expression)
+        .map_err(|err| err.to_string())?;
+    Ok((
+        compiled.sql,
+        compiled.params.into_iter().map(json_to_sql).collect(),
+    ))
 }
 
 fn rule_clause(
     collection: &Collection,
+    collections: &[Collection],
     rule: Option<&str>,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
     match rule {
         None => Ok((String::new(), Vec::new())),
         Some("") => Ok((String::new(), Vec::new())),
-        Some(rule) => compile_expression(collection, rule, auth),
+        Some(rule) => compile_expression(collection, collections, rule, auth),
     }
 }
 
@@ -1799,7 +1813,7 @@ async fn expand_path(
     // Go's `expandFetch`: superusers bypass the target view rule; a nil rule
     // denies everyone else; an empty rule is public; otherwise the rule is
     // AND-ed into the target query.
-    let view_rule = expand_view_rule(&target, auth)?;
+    let view_rule = expand_view_rule(&target, app.collections().as_slice(), auth)?;
 
     let value = record.get(field_name).cloned().unwrap_or(Value::Null);
     let relation_ids: Vec<String> = match value {
@@ -1900,6 +1914,7 @@ async fn expand_path(
 /// Applies the target collection view rule to an expansion fetch.
 fn expand_view_rule(
     target: &Collection,
+    collections: &[Collection],
     auth: Option<&AuthContext>,
 ) -> Result<Option<(String, Vec<SqlValue>)>, String> {
     if auth.is_some_and(|auth| auth.record.is_superuser()) {
@@ -1911,7 +1926,9 @@ fn expand_view_rule(
             target.name
         )),
         Some("") => Ok(None),
-        Some(rule) => compile_expression_with_context(target, rule, auth, "expand").map(Some),
+        Some(rule) => {
+            compile_expression_with_context(target, collections, rule, auth, "expand").map(Some)
+        }
     }
 }
 

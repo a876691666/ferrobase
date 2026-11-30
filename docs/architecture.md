@@ -131,9 +131,20 @@ Operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `!~`, `?=`, `?!=`, `?~`, `?!~`,
 `&&`, `||`, parentheses, `@now`, `@request.*`, `@collection.*`, and field
 modifiers (`:lower`, `:each`, `:length`, `:excerpt`, ...).
 
-The resolver is where compatibility is won or lost: it registers relation joins
-and applies the joined collection's `viewRule`. This is M2's highest-risk area
-and is developed against the Go oracle plus fuzzed expressions.
+The resolver is where compatibility is won or lost. `ferrobase-filter` parses
+and renders; `ferrobase-schema::filter` supplies collection metadata and
+resolves dotted paths, back relations (`<collection>_via_<field>`),
+`@collection.*`, `@request.auth.*` and JSON sub-paths.
+
+Relation traversal is rendered as a correlated product
+(`EXISTS (SELECT 1 FROM (SELECT 1) LEFT JOIN … WHERE …) AND NOT EXISTS (… NOT …)`)
+instead of PocketBase's outer `LEFT JOIN`s. That reproduces Go's semantics —
+`?` operators match any related value, every other operator requires all of
+them, and empty relations compare through their `NULL`-extended row — while
+keeping a single-row rule/realtime query free of duplicate rows and extra joins.
+`Compiled::joins` remains available for resolvers that do register outer joins.
+This is M2's highest-risk area and is developed against the Go oracle plus
+fuzzed expressions.
 
 Hooks receive an opaque `Expr`; raw SQL strings are not part of the public hook
 API. `and_where` / `or_where` compose predicates structurally.

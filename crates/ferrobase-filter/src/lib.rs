@@ -35,9 +35,15 @@
 //!   accepted as extensions (`:excerpt` is PocketBase's fields-picker modifier,
 //!   not a filter modifier).
 //! * `?` ("any") operators on fields the resolver marks
-//!   [`ResolvedField::with_multi_value`] are rendered as `json_each` subqueries.
-//!   PocketBase's relation-aware multi-match semantics for dotted relation
-//!   paths belong to the resolver (it can return its own SQL/joins).
+//!   [`ResolvedField::with_multi_value`] are rendered as `json_each` subqueries
+//!   (a resolver-supplied convenience; PocketBase itself compares the raw JSON
+//!   column and only expands arrays through `:each`).
+//! * A resolver can return [`ResolvedField::with_relation_path`] for dotted
+//!   relation paths. The renderer then evaluates the comparison inside a
+//!   correlated `LEFT JOIN` product and reproduces PocketBase's semantics:
+//!   `?` operators match at least one related value, every other operator
+//!   requires all related values to match, and an empty relation compares
+//!   using its `NULL`-extended row.
 //! * `@collection.*` and `@request.*` carry no hidden app state. A resolver
 //!   binds them to SQL/parameters (see [`SimpleResolver::bind_macro`]); time
 //!   macros such as `@now` are bound the same way so the caller controls the
@@ -57,7 +63,8 @@ pub use ast::{
     Modifier, NumberLiteral, Operand, TimeMacro,
 };
 pub use resolver::{
-    Join, NullFallback, ResolvedField, Resolver, SimpleResolver, quote_identifier, quote_path,
+    Join, NullFallback, RelationJoin, RelationPath, ResolvedField, Resolver, SimpleResolver,
+    quote_identifier, quote_path,
 };
 
 pub(crate) use ast::ExprNode;

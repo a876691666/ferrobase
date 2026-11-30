@@ -675,3 +675,39 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - `/api/collections/{unknown}/records` now returns Go's
   `404 {"data":{},"message":"Missing collection context.","status":404}` instead
   of the generic "requested resource wasn't found" envelope.
+
+## 2026-11-30 — M3 filter relation joins (`lane/rtfilter`)
+
+- `ferrobase-filter` gained relation-path rendering: a resolver can attach a
+  `RelationPath` to a resolved field and the renderer emits a correlated
+  `LEFT JOIN` product with `EXISTS`/`NOT EXISTS` guards, reproducing
+  PocketBase's `core.RecordFieldResolver` semantics (`?` matches any related
+  value, every other operator requires all of them, empty relations compare via
+  their `NULL`-extended row) without joining the caller's query or producing
+  duplicate rows. Resolvers can also supply the guarded JSON-array expression
+  used by `:length`/`:each`.
+- `ferrobase-schema::filter` is the schema-aware resolver used by all records
+  rules, `?filter=` lists/views and realtime subscription filters: dotted
+  relation paths, multi-hop paths, back relations
+  (`<collection>_via_<field>`), `@collection.<name>[:alias]`, `@request.auth.*`
+  relation paths and JSON/geoPoint sub-paths (`JSON_EXTRACT` with Go's
+  primitive fallback). Invalid paths, unknown collections, non-relation
+  traversals and paths deeper than Go's 6 nested relations are rejected.
+- Records list/view now compile rules and filters through that resolver, so
+  relation joins work in `listRule`/`viewRule`, client filters and realtime
+  subscription filters automatically; a non-superuser client filter referencing
+  `@collection.`/`@request.` now returns Go's
+  `403 Only superusers can filter by …` before compilation.
+- Verification: relation semantics are compared against a live PocketBase
+  v0.42.3 oracle (forward/multi-hop/back/`@collection`/auth rules with the same
+  fixture) and baked into `crates/ferrobase-schema/tests/filter_relations.rs`
+  (8 DB-backed tests, 40+ filters); `crates/ferrobase-filter/tests/relations.rs`
+  pins the SQL contract; API tests cover list-rule, client-filter and realtime
+  subscription joins. `cargo test -p ferrobase-schema -p ferrobase-api`,
+  `cargo check -p ferrobase-cli`, `cargo fmt --all --check` are green; the
+  differential harness case `80_filter_relation_joins.json` matches the Go
+  oracle.
+- Known gaps: joined collections' own `listRule`/hidden fields are not
+  enforced, `@request.body.*`/time macros other than `@now` are unresolved,
+  and `:each` keeps the crate's any-value semantics. Commit `$(git rev-parse --short HEAD)`.
+
