@@ -876,7 +876,10 @@ mod tests {
         assert_eq!(flags.query_timeout, Duration::from_secs(30));
         assert_eq!(config.http_addr, "127.0.0.1:8090".parse().unwrap());
         assert_eq!(config.allowed_origins, vec!["*"]);
-        assert_eq!(config.public_dir, PathBuf::from("pb_data/pb_public"));
+        assert_eq!(
+            config.public_dir,
+            ferrobase_core::config::default_public_dir().expect("executable dir")
+        );
         assert!(config.index_fallback);
         assert_eq!(config.query_timeout, Duration::from_secs(30));
         assert!(domains.is_empty());

@@ -1152,3 +1152,56 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (not applied as an extra constraint) for client filters/sorts;
   `@collection.*`-style superuser sort keys remain rejected; Go's sort/filter
   expression-length limits are not enforced.
+
+## 2026-11-30 — Upload bodies, validation and cleanup (files lane)
+
+- **M1 urlencoded bodies**: `read_record_body` now decodes
+  `application/x-www-form-urlencoded` (Go's `Request.ParseForm` /
+  `UnmarshalRequestData` path) with the same repeated-key accumulation,
+  field-aware coercion and `@jsonPayload` ordering as multipart, and the auth
+  handlers (`auth-with-password`, `impersonate` `duration`,
+  `auth-with-oauth2`, OTP/verification/reset/email-change forms) read bodies
+  through a shared `request_body::read_object` (JSON, form or multipart).
+- **M2 zero-byte uploads**: `Storage::save` no longer rejects empty uploads; an
+  empty blob is stored and served with PocketBase's `mimetype` result
+  (`text/plain`) and `Content-Length: 0`. Textual detections now persist Go's
+  explicit `charset=utf-8` parameter in `.attrs`/S3 metadata (and are served
+  verbatim, matching Go's `filesystem.Serve`).
+- **M3 dangling filenames**: every `file` field value is checked against the
+  files uploaded by the request plus the record's existing files (update).
+  Anything else returns Go's `validation_invalid_file` error with the 250-byte
+  truncated `params.invalidFiles` list.
+- **M4 per-field upload errors**: size and MIME checks run on the selected
+  uploads before any byte is written and return PocketBase's exact per-field
+  contract (`validation_file_size_limit` with `file`/`maxSize` params,
+  `validation_invalid_mime_type` with the generated name, and
+  `validation_too_many_files` with `maxSelect` params). `ValidationError`
+  gained an optional `params` object.
+- **M5 discarded uploads**: parts are resolved with opaque placeholders through
+  the `field+`/`+field`/`field-` modifiers and single-value normalization
+  before saving, so only the selected parts reach disk/S3. Two plain parts, two
+  `field+` parts and part + `field+` on a single-value field leave exactly one
+  file (previously the first was orphaned); validation failures write nothing
+  and schema failures still delete everything saved for the request.
+- **M6 default public dir**: `publicDir` now defaults to PocketBase's
+  `<executable dir>/pb_public` (`examples/base/main.go:defaultPublicDir`); an
+  explicit `--publicDir` still overrides it, and `<data_dir>/pb_public` is no
+  longer served implicitly.
+- Tests: new API tests for urlencoded create/update (incl. `field-` and
+  `@jsonPayload`), urlencoded auth login, zero-byte store/serve, ghost names on
+  create/update, the MIME/size/too-many error shapes, discarded-upload cleanup
+  (create + update + validation failure + discarded invalid part) and the
+  executable-sibling public dir; new `ferrobase-files` zero-byte test; updated
+  core/CLI default-public-dir tests.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-files` green
+  (346 API + 77/18 files), `cargo check -p ferrobase-cli`, `cargo fmt --all
+  --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  clean. Differential suite now **151/151** (11 new
+  `100_upload_bodies.json` cases: urlencoded record create/update, urlencoded
+  auth login/invalid, zero-byte upload + serve, ghost create/update, MIME/size/
+  too-many error shapes) with live Go side-by-side probes for existing-file
+  allow-listing, on-disk orphan absence and the default/explicit public dirs.
+- Known gaps left out of this lane: view-collection file downloads (B1) and
+  urlencoded `POST /api/batch` bodies; `.attrs` still omits Go's `md5` and empty
+  `user.*` keys (m1); static-file `If-Match`/`If-Unmodified-Since` remain
+  unimplemented (m6).

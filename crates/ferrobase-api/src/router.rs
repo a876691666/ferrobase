@@ -941,6 +941,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_public_dir_is_the_executable_sibling() {
+        // PocketBase's default static dir is `<executable dir>/pb_public`
+        // (`examples/base/main.go:defaultPublicDir`); a deployment that copies
+        // `pb_public` next to the binary must keep working.
+        let dir = test_dir();
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let expected = ferrobase_core::default_public_dir().expect("executable dir");
+        assert_eq!(config.public_dir, expected);
+
+        std::fs::create_dir_all(&expected).expect("create default public dir");
+        let name = format!(
+            "ferrobase-default-public-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let path = expected.join(&name);
+        std::fs::write(&path, "served from the executable directory").expect("write asset");
+
+        let router = test_router_with_config(config).await;
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{name}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_text(response).await;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "served from the executable directory");
+    }
+
+    #[tokio::test]
     async fn public_dir_serves_index_and_static_files() {
         let (router, _) = static_router(true).await;
 

@@ -302,7 +302,8 @@ impl Storage {
     ///
     /// Steps, mirroring PocketBase:
     ///
-    /// 1. reject empty uploads and uploads above [`SaveOptions::max_size`];
+    /// 1. reject uploads above [`SaveOptions::max_size`] (zero-byte uploads
+    ///    are valid and stored like PocketBase stores them);
     /// 2. detect the content type from the bytes (client hints are ignored
     ///    unless detection is inconclusive);
     /// 3. enforce [`SaveOptions::allowed_mime_types`];
@@ -315,9 +316,6 @@ impl Storage {
         upload: Upload,
         options: &SaveOptions,
     ) -> Result<StoredFile> {
-        if upload.bytes.is_empty() {
-            return Err(StorageError::EmptyFile);
-        }
         let size = upload.size();
         if let Some(max_size) = options.max_size
             && size > max_size
@@ -625,15 +623,35 @@ impl Storage {
 /// Detection always wins; the client-declared type is only used when the bytes
 /// are unrecognizable (so a legacy client that uploads e.g. a proprietary
 /// format can still declare its type).
-fn effective_content_type(upload: &Upload) -> String {
+///
+/// PocketBase stores the `mimetype` library's detection result verbatim, which
+/// means:
+///
+/// - a zero-byte upload is stored as plain `text/plain` (the library's
+///   fallback for empty input, regardless of the client-declared type);
+/// - textual detection results carry an explicit `charset=utf-8` parameter
+///   (`text/plain; charset=utf-8`, `text/html; charset=utf-8`, ...).
+///
+/// Keeping those exact values in the `.attrs` sidecar makes Ferrobase-written
+/// data directories byte-compatible with PocketBase-written ones (and keeps
+/// the S3 object `Content-Type` identical).
+pub fn effective_content_type(upload: &Upload) -> String {
+    if upload.bytes.is_empty() {
+        return mime::TEXT_PLAIN.to_string();
+    }
     let detected = mime::detect_content_type_with_name(&upload.bytes, &upload.original_name);
-    if detected != mime::OCTET_STREAM {
-        return detected;
+    let content_type = if detected != mime::OCTET_STREAM {
+        detected
+    } else {
+        match upload.content_type.as_deref() {
+            Some(declared) if !declared.trim().is_empty() => mime::normalize_mime(declared),
+            _ => detected,
+        }
+    };
+    if content_type.starts_with("text/") && !content_type.contains("charset=") {
+        return format!("{content_type}; charset=utf-8");
     }
-    match upload.content_type.as_deref() {
-        Some(declared) if !declared.trim().is_empty() => mime::normalize_mime(declared),
-        _ => detected,
-    }
+    content_type
 }
 
 /// Truncates the original filename to [`MAX_STORED_ORIGINAL_NAME_BYTES`]

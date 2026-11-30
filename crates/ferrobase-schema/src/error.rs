@@ -17,6 +17,11 @@ pub struct ValidationError {
     pub code: String,
     /// User facing error message.
     pub message: String,
+    /// Optional PocketBase `params` object (`invalidFiles`, `maxSelect`,
+    /// `maxSize`, ...). It is emitted next to `code`/`message` when present,
+    /// exactly like PocketBase's `SafeErrorParamsResolver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ValidationError {
@@ -26,7 +31,22 @@ impl ValidationError {
             path: String::new(),
             code: code.into(),
             message: message.into(),
+            params: None,
         }
+    }
+
+    /// Attaches PocketBase's `params` object to the error.
+    pub fn with_params(
+        mut self,
+        params: impl IntoIterator<Item = (impl Into<String>, serde_json::Value)>,
+    ) -> Self {
+        self.params = Some(
+            params
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        );
+        self
     }
 
     /// Returns a copy of the error with the given path.
@@ -41,8 +61,21 @@ impl ValidationError {
     }
 
     /// Renders the error as PocketBase's `{"code": ..., "message": ...}` object.
+    ///
+    /// `params` is only included when the error carries non-empty params.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "code": self.code, "message": self.message })
+        let mut object = serde_json::Map::new();
+        object.insert("code".to_owned(), serde_json::json!(self.code));
+        object.insert("message".to_owned(), serde_json::json!(self.message));
+        if let Some(params) = &self.params
+            && !params.is_empty()
+        {
+            object.insert(
+                "params".to_owned(),
+                serde_json::Value::Object(params.clone()),
+            );
+        }
+        serde_json::Value::Object(object)
     }
 }
 

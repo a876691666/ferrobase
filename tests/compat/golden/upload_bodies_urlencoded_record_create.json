@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-11-30T13:01:41Z",
+  "case": "upload_bodies.urlencoded_record_create",
+  "description": "POST a record with application/x-www-form-urlencoded (the documented HTML-form/SDK path); 200 with the parsed text field.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase Go oracle",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    "method": "POST",
+    "path": "/api/collections/compat_upload/records"
+  },
+  "response": {
+    "body_text": "{\"any\":\"\",\"collectionId\":\"pbc_1918285010\",\"collectionName\":\"compat_upload\",\"doc\":\"\",\"gallery\":[],\"id\":\"r835cvecbc8jdsj\",\"title\":\"form create\"}",
+    "headers": {
+      "content-length": [
+        "142"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

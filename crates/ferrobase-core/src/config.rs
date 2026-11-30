@@ -31,8 +31,10 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Directory whose files are served at `/` (`--publicDir`).
     ///
-    /// Defaults to `<data_dir>/pb_public`. A missing directory behaves like an
-    /// empty one: every lookup 404s (or falls back to `index.html`).
+    /// Defaults to PocketBase's `<executable dir>/pb_public`
+    /// (`examples/base/main.go:defaultPublicDir`, which resolves
+    /// `filepath.Join(os.Args[0], "../pb_public")`). A missing directory behaves
+    /// like an empty one: every lookup 404s (or falls back to `index.html`).
     pub public_dir: PathBuf,
     /// Whether missing static files fall back to the public `index.html`
     /// (`--indexFallback`, default `true`).
@@ -47,12 +49,33 @@ pub struct Config {
     pub query_timeout: Duration,
 }
 
+/// Resolves PocketBase's default static directory: `<executable dir>/pb_public`.
+///
+/// Mirrors `examples/base/main.go`:
+///
+/// ```go
+/// return filepath.Join(os.Args[0], "../pb_public")
+/// ```
+///
+/// which normalizes to the directory containing the PocketBase binary. A
+/// deployment that copies `pb_public` next to the executable therefore keeps
+/// serving its static site when swapping PocketBase for Ferrobase.
+///
+/// Returns `None` when the executable path cannot be resolved; callers then
+/// fall back to `<data_dir>/pb_public`.
+#[must_use]
+pub fn default_public_dir() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let dir = executable.parent()?;
+    Some(dir.join("pb_public"))
+}
+
 impl Config {
     /// Creates a config from explicit values.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, http_addr: SocketAddr, dev: bool) -> Self {
         let data_dir = data_dir.into();
-        let public_dir = data_dir.join("pb_public");
+        let public_dir = default_public_dir().unwrap_or_else(|| data_dir.join("pb_public"));
         Self {
             data_dir,
             http_addr,
@@ -216,7 +239,15 @@ mod tests {
     fn serve_defaults_match_pocketbase() {
         let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false);
         assert_eq!(config.allowed_origins, vec!["*"]);
-        assert_eq!(config.public_dir, PathBuf::from("pb_data/pb_public"));
+        // PocketBase's default static dir is `<executable dir>/pb_public`
+        // (`examples/base/main.go:defaultPublicDir`), not `<data dir>/pb_public`.
+        let exe_dir = std::env::current_exe()
+            .expect("test executable")
+            .parent()
+            .expect("test executable dir")
+            .to_path_buf();
+        assert_eq!(config.public_dir, exe_dir.join("pb_public"));
+        assert_eq!(config.public_dir, default_public_dir().unwrap());
         assert!(config.index_fallback);
         assert_eq!(config.query_timeout, Duration::from_secs(30));
     }

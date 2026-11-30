@@ -145,8 +145,8 @@ pub use s3::{
 };
 pub use storage::{
     LocalOptions, MAX_STORED_ORIGINAL_NAME_BYTES, SaveOptions, Storage, StoredFile,
-    StoredFileAttributes, StoredFileData, ThumbFileInfo, Upload, file_key, record_key,
-    storage_root, thumb_key, thumbs_dir_key,
+    StoredFileAttributes, StoredFileData, ThumbFileInfo, Upload, effective_content_type, file_key,
+    record_key, storage_root, thumb_key, thumbs_dir_key,
 };
 pub use thumbs::{
     DEFAULT_JPEG_QUALITY, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_THUMB_SIZE, ThumbAnchor, ThumbOptions,

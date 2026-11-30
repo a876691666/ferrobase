@@ -13,12 +13,15 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **140 cases / 140 exact matches / 0 tracked differences**.
+Current coverage: **151 cases / 151 exact matches / 0 tracked differences**.
 The stateful cases (auth, relation expansion/joins, multipart upload, batch,
 file serving, backups, hidden fields, request macros, logs) seed their own
 fixtures twice — once per server — and do not depend on manually created data.
 The suite also covers the file-serving/backup/settings/log surfaces added
-after the initial 33 cases (`90_*.json` … `99_*.json`).
+after the initial 33 cases (`90_*.json` … `99_*.json`) plus the upload-body
+compatibility matrix in `100_upload_bodies.json` (urlencoded record/auth
+bodies, zero-byte uploads, dangling filenames and the per-field upload error
+contract).
 
 ```text
 RESULT  CASE                             ORACLE/RUST FIRST DIFF
@@ -232,6 +235,9 @@ Minimal case:
   - `mask_jwt` — three dot-separated segments → `<jwt>`.
   - `mask_file_names` — PocketBase-normalized upload names
     (`<stem>_<10 [a-z0-9]>.<ext>`) → `<file>`.
+  - `mask_embedded_file_names` — the same upload-name pattern wherever it is
+    embedded inside a larger string (e.g. the `"<name>" mime type must be one
+    of: ...` upload error) → `<file>`.
   - `mask_upload_suffix` — the random `_<10 [a-z0-9]>` part before `.zip` in
     backup-upload validation messages → `_<random>`.
   - `mask_backup_paths` — absolute `.../backups/` prefixes in local blob errors

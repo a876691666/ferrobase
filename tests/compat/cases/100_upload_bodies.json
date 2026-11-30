@@ -1,0 +1,377 @@
+{
+  "schema": 1,
+  "description": "Upload body compatibility: application/x-www-form-urlencoded record/auth bodies, zero-byte uploads, dangling (ghost) filenames, PocketBase's per-field upload validation error contract and the discarded-upload cleanup paths. The word-form cases exercise Request.ParseForm; the upload error cases exercise validation_invalid_file / validation_invalid_mime_type / validation_file_size_limit / validation_too_many_files. Generated upload names are normalized with mask_embedded_file_names where they appear inside error messages.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_upload_collection",
+      "method": "DELETE",
+      "path": "/api/collections/compat_upload",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [204, 404]
+    },
+    {
+      "name": "create_upload_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_upload",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "doc",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 16,
+            "mimeTypes": ["image/png", "image/jpeg"]
+          },
+          {
+            "name": "gallery",
+            "type": "file",
+            "maxSelect": 3,
+            "maxSize": 5242880
+          },
+          {
+            "name": "any",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 5242880
+          }
+        ],
+        "listRule": "",
+        "viewRule": "",
+        "createRule": "",
+        "updateRule": "",
+        "deleteRule": ""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_auth_collection",
+      "method": "DELETE",
+      "path": "/api/collections/compat_members",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [204, 404]
+    },
+    {
+      "name": "create_auth_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_members",
+        "type": "auth",
+        "fields": [],
+        "passwordAuth": {
+          "enabled": true,
+          "identityFields": ["email"]
+        },
+        "listRule": "",
+        "viewRule": "",
+        "createRule": "",
+        "updateRule": "",
+        "deleteRule": ""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_auth_member",
+      "method": "POST",
+      "path": "/api/collections/compat_members/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "member@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_ghost_target",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "title": "ghost-target"
+      },
+      "expect_status": 200,
+      "extract": {
+        "ghost_record_id": "id"
+      }
+    },
+    {
+      "name": "create_modifier_target",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "modifier-target"
+        },
+        "files": [
+          {
+            "field": "gallery",
+            "filename": "remove-me.png",
+            "content": "not a real png, but the gallery has no mime restriction\n",
+            "content_type": "image/png"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "mod_record_id": "id",
+        "mod_file": "gallery.0"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "upload_bodies.urlencoded_record_create",
+      "description": "POST a record with application/x-www-form-urlencoded (the documented HTML-form/SDK path); 200 with the parsed text field.",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "title=form+create",
+      "expected_status": 200,
+      "golden": "upload_bodies_urlencoded_record_create.json",
+      "extract": {
+        "form_record_id": "id"
+      }
+    },
+    {
+      "name": "upload_bodies.urlencoded_record_update",
+      "description": "PATCH a record with urlencoded data and the documented `gallery-` removal modifier; 200 with the field removed.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_upload/records/${mod_record_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "title=form+patched&gallery-=${mod_file}",
+      "expected_status": 200,
+      "golden": "upload_bodies_urlencoded_record_update.json"
+    },
+    {
+      "name": "upload_bodies.zero_byte_upload",
+      "description": "Upload a zero-byte file part; PocketBase stores it and assigns a generated name.",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "zero-byte"
+        },
+        "files": [
+          {
+            "field": "any",
+            "filename": "empty.bin",
+            "content": "",
+            "content_type": "application/octet-stream"
+          }
+        ]
+      },
+      "expected_status": 200,
+      "normalizers": ["mask_ids", "mask_timestamps", "mask_jwt", "mask_file_names"],
+      "golden": "upload_bodies_zero_byte_upload.json",
+      "extract": {
+        "zero_record_id": "id",
+        "zero_file": "any"
+      }
+    },
+    {
+      "name": "upload_bodies.zero_byte_upload_get",
+      "description": "The zero-byte blob is served with Content-Length: 0 and the text/plain type PocketBase's mimetype detection reports for empty content.",
+      "method": "GET",
+      "path": "/api/files/compat_upload/${zero_record_id}/${zero_file}",
+      "expected_status": 200,
+      "compare_body": "text",
+      "compare_headers": ["content-type", "content-length"],
+      "golden": "upload_bodies_zero_byte_upload_get.json"
+    },
+    {
+      "name": "upload_bodies.ghost_filename_create_rejected",
+      "description": "A JSON-only file name that was never uploaded is rejected with validation_invalid_file + params.invalidFiles.",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "title": "ghost",
+        "gallery": ["ghost.png"]
+      },
+      "expected_status": 400,
+      "golden": "upload_bodies_ghost_filename_create_rejected.json"
+    },
+    {
+      "name": "upload_bodies.ghost_filename_update_rejected",
+      "description": "The same dangling file name is rejected on update, even though other (valid) names may be submitted.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_upload/records/${ghost_record_id}",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "gallery": ["ghost.png"]
+      },
+      "expected_status": 400,
+      "golden": "upload_bodies_ghost_filename_update_rejected.json"
+    },
+    {
+      "name": "upload_bodies.invalid_mime_error_shape",
+      "description": "A MIME-rejected upload returns PocketBase's per-field validation_invalid_mime_type error (generated name normalized).",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "bad-mime"
+        },
+        "files": [
+          {
+            "field": "doc",
+            "filename": "hello.txt",
+            "content": "hello\n",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expected_status": 400,
+      "normalizers": ["mask_embedded_file_names"],
+      "golden": "upload_bodies_invalid_mime_error_shape.json"
+    },
+    {
+      "name": "upload_bodies.file_size_error_shape",
+      "description": "An oversize upload returns validation_file_size_limit with file/maxSize params and the original filename.",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "oversize"
+        },
+        "files": [
+          {
+            "field": "doc",
+            "filename": "big.png",
+            "content": "0123456789012345678901234567890123456789",
+            "content_type": "image/png"
+          }
+        ]
+      },
+      "expected_status": 400,
+      "golden": "upload_bodies_file_size_error_shape.json"
+    },
+    {
+      "name": "upload_bodies.too_many_files_error_shape",
+      "description": "More parts than maxSelect returns validation_too_many_files with params.maxSelect.",
+      "method": "POST",
+      "path": "/api/collections/compat_upload/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "too-many"
+        },
+        "files": [
+          {
+            "field": "gallery",
+            "filename": "one.png",
+            "content": "one\n",
+            "content_type": "image/png"
+          },
+          {
+            "field": "gallery",
+            "filename": "two.png",
+            "content": "two\n",
+            "content_type": "image/png"
+          },
+          {
+            "field": "gallery",
+            "filename": "three.png",
+            "content": "three\n",
+            "content_type": "image/png"
+          },
+          {
+            "field": "gallery",
+            "filename": "four.png",
+            "content": "four\n",
+            "content_type": "image/png"
+          }
+        ]
+      },
+      "expected_status": 400,
+      "golden": "upload_bodies_too_many_files_error_shape.json"
+    },
+    {
+      "name": "upload_bodies.urlencoded_auth_login",
+      "description": "auth-with-password accepts application/x-www-form-urlencoded credentials.",
+      "method": "POST",
+      "path": "/api/collections/compat_members/auth-with-password",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "identity=member%40example.com&password=password123",
+      "expected_status": 200,
+      "golden": "upload_bodies_urlencoded_auth_login.json"
+    },
+    {
+      "name": "upload_bodies.urlencoded_auth_invalid",
+      "description": "Wrong urlencoded credentials still produce PocketBase's validation envelope.",
+      "method": "POST",
+      "path": "/api/collections/compat_members/auth-with-password",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "identity=member%40example.com&password=wrong-password",
+      "expected_status": 400,
+      "golden": "upload_bodies_urlencoded_auth_invalid.json"
+    }
+  ]
+}

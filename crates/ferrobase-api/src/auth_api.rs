@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -17,8 +16,6 @@ use serde_json::{Value, json};
 use crate::auth::{AuthContext, load_token_key};
 use crate::error::ApiError;
 use crate::records::{expand_record, query_one_by_id};
-
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// `GET /api/collections/{collection}/auth-methods`
 pub(crate) async fn methods(
@@ -103,11 +100,7 @@ pub(crate) async fn with_password(
     // falls back to the body (which is parsed below).
     let query_mfa_id = query_param(&request, "mfaId");
     let auth = request.extensions().get::<AuthContext>().cloned();
-    let Some(body) = read_json(request).await else {
-        return ApiError::bad_request("An error occurred while loading the submitted data.")
-            .into_response();
-    };
-    let Some(body) = body.as_object() else {
+    let Some(body) = crate::request_body::read_object(request).await else {
         return ApiError::bad_request("An error occurred while loading the submitted data.")
             .into_response();
     };
@@ -207,7 +200,7 @@ pub(crate) async fn with_password(
             .into_response();
     }
 
-    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, body) {
+    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
         Ok(mfa_id) => mfa_id,
         Err(error) => return error.into_response(),
     };
@@ -317,11 +310,11 @@ pub(crate) async fn impersonate(
         return missing_auth_collection();
     };
     let expand_spec = query_param(&request, "expand");
-    let body = read_json(request).await;
+    let body = crate::request_body::read_object(request).await;
     let requested = body
         .as_ref()
-        .and_then(|value| value.get("duration"))
-        .and_then(Value::as_i64)
+        .and_then(|body| body.get("duration"))
+        .and_then(crate::request_body::as_i64)
         .unwrap_or(0);
     let duration = if requested > 0 {
         requested as u64
@@ -456,11 +449,6 @@ pub(crate) fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> 
 
 pub(crate) fn missing_auth_collection() -> Response {
     ApiError::not_found_with("Missing or invalid auth collection context.").into_response()
-}
-
-async fn read_json(request: Request) -> Option<Value> {
-    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
-    serde_json::from_slice(&body).ok()
 }
 
 pub(crate) fn query_param(request: &Request, name: &str) -> Option<String> {

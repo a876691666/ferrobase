@@ -19,7 +19,7 @@ pub mod system;
 
 pub use app::{App, AppHooks, Plugin};
 pub use backup::backups_manager;
-pub use config::{Config, ConfigError, parse_http_addr};
+pub use config::{Config, ConfigError, default_public_dir, parse_http_addr};
 pub use cron::{
     DB_OPTIMIZE_EXPRESSION, DB_OPTIMIZE_JOB, DEFAULT_JOBS, LOGS_CLEANUP_EXPRESSION,
     LOGS_CLEANUP_JOB, MFA_CLEANUP_EXPRESSION, MFA_CLEANUP_JOB, OTP_CLEANUP_EXPRESSION,
