@@ -233,8 +233,8 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
 
     match app.delete_collection(&collection).await {
         Ok(()) => {
-            if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
-                let _ = storage.delete_collection_dir(&collection.id);
+            if let Ok(storage) = app.async_storage() {
+                let _ = storage.delete_collection_dir(collection.id.clone()).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }

@@ -1355,16 +1355,18 @@ async fn store_avatar_file(
         allowed_mime_types: file_options.mime_types.clone().unwrap_or_default(),
     };
 
-    let storage = ferrobase_files::Storage::local(&app.config().data_dir)
-        .map_err(AvatarStoreError::Storage)?;
+    let storage = app.async_storage().map_err(|error| {
+        AvatarStoreError::Storage(ferrobase_files::StorageError::Backend(error.to_string()))
+    })?;
     let stored = storage
         .save(
-            &collection.id,
-            &record_id,
+            collection.id.clone(),
+            record_id.clone(),
             ferrobase_files::Upload::new(downloaded.bytes, downloaded.original_name)
                 .with_content_type(downloaded.content_type),
-            &save_options,
+            save_options,
         )
+        .await
         .map_err(AvatarStoreError::Storage)?;
 
     let value = if file_options.max_select > 1 {
@@ -1382,11 +1384,19 @@ async fn store_avatar_file(
 
 /// Removes an avatar stored for a record that could not be created.
 async fn cleanup_saved_avatar(app: &App, collection: &Collection, saved: &SavedAvatar) {
-    let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) else {
+    let Ok(storage) = app.async_storage() else {
         return;
     };
-    let _ = storage.delete(&collection.id, &saved.record_id, &saved.filename);
-    let _ = storage.delete_empty_record_dir(&collection.id, &saved.record_id);
+    let _ = storage
+        .delete(
+            collection.id.clone(),
+            saved.record_id.clone(),
+            saved.filename.clone(),
+        )
+        .await;
+    let _ = storage
+        .delete_empty_record_dir(collection.id.clone(), saved.record_id.clone())
+        .await;
 }
 
 #[derive(Debug, thiserror::Error)]

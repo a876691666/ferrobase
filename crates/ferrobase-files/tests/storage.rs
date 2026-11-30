@@ -265,6 +265,15 @@ fn deletes_file_attrs_and_thumbnails() {
     assert!(thumbs_dir.is_dir());
     assert!(thumbs_dir.join(thumb.name.clone()).is_file());
 
+    // The stored thumbnail can be read back without regenerating it.
+    let thumbnail = storage
+        .read_thumb(COLLECTION, RECORD, &stored.name, &ThumbSize::DEFAULT)
+        .unwrap();
+    assert_eq!(thumbnail.name, thumb.name);
+    assert_eq!(thumbnail.content_type, "image/png");
+    assert_eq!(thumbnail.size, thumbnail.data.len() as i64);
+    assert!(thumbnail.data.starts_with(&[0x89, 0x50, 0x4e, 0x47]));
+
     storage.delete(COLLECTION, RECORD, &stored.name).unwrap();
     assert!(!original.exists());
     assert!(!Path::new(&format!("{}.attrs", original.display())).exists());

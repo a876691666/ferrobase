@@ -9,8 +9,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_files::mime;
-use ferrobase_files::thumbs::generate_thumbnail;
-use ferrobase_files::{Storage, ThumbSize, is_servable_thumb_size};
+use ferrobase_files::{ThumbSize, is_servable_thumb_size};
 use ferrobase_schema::{FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
@@ -138,11 +137,12 @@ pub(crate) async fn serve(
         }
     }
 
-    let storage = match Storage::local(&app.config().data_dir) {
+    let storage = match app.async_storage() {
         Ok(storage) => storage,
         Err(error) => {
             tracing::warn!(%error, "file storage open failed");
-            return ApiError::file_not_found().into_response();
+            // Go's `NewFilesystem` failure is a 500, not a missing file.
+            return ApiError::internal("Filesystem initialization failure.").into_response();
         }
     };
 
@@ -153,22 +153,46 @@ pub(crate) async fn serve(
         .unwrap_or_default();
     let thumb = query_param(&request, "thumb")
         .filter(|value| is_servable_thumb_size(value, &allowed_thumbs));
-    let mut file = match storage.read(&collection.id, &record_id, &filename) {
-        Ok(file) => file,
-        Err(_) => return ApiError::file_not_found().into_response(),
-    };
 
+    // PocketBase creates a thumb lazily in the *same* filesystem (S3 included)
+    // and then serves the stored thumb; fall back to the original on any error.
+    let mut file = None;
     if let Some(size) = thumb
         .as_deref()
         .and_then(|value| ThumbSize::parse(value).ok())
     {
-        if let Ok(thumbnail) =
-            generate_thumbnail(&file.data, &file.content_type, &size, &Default::default())
+        let generated = storage
+            .ensure_thumb(
+                collection.id.clone(),
+                record_id.clone(),
+                filename.clone(),
+                size,
+                Default::default(),
+            )
+            .await;
+        if matches!(generated, Ok(Some(_)))
+            && let Ok(thumbnail) = storage
+                .read_thumb(
+                    collection.id.clone(),
+                    record_id.clone(),
+                    filename.clone(),
+                    size,
+                )
+                .await
         {
-            file.data = thumbnail.data;
-            file.content_type = thumbnail.content_type;
+            file = Some(thumbnail);
         }
     }
+    let file = match file {
+        Some(file) => file,
+        None => match storage
+            .read(collection.id.clone(), record_id.clone(), filename.clone())
+            .await
+        {
+            Ok(file) => file,
+            Err(_) => return ApiError::file_not_found().into_response(),
+        },
+    };
 
     let content_type = mime::serve_content_type(&filename, &file.content_type);
     let force_download = query_param(&request, "download").is_some();

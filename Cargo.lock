@@ -911,6 +911,7 @@ dependencies = [
  "arc-swap",
  "chrono",
  "ferrobase-db",
+ "ferrobase-files",
  "ferrobase-jobs",
  "ferrobase-plugin-api",
  "ferrobase-realtime",

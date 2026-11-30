@@ -860,131 +860,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Mock S3 server (signature-shape assertions live in ferrobase-files)
+    // Mock S3 server (shared with the S3 record-file tests)
     // -----------------------------------------------------------------
 
-    #[derive(Debug, Clone)]
-    struct S3MockRequest {
-        method: String,
-        target: String,
-        headers: std::collections::BTreeMap<String, String>,
-        body: Vec<u8>,
-    }
-
-    impl S3MockRequest {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers.get(name).map(String::as_str)
-        }
-
-        fn path(&self) -> &str {
-            self.target.split('?').next().unwrap_or("")
-        }
-
-        fn query(&self) -> &str {
-            self.target
-                .split_once('?')
-                .map(|(_, query)| query)
-                .unwrap_or("")
-        }
-    }
-
-    type S3MockHandler = Arc<dyn Fn(&S3MockRequest) -> (u16, String) + Send + Sync>;
-
-    struct S3Mock {
-        endpoint: String,
-        requests: Arc<std::sync::Mutex<Vec<S3MockRequest>>>,
-        handle: tokio::task::JoinHandle<()>,
-    }
-
-    impl Drop for S3Mock {
-        fn drop(&mut self) {
-            self.handle.abort();
-        }
-    }
-
-    async fn spawn_s3_mock(handler: S3MockHandler) -> S3Mock {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let handler = Arc::clone(&handler);
-                let recorded = Arc::clone(&recorded);
-                tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    let header_end = loop {
-                        let Ok(read) = socket.read(&mut buffer).await else {
-                            return;
-                        };
-                        if read == 0 {
-                            return;
-                        }
-                        raw.extend_from_slice(&buffer[..read]);
-                        if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break position;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-                    let mut lines = head.split("\r\n");
-                    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
-                    let method = request_line.next().unwrap_or_default().to_owned();
-                    let target = request_line.next().unwrap_or_default().to_owned();
-                    let mut headers = std::collections::BTreeMap::new();
-                    for line in lines {
-                        if let Some((name, value)) = line.split_once(':') {
-                            headers
-                                .insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
-                        }
-                    }
-                    let content_length: usize = headers
-                        .get("content-length")
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(0);
-                    let mut body = raw[header_end + 4..].to_vec();
-                    while body.len() < content_length {
-                        let Ok(read) = socket.read(&mut buffer).await else {
-                            return;
-                        };
-                        if read == 0 {
-                            break;
-                        }
-                        body.extend_from_slice(&buffer[..read]);
-                    }
-                    body.truncate(content_length);
-
-                    let request = S3MockRequest {
-                        method,
-                        target,
-                        headers,
-                        body,
-                    };
-                    recorded.lock().unwrap().push(request.clone());
-                    let (status, body) = handler(&request);
-                    let mut response = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    response.push_str(&body);
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.flush().await;
-                });
-            }
-        });
-
-        S3Mock {
-            endpoint,
-            requests,
-            handle,
-        }
-    }
+    use crate::s3_mock::spawn_s3_mock;
 
     async fn enable_s3(test: &TestApp, endpoint: String) {
         let mut settings = test.app.settings().as_ref().clone();
@@ -1010,19 +889,22 @@ mod tests {
 
     #[tokio::test]
     async fn s3_probe_does_signed_put_list_and_delete() {
-        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
-            "PUT" => (200, String::new()),
-            "GET" => {
-                let prefix = request
-                    .query()
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("prefix="))
-                    .unwrap_or_default()
-                    .to_owned();
-                (200, list_response(&prefix))
+        let server = spawn_s3_mock(Arc::new(|request| {
+            match request.method.as_str() {
+                "PUT" => (200, String::new()),
+                "GET" => {
+                    let prefix = request
+                        .query()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("prefix="))
+                        .unwrap_or_default()
+                        .to_owned();
+                    (200, list_response(&prefix))
+                }
+                "DELETE" => (204, String::new()),
+                other => panic!("unexpected method {other}"),
             }
-            "DELETE" => (204, String::new()),
-            other => panic!("unexpected method {other}"),
+            .into()
         }))
         .await;
 
@@ -1121,10 +1003,13 @@ mod tests {
             "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled"
         );
 
-        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
-            "PUT" => (200, String::new()),
-            "GET" => (200, list_response("")),
-            _ => (204, String::new()),
+        let server = spawn_s3_mock(Arc::new(|request| {
+            match request.method.as_str() {
+                "PUT" => (200, String::new()),
+                "GET" => (200, list_response("")),
+                _ => (204, String::new()),
+            }
+            .into()
         }))
         .await;
         let mut settings = test.app.settings().as_ref().clone();
@@ -1172,6 +1057,7 @@ mod tests {
                 500,
                 "<Error><Code>InternalError</Code><Message>boom</Message></Error>".to_owned(),
             )
+                .into()
         }))
         .await;
 
@@ -1200,22 +1086,25 @@ mod tests {
 
     #[tokio::test]
     async fn s3_delete_failure_returns_go_raw_error_envelope() {
-        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
-            "PUT" => (200, String::new()),
-            "GET" => {
-                let prefix = request
-                    .query()
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("prefix="))
-                    .unwrap_or_default()
-                    .to_owned();
-                (200, list_response(&prefix))
+        let server = spawn_s3_mock(Arc::new(|request| {
+            match request.method.as_str() {
+                "PUT" => (200, String::new()),
+                "GET" => {
+                    let prefix = request
+                        .query()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("prefix="))
+                        .unwrap_or_default()
+                        .to_owned();
+                    (200, list_response(&prefix))
+                }
+                _ => (
+                    403,
+                    "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                        .to_owned(),
+                ),
             }
-            _ => (
-                403,
-                "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
-                    .to_owned(),
-            ),
+            .into()
         }))
         .await;
 

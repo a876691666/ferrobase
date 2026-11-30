@@ -573,6 +573,35 @@ impl Storage {
         }))
     }
 
+    /// Reads an already generated thumbnail.
+    ///
+    /// Thumbnails are created lazily by [`Storage::ensure_thumb`]; this method
+    /// only fetches the stored object, so it returns [`StorageError::NotFound`]
+    /// when the thumbnail has not been generated yet. It is the read half used
+    /// by the download handler after `ensure_thumb` reported `Some`.
+    pub fn read_thumb(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        size: &ThumbSize,
+    ) -> Result<StoredFileData> {
+        let key = thumb_key(collection_id, record_id, filename, size)?;
+        let object = self.store.read(&key)?;
+        Ok(StoredFileData {
+            name: thumbs::thumb_filename(size, filename),
+            data: object.data,
+            content_type: object.attributes.content_type,
+            size: object.attributes.size,
+            modified: object.attributes.modified,
+            original_name: object
+                .attributes
+                .metadata
+                .get(META_ORIGINAL_FILENAME)
+                .cloned(),
+        })
+    }
+
     /// Copies a stored object, preserving content type and metadata.
     pub fn copy(&self, source_key: &str, dest_key: &str) -> Result<()> {
         self.store.copy(source_key, dest_key)

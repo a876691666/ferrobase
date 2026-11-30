@@ -1231,8 +1231,10 @@ fn record_file_names(collection: &Collection, record: &Map<String, Value>) -> Ve
 }
 
 async fn cleanup_record_files(app: &App, collection: &Collection, record_id: &str) {
-    if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
-        let _ = storage.delete_record_dir(&collection.id, record_id);
+    if let Ok(storage) = app.async_storage() {
+        let _ = storage
+            .delete_record_dir(collection.id.clone(), record_id.to_owned())
+            .await;
     }
 }
 
@@ -1248,9 +1250,11 @@ async fn cleanup_replaced_files(
     if removed.is_empty() {
         return;
     }
-    if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
+    if let Ok(storage) = app.async_storage() {
         for name in removed {
-            let _ = storage.delete(&collection.id, record_id, name);
+            let _ = storage
+                .delete(collection.id.clone(), record_id.to_owned(), name.clone())
+                .await;
         }
     }
 }
@@ -1922,7 +1926,8 @@ async fn apply_uploads(
     if uploads.is_empty() {
         return Ok(Vec::new());
     }
-    let storage = ferrobase_files::Storage::local(&app.config().data_dir)
+    let storage = app
+        .async_storage()
         .map_err(|_| ApiError::internal("Failed to save file."))?;
     let mut saved: Vec<(String, String)> = Vec::new();
 
@@ -1945,7 +1950,15 @@ async fn apply_uploads(
             max_size: Some(max_size),
             allowed_mime_types: options.mime_types.clone().unwrap_or_default(),
         };
-        let stored = match storage.save(&collection.id, record_id, part.upload, &save_options) {
+        let stored = match storage
+            .save(
+                collection.id.clone(),
+                record_id.to_owned(),
+                part.upload,
+                save_options,
+            )
+            .await
+        {
             Ok(stored) => stored,
             Err(error) => {
                 cleanup_uploads(app, collection, record_id, &saved).await;
@@ -1981,11 +1994,13 @@ async fn cleanup_uploads(
     if saved.is_empty() {
         return;
     }
-    let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) else {
+    let Ok(storage) = app.async_storage() else {
         return;
     };
     for (_, name) in saved {
-        let _ = storage.delete(&collection.id, record_id, name);
+        let _ = storage
+            .delete(collection.id.clone(), record_id.to_owned(), name.clone())
+            .await;
     }
 }
 
