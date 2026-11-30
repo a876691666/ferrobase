@@ -182,7 +182,7 @@ impl IntoResponse for ApiError {
 /// so `serializeLogError` falls back to `err.Error()`: the *raw*, unsentenized
 /// message (`"cannot be blank"`, not `"Cannot be blank."`). Nested maps stay
 /// nested (`{"meta":{"appName":"cannot be blank"}}`).
-fn flatten_validation_details(data: &Value) -> Value {
+pub(crate) fn flatten_validation_details(data: &Value) -> Value {
     match data {
         Value::Object(map) => {
             if map.contains_key("code") && map.contains_key("message") {

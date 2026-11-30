@@ -653,27 +653,30 @@ impl OAuth2Provider {
             Url::parse(&self.auth_url).map_err(|error| AuthError::OAuth2(error.to_string()))?;
 
         {
+            // Go builds the URL with `url.Values.Encode`, which sorts the
+            // parameter names alphabetically. Keep that order so `/auth-methods`
+            // `authURL` strings compare equal to the oracle.
             let mut query = url.query_pairs_mut();
-            query.append_pair("response_type", "code");
             query.append_pair("client_id", &self.client_id);
-            if include_redirect && !self.redirect_url.is_empty() {
-                query.append_pair("redirect_uri", &self.redirect_url);
-            }
-            if !self.scopes.is_empty() {
-                query.append_pair("scope", &self.scopes.join(" "));
-            }
-            query.append_pair("state", state);
             if self.pkce
                 && let Some(pkce) = pkce
             {
                 query.append_pair("code_challenge", &pkce.challenge);
                 query.append_pair("code_challenge_method", Pkce::METHOD);
             }
+            if include_redirect && !self.redirect_url.is_empty() {
+                query.append_pair("redirect_uri", &self.redirect_url);
+            }
             if self.name == "apple" {
                 // Required by Sign in with Apple when the response is posted to
                 // the redirect endpoint (apis/record_auth_methods.go).
                 query.append_pair("response_mode", "form_post");
             }
+            query.append_pair("response_type", "code");
+            if !self.scopes.is_empty() {
+                query.append_pair("scope", &self.scopes.join(" "));
+            }
+            query.append_pair("state", state);
         }
 
         Ok(url.into())
@@ -1167,6 +1170,33 @@ mod tests {
         assert!(url.ends_with("&redirect_uri="), "unexpected URL: {url}");
         // No redirect URL was configured, so no other redirect_uri appears.
         assert_eq!(url.matches("redirect_uri").count(), 1);
+    }
+
+    #[test]
+    fn auth_methods_url_orders_parameters_like_go() {
+        let pkce = Pkce::from_verifier("verifier-value");
+        let url = google()
+            .build_auth_methods_url("state-value", Some(&pkce))
+            .unwrap();
+        let query = url.split('?').nth(1).expect("query");
+        let names: Vec<&str> = query
+            .split('&')
+            .map(|pair| pair.split('=').next().unwrap_or_default())
+            .collect();
+        // Go's `url.Values.Encode` sorts the names; `redirect_uri` is appended
+        // manually by `recordAuthMethods`.
+        assert_eq!(
+            names,
+            [
+                "client_id",
+                "code_challenge",
+                "code_challenge_method",
+                "response_type",
+                "scope",
+                "state",
+                "redirect_uri",
+            ]
+        );
     }
 
     #[test]

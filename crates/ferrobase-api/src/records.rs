@@ -3099,12 +3099,28 @@ fn combine_upload_errors(
 
 fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &str) -> ApiError {
     let mut data = Map::new();
-    for error in errors {
+    let mut raw_details = Map::new();
+    for error in &errors {
         if !error.path.is_empty() {
             data.insert(error.path.clone(), error.to_json());
+            // Go logs the raw `validation.Error.Error()` text. Most messages
+            // are the inverse-sentenized API text, but field types such as
+            // `password` carry their own casing/formatting.
+            raw_details.insert(
+                error.path.clone(),
+                match error.go_raw_message() {
+                    Some(raw) => Value::String(raw.to_owned()),
+                    None => crate::error::flatten_validation_details(&error.to_json()),
+                },
+            );
         }
     }
-    ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
+    let api_error = ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data));
+    if raw_details.is_empty() {
+        api_error
+    } else {
+        api_error.with_raw_data(Value::Object(raw_details))
+    }
 }
 
 /// The collection rule PocketBase applies to a record broadcast prefix.
@@ -10349,6 +10365,40 @@ mod realtime_tests {
             assert_eq!(actual, status, "{method} {uri}: {body}");
             assert_eq!(details, expected, "{method} {uri}");
         }
+    }
+
+    /// Go's password field keeps the raw `validation.Error` text in the log:
+    /// `"Must be at least 8 character(s)"` (capitalized, no period), while the
+    /// API envelope is sentenized.
+    #[tokio::test]
+    async fn short_password_logs_go_raw_casing() {
+        let app = test_app().await;
+        let id = "shortpwsu000001";
+        let superuser = superuser_token(&app, id).await;
+        let router = crate::router(Arc::new(app));
+
+        let (status, body, details) = send_with_details(
+            &router,
+            http_request(
+                "PATCH",
+                &format!("/api/collections/_superusers/records/{id}"),
+                Some(&superuser),
+                &[],
+                Some(json!({"password": "short", "passwordConfirm": "short"})),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to update record.");
+        assert_eq!(
+            body["data"]["password"]["message"], "Must be at least 8 character(s).",
+            "{body}"
+        );
+        assert_eq!(
+            details,
+            json!({"password": "Must be at least 8 character(s)"})
+        );
     }
 
     #[tokio::test]

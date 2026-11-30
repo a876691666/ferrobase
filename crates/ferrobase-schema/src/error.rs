@@ -24,6 +24,12 @@ pub struct ValidationError {
     /// Optional template parameters PocketBase exposes in `data.<field>.params`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// Go's raw `validation.Error.Error()` text when it cannot be derived by
+    /// inverse-sentenizing [`Self::message`] (e.g. the password field's
+    /// `"Must be at least 8 character(s)"`, which is capitalized but has no
+    /// trailing period). `None` falls back to the regular inverse transform.
+    #[serde(default, skip_serializing)]
+    pub raw_message: Option<String>,
 }
 
 impl ValidationError {
@@ -34,7 +40,28 @@ impl ValidationError {
             code: code.into(),
             message: message.into(),
             params: BTreeMap::new(),
+            raw_message: None,
         }
+    }
+
+    /// Overrides the text logged as the request log's `details` leaf.
+    ///
+    /// Go stores the raw `validation.Error.Error()` value, which is not always
+    /// the sentenized API message with its first letter lowercased (the
+    /// password field's length errors are capitalized and have no period).
+    #[must_use]
+    pub fn with_raw_message(mut self, raw_message: impl Into<String>) -> Self {
+        self.raw_message = Some(raw_message.into());
+        self
+    }
+
+    /// Returns Go's raw error text for the request log.
+    ///
+    /// Falls back to `None` when the caller should use the generic
+    /// inverse-sentenize transform.
+    #[must_use]
+    pub fn go_raw_message(&self) -> Option<&str> {
+        self.raw_message.as_deref()
     }
 
     /// Attaches Go's `SetParams` map, exposed as `data.<field>.params`.

@@ -245,6 +245,40 @@ async fn static_routes_are_limited_like_go() {
     assert_go_413(response).await;
 }
 
+/// Go's `net/http` suppresses the body of a `HEAD` response, and because no
+/// body is written it also omits `Content-Length`. Axum's `Json` response
+/// would otherwise advertise the 62-byte 413 envelope.
+#[tokio::test]
+async fn head_413_omits_content_length() {
+    let router = static_router().await;
+    let response = send_sized(&router, Method::HEAD, "/api/settings", LIMIT + 1).await;
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/json"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONNECTION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "close"
+    );
+    assert!(
+        response.headers().get(header::CONTENT_LENGTH).is_none(),
+        "HEAD 413 must not advertise the suppressed body: {:?}",
+        response.headers()
+    );
+}
+
 #[tokio::test]
 async fn declared_oversize_is_rejected_before_the_body_is_read() {
     let router = static_router().await;

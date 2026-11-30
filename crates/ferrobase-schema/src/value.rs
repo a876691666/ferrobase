@@ -895,6 +895,10 @@ fn validate_password(field: &Field, value: &Value, path: &str) -> Result<(), Val
             "validation_min_text_constraint",
             format!("Must be at least {} character(s).", options.min),
         )
+        // Go's password field message has a capital first letter and no
+        // trailing period; the API envelope sentenizes it, but the request
+        // log records the raw text.
+        .with_raw_message(format!("Must be at least {} character(s)", options.min))
         .at(path.to_owned()));
     }
     let max = if options.max > 0 {
@@ -907,6 +911,7 @@ fn validate_password(field: &Field, value: &Value, path: &str) -> Result<(), Val
             "validation_max_text_constraint",
             format!("Must be less than {max} character(s)."),
         )
+        .with_raw_message(format!("Must be less than {max} character(s)"))
         .at(path.to_owned()));
     }
     if !options.pattern.is_empty() {

@@ -18,6 +18,16 @@ use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Smallest body size at which Ferrobase stops draining an unsupported
+/// `/api/realtime` payload. Go's `BindBody` rejects the content type without
+/// reading the body; `net/http` then tries to consume at most
+/// `maxPostHandlerReadBytes` (256 KiB) before closing. In practice the client
+/// observes a reset once the body no longer fits in the socket buffers, which
+/// the oracle audit measured at roughly 1 KiB. Matching Go's *observable*
+/// transport behaviour matters more than the exact kernel-dependent boundary:
+/// small bodies still reach the identical 400 response.
+const UNSUPPORTED_CONTENT_TYPE_DRAIN_LIMIT: u64 = 1024;
+
 /// Dispatches GET (SSE), POST (subscribe) and OPTIONS.
 pub(crate) async fn dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
     match *request.method() {
@@ -57,7 +67,19 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
 
     let form = match read_subscribe_form(request).await {
         Ok(form) => form,
-        Err(()) => return bad_request().into_response(),
+        // Go leaves the unsupported payload unread; `net/http` aborts the
+        // connection, so the client sees a reset instead of the 400 body.
+        Err(ReadFormError::UnreadBody) => {
+            let mut response = bad_request().into_response();
+            // Tell hyper/net-http-style layers this connection cannot be
+            // reused: the unread payload will be discarded when it closes.
+            response.headers_mut().insert(
+                axum::http::header::CONNECTION,
+                axum::http::HeaderValue::from_static("close"),
+            );
+            return response;
+        }
+        Err(ReadFormError::BadRequest) => return bad_request().into_response(),
     };
 
     let validated = match form.into_validated() {
@@ -108,6 +130,14 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 }
 
+enum ReadFormError {
+    /// The request was read and the generic 400 must be returned.
+    BadRequest,
+    /// The unsupported body was deliberately left unread so the HTTP layer
+    /// closes the connection instead of draining a multi-megabyte payload.
+    UnreadBody,
+}
+
 /// Binds `POST /api/realtime`'s body like Go's `e.BindBody(form)`:
 ///
 /// - an empty body (`Content-Length: 0`) leaves the zero-value form, so
@@ -116,7 +146,7 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
 /// - `application/x-www-form-urlencoded` and `multipart/form-data` bind the
 ///   form tags, with repeated `subscriptions` fields collected in order;
 /// - any other content type is a 400, like Go's `ErrUnsupportedContentType`.
-async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ()> {
+async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ReadFormError> {
     use axum::http::header;
 
     let content_type = request
@@ -125,31 +155,47 @@ async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ()> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let empty_body = request
+    let content_length = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        == Some(0);
+        .and_then(|value| value.parse::<u64>().ok());
+    let empty_body = content_length == Some(0);
 
     if empty_body {
         return Ok(SubscribeForm::default());
     }
 
     if content_type.starts_with("multipart/form-data") {
-        return read_multipart_form(request).await;
+        return read_multipart_form(request)
+            .await
+            .map_err(|()| ReadFormError::BadRequest);
+    }
+
+    let supported = content_type.starts_with("application/json")
+        || content_type.starts_with("application/x-www-form-urlencoded");
+    if !supported {
+        // Go rejects the content type before `BindBody` reads anything. For a
+        // payload that cannot be buffered by the sockets, the connection is
+        // reset while the client is still writing; only drain small bodies so
+        // they receive Go's identical 400 response.
+        let drainable =
+            content_length.is_some_and(|length| length <= UNSUPPORTED_CONTENT_TYPE_DRAIN_LIMIT);
+        if !drainable {
+            return Err(ReadFormError::UnreadBody);
+        }
     }
 
     let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| ReadFormError::BadRequest)?;
 
     if content_type.starts_with("application/json") {
-        SubscribeForm::from_json(&body).map_err(|_| ())
+        SubscribeForm::from_json(&body).map_err(|_| ReadFormError::BadRequest)
     } else if content_type.starts_with("application/x-www-form-urlencoded") {
         Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)))
     } else {
-        Err(())
+        Err(ReadFormError::BadRequest)
     }
 }
 
@@ -476,6 +522,67 @@ mod tests {
             value["message"],
             "Something went wrong while processing your request."
         );
+    }
+
+    /// Unsupported/missing content types above ~1 KiB are left unread so the
+    /// connection is aborted (Go's `net/http` behaviour); small payloads are
+    /// drained and receive the identical 400.
+    #[tokio::test]
+    async fn subscribe_unsupported_large_body_is_not_drained() {
+        let response = test_router()
+            .await
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::CONTENT_LENGTH, 12 * 1024 * 1024)
+                    .body(Body::from(vec![b'x'; 12 * 1024 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CONNECTION).unwrap(),
+            "close",
+            "large unsupported payload must abort the connection"
+        );
+
+        // Same body size with JSON keeps the normal 400 response (and is
+        // drained), matching the oracle's `application/json` contract.
+        let response = test_router()
+            .await
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, 12 * 1024 * 1024)
+                    .body(Body::from(vec![b'x'; 12 * 1024 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::CONNECTION).is_none());
+
+        // A small unsupported payload is drained and answered like Go.
+        let response = test_router()
+            .await
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::CONTENT_LENGTH, 512)
+                    .body(Body::from(vec![b'x'; 512]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::CONNECTION).is_none());
     }
 
     #[tokio::test]
