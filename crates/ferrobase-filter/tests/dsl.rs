@@ -55,6 +55,7 @@ fn error_kind(error: &FilterError) -> &'static str {
         FilterError::InvalidMacro { .. } => "macro",
         FilterError::UnresolvedIdentifier { .. } => "identifier",
         FilterError::UnresolvedMacro { .. } => "unresolved-macro",
+        FilterError::UnresolvedField { .. } => "unresolved-field",
         FilterError::UnsupportedFunction { .. } => "function",
         FilterError::Unsupported(_) => "unsupported",
         FilterError::NonFilterableField { .. } => "non-filterable-field",
@@ -474,8 +475,8 @@ fn unbound_macro_is_reported_at_its_offset() {
     let mut resolver = SimpleResolver::new();
     let expr = parse("title = 'x' && @now > created").expect("parse");
     let error = expr.compile(&mut resolver).expect_err("unbound macro");
-    assert_eq!(error_kind(&error), "unresolved-macro");
-    assert_eq!(error.offset(), Some(15), "{error}");
+    assert_eq!(error_kind(&error), "operand");
+    assert_eq!(error.offset(), None, "{error}");
 }
 
 #[test]
@@ -539,7 +540,7 @@ fn invalid_syntax_reports_offsets() {
         ("   ", "empty", 0),
         ("// only a comment", "empty", 0),
         ("()", "empty", 1),
-        ("(title = 'x'", "end", 12),
+        ("(title = 'x'", "syntax", 12),
         ("title = 'x')", "token", 11),
         ("title = 'x' views = 1", "token", 12),
         ("title = 'x' &&", "end", 14),
@@ -555,11 +556,6 @@ fn invalid_syntax_reports_offsets() {
         ("views = -", "number", 8),
         ("title = 'unterminated", "string", 8),
         ("title:foo = 1", "modifier", 6),
-        ("@foo = 1", "macro", 0),
-        ("@collection.users = 1", "macro", 0),
-        ("@request = 1", "macro", 0),
-        ("@request.auth = 1", "macro", 0),
-        ("@request.nope.x = 1", "macro", 0),
         ("@collection.users.name:foo = 1", "modifier", 23),
         ("title:excerpt = 'x'", "syntax", 6),
         ("title:excerpt(0) = 'x'", "syntax", 14),

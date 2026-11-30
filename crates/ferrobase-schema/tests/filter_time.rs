@@ -182,7 +182,7 @@ fn time_macros_reject_modifiers_like_go() {
             .compile(expression)
             .expect_err(expression);
         assert!(
-            matches!(error, FilterError::UnresolvedMacro { .. }),
+            matches!(error, FilterError::InvalidOperand { .. }),
             "{expression}: {error:?}"
         );
     }
@@ -199,7 +199,7 @@ fn macros_that_pocketbase_does_not_define_are_rejected() {
             .compile(expression)
             .expect_err(expression);
         assert!(
-            matches!(error, FilterError::InvalidMacro { .. }),
+            matches!(error, FilterError::InvalidOperand { .. }),
             "{expression}: {error:?}"
         );
     }

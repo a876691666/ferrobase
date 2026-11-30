@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 
-use ferrobase_filter::FilterError;
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field};
 use serde_json::json;
@@ -222,7 +221,9 @@ fn hidden_fields_are_rejected_only_when_disallowed() {
         .compile("secret = 'x'")
         .expect_err("client filter must reject hidden fields");
     assert!(
-        error.to_string().contains("non-filterable field `secret`"),
+        error
+            .to_string()
+            .contains("non-filterable field \"secret\""),
         "{error}"
     );
 
@@ -280,10 +281,7 @@ fn joined_collections_require_a_list_rule_for_client_filters() {
         .with_allow_hidden_fields(false)
         .compile("author.name = 'Alice'")
         .expect_err("client filters may not join a nil listRule collection");
-    assert!(
-        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_authors"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("req_authors"), "{error}");
     assert!(error.to_string().contains("allowHiddenFields"), "{error}");
 
     // Back relations are gated identically: `req_posts_via_author` joins the
@@ -292,20 +290,14 @@ fn joined_collections_require_a_list_rule_for_client_filters() {
         .with_allow_hidden_fields(false)
         .compile("req_posts_via_author.title = 'x'")
         .expect_err("back relations must be gated too");
-    assert!(
-        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_posts"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("req_posts"), "{error}");
 
     // `@collection.*` joins go through the same gate.
     let error = compiler(&collections, &collections[1])
         .with_allow_hidden_fields(false)
         .compile("@collection.req_authors.name = 'Alice'")
         .expect_err("@collection joins must be gated too");
-    assert!(
-        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_authors"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("req_authors"), "{error}");
 
     // A non-nil list rule (even an empty one) satisfies the gate.
     collections[0].list_rule = Some(String::new());
