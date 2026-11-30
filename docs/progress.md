@@ -755,3 +755,46 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Remaining gaps: S3 object writes are still single `PUT`s (no multipart
   >5MB), there is no retry/backoff, and the backups destination remains
   separate from the record-file filesystem (as in Go).
+
+## 2026-11-30 — M5 CI, release and Docker packaging
+
+- `.github/workflows/ci.yml` runs `cargo fmt --all -- --check`, `cargo clippy
+  --workspace --all-targets -- -D warnings` and `cargo test --workspace` on
+  pushes to `main`/`lane/**` and pull requests, with the toolchain pinned to
+  1.97.1 so new stable lints cannot silently red the pipeline.
+- `.github/workflows/release.yml` builds the release binary for
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` (the Intel macOS target is
+  cross-built on `macos-14` because the Intel runners are being retired),
+  packages `ferrobase-<version>-<target>.tar.gz` + `.sha256`, and uploads them
+  as workflow artifacts. The same workflow builds the Docker image without
+  pushing and smoke-tests `/api/health`. Nothing is published automatically.
+- `.github/workflows/playwright.yml` keeps the admin-UI suite manual-only; it
+  builds the debug binary, seeds `ui@example.com`, starts the server and
+  installs Chromium on the runner.
+- `Dockerfile`: two-stage `rust:1.97-bookworm` → `debian:bookworm-slim`, runs as
+  uid/gid 1000 with `/pb_data` as the only volume, exposes 8090, default command
+  `serve --http 0.0.0.0:8090 --dir /pb_data`, BuildKit cargo cache mounts.
+  `.dockerignore` keeps `target/`, tests, docs, local data dirs and git metadata
+  out of the context.
+- Release profile tuning is documented in `Cargo.toml` (opt-level 3, thin LTO,
+  `codegen-units = 1`, `panic = "abort"`, stripped symbols, no debug info);
+  `cargo test` uses the separate test profile, so it is unaffected.
+- `ferrobase serve` now also treats SIGTERM as a graceful shutdown signal (in
+  addition to Ctrl+C), so `docker stop`/`systemctl stop` stop the cron ticker,
+  fire `OnTerminate` and release SQLite instead of being killed.
+- 15 pre-existing clippy warnings were fixed (if-let chains, needless lifetime,
+  useless `format!`, manual char comparison, `question_mark`); the one remaining
+  `result_large_err` is allowed at `plan_import` because the error type is axum's
+  own `Response`.
+- Docs: README "Build, test, release, Docker", `docs/production.md` (data
+  directory, backup/restore, `--encryptionEnv`, `superuserIPs`, reverse proxy,
+  systemd, Docker, upgrade checklist).
+- Verification: `cargo fmt --all -- --check`; clippy with `-D warnings` clean;
+  `cargo test --workspace` 881 passed, 0 failed; `cargo build --release -p
+  ferrobase-cli` 17 MB; `ferrobase --version` → 0.1.0, `/api/health` and `/_/`
+  → 200, SIGTERM exit 0; `docker build` plus container smoke test (uid 1000,
+  health 200, `superuser upsert` through a one-off container, superuser login,
+  `docker stop` exit 0). Remaining gap: no HTTP backup-restore endpoint and the
+  `backups.s3` settings block is not consumed by the backup runner yet (both
+  pre-existing, noted in the production guide).

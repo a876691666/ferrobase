@@ -9,6 +9,12 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
+/// Boxed hook handler body shared by [`Handler`] clones.
+///
+/// Named so the public field type stays readable and clippy does not flag the
+/// nested generic.
+pub type HandlerFn<E> = Arc<dyn Fn(&mut E) -> Result<()> + Send + Sync>;
+
 /// A single hook handler.
 pub struct Handler<E> {
     /// Optional collection/topic tag. `None` means "always".
@@ -16,7 +22,7 @@ pub struct Handler<E> {
     /// Lower priorities run first.
     pub priority: i32,
     /// The handler body.
-    pub func: Arc<dyn Fn(&mut E) -> Result<()> + Send + Sync>,
+    pub func: HandlerFn<E>,
 }
 
 #[allow(clippy::derivable_impls)]

@@ -315,12 +315,13 @@ fn decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -539,6 +540,9 @@ fn raw_import_error(error: &impl std::fmt::Display) -> String {
     format!("Failed to import the collections configuration. Raw error:\n{error}")
 }
 
+// `Response` is axum's own (large) type and is already what every API handler
+// returns; boxing it here would only push the indirection into the callers.
+#[allow(clippy::result_large_err)]
 fn plan_import(
     app: &App,
     raw_items: Vec<Value>,

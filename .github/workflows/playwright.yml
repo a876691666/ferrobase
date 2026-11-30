@@ -1,0 +1,92 @@
+name: Playwright admin UI (manual)
+
+# The admin-UI suite needs a real Chromium download and a running server, so it
+# is intentionally manual-only and never a required check. Run it from the
+# Actions tab ("Run workflow") or locally per tests/playwright/README.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playwright-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  FERROBASE_URL: http://127.0.0.1:18091
+  FERROBASE_SUPERUSER_EMAIL: ui@example.com
+  FERROBASE_SUPERUSER_PASSWORD: ui-pass-123
+
+jobs:
+  admin-ui:
+    name: admin UI smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build server
+        run: cargo build -p ferrobase-cli --locked
+
+      - name: Start Ferrobase and seed a superuser
+        shell: bash
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/fb-ui"
+          ./target/debug/ferrobase superuser --dir "$DATA_DIR" upsert \
+            "$FERROBASE_SUPERUSER_EMAIL" "$FERROBASE_SUPERUSER_PASSWORD"
+          ./target/debug/ferrobase serve --http 127.0.0.1:18091 --dir "$DATA_DIR" \
+            > "$RUNNER_TEMP/ferrobase.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/ferrobase.pid"
+          for _ in $(seq 1 30); do
+            if curl -fsS "$FERROBASE_URL/api/health"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become healthy" >&2
+          cat "$RUNNER_TEMP/ferrobase.log" >&2
+          exit 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/playwright/package-lock.json
+
+      - name: Install Playwright and Chromium
+        working-directory: tests/playwright
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run admin UI suite
+        working-directory: tests/playwright
+        run: npx playwright test
+
+      - name: Upload traces and screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: |
+            tests/playwright/test-results/
+            tests/playwright/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Server log
+        if: always()
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/ferrobase.log" || true
+          if [ -f "$RUNNER_TEMP/ferrobase.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/ferrobase.pid")" 2>/dev/null || true
+          fi

@@ -87,8 +87,30 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
+# Production release profile for the shipped `ferrobase` binary.
+#
+# - `opt-level = 3` is cargo's default but stated explicitly so the tuning below
+#   reads as a deliberate profile rather than an accident.
+# - `lto = "thin"` gives cross-crate inlining for the hot axum/rusqlite paths at
+#   a fraction of fat-LTO link time. Fat LTO was not used: the binary is already
+#   stripped and the runtime difference on this workload is within noise.
+# - `codegen-units = 1` removes the remaining cross-unit optimization barriers;
+#   release builds are slower to link but this is a once-per-tag cost.
+# - `panic = "abort"` drops unwinding tables and is safe here: no code catches
+#   panics across the plugin/FFI boundary (there is no FFI plugin ABI).
+# - `strip = "symbols"` keeps the binary small; use `cargo build --profile
+#   release --config profile.release.strip=false` when a symbolized backtrace is
+#   needed for a production issue.
+# - `debug = false` is the default, repeated to make the intent clear.
+#
+# These settings apply only to the `release` profile. `cargo test` builds the
+# `test` profile (dev-derived) with unwinding enabled, so the tuning cannot
+# affect the test suite; `cargo build --release -p ferrobase-cli` and the
+# Dockerfile are the only consumers.
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+debug = false

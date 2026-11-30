@@ -128,12 +128,82 @@ Ferrobase is verified against the Go implementation, not against prose:
 See [docs/compat-matrix.md](docs/compat-matrix.md) for the current status and
 [docs/architecture.md](docs/architecture.md) for the design.
 
-## Develop
+## Build, test, release, Docker
+
+**Prerequisites:** Rust 1.89+ (edition 2024). A C compiler is enough for the
+build — SQLite is vendored through `rusqlite`/`libsqlite3-sys` and TLS is
+rustls, so there is no system OpenSSL, Go or Node dependency for the server.
+
+### Build and test
 
 ```bash
+cargo build --release -p ferrobase-cli    # -> target/release/ferrobase
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace                    # unit, integration and doctests
+```
+
+The release profile in `Cargo.toml` is tuned for shipping: `opt-level = 3`,
+thin LTO, one codegen unit, `panic = "abort"`, symbols stripped. That tuning
+only applies to the `release` profile — `cargo test` builds the dev-derived
+`test` profile with unwinding, so it cannot change test behavior. For a
+symbolized production backtrace use
+`cargo build --release --config 'profile.release.strip=false' -p ferrobase-cli`.
+
+### CI and release artifacts
+
+- `.github/workflows/ci.yml` runs `rustfmt`, `clippy -D warnings` and
+  `cargo test --workspace` on every push to `main`/`lane/**` and on pull
+  requests. The toolchain is pinned to 1.97.1 so a new stable release cannot
+  red the pipeline with newly added lints.
+- `.github/workflows/release.yml` builds `ferrobase-cli` for
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` (manual dispatch or a `v*`
+  tag), uploads `ferrobase-<version>-<target>.tar.gz` plus a `.sha256`
+  checksum, and additionally builds the Docker image without pushing it.
+- `.github/workflows/playwright.yml` runs the optional admin-UI suite on
+  manual dispatch only; it needs a Chromium download and a live server, so it is
+  deliberately not a required check.
+
+Nothing is published automatically: release jobs are read-only and only upload
+workflow artifacts. Publishing a GitHub release or pushing an image is a manual
+step.
+
+### Docker
+
+The `Dockerfile` is a two-stage build (`rust:1.97-bookworm` → `debian:bookworm-slim`)
+that runs the binary as uid/gid 1000 with `/pb_data` as the only writable path:
+
+```bash
+docker build -t ferrobase:local .
+docker run --rm -p 8090:8090 -v ferrobase_data:/pb_data ferrobase:local
+curl -s http://127.0.0.1:8090/api/health
+```
+
+The default command is
+`ferrobase serve --http 0.0.0.0:8090 --dir /pb_data`. Create a superuser with a
+one-off container against the same volume:
+
+```bash
+docker run --rm -v ferrobase_data:/pb_data ferrobase:local \
+  superuser upsert admin@example.com 'change-me-please'
+```
+
+Pass `--encryptionEnv` and the key variable when settings encryption is wanted:
+
+```bash
+docker run --rm -p 8090:8090 -v ferrobase_data:/pb_data \
+  -e FERROBASE_SETTINGS_KEY=0123456789abcdef0123456789abcdef \
+  ferrobase:local serve --http 0.0.0.0:8090 --dir /pb_data \
+  --encryptionEnv FERROBASE_SETTINGS_KEY
+```
+
+See [docs/production.md](docs/production.md) for the data directory layout,
+backups, reverse proxy, systemd and superuser IP allowlists.
+
+### Differential oracle
+
+```bash
 python3 scripts/gen_compat_matrix.py
 ./scripts/oracle.sh          # requires Go and the PocketBase source tree
 ```

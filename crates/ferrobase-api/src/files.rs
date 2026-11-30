@@ -198,19 +198,18 @@ pub(crate) async fn serve(
     let force_download = query_param(&request, "download").is_some();
     let disposition = mime::content_disposition(&filename, force_download, &content_type);
 
-    if let Some(modified) = file.modified {
-        if let Some(since) = request
+    if let Some(modified) = file.modified
+        && let Some(since) = request
             .headers()
             .get(header::IF_MODIFIED_SINCE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
-        {
-            let modified: chrono::DateTime<chrono::Utc> = modified.into();
-            if modified <= since.with_timezone(&chrono::Utc) {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = StatusCode::NOT_MODIFIED;
-                return response;
-            }
+    {
+        let modified: chrono::DateTime<chrono::Utc> = modified.into();
+        if modified <= since.with_timezone(&chrono::Utc) {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
         }
     }
 
@@ -335,12 +334,13 @@ fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         out.push(if bytes[index] == b'+' {
             b' '

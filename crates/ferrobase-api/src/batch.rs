@@ -368,11 +368,10 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
 fn request_part_suffix(name: &str) -> Option<(usize, &str)> {
     let (index, field) = if let Some(rest) = name.strip_prefix("requests.") {
         rest.split_once('.')?
-    } else if let Some(rest) = name.strip_prefix("requests[") {
+    } else {
+        let rest = name.strip_prefix("requests[")?;
         let (index, rest) = rest.split_once(']')?;
         (index, rest.strip_prefix('.')?)
-    } else {
-        return None;
     };
 
     if field.is_empty() {
