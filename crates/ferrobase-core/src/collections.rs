@@ -9,20 +9,32 @@ use rusqlite::{Connection, params};
 use crate::error::{Error, Result};
 
 /// Inserts or updates a collection and synchronizes its physical table.
-pub async fn save(db: &Database, collection: &Collection, old: Option<&Collection>) -> Result<()> {
+///
+/// For view collections the fields are regenerated from the query (the same
+/// materialization Go applies in `Collection.OnModelSaveExecute`) and written
+/// back to `collection`, so callers observe the stored schema.
+pub async fn save(
+    db: &Database,
+    collection: &mut Collection,
+    old: Option<&Collection>,
+) -> Result<()> {
     let mut new = collection.clone();
     let old = old.cloned();
 
-    db.with_write(move |conn| {
-        if new.is_view() {
-            materialize_view_fields(conn, &mut new).map_err(schema_to_sqlite)?;
-        }
-        sync_table(conn, old.as_ref(), &new).map_err(schema_to_sqlite)?;
-        upsert(conn, &new)?;
-        Ok(())
-    })
-    .await
-    .map_err(Error::Db)
+    let saved = db
+        .with_write(move |conn| {
+            if new.is_view() {
+                materialize_view_fields(conn, &mut new).map_err(schema_to_sqlite)?;
+            }
+            sync_table(conn, old.as_ref(), &new).map_err(schema_to_sqlite)?;
+            upsert(conn, &new)?;
+            Ok(new)
+        })
+        .await
+        .map_err(Error::Db)?;
+
+    *collection = saved;
+    Ok(())
 }
 
 /// Deletes a collection table/view and its `_collections` row.

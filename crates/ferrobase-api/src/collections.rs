@@ -390,6 +390,11 @@ pub(crate) async fn oauth2_providers(State(_app): State<Arc<App>>, request: Requ
 /// after the other collections (their query may reference them), and when
 /// `deleteMissing` is set every non-system collection that is not part of the
 /// import is removed.
+///
+/// Like Go's `ImportCollections`, all deletes and saves run inside one
+/// transaction (a [`ferrobase_db::TransactionScope`]): if a later collection
+/// fails to save, the earlier deletes/saves are rolled back and the in-memory
+/// collections cache is left at the last committed state.
 pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Response {
     if request.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
@@ -443,11 +448,102 @@ struct PlannedCollection {
     original: Option<Collection>,
 }
 
+/// The fully validated, ordered work of an import, ready to be applied.
+struct PlannedImport {
+    /// Non-system collections removed first (`deleteMissing`), in cache order.
+    to_delete: Vec<Collection>,
+    /// Imported collections with views last (their query may reference the
+    /// other imported collections).
+    to_save: Vec<PlannedCollection>,
+}
+
+/// Validates the whole payload and plans the import without writing anything.
+///
+/// Matching, merging, field extension, validation and the rename collision
+/// check happen before the transaction starts so a bad payload never touches
+/// the database (and the error envelopes stay identical to the previous
+/// non-transactional implementation).
 async fn import_collections(
     app: &App,
     raw_items: Vec<Value>,
     delete_missing: bool,
 ) -> Result<(), Response> {
+    let planned = plan_import(app, raw_items, delete_missing)?;
+
+    // The whole apply phase runs on one transaction-scoped connection: a later
+    // failure rolls back the earlier deletes and saves. `App::save_collection`
+    // and `App::delete_collection` are deliberately not used here because they
+    // reload/publish the in-memory collections cache after every write; inside
+    // the scope the cache would expose uncommitted rows and would keep them
+    // after a rollback. Their `*_without_cache` variants leave the cache
+    // untouched and it is reloaded only after the commit (or, defensively,
+    // after a rollback/failed commit) below.
+    let transaction = match app.db().begin_transaction_scope().await {
+        Ok(transaction) => transaction,
+        Err(error) => return Err(import_failure(raw_import_error(&error))),
+    };
+
+    match transaction.run(apply_import(app, planned)).await {
+        Ok(()) => match transaction.commit() {
+            Ok(()) => {
+                if let Err(error) = app.reload_collections().await {
+                    tracing::warn!(%error, "failed to reload collections cache after import");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Err(rollback) = transaction.rollback() {
+                    tracing::warn!(%rollback, "failed to roll back collections import");
+                }
+                if let Err(reload) = app.reload_collections().await {
+                    tracing::warn!(%reload, "failed to reload collections cache after import");
+                }
+                Err(import_failure(raw_import_error(&error)))
+            }
+        },
+        Err(response) => {
+            if let Err(error) = transaction.rollback() {
+                tracing::warn!(%error, "failed to roll back collections import");
+            }
+            // The cache was not published inside the scope; reload anyway so it
+            // can never drift from the committed database state.
+            if let Err(error) = app.reload_collections().await {
+                tracing::warn!(%error, "failed to reload collections cache after import");
+            }
+            Err(response)
+        }
+    }
+}
+
+/// Applies the planned deletes and saves on the scoped transaction connection.
+async fn apply_import(app: &App, planned: PlannedImport) -> Result<(), Response> {
+    for collection in &planned.to_delete {
+        if let Err(error) = app.delete_collection_without_cache(collection).await {
+            return Err(import_failure(raw_import_error(&error)));
+        }
+    }
+
+    for mut planned in planned.to_save {
+        if let Err(error) = app
+            .save_collection_without_cache(&mut planned.collection, planned.original.as_ref())
+            .await
+        {
+            return Err(import_failure(raw_import_error(&error)));
+        }
+    }
+
+    Ok(())
+}
+
+fn raw_import_error(error: &impl std::fmt::Display) -> String {
+    format!("Failed to import the collections configuration. Raw error:\n{error}")
+}
+
+fn plan_import(
+    app: &App,
+    raw_items: Vec<Value>,
+    delete_missing: bool,
+) -> Result<PlannedImport, Response> {
     let existing = app.collections();
     let mut planned: Vec<PlannedCollection> = Vec::with_capacity(raw_items.len());
     let mut imported_ids = std::collections::HashSet::new();
@@ -531,35 +627,26 @@ async fn import_collections(
     }
 
     // Delete missing non-system collections before saving imports (a freed
-    // name/id can be reused by the imported configuration).
+    // name/id can be reused by the imported configuration). The list is
+    // snapshotted from the pre-transaction cache; the deletes themselves are
+    // applied inside the transaction (see `apply_import`).
+    let mut to_delete = Vec::new();
     if delete_missing {
         for collection in existing.iter() {
             if collection.system || imported_ids.contains(&collection.id) {
                 continue;
             }
-            if let Err(error) = app.delete_collection(collection).await {
-                return Err(import_failure(format!(
-                    "Failed to import the collections configuration. Raw error:\n{error}"
-                )));
-            }
+            to_delete.push(collection.clone());
         }
     }
 
     // Views last: their query may depend on the other imported collections.
     planned.sort_by_key(|planned| planned.collection.is_view());
 
-    for mut planned in planned {
-        if let Err(error) = app
-            .save_collection(&mut planned.collection, planned.original.as_ref())
-            .await
-        {
-            return Err(import_failure(format!(
-                "Failed to import the collections configuration. Raw error:\n{error}"
-            )));
-        }
-    }
-
-    Ok(())
+    Ok(PlannedImport {
+        to_delete,
+        to_save: planned,
+    })
 }
 
 /// Merges the existing fields into the imported collection like
@@ -1144,6 +1231,270 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn import_view_regenerates_fields_from_query() {
+        let (router, app, token) = test_router().await;
+        // The view is listed first and its query exposes `name` and `shout`,
+        // neither of which is part of the (stale) view payload. The base
+        // collection is saved first because views are reordered last.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {
+                        "name": "view_people_view",
+                        "type": "view",
+                        "viewQuery": "select id, name, cast(upper(name) as text) as shout from view_people",
+                        "fields": [{"name": "stale", "type": "text"}]
+                    },
+                    {
+                        "name": "view_people",
+                        "type": "base",
+                        "fields": [{"name": "name", "type": "text"}]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        let (status, view) = send(
+            &router,
+            Method::GET,
+            "/api/collections/view_people_view",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fields = view["fields"].as_array().unwrap();
+        let names: Vec<&str> = fields
+            .iter()
+            .map(|field| field["name"].as_str().unwrap())
+            .collect();
+        // `name` and `shout` are only exposed by the query.
+        assert!(names.contains(&"name"), "{names:?}");
+        assert!(names.contains(&"shout"), "{names:?}");
+        // The payload fields are regenerated, not merged.
+        assert!(!names.contains(&"stale"), "{names:?}");
+        let shout = fields
+            .iter()
+            .find(|field| field["name"] == "shout")
+            .expect("shout field");
+        assert_eq!(shout["type"], "text");
+        assert!(!shout["id"].as_str().unwrap().is_empty());
+
+        // The cache published after the commit contains the regenerated fields.
+        let cached = app
+            .collection("view_people_view")
+            .expect("view collection cached");
+        assert!(cached.field("shout").is_some());
+        assert!(cached.field("stale").is_none());
+        assert_cache_matches_database(&app).await;
+    }
+
+    #[tokio::test]
+    async fn import_failure_rolls_back_earlier_saves() {
+        let (router, app, token) = test_router().await;
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "rollback_keep",
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // The base collection is saved first, then the view (views are saved
+        // last) fails to execute because its query targets a missing table.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {
+                        "name": "rollback_new",
+                        "type": "base",
+                        "fields": [{"name": "title", "type": "text"}]
+                    },
+                    {
+                        "name": "rollback_broken_view",
+                        "type": "view",
+                        "viewQuery": "select id from rollback_missing_table"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["code"],
+            "validation_collections_import_failure"
+        );
+
+        // The earlier save was rolled back in the database...
+        let exists: i64 = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rollback_new'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("table lookup");
+        assert_eq!(exists, 0, "rollback_new table must be rolled back");
+        let row: i64 = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM _collections WHERE name IN ('rollback_new', 'rollback_broken_view')",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("collection row lookup");
+        assert_eq!(row, 0);
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/rollback_new",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // ...and the cache still reflects the committed state.
+        assert!(app.collection("rollback_new").is_none());
+        assert!(app.collection("rollback_broken_view").is_none());
+        assert!(app.collection("rollback_keep").is_some());
+        assert_cache_matches_database(&app).await;
+    }
+
+    #[tokio::test]
+    async fn import_delete_missing_rolls_back_deletes() {
+        let (router, app, token) = test_router().await;
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "victim",
+                    "type": "base",
+                    "fields": [{"name": "name", "type": "text"}]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `victim` (id, name) VALUES ('victimrec1', 'kept')",
+                    [],
+                )
+            })
+            .await
+            .expect("insert victim record");
+
+        // deleteMissing removes `victim` first; the duplicate collection name
+        // then fails while saving (UNIQUE/table collision), rolling back the
+        // delete and the first save.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {
+                        "id": "rollback_dup_one",
+                        "name": "rollback_dup",
+                        "type": "base",
+                        "fields": [{"name": "title", "type": "text"}]
+                    },
+                    {
+                        "id": "rollback_dup_two",
+                        "name": "rollback_dup",
+                        "type": "base",
+                        "fields": [{"name": "title", "type": "text"}]
+                    }
+                ],
+                "deleteMissing": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["code"],
+            "validation_collections_import_failure"
+        );
+
+        // The deleted collection, its table and its rows are restored.
+        let (status, victim) = send(
+            &router,
+            Method::GET,
+            "/api/collections/victim",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{victim}");
+        assert_eq!(victim["name"], "victim");
+        let record: String = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT name FROM `victim` WHERE id = 'victimrec1'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("victim record restored");
+        assert_eq!(record, "kept");
+
+        // Neither duplicate survives, and the cache matches the database.
+        assert!(app.collection("rollback_dup").is_none());
+        assert!(app.collection("victim").is_some());
+        assert_cache_matches_database(&app).await;
+    }
+
+    /// Reloads the cache from `_collections` and asserts it matches the
+    /// snapshot that was already published.
+    async fn assert_cache_matches_database(app: &App) {
+        let mut published: Vec<String> = app
+            .collections()
+            .iter()
+            .map(|collection| format!("{}:{}", collection.id, collection.name))
+            .collect();
+        published.sort();
+        let reloaded = app.reload_collections().await.expect("reload collections");
+        let mut stored: Vec<String> = reloaded
+            .iter()
+            .map(|collection| format!("{}:{}", collection.id, collection.name))
+            .collect();
+        stored.sort();
+        assert_eq!(published, stored);
     }
 }
 
