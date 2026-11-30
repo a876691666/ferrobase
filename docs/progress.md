@@ -548,3 +548,35 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Live verification: superuser `GET /api/collections` 200 before setting
   `superuserIPs=["10.0.0.0"]`, `403 {"data":{},"message":"","status":403}`
   afterwards.
+
+## 2026-11-30 — M4 batch multipart requests
+
+- `POST /api/batch` now binds `multipart/form-data` like `apis/batch.go`:
+  regular batch data as serialized json under `@jsonPayload`; file parts under
+  `requests.N.field` and `requests[N].field` are attached to the matching item
+  body (out-of-range indexes ignored, exactly like `extractPrefixedFiles`).
+- Each item is re-encoded as Go's `multipartDataFromInternalRequest` does:
+  regular body fields become a serialized `@jsonPayload` part and uploads
+  become file parts, so the existing record create/update handler performs all
+  file-field validation, storage, cleanup and realtime work. `records.rs`
+  multipart binding also honors `@jsonPayload` now (it previously only used the
+  per-field heuristics), matching `router.UnmarshalRequestData`.
+- Go parity details: malformed `@jsonPayload`/multipart bodies return Go's
+  `400 Failed to read the submitted batch data.`; validation stays under
+  `Invalid batch request data.` with indexed field errors; upload names are
+  normalized once while reading the outer form (Go's
+  `NewFileFromMultipart`), so the stored name carries the same double suffix
+  shape as Go.
+- Beyond Go's binder, plain `requests.N.method`/`.url`/`.headers`/`.body`
+  values overlay a payload-declared item (the documented format remains
+  `@jsonPayload`; Go's struct binder ignores those keys).
+- Verification: `cargo test -p ferrobase-api` (226 tests, 8 new batch
+  multipart tests: create/update success arrays with stored/served files,
+  invalid payload, indexed validation, max requests, body limit, item
+  headers/auth, scalar overlay), `cargo check -p ferrobase-cli`, `cargo fmt --all --check`, and a
+  live Go differential run — 4 new `batch.multipart_*` cases (create with file
+  uploads, file serving, invalid payload, max requests) all match, taking the
+  full differential suite to **20/20**.
+- Boundaries: `application/x-www-form-urlencoded` batch bodies, the
+  `OnBatchRequest` hook, and deferring realtime broadcasts/file writes until
+  the transaction commits remain unimplemented.

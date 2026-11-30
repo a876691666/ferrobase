@@ -19,6 +19,8 @@ use crate::error::ApiError;
 use crate::pick_fields::pick_fields;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
+const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
 const MAX_PER_PAGE: usize = 500;
 
@@ -1816,6 +1818,7 @@ async fn read_record_body(
     })?;
     let mut data = Map::new();
     let mut uploads = Vec::new();
+    let mut json_payload: Option<Map<String, Value>> = None;
 
     while let Some(field) = multipart.next_field().await.map_err(|_| {
         ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
@@ -1845,8 +1848,29 @@ async fn read_record_body(
         let text = field.text().await.map_err(|_| {
             ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
         })?;
+        if name == JSON_PAYLOAD_KEY {
+            // Go's `router.UnmarshalRequestData` scans a serialized json value
+            // under `@jsonPayload` without normalization.
+            match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(object)) => json_payload = Some(object),
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "Failed to load the submitted data due to invalid formatting.",
+                    ));
+                }
+            }
+            continue;
+        }
         let value = multipart_value(collection, &name, &text);
         insert_or_append(&mut data, &name, value);
+    }
+
+    // The serialized payload is applied last, matching Go's binder where the
+    // `@jsonPayload` values win over the plain form fields.
+    if let Some(payload) = json_payload {
+        for (key, value) in payload {
+            data.insert(key, value);
+        }
     }
 
     Ok((data, uploads))

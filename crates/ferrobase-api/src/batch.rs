@@ -13,22 +13,28 @@
 //! - a successful batch returns `200` with an array of
 //!   `{"status": <code>, "body": <json>}` objects.
 //!
-//! Supported request encoding is JSON (`application/json`). PocketBase also
-//! accepts `multipart/form-data` with `@jsonPayload` plus `requests.N.file`
-//! parts for per-item file uploads; that is outside this milestone's subset
-//! (see the module tests and the lane report).
+//! Request encodings mirror `router.BindBody`:
+//!
+//! - `application/json` — the body is the batch form;
+//! - `multipart/form-data` — the regular batch data is serialized json under
+//!   the `@jsonPayload` field and file uploads use the
+//!   `requests.N.field` / `requests[N].field` key patterns
+//!   (`extractPrefixedFiles`), then each item is re-encoded as an internal
+//!   multipart request like `multipartDataFromInternalRequest`.
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Request, State};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_files::Upload;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -45,6 +51,8 @@ const MAX_URL_LENGTH: usize = 2000;
 /// Same message/status as `ErrRequestEntityTooLarge` after `Sentenize`.
 const ENTITY_TOO_LARGE_MESSAGE: &str = "Request entity too large.";
 const READ_BODY_ERROR_MESSAGE: &str = "Failed to read the submitted batch data.";
+/// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
+const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const INVALID_BATCH_MESSAGE: &str = "Invalid batch request data.";
 const BATCH_FAILED_MESSAGE: &str = "Batch transaction failed.";
 const BATCH_ITEM_FAILED_CODE: &str = "batch_request_failed";
@@ -76,6 +84,20 @@ struct BatchRequest {
     url: Option<String>,
     body: Option<Map<String, Value>>,
     headers: Option<BTreeMap<String, String>>,
+    /// Multipart uploads attached through `requests.N.field` keys.
+    ///
+    /// PocketBase keeps them in `InternalRequest.Body` as `[]*filesystem.File`
+    /// values and converts them back to multipart parts when the internal
+    /// request is built, so they are kept out of the JSON body here.
+    #[serde(skip)]
+    uploads: Vec<BatchUpload>,
+}
+
+/// A file part of the outer multipart batch body.
+#[derive(Debug)]
+struct BatchUpload {
+    field: String,
+    upload: Upload,
 }
 
 /// The concrete record action selected for an item.
@@ -163,28 +185,33 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+
     let form: BatchForm = if bytes.is_empty() {
         // `BindBody` returns early for `ContentLength == 0`; the empty form is
         // then rejected by the `Required` validation below.
         BatchForm::default()
-    } else {
-        let content_type = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !content_type.starts_with("application/json") {
-            // PocketBase additionally accepts form/multipart bodies; the JSON
-            // subset is the supported one here and other encodings fail the
-            // same way as an unsupported content type in Go
-            // (`ErrUnsupportedContentType`).
-            return read_body_error();
+    } else if content_type.starts_with("multipart/form-data") {
+        match read_multipart_batch(&parts.headers, bytes).await {
+            Ok(form) => form,
+            Err(error) => return error,
         }
-
+    } else if content_type.starts_with("application/json") {
         match serde_json::from_slice(&bytes) {
             Ok(form) => form,
             Err(_) => return read_body_error(),
         }
+    } else {
+        // `application/x-www-form-urlencoded` and XML are accepted by Go's
+        // `BindBody`, but only JSON and multipart are supported here; other
+        // encodings fail like an unsupported content type
+        // (`ErrUnsupportedContentType`).
+        return read_body_error();
     };
     let requests = match validate_requests(form, max_requests) {
         Ok(requests) => requests,
@@ -239,6 +266,144 @@ fn entity_too_large() -> Response {
 
 fn read_body_error() -> Response {
     ApiError::bad_request(READ_BODY_ERROR_MESSAGE).into_response()
+}
+
+/// Binds a `multipart/form-data` batch body the way `apis/batch.go` does:
+///
+/// 1. plain fields are bound like Go's `UnmarshalRequestData`, so only the
+///    serialized json `@jsonPayload` value populates the form (Go's struct
+///    binder does not populate a slice of structs from `requests.N.*` keys);
+/// 2. file parts matching `requests.N.field` or `requests[N].field` are
+///    attached to the item body (Go's `extractPrefixedFiles`);
+/// 3. as a convenience beyond Go's binder, the plain `requests.N.method`,
+///    `.url`, `.headers` and `.body` values overlay the corresponding item
+///    when the payload already declared it (the documented PocketBase format
+///    is to put all regular fields in `@jsonPayload`).
+async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<BatchForm, Response> {
+    let mut request = Request::new(Body::from(bytes));
+    if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type.clone());
+    }
+
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| read_body_error())?;
+
+    let mut payload: Option<BatchForm> = None;
+    let mut uploads: BTreeMap<usize, Vec<BatchUpload>> = BTreeMap::new();
+    let mut scalars: Vec<(usize, String, String)> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| read_body_error())?
+    {
+        let Some(name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+
+        if let Some(filename) = field.file_name().map(str::to_owned) {
+            let content_type = field.content_type().map(str::to_owned);
+            let data = field.bytes().await.map_err(|_| read_body_error())?;
+            if let Some((index, key)) = request_part_suffix(&name) {
+                // Go's `filesystem.NewFileFromMultipart` normalizes the name as
+                // soon as the outer form is parsed, so by the time the record
+                // handler stores it the generated suffix appears twice. Keep
+                // the same stored-name shape.
+                let filename =
+                    ferrobase_files::name::normalize_filename_with_content(&filename, &data);
+                let upload = Upload::new(data.to_vec(), filename);
+                let upload = if let Some(content_type) = content_type {
+                    upload.with_content_type(content_type)
+                } else {
+                    upload
+                };
+                uploads.entry(index).or_default().push(BatchUpload {
+                    field: key.to_owned(),
+                    upload,
+                });
+            }
+            continue;
+        }
+
+        let text = field.text().await.map_err(|_| read_body_error())?;
+        if name == JSON_PAYLOAD_KEY {
+            // Multiple payload values would each be unmarshaled into the Go
+            // form, so the last one wins for the fields it provides.
+            payload = Some(serde_json::from_str(&text).map_err(|_| read_body_error())?);
+            continue;
+        }
+        if let Some((index, key)) = request_part_suffix(&name)
+            && matches!(key, "method" | "url" | "headers" | "body")
+        {
+            scalars.push((index, key.to_owned(), text));
+        }
+    }
+
+    let mut form = payload.unwrap_or_default();
+    if let Some(requests) = form.requests.as_mut() {
+        for (index, key, text) in scalars {
+            if let Some(item) = requests.get_mut(index) {
+                apply_scalar_field(item, &key, &text);
+            }
+        }
+        // Go only walks the declared requests when extracting files, so file
+        // parts for out-of-range indexes are ignored.
+        for (index, files) in uploads {
+            if let Some(item) = requests.get_mut(index) {
+                item.uploads = files;
+            }
+        }
+    }
+
+    Ok(form)
+}
+
+/// Splits Go's batch part prefixes: `requests.N.field` and `requests[N].field`.
+///
+/// `N` must be the canonical decimal representation because PocketBase builds
+/// the literal prefixes with `strconv.Itoa`.
+fn request_part_suffix(name: &str) -> Option<(usize, &str)> {
+    let (index, field) = if let Some(rest) = name.strip_prefix("requests.") {
+        rest.split_once('.')?
+    } else if let Some(rest) = name.strip_prefix("requests[") {
+        let (index, rest) = rest.split_once(']')?;
+        (index, rest.strip_prefix('.')?)
+    } else {
+        return None;
+    };
+
+    if field.is_empty() {
+        return None;
+    }
+    let number = index.parse::<usize>().ok()?;
+    if number.to_string() != index {
+        return None;
+    }
+
+    Some((number, field))
+}
+
+/// Applies a plain `requests.N.*` field; malformed values are ignored exactly
+/// like Go's binder ignores all of these keys.
+fn apply_scalar_field(item: &mut BatchRequest, key: &str, text: &str) {
+    match key {
+        "method" => item.method = Some(text.to_owned()),
+        "url" => item.url = Some(text.to_owned()),
+        "headers" => {
+            if let Ok(headers) = serde_json::from_str::<BTreeMap<String, String>>(text) {
+                item.headers = Some(headers);
+            }
+        }
+        "body" => {
+            if let Ok(body) = serde_json::from_str::<Map<String, Value>>(text) {
+                item.body = Some(body);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn required_item() -> Value {
@@ -398,10 +563,15 @@ async fn process(
             }
         };
 
-        let headers = item_headers(base_headers, item);
-        let empty = Map::new();
-        let payload = item.body.as_ref().unwrap_or(&empty);
-        let payload = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+        let body = internal_body(item);
+        let mut headers = item_headers(base_headers, item);
+        // Go applies the per-item headers first and then overwrites the
+        // Content-Type with the internal request encoding.
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&body.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+        );
 
         let mut parts = Request::new(()).into_parts().0;
         // PocketBase normalizes the upsert item to PATCH/POST before invoking
@@ -419,7 +589,7 @@ async fn process(
         if let Some(auth) = auth.clone() {
             parts.extensions.insert(auth);
         }
-        let request = Request::from_parts(parts, Body::from(payload));
+        let request = Request::from_parts(parts, Body::from(body.bytes));
 
         let response = match target {
             Target::Create { collection, .. } => {
@@ -589,11 +759,85 @@ fn item_headers(base: &HeaderMap, item: &BatchRequest) -> HeaderMap {
         }
     }
 
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
     headers
+}
+
+/// The bytes and content type of one internal record request.
+struct InternalBody {
+    bytes: Vec<u8>,
+    content_type: String,
+}
+
+static NEXT_BOUNDARY: AtomicU64 = AtomicU64::new(0);
+
+/// Re-encodes an item like Go's `multipartDataFromInternalRequest`: regular
+/// body fields travel as the serialized `@jsonPayload` and uploads become
+/// multipart file parts, so the record handler runs the exact same binding as
+/// a direct `multipart/form-data` record create/update.
+fn internal_body(item: &BatchRequest) -> InternalBody {
+    if item.uploads.is_empty() {
+        let empty = Map::new();
+        let payload = item.body.as_ref().unwrap_or(&empty);
+        return InternalBody {
+            bytes: serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec()),
+            content_type: "application/json".to_owned(),
+        };
+    }
+
+    let boundary = format!(
+        "ferrobasebatch{}{:x}",
+        std::process::id(),
+        NEXT_BOUNDARY.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut body = item.body.clone().unwrap_or_default();
+    for upload in &item.uploads {
+        // Go replaces the body value with the `[]*filesystem.File` files.
+        body.remove(&upload.field);
+    }
+    let payload = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{JSON_PAYLOAD_KEY}\"\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(b"\r\n");
+
+    for upload in &item.uploads {
+        bytes.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                escape_part(&upload.field),
+                escape_part(&upload.upload.original_name),
+            )
+            .as_bytes(),
+        );
+        if let Some(content_type) = &upload.upload.content_type {
+            bytes.extend_from_slice(
+                format!("Content-Type: {}\r\n", escape_part(content_type)).as_bytes(),
+            );
+        }
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(&upload.upload.bytes);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    InternalBody {
+        bytes,
+        content_type: format!("multipart/form-data; boundary={boundary}"),
+    }
+}
+
+/// Escapes a multipart header parameter (Go's `mime/multipart` quote escaping).
+fn escape_part(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
 }
 #[cfg(test)]
 mod tests {
@@ -647,6 +891,22 @@ mod tests {
             .expect("save collection");
     }
 
+    async fn create_file_collection(app: &App, name: &str, public: bool) {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title").with_required(true));
+        collection.add_field(Field::file("files", 0).with_option("maxSelect", json!(3)));
+        if public {
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some(String::new());
+            collection.update_rule = Some(String::new());
+            collection.delete_rule = Some(String::new());
+        }
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save file collection");
+    }
+
     async fn test_server() -> TestServer {
         let dir = temp_dir("server");
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
@@ -655,6 +915,7 @@ mod tests {
 
         create_collection(&app, "batch_public", true).await;
         create_collection(&app, "batch_private", false).await;
+        create_file_collection(&app, "batch_files", true).await;
 
         let mut settings = (*app.settings()).clone();
         settings.batch.enabled = true;
@@ -765,6 +1026,68 @@ mod tests {
             .oneshot(builder.body(Body::from(body)).unwrap())
             .await
             .expect("batch request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    fn multipart_body(
+        boundary: &str,
+        fields: &[(&str, &str)],
+        files: &[(&str, &str, &[u8])],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        for (name, filename, content) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    async fn post_multipart_batch(
+        server: &TestServer,
+        boundary: &str,
+        fields: &[(&str, &str)],
+        files: &[(&str, &str, &[u8])],
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let body = multipart_body(boundary, fields, files);
+        let mut builder = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/batch")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            );
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, token);
+        }
+        let response = server
+            .router
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .expect("batch multipart request");
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value = if bytes.is_empty() {
@@ -1153,5 +1476,310 @@ mod tests {
         assert_eq!(inner["status"], 404);
         assert_eq!(inner["message"], "Missing collection context.");
         assert_eq!(inner["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_creates_records_with_file_uploads() {
+        let server = test_server().await;
+        let payload = json!({
+            "requests": [
+                {"method": "POST", "url": "/api/collections/batch_files/records", "body": {"title": "batch1"}},
+                {"method": "POST", "url": "/api/collections/batch_files/records", "body": {"title": "batch2"}},
+                {"method": "POST", "url": "/api/collections/batch_files/records", "body": {"title": "batch3"}},
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-1",
+            &[("@jsonPayload", &payload)],
+            &[
+                ("requests.0.files", "first.txt", b"first file\n"),
+                ("requests.0.files", "second.txt", b"second file\n"),
+                ("requests[2].files", "third.txt", b"third file\n"),
+            ],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let results = body.as_array().expect("array");
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["status"], 200);
+        assert_eq!(results[0]["body"]["title"], "batch1");
+        let first_files = results[0]["body"]["files"].as_array().expect("files array");
+        assert_eq!(first_files.len(), 2);
+        assert_eq!(results[1]["body"]["title"], "batch2");
+        assert_eq!(results[1]["body"]["files"], json!([]));
+        assert_eq!(results[2]["body"]["title"], "batch3");
+        let third_files = results[2]["body"]["files"].as_array().expect("files array");
+        assert_eq!(third_files.len(), 1);
+
+        // The uploads are stored under the generated record and served through
+        // `/api/files/...` exactly like a direct multipart record create.
+        let record_id = results[0]["body"]["id"].as_str().expect("record id");
+        let file_name = first_files[0].as_str().expect("file name");
+        assert!(file_name.starts_with("first_"));
+        assert!(file_name.ends_with(".txt"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/files/batch_files/{record_id}/{file_name}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("file request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"first file\n");
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_updates_records_with_file_uploads() {
+        let server = test_server().await;
+        seed_record(&server.app, "batch_files", "batchupdate0001", "before").await;
+        let payload = json!({
+            "requests": [{
+                "method": "PATCH",
+                "url": "/api/collections/batch_files/records/batchupdate0001",
+                "body": {"title": "after"}
+            }]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-update",
+            &[("@jsonPayload", &payload)],
+            &[("requests.0.files", "patched.txt", b"patched file\n")],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["status"], 200);
+        assert_eq!(body[0]["body"]["id"], "batchupdate0001");
+        assert_eq!(body[0]["body"]["title"], "after");
+        let files = body[0]["body"]["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 1);
+        let file_name = files[0].as_str().expect("file name");
+        assert!(file_name.starts_with("patched_"));
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/files/batch_files/batchupdate0001/{file_name}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("file request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"patched file\n");
+    }
+
+    #[tokio::test]
+    async fn multipart_invalid_json_payload_is_a_bad_request() {
+        let server = test_server().await;
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-2",
+            &[("@jsonPayload", "{\"requests\": [}")],
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({"status": 400, "message": "Failed to read the submitted batch data.", "data": {}})
+        );
+        assert_eq!(count_records(&server.app, "batch_files", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn multipart_invalid_items_report_indexed_field_errors() {
+        let server = test_server().await;
+        let payload = json!({
+            "requests": [
+                {},
+                {"method": "GET", "url": "/valid"},
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-3",
+            &[("@jsonPayload", &payload)],
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid batch request data.");
+        let requests = &body["data"]["requests"];
+        assert_eq!(requests["0"]["method"]["code"], "validation_required");
+        assert_eq!(requests["0"]["url"]["code"], "validation_required");
+        assert!(requests.get("1").is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_max_requests_exceeded() {
+        let server = test_server().await;
+        set_batch_settings(&server, |batch| batch.max_requests = 2).await;
+        let payload = json!({
+            "requests": [
+                {"method": "POST", "url": "/api/collections/batch_public/records", "body": {"title": "a"}},
+                {"method": "POST", "url": "/api/collections/batch_public/records", "body": {"title": "b"}},
+                {"method": "POST", "url": "/api/collections/batch_public/records", "body": {"title": "c"}},
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-4",
+            &[("@jsonPayload", &payload)],
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid batch request data.");
+        assert_eq!(
+            body["data"]["requests"]["code"],
+            "validation_length_too_long"
+        );
+        assert_eq!(
+            body["data"]["requests"]["message"],
+            "The length must be no more than 2."
+        );
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn multipart_body_size_limit_returns_413() {
+        let server = test_server().await;
+        set_batch_settings(&server, |batch| batch.max_body_size = 10).await;
+        let payload = json!({
+            "requests": [
+                {"method": "POST", "url": "/api/collections/batch_public/records", "body": {"title": "too-big"}},
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-5",
+            &[("@jsonPayload", &payload)],
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body,
+            json!({"status": 413, "message": "Request entity too large.", "data": {}})
+        );
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_applies_item_headers_and_base_auth() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+        let payload = json!({
+            "requests": [
+                {
+                    "method": "POST",
+                    "url": "/api/collections/batch_private/records",
+                    "body": {"title": "mixed-headers"},
+                    // Item Authorization is ignored and the item Content-Type is
+                    // overwritten by the internal request encoding.
+                    "headers": {
+                        "Authorization": "Bearer item-token-is-ignored",
+                        "Content-Type": "text/plain",
+                        "X-Batch-Test": "1"
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-6",
+            &[("@jsonPayload", &payload)],
+            &[],
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["body"]["title"], "mixed-headers");
+        assert_eq!(
+            count_records(&server.app, "batch_private", Some("mixed-headers")).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_scalar_item_fields_overlay_the_payload() {
+        let server = test_server().await;
+        let payload = json!({
+            "requests": [
+                {},
+                {
+                    "method": "POST",
+                    "url": "/api/collections/batch_public/records",
+                    "body": {"title": "payload-two"}
+                }
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-7",
+            &[
+                ("@jsonPayload", &payload),
+                ("requests.0.method", "POST"),
+                ("requests[0].url", "/api/collections/batch_public/records"),
+                ("requests.0.body", r#"{"title":"scalar-one"}"#),
+                ("requests.1.body", r#"{"title":"scalar-two"}"#),
+            ],
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["body"]["title"], "scalar-one");
+        assert_eq!(body[1]["body"]["title"], "scalar-two");
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("scalar-one")).await,
+            1
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("scalar-two")).await,
+            1
+        );
     }
 }
