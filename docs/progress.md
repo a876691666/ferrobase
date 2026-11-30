@@ -254,3 +254,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   their route-specific 401 behavior.
 - `text/*` file downloads now include `; charset=utf-8` like Go's
   `mime.TypeByExtension`.
+
+## 2026-11-30 — differential suite green
+
+- Merged the expanded differential harness: 16 cases covering health/CORS,
+  auth-methods, password login, relation expand, multipart upload + file serve,
+  duplicate email validation, and record errors.
+- Removed the `text/plain; charset=utf-8` xfail after the MIME fix.
+- `./scripts/compat/oracle.sh` → **16 passed, 0 failed, 0 xfail** against
+  PocketBase Go on fresh data dirs.

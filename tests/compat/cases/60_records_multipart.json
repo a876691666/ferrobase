@@ -107,12 +107,6 @@
       "golden": "records_multipart_file_get.json",
       "headers": {
         "Authorization": "Bearer ${su_token}"
-      },
-      "xfail": {
-        "reason": "Ferrobase serves text/plain without PocketBase's charset=utf-8 parameter for text/* files (same bytes otherwise).",
-        "expected_diff_kinds": [
-          "header:content-type"
-        ]
       }
     }
   ]
