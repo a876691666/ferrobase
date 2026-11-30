@@ -460,6 +460,18 @@ impl Broker {
         })
     }
 
+    /// Clears the auth state of every client authenticated as a record of the
+    /// given collection, like Go's `realtimeUnsetClientsAuthByCollection`
+    /// (called when an auth collection's `authToken.secret` is rotated or the
+    /// collection is deleted).
+    pub fn unset_auth_by_collection(&self, collection_id: &str) -> usize {
+        self.unset_auth_where(|client| {
+            client
+                .auth_identity()
+                .is_some_and(|identity| identity.collection_id == collection_id)
+        })
+    }
+
     /// Clears the auth state of every authenticated client.
     pub fn unset_auth_all(&self) -> usize {
         self.unset_auth_where(|_| true)

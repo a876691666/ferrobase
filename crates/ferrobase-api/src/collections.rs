@@ -191,7 +191,7 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     };
 
     let mut base = old.to_api_value();
-    merge_json(&mut base, patch);
+    merge_json(&mut base, patch.clone());
 
     let mut collection = match Collection::from_api_value(base) {
         Ok(collection) => collection,
@@ -202,7 +202,7 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
             .into_response();
         }
     };
-    preserve_auth_secrets(&old, &mut collection);
+    preserve_auth_secrets(&old, &mut collection, &patch);
     collection.prepare_for_save();
     let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
 
@@ -222,8 +222,16 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         return ApiError::bad_request("Failed to update collection.").into_response();
     }
 
+    let auth_secret_rotated = auth_token_secret(&old) != auth_token_secret(&collection);
+
     match app.save_collection(&mut collection, Some(&old)).await {
         Ok(()) => {
+            // Go's `OnCollectionUpdate` hook detaches every live client of an
+            // auth collection whose `authToken.secret` changed (all existing
+            // JWTs are signed with that secret, so they are invalid anyway).
+            if auth_secret_rotated {
+                crate::records::unset_clients_auth_for_collection(&app, &collection);
+            }
             let value = app
                 .collection(&collection.id)
                 .map(|stored| stored.to_api_value())
@@ -234,6 +242,16 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
             collection_error("Failed to update collection.", error, app.as_ref()).into_response()
         }
     }
+}
+
+/// Returns the collection's auth-token signing secret (empty for non-auth
+/// collections).
+fn auth_token_secret(collection: &Collection) -> &str {
+    collection
+        .options
+        .as_auth()
+        .map(|options| options.auth_token.secret.as_str())
+        .unwrap_or_default()
 }
 
 async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
@@ -247,6 +265,9 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
 
     match app.delete_collection(&collection).await {
         Ok(()) => {
+            // Go's `OnCollectionAfterDeleteSuccess` hook detaches the live
+            // clients authenticated against a deleted auth collection.
+            crate::records::unset_clients_auth_for_collection(&app, &collection);
             if let Ok(storage) = app.async_storage() {
                 let _ = storage.delete_collection_dir(collection.id.clone()).await;
             }
@@ -264,28 +285,46 @@ async fn read_json(request: Request) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-/// API responses redact auth secrets; a PATCH must not wipe the stored ones.
-fn preserve_auth_secrets(old: &Collection, new: &mut Collection) {
+/// API responses redact auth secrets; a PATCH that omits them must not wipe the
+/// stored ones, while a PATCH that explicitly submits a new secret must persist
+/// it (Go binds the payload on top of the loaded collection, so an omitted
+/// field keeps its value and a submitted one replaces it).
+fn preserve_auth_secrets(old: &Collection, new: &mut Collection, patch: &Value) {
     let (Ok(old), Ok(new)) = (old.options.as_auth(), new.options.as_auth_mut()) else {
         return;
     };
-    new.auth_token.secret.clone_from(&old.auth_token.secret);
-    new.password_reset_token
-        .secret
-        .clone_from(&old.password_reset_token.secret);
-    new.email_change_token
-        .secret
-        .clone_from(&old.email_change_token.secret);
-    new.verification_token
-        .secret
-        .clone_from(&old.verification_token.secret);
-    new.file_token.secret.clone_from(&old.file_token.secret);
+
+    if !submitted_secret(patch, "authToken") {
+        new.auth_token.secret.clone_from(&old.auth_token.secret);
+    }
+    if !submitted_secret(patch, "passwordResetToken") {
+        new.password_reset_token
+            .secret
+            .clone_from(&old.password_reset_token.secret);
+    }
+    if !submitted_secret(patch, "emailChangeToken") {
+        new.email_change_token
+            .secret
+            .clone_from(&old.email_change_token.secret);
+    }
+    if !submitted_secret(patch, "verificationToken") {
+        new.verification_token
+            .secret
+            .clone_from(&old.verification_token.secret);
+    }
+    if !submitted_secret(patch, "fileToken") {
+        new.file_token.secret.clone_from(&old.file_token.secret);
+    }
 
     if let (Some(new_providers), Some(old_providers)) =
         (&mut new.oauth2.providers, &old.oauth2.providers)
     {
         for provider in new_providers {
-            if let Some(previous) = old_providers.iter().find(|item| item.name == provider.name) {
+            // Submitting a provider without `clientSecret` keeps the stored
+            // one; an explicitly submitted secret (non-empty) wins.
+            if provider.client_secret.is_empty()
+                && let Some(previous) = old_providers.iter().find(|item| item.name == provider.name)
+            {
                 provider.client_secret.clone_from(&previous.client_secret);
             }
         }
@@ -375,6 +414,21 @@ fn invalid_view_query_error(message: &str) -> ValidationError {
         format!("Invalid query - {}", sentenized(message.to_owned())),
     )
     .at("viewQuery")
+}
+
+/// Reports whether the PATCH body explicitly carries `<option>.secret`.
+///
+/// The API representation flattens collection options, but the raw `options`
+/// object form is accepted too, so both shapes are checked. A JSON `null` is
+/// treated as "not submitted" (Go leaves the existing value untouched when
+/// unmarshalling `null` into a string).
+fn submitted_secret(patch: &Value, option: &str) -> bool {
+    let direct = patch.get(option).and_then(|value| value.get("secret"));
+    let nested = patch
+        .get("options")
+        .and_then(|value| value.get(option))
+        .and_then(|value| value.get("secret"));
+    direct.or(nested).is_some_and(|secret| !secret.is_null())
 }
 
 fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) -> ApiError {
@@ -1124,6 +1178,171 @@ mod tests {
 
         let app = Arc::new(app);
         (router(Arc::clone(&app)), app, token)
+    }
+
+    /// M2: an explicitly submitted `authToken.secret` is persisted (Go binds
+    /// the PATCH over the loaded collection), which invalidates every existing
+    /// JWT of that collection and detaches its live realtime clients. A PATCH
+    /// that omits the redacted secrets keeps the stored ones.
+    #[tokio::test]
+    async fn rotating_auth_token_secret_persists_and_revokes_clients() {
+        let (router, app, superuser) = test_router().await;
+
+        let (status, collection) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&superuser),
+            Some(json!({
+                "name": "m2_members",
+                "type": "auth",
+                "listRule": "",
+                "viewRule": "",
+                "createRule": "",
+                "updateRule": "",
+                "deleteRule": "",
+                "passwordAuth": {"enabled": true, "identityFields": ["email"]},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{collection}");
+        assert!(
+            collection["authToken"].get("secret").is_none(),
+            "API responses must redact the auth token secret"
+        );
+        let collection_id = collection["id"].as_str().expect("collection id").to_owned();
+
+        let old_secret = app
+            .collection("m2_members")
+            .expect("created collection")
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let user_id = "m2user000000001";
+        let token_key = "m2_token_key_000000000000000000000000000000000";
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "INSERT INTO `m2_members`
+                        (id, password, tokenKey, email, emailVisibility, verified)
+                     VALUES (?1, '', ?2, 'm2@example.com', 1, 1)",
+                    [user_id, token_key],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed auth record");
+
+        let claims = jwt::auth_claims(user_id.to_owned(), collection_id.clone());
+        let user_token = jwt::sign_for(
+            claims,
+            &format!("{token_key}{old_secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign user token");
+
+        // The token authenticates the user and the live client is bound.
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/m2_members/records",
+            Some(&user_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let client = ferrobase_realtime::Client::new().shared();
+        client.subscribe(["m2_members/*"]);
+        client.set_auth(Some(ferrobase_realtime::AuthIdentity::new(
+            collection_id.clone(),
+            user_id,
+        )));
+        app.realtime_broker().register(Arc::clone(&client));
+
+        // A PATCH without the redacted secrets keeps the stored values.
+        let (status, patched) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/m2_members",
+            Some(&superuser),
+            Some(json!({"authToken": {"duration": 123456}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        let stored = app.collection("m2_members").expect("collection");
+        let stored_options = stored.options.as_auth().expect("auth options");
+        assert_eq!(stored_options.auth_token.duration, 123_456);
+        assert_eq!(
+            stored_options.auth_token.secret, old_secret,
+            "omitting authToken.secret must not wipe the stored secret"
+        );
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/m2_members/records",
+            Some(&user_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the old token is still valid");
+
+        // Submitting a new secret persists it and revokes every old token.
+        let new_secret = "n".repeat(50);
+        let (status, patched) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/m2_members",
+            Some(&superuser),
+            Some(json!({"authToken": {"secret": new_secret}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert!(
+            patched["authToken"].get("secret").is_none(),
+            "the rotated secret must stay redacted in the response"
+        );
+
+        let stored = app.collection("m2_members").expect("collection");
+        let stored_options = stored.options.as_auth().expect("auth options");
+        assert_eq!(stored_options.auth_token.secret, new_secret);
+        assert_eq!(
+            stored_options.auth_token.duration, 123_456,
+            "a partial authToken PATCH keeps the other fields"
+        );
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/m2_members/records",
+            Some(&user_token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "rotating the secret must invalidate existing tokens"
+        );
+        assert!(
+            client.auth_identity().is_none(),
+            "rotating the secret must detach the live realtime client"
+        );
+
+        // Go rejects an explicitly submitted invalid secret instead of silently
+        // keeping the old one.
+        let (status, _) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/m2_members",
+            Some(&superuser),
+            Some(json!({"authToken": {"secret": "short"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     async fn send(
@@ -2254,11 +2473,38 @@ mod regression_tests {
             options.verification_token.secret.clear();
         }
 
-        preserve_auth_secrets(&old, &mut new);
+        preserve_auth_secrets(&old, &mut new, &json!({}));
 
         let old = old.options.as_auth().unwrap();
         let new = new.options.as_auth().unwrap();
         assert_eq!(new.auth_token.secret, old.auth_token.secret);
         assert_eq!(new.verification_token.secret, old.verification_token.secret);
+    }
+
+    #[test]
+    fn patch_persists_explicitly_submitted_auth_secrets() {
+        let old = Collection::new_auth("members");
+        let mut new = old.clone();
+        if let Ok(options) = new.options.as_auth_mut() {
+            options.auth_token.secret = "a".repeat(50);
+            options.verification_token.secret = "b".repeat(50);
+        }
+
+        preserve_auth_secrets(
+            &old,
+            &mut new,
+            &json!({
+                "authToken": {"secret": "a".repeat(50)},
+                "verificationToken": {"secret": "b".repeat(50)},
+            }),
+        );
+
+        let new = new.options.as_auth().unwrap();
+        assert_eq!(new.auth_token.secret, "a".repeat(50));
+        assert_eq!(new.verification_token.secret, "b".repeat(50));
+        assert_eq!(
+            new.password_reset_token.secret,
+            old.options.as_auth().unwrap().password_reset_token.secret
+        );
     }
 }
