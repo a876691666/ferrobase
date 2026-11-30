@@ -698,6 +698,18 @@ async fn delete(
         }
     };
 
+    // PocketBase dry-caches the delete event before removing the row so the
+    // access rules still see the record (`OnModelDelete` + after-success
+    // broadcast). Prepare the messages here and only send them once the
+    // DELETE succeeds.
+    let pending = prepare_record_broadcast(
+        &app,
+        &collection,
+        &existing,
+        ferrobase_realtime::RecordAction::Delete,
+    )
+    .await;
+
     let sql = format!("DELETE FROM {table} WHERE id = ?1");
     let id_for_delete = id.clone();
     let result = app
@@ -709,13 +721,7 @@ async fn delete(
         Ok(0) => ApiError::not_found().into_response(),
         Ok(_) => {
             cleanup_record_files(&app, &collection, &id).await;
-            broadcast_record(
-                &app,
-                &collection,
-                &existing,
-                ferrobase_realtime::RecordAction::Delete,
-            )
-            .await;
+            send_record_events(pending);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => {
@@ -751,11 +757,37 @@ pub(crate) async fn record_satisfies_rule(
     rule: &str,
     auth: Option<&AuthContext>,
 ) -> Result<bool, String> {
+    let (rule_sql, values) = compile_expression(collection, rule, auth)?;
+    record_satisfies_expression(app, collection, id, &rule_sql, values).await
+}
+
+/// Evaluates a subscription `?filter=` against the record row.
+///
+/// This is Go's `realtimeCanAccessRecord` filter branch: the filter is compiled
+/// with the same resolver as the collection rules and AND-ed with the record id
+/// lookup, so `@request.auth.*` macros see the subscription client's auth.
+async fn record_satisfies_filter(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    filter: &str,
+    auth: Option<&AuthContext>,
+) -> Result<bool, String> {
+    let (filter_sql, values) = compile_expression(collection, filter, auth)?;
+    record_satisfies_expression(app, collection, id, &filter_sql, values).await
+}
+
+async fn record_satisfies_expression(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    expression_sql: &str,
+    values: Vec<SqlValue>,
+) -> Result<bool, String> {
     let table = quote_identifier(&collection.name);
-    let (rule_sql, mut values) = compile_expression(collection, rule, auth)?;
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE id = ?1 AND ({rule_sql})");
+    let sql = format!("SELECT COUNT(*) FROM {table} WHERE id = ?1 AND ({expression_sql})");
     let mut all = vec![SqlValue::Text(id.to_owned())];
-    all.append(&mut values);
+    all.extend(values);
     app.db()
         .with_conn(move |conn| {
             conn.query_row(&sql, params_from_iter(all.iter()), |row| {
@@ -1321,75 +1353,269 @@ fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &s
     ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
 }
 
+/// The collection rule PocketBase applies to a record broadcast prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BroadcastRule {
+    /// `<collection>/<recordId>` topics use the collection **view** rule.
+    View,
+    /// `<collection>/*` and the deprecated `<collection>` topics use the
+    /// collection **list** rule.
+    List,
+}
+
+impl BroadcastRule {
+    fn sql(self, collection: &Collection) -> Option<&str> {
+        match self {
+            Self::View => collection.view_rule.as_deref(),
+            Self::List => collection.list_rule.as_deref(),
+        }
+    }
+}
+
+/// Go's six `subscriptionRuleMap` entries with the rule each one must check.
+///
+/// Reuses the topic helpers from `ferrobase-realtime` instead of rebuilding the
+/// grammar. A collection id equal to its name collapses to three entries (Go
+/// uses a map keyed by the prefix, and all entries of one prefix use the same
+/// rule).
+fn broadcast_prefixes(collection: &Collection, record_id: &str) -> Vec<(String, BroadcastRule)> {
+    use ferrobase_realtime::topic::{
+        collection_topic_prefix, record_topic_prefix, record_wildcard_topic_prefix,
+    };
+
+    let mut prefixes = Vec::with_capacity(6);
+    for target in [collection.name.as_str(), collection.id.as_str()] {
+        prefixes.push((record_topic_prefix(target, record_id), BroadcastRule::View));
+        prefixes.push((record_wildcard_topic_prefix(target), BroadcastRule::List));
+        prefixes.push((collection_topic_prefix(target), BroadcastRule::List));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    prefixes.retain(|(prefix, _)| seen.insert(prefix.clone()));
+    prefixes
+}
+
+/// One access-checked, shaped record event waiting to be sent.
+struct PendingRecordEvent {
+    client: Arc<ferrobase_realtime::Client>,
+    message: ferrobase_realtime::Message,
+}
+
+/// Broadcasts a record event to every eligible subscription.
 async fn broadcast_record(
     app: &App,
     collection: &Collection,
     record: &Map<String, Value>,
     action: ferrobase_realtime::RecordAction,
 ) {
-    let Ok(message) =
-        ferrobase_realtime::Message::record("", action, Value::Object(record.clone()))
-    else {
-        return;
-    };
-    let prefixes = ferrobase_realtime::topic::record_broadcast_prefixes(
-        &collection.id,
-        &collection.name,
-        record.get("id").and_then(Value::as_str).unwrap_or_default(),
-    );
-    let broker = app.realtime_broker();
+    let pending = prepare_record_broadcast(app, collection, record, action).await;
+    send_record_events(pending);
+}
 
-    for prefix in prefixes {
-        for client in broker.clients().values() {
-            if !client_can_view(app, collection, record, client).await {
+/// Evaluates rules and builds the per-client messages without sending them.
+///
+/// The delete handler uses this before `DELETE` so the access checks (and
+/// `expand` lookups) still see the record, then sends only if the delete
+/// succeeded, matching PocketBase's delete dry-cache.
+async fn prepare_record_broadcast(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    action: ferrobase_realtime::RecordAction,
+) -> Vec<PendingRecordEvent> {
+    let broker = app.realtime_broker();
+    let clients = broker.clients_vec();
+    if clients.is_empty() {
+        return Vec::new();
+    }
+
+    let record_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+    let prefixes = broadcast_prefixes(collection, record_id);
+
+    // Auth is identical for every subscription of one client, so resolve it
+    // once (Go reads the `auth` store key on each prefix check).
+    let clients: Vec<_> = clients
+        .into_iter()
+        .map(|client| {
+            let auth = client_auth_context(app, &client);
+            let is_superuser = client
+                .metadata("fbSuperuser")
+                .and_then(|value| value.as_bool())
+                == Some(true);
+            (client, auth, is_superuser)
+        })
+        .collect();
+
+    let mut pending = Vec::new();
+
+    for (prefix, rule) in prefixes {
+        for (client, auth, is_superuser) in &clients {
+            let mut subscriptions: Vec<_> = client
+                .subscriptions_matching(&[prefix.as_str()])
+                .into_iter()
+                .collect();
+            if subscriptions.is_empty() {
                 continue;
             }
-            for subscription in client
-                .subscriptions_matching(&[prefix.as_str()])
-                .into_keys()
-            {
-                let _ = client.send(ferrobase_realtime::Message {
-                    name: subscription,
-                    data: message.data.clone(),
+            // Go map iteration is unordered; sort for deterministic delivery.
+            subscriptions.sort_by(|left, right| left.0.cmp(&right.0));
+
+            for (subscription, options) in subscriptions {
+                if !subscription_can_access(
+                    app,
+                    collection,
+                    record,
+                    rule,
+                    &options,
+                    auth.as_ref(),
+                    *is_superuser,
+                )
+                .await
+                {
+                    continue;
+                }
+
+                let data = subscription_record_data(app, collection, record, &options).await;
+                let Ok(message) =
+                    ferrobase_realtime::Message::record(subscription.as_str(), action, data)
+                else {
+                    continue;
+                };
+                pending.push(PendingRecordEvent {
+                    client: Arc::clone(client),
+                    message,
                 });
             }
         }
     }
+
+    pending
 }
 
-async fn client_can_view(
+/// Sends prepared events through the clients' bounded channels.
+fn send_record_events(pending: Vec<PendingRecordEvent>) {
+    for event in pending {
+        let _ = event.client.send(event.message);
+    }
+}
+
+/// Rebuilds the client's [`AuthContext`] from the data bound by
+/// `GET/POST /api/realtime`.
+fn client_auth_context(app: &App, client: &ferrobase_realtime::Client) -> Option<AuthContext> {
+    let id = client.auth_id()?;
+    let collection_id = client
+        .metadata("fbAuthCollection")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let collection_name = app
+        .collection(&collection_id)
+        .map(|collection| collection.name.clone())
+        .unwrap_or_default();
+
+    Some(AuthContext {
+        record: crate::auth::AuthRecord {
+            id,
+            collection_id,
+            collection_name,
+        },
+        token: String::new(),
+    })
+}
+
+/// Go's `realtimeCanAccessRecord`: the access rule (view for record topics,
+/// list for wildcard topics) plus the per-subscription `?filter=` query option.
+///
+/// Superusers bypass the collection rule but not their own subscription filter,
+/// matching `CanAccessRecord` + the filter branch of `realtimeCanAccessRecord`.
+async fn subscription_can_access(
     app: &App,
     collection: &Collection,
     record: &Map<String, Value>,
-    client: &ferrobase_realtime::Client,
+    rule: BroadcastRule,
+    options: &ferrobase_realtime::SubscriptionOptions,
+    auth: Option<&AuthContext>,
+    is_superuser: bool,
 ) -> bool {
-    if client
-        .metadata("fbSuperuser")
-        .and_then(|value| value.as_bool())
-        == Some(true)
-    {
+    let record_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+
+    if !is_superuser {
+        match rule.sql(collection) {
+            // `nil` rule: only superusers can access the collection.
+            None => return false,
+            // Empty rule: public.
+            Some("") => {}
+            Some(rule_sql) => {
+                if !record_satisfies_rule(app, collection, record_id, rule_sql, auth)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let filter = options
+        .query
+        .get("filter")
+        .map(String::as_str)
+        .unwrap_or_default();
+    if filter.is_empty() {
         return true;
     }
-    let auth_context = client.auth_id().map(|id| AuthContext {
-        record: crate::auth::AuthRecord {
-            id,
-            collection_id: client
-                .metadata("fbAuthCollection")
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            collection_name: String::new(),
-        },
-        token: String::new(),
-    });
-    match collection.view_rule.as_deref() {
-        None => false,
-        Some("") => true,
-        Some(rule) => {
-            let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
-            record_satisfies_rule(app, collection, id, rule, auth_context.as_ref())
-                .await
-                .unwrap_or(false)
-        }
+
+    // Go's `checkForSuperuserOnlyRuleFields`: a non-superuser filter may not
+    // reference the superuser-only request macros. Invalid filters deny the
+    // event (never the whole broadcast).
+    if !is_superuser && has_superuser_only_rule_fields(options) {
+        return false;
+    }
+
+    record_satisfies_filter(app, collection, record_id, filter, auth)
+        .await
+        .unwrap_or(false)
+}
+
+/// Go's `checkForSuperuserOnlyRuleFields` for subscription query options.
+///
+/// Go checks the `filter` and `sort` query params; subscriptions never use a
+/// sort, but checking it keeps the behavior identical for any extra option the
+/// SDK might forward.
+fn has_superuser_only_rule_fields(options: &ferrobase_realtime::SubscriptionOptions) -> bool {
+    const SUPERUSER_ONLY: [&str; 2] = ["@collection.", "@request."];
+
+    ["filter", "sort"].iter().any(|param| {
+        options
+            .query
+            .get(*param)
+            .is_some_and(|value| SUPERUSER_ONLY.iter().any(|field| value.contains(field)))
+    })
+}
+
+/// Builds the per-subscription record payload: expand first, then `fields`.
+///
+/// The starting copy mirrors Go's `record.Fresh()`: any `expand` inherited from
+/// the HTTP request that triggered the broadcast is dropped before applying the
+/// subscription's own `?expand=` option.
+async fn subscription_record_data(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    options: &ferrobase_realtime::SubscriptionOptions,
+) -> Value {
+    let mut record = record.clone();
+    record.remove("expand");
+
+    if let Some(expand) = options.query.get("expand").filter(|spec| !spec.is_empty()) {
+        expand_record(app, collection, &mut record, expand).await;
+    }
+
+    let value = Value::Object(record);
+
+    match options.query.get("fields").filter(|spec| !spec.is_empty()) {
+        // On a picker error PocketBase logs and keeps the whole record.
+        Some(fields) => crate::pick_fields::pick_fields(&value, fields).unwrap_or(value),
+        None => value,
     }
 }
 
@@ -1677,5 +1903,593 @@ async fn cleanup_uploads(
     };
     for (_, name) in saved {
         let _ = storage.delete(&collection.id, record_id, name);
+    }
+}
+
+#[cfg(test)]
+mod realtime_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ferrobase_realtime::{Client, Message, RecordAction};
+    use ferrobase_schema::Field;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// Bootstraps a throw-away app in a unique temp directory.
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-realtime-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    fn base_collection(name: &str, fields: Vec<Field>) -> Collection {
+        let mut collection = Collection::new_base(name);
+        for field in fields {
+            collection.add_field(field);
+        }
+        collection
+    }
+
+    async fn save_collection(app: &App, mut collection: Collection) -> Collection {
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+        collection
+    }
+
+    /// Inserts a record directly (no HTTP) and returns it with the
+    /// `collectionId`/`collectionName` helpers the API adds before broadcasting.
+    async fn insert_record(app: &App, collection: &Collection, data: Value) -> Map<String, Value> {
+        let data = data.as_object().cloned().expect("object record");
+        let sql = insert_sql(collection, &data);
+        let values = sql_values(collection, &data);
+        let collection_for_query = Arc::new(collection.clone());
+        let collection_id = collection.id.clone();
+        let collection_name = collection.name.clone();
+        let id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        let mut record = app
+            .db()
+            .with_write(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                query_one_by_id(conn, &collection_for_query, &id)
+            })
+            .await
+            .expect("insert record")
+            .expect("inserted record");
+
+        record.insert("collectionId".to_owned(), json!(collection_id));
+        record.insert("collectionName".to_owned(), json!(collection_name));
+        record
+    }
+
+    struct TestClient {
+        client: Arc<Client>,
+        receiver: mpsc::Receiver<Message>,
+    }
+
+    impl TestClient {
+        fn drain(&mut self) -> Vec<(String, Value)> {
+            let mut messages = Vec::new();
+            while let Ok(message) = self.receiver.try_recv() {
+                let data = serde_json::from_slice(&message.data).expect("record payload json");
+                messages.push((message.name.clone(), data));
+            }
+            messages
+        }
+    }
+
+    fn register_client(app: &App, subscriptions: &[String]) -> TestClient {
+        let client = Client::new().shared();
+        client.subscribe(subscriptions.iter().map(String::as_str));
+        let receiver = client.take_receiver().expect("receiver");
+        app.realtime_broker().register(Arc::clone(&client));
+        TestClient { client, receiver }
+    }
+
+    fn options_subscription(topic: &str, query: Value) -> String {
+        format!("{topic}?options={}", json!({ "query": query }))
+    }
+
+    #[tokio::test]
+    async fn wildcard_uses_list_rule_and_specific_id_uses_view_rule() {
+        let app = test_app().await;
+
+        let mut notes = base_collection(
+            "notes",
+            vec![Field::text("title"), Field::bool("published")],
+        );
+        notes.list_rule = Some("published = false".to_owned());
+        notes.view_rule = Some("published = true".to_owned());
+        let notes = save_collection(&app, notes).await;
+
+        let published = insert_record(
+            &app,
+            &notes,
+            json!({"id": "rec_published_01", "title": "public", "published": true}),
+        )
+        .await;
+        let draft = insert_record(
+            &app,
+            &notes,
+            json!({"id": "rec_draft_000001", "title": "draft", "published": false}),
+        )
+        .await;
+
+        let published_id = published["id"].as_str().expect("id").to_owned();
+        let draft_id = draft["id"].as_str().expect("id").to_owned();
+
+        let mut wildcard = register_client(&app, &["notes/*".to_owned()]);
+        let mut published_topic = register_client(&app, &[format!("notes/{published_id}")]);
+        let mut draft_topic = register_client(&app, &[format!("notes/{draft_id}")]);
+
+        // List rule denies the published record for `notes/*`; the view rule
+        // allows the exact-record topic.
+        broadcast_record(&app, &notes, &published, RecordAction::Create).await;
+
+        assert!(
+            wildcard.drain().is_empty(),
+            "wildcard topics must apply the list rule"
+        );
+        let messages = published_topic.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, format!("notes/{published_id}"));
+        assert_eq!(messages[0].1["action"], "create");
+        assert_eq!(messages[0].1["record"]["title"], "public");
+        assert!(
+            draft_topic.drain().is_empty(),
+            "specific-id topics must not receive other records"
+        );
+
+        // The inverse: the list rule allows the draft for `notes/*`, the view
+        // rule denies it for its exact-record topic.
+        broadcast_record(&app, &notes, &draft, RecordAction::Update).await;
+
+        let messages = wildcard.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, "notes/*");
+        assert_eq!(messages[0].1["action"], "update");
+        assert_eq!(messages[0].1["record"]["title"], "draft");
+        assert!(
+            published_topic.drain().is_empty(),
+            "the other record topic must not match"
+        );
+        assert!(
+            draft_topic.drain().is_empty(),
+            "the view rule must deny the draft record topic as well"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_subscription_options_are_applied_end_to_end() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let mut feed = base_collection("sse_feed", vec![Field::text("title")]);
+        feed.list_rule = Some(String::new());
+        feed.view_rule = Some(String::new());
+        let feed = save_collection(&app, feed).await;
+
+        let keep = insert_record(
+            &app,
+            &feed,
+            json!({"id": "sse_keep_000001", "title": "keep"}),
+        )
+        .await;
+        let drop = insert_record(
+            &app,
+            &feed,
+            json!({"id": "sse_drop_000001", "title": "drop"}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // 1. Open the SSE connection and capture the PB_CONNECT client id.
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/realtime")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("PB_CONNECT frame timeout")
+            .expect("frame")
+            .unwrap();
+        let first = String::from_utf8_lossy(&first.into_data().unwrap()).into_owned();
+        assert!(first.contains("\nevent:PB_CONNECT\ndata:{\"clientId\":\""));
+        let client_id = first
+            .split("{\"clientId\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("client id")
+            .to_owned();
+
+        // 2. Subscribe through the HTTP endpoint with filter + fields options.
+        let subscription = format!(
+            "sse_feed/*?options={}",
+            json!({"query": {"filter": "title = 'keep'", "fields": "id,title"}})
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"clientId": client_id, "subscriptions": [subscription]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // 3. The matching record arrives with the shaped payload and the raw
+        //    subscription as the SSE event name.
+        broadcast_record(&app, &feed, &keep, RecordAction::Create).await;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("record frame timeout")
+            .expect("frame")
+            .unwrap();
+        let frame = String::from_utf8_lossy(&frame.into_data().unwrap()).into_owned();
+        assert!(
+            frame.contains(&format!("event:{subscription}\n")),
+            "{frame}"
+        );
+        assert!(
+            frame.contains(
+                r#"data:{"record":{"id":"sse_keep_000001","title":"keep"},"action":"create"}"#
+            ),
+            "{frame}"
+        );
+
+        // 4. A record rejected by the subscription filter produces no frame.
+        broadcast_record(&app, &feed, &drop, RecordAction::Create).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), body.frame())
+                .await
+                .is_err(),
+            "filtered record must not produce an SSE frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_broadcast_evaluates_rules_before_deletion() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let mut notes = base_collection("deleted_notes", vec![Field::text("title")]);
+        // The view/list rules match the record's pre-delete state only; the
+        // delete event must still be delivered (Go's dry cache).
+        notes.list_rule = Some("title = 'gone'".to_owned());
+        notes.view_rule = Some("title = 'gone'".to_owned());
+        notes.delete_rule = Some(String::new());
+        let notes = save_collection(&app, notes).await;
+
+        let matching = insert_record(
+            &app,
+            &notes,
+            json!({"id": "gone_record_0001", "title": "gone"}),
+        )
+        .await;
+        let hidden = insert_record(
+            &app,
+            &notes,
+            json!({"id": "hidden_record_01", "title": "hidden"}),
+        )
+        .await;
+
+        let matching_topic = format!("deleted_notes/{}", matching["id"].as_str().expect("id"));
+        let hidden_topic = format!("deleted_notes/{}", hidden["id"].as_str().expect("id"));
+        let mut matching_client = register_client(&app, &[matching_topic]);
+        let mut hidden_client = register_client(&app, &[hidden_topic]);
+
+        let router = crate::router(Arc::new(app));
+
+        for (id, status) in [
+            (matching["id"].as_str().expect("id"), 204),
+            (hidden["id"].as_str().expect("id"), 204),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/collections/deleted_notes/records/{id}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+        }
+
+        let messages = matching_client.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["action"], "delete");
+        assert_eq!(messages[0].1["record"]["title"], "gone");
+        assert!(hidden_client.drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscription_filter_excludes_events() {
+        let app = test_app().await;
+
+        let mut feed = base_collection("feed", vec![Field::text("title")]);
+        feed.list_rule = Some(String::new());
+        feed.view_rule = Some(String::new());
+        let feed = save_collection(&app, feed).await;
+
+        let keep = insert_record(
+            &app,
+            &feed,
+            json!({"id": "feed_keep_000001", "title": "keep"}),
+        )
+        .await;
+        let drop = insert_record(
+            &app,
+            &feed,
+            json!({"id": "feed_drop_000001", "title": "drop"}),
+        )
+        .await;
+
+        let subscription = options_subscription("feed/*", json!({"filter": "title = 'keep'"}));
+        let mut client = register_client(&app, std::slice::from_ref(&subscription));
+
+        broadcast_record(&app, &feed, &keep, RecordAction::Create).await;
+        let messages = client.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, subscription);
+        assert_eq!(messages[0].1["record"]["id"], "feed_keep_000001");
+
+        broadcast_record(&app, &feed, &drop, RecordAction::Create).await;
+        assert!(
+            client.drain().is_empty(),
+            "records not matching the subscription filter must not be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_filter_denies_invalid_or_superuser_only_expressions() {
+        let app = test_app().await;
+
+        let mut feed = base_collection("feed_guarded", vec![Field::text("title")]);
+        feed.list_rule = Some(String::new());
+        feed.view_rule = Some(String::new());
+        let feed = save_collection(&app, feed).await;
+        let record = insert_record(
+            &app,
+            &feed,
+            json!({"id": "feed_guarded_001", "title": "keep"}),
+        )
+        .await;
+
+        let invalid = options_subscription("feed_guarded/*", json!({"filter": "title = ("}));
+        let restricted = options_subscription(
+            "feed_guarded/*",
+            json!({"filter": "@request.auth.id != ''"}),
+        );
+        let mut invalid_client = register_client(&app, &[invalid]);
+        let mut restricted_client = register_client(&app, &[restricted]);
+
+        broadcast_record(&app, &feed, &record, RecordAction::Create).await;
+
+        assert!(invalid_client.drain().is_empty());
+        assert!(restricted_client.drain().is_empty());
+
+        // A superuser is allowed to use `@request.*` in the subscription filter.
+        let mut superuser_client = register_client(
+            &app,
+            &[options_subscription(
+                "feed_guarded/*",
+                json!({"filter": "@request.auth.id != ''"}),
+            )],
+        );
+        superuser_client
+            .client
+            .set_auth_id(Some("superuser_record".to_owned()));
+        superuser_client
+            .client
+            .set_metadata("fbAuthCollection", json!("_superusers"));
+        superuser_client
+            .client
+            .set_metadata("fbSuperuser", json!(true));
+        broadcast_record(&app, &feed, &record, RecordAction::Create).await;
+        assert_eq!(superuser_client.drain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn superuser_bypasses_rules_but_not_own_filter() {
+        let app = test_app().await;
+
+        let mut secret = base_collection("secret", vec![Field::text("title")]);
+        // `nil` list/view rules: only superusers may read the collection.
+        secret.list_rule = None;
+        secret.view_rule = None;
+        let secret = save_collection(&app, secret).await;
+
+        let allowed = insert_record(
+            &app,
+            &secret,
+            json!({"id": "secret_allowed_1", "title": "show"}),
+        )
+        .await;
+        let hidden = insert_record(
+            &app,
+            &secret,
+            json!({"id": "secret_hidden__1", "title": "hide"}),
+        )
+        .await;
+
+        let mut guest = register_client(&app, &["secret/*".to_owned()]);
+        let mut superuser = register_client(&app, &["secret/*".to_owned()]);
+        superuser
+            .client
+            .set_auth_id(Some("superuser_record".to_owned()));
+        superuser
+            .client
+            .set_metadata("fbAuthCollection", json!("_superusers"));
+        superuser.client.set_metadata("fbSuperuser", json!(true));
+
+        broadcast_record(&app, &secret, &allowed, RecordAction::Create).await;
+        assert!(guest.drain().is_empty());
+        assert_eq!(superuser.drain().len(), 1);
+
+        // The subscription filter still applies to superusers.
+        let mut filtered = register_client(
+            &app,
+            &[options_subscription(
+                "secret/*",
+                json!({"filter": "title = 'show'"}),
+            )],
+        );
+        filtered.client.set_metadata("fbSuperuser", json!(true));
+
+        broadcast_record(&app, &secret, &hidden, RecordAction::Create).await;
+        assert!(filtered.drain().is_empty());
+        assert_eq!(superuser.drain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscription_rules_evaluate_client_auth() {
+        let app = test_app().await;
+
+        let mut inbox = base_collection("inbox", vec![Field::text("title")]);
+        inbox.list_rule = Some("@request.auth.id != ''".to_owned());
+        inbox.view_rule = Some("@request.auth.id != ''".to_owned());
+        let inbox = save_collection(&app, inbox).await;
+        let record = insert_record(
+            &app,
+            &inbox,
+            json!({"id": "inbox_record_001", "title": "hi"}),
+        )
+        .await;
+
+        let mut guest = register_client(&app, &["inbox/*".to_owned()]);
+        let mut authenticated = register_client(&app, &["inbox/*".to_owned()]);
+        authenticated
+            .client
+            .set_auth_id(Some("user_record_001".to_owned()));
+        authenticated
+            .client
+            .set_metadata("fbAuthCollection", json!("users_collection"));
+
+        broadcast_record(&app, &inbox, &record, RecordAction::Create).await;
+
+        assert!(guest.drain().is_empty());
+        assert_eq!(authenticated.drain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscription_expand_and_fields_shape_the_record() {
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "author_record_01", "name": "Alice"}),
+        )
+        .await;
+        let article = insert_record(
+            &app,
+            &articles,
+            json!({
+                "id": "article_record_1",
+                "title": "Hello",
+                "author": "author_record_01"
+            }),
+        )
+        .await;
+
+        let shaped = options_subscription(
+            "articles/*",
+            json!({"expand": "author", "fields": "id,title,expand.author.name"}),
+        );
+        let expanded = options_subscription("articles/*", json!({"expand": "author"}));
+
+        let mut shaped_client = register_client(&app, std::slice::from_ref(&shaped));
+        let mut expanded_client = register_client(&app, &[expanded]);
+
+        broadcast_record(&app, &articles, &article, RecordAction::Create).await;
+
+        let messages = shaped_client.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, shaped);
+        assert_eq!(
+            messages[0].1,
+            json!({
+                "record": {
+                    "id": "article_record_1",
+                    "title": "Hello",
+                    "expand": {"author": {"name": "Alice"}}
+                },
+                "action": "create"
+            })
+        );
+
+        let messages = expanded_client.drain();
+        assert_eq!(messages.len(), 1);
+        let record = &messages[0].1["record"];
+        assert_eq!(record["title"], "Hello");
+        assert_eq!(record["expand"]["author"]["id"], "author_record_01");
+        assert_eq!(record["expand"]["author"]["name"], "Alice");
+        assert_eq!(record["expand"]["author"]["collectionName"], "authors");
     }
 }

@@ -191,8 +191,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verified live: superuser SSE receives `posts2/*` create; anonymous SSE
   receives `pubnotes/*` create for `viewRule=""`; anonymous SSE gets no event for
   a private `viewRule=null` collection.
-- Known gaps: wildcard subscriptions are filtered with the view rule (not list
-  rule); `?filter=`/`?expand=`/`?fields=` subscription options are not applied.
+- Known gaps at the time: wildcard subscriptions were filtered with the view
+  rule (not list rule); `?filter=`/`?expand=`/`?fields=` subscription options
+  were not applied. Both are fixed in the "realtime subscription options" entry
+  below.
 
 ## 2026-11-30 — file lifecycle cleanup
 
@@ -348,3 +350,36 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `tokenKey`. No SMTP: request handlers generate the token but do not send mail.
 - Verified: 108 `ferrobase-api` tests, workspace green, Go differential
   **16/16**, live reset/verify/email-change guards.
+
+## 2026-11-30 — realtime subscription options and rules
+
+- `POST /api/realtime` now binds the body like Go's `BindBody`: empty body
+  (`Content-Length: 0`) leaves the zero-value form, JSON field names match
+  case-insensitively, `application/x-www-form-urlencoded`/`multipart/form-data`
+  bind `clientId` + repeated `subscriptions`, and unsupported content types are
+  a `400`.
+- Broadcast access now follows Go's `subscriptionRuleMap`: exact
+  `<collection>/<id>` topics (id or name) use the **view** rule while
+  `<collection>/*` and the deprecated `<collection>` topic use the **list**
+  rule; superusers bypass the rule, but never their own subscription filter.
+- Per-subscription `?options={"query":{...}}` is applied: `filter` is compiled
+  with the record filter compiler and AND-ed on the record row, `expand` runs
+  before `fields` (a PocketBase picker port with `*`, nested paths and
+  `:excerpt(...)`), and an invalid pick falls back to the unpicked record.
+- Delete events are prepared (rule-checked/shaped) before the `DELETE` and sent
+  only after it succeeds, mirroring Go's dry cache; the previous post-delete
+  lookup could no longer match the record.
+- 8 new record-broadcast tests (list rule allow/deny, filter exclusion,
+  invalid/superuser-only filters, superuser bypass, client auth rules,
+  expand/fields shaping, delete dry cache, and an end-to-end SSE test that POSTs
+  a subscription with `filter`/`fields` and reads the framed event), plus
+  form/picker tests. Required checks green:
+  `cargo test -p ferrobase-api -p ferrobase-realtime`,
+  `cargo check -p ferrobase-cli`, `cargo fmt --all --check`.
+- Known remaining realtime gaps: `expand` does not yet enforce the target
+  collection's view rule (Go's `expandFetch`); subscription filters cannot use
+  relation joins or `@collection.*` (the shared filter compiler limitation);
+  hidden schema fields / auth email visibility are not modeled in record
+  serialization (so events always include every stored schema field);
+  per-subscription `options.headers` are parsed but rule macros such as
+  `@request.headers.x` are not bound yet.

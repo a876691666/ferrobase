@@ -54,8 +54,61 @@ impl SubscribeForm {
     }
 
     /// Parses a JSON request body.
+    ///
+    /// Mirrors Go's `BindBody` with `json.MatchCaseInsensitiveNames(true)`
+    /// (`tools/router/event.go`): field names are matched case-insensitively
+    /// and JSON `null` values fall back to the zero value, like unmarshaling
+    /// `null` into a Go string/slice.
     pub fn from_json(body: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(body)
+        let value: serde_json::Value = serde_json::from_slice(body)?;
+
+        let serde_json::Value::Object(object) = value else {
+            // A non-object payload is a decoding error in Go (`json.Unmarshal`
+            // into a struct), and serde can otherwise accept a struct from a
+            // positional sequence when all fields are defaulted. Deliberately
+            // deserialize a value that can never be a struct to surface the
+            // same "invalid type" error.
+            return serde_json::from_value(serde_json::Value::Null);
+        };
+
+        let mut canonical = serde_json::Map::new();
+        for name in ["clientId", "subscriptions"] {
+            let Some((_, field)) = object
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            else {
+                continue;
+            };
+            if field.is_null() {
+                continue; // Go leaves the zero value untouched for null.
+            }
+            canonical.insert(name.to_owned(), field.clone());
+        }
+
+        serde_json::from_value(serde_json::Value::Object(canonical))
+    }
+
+    /// Builds a form from `application/x-www-form-urlencoded` or
+    /// `multipart/form-data` field pairs (Go's `UnmarshalRequestData`).
+    ///
+    /// `clientId` is a single value; repeated `subscriptions` fields are
+    /// collected in order, matching Go's `[]string` binding.
+    pub fn from_pairs(pairs: &[(String, String)]) -> Self {
+        let mut form = Self::default();
+
+        for (name, value) in pairs {
+            match name.as_str() {
+                "clientId" => {
+                    if form.client_id.is_empty() {
+                        form.client_id = value.clone();
+                    }
+                }
+                "subscriptions" => form.subscriptions.push(value.clone()),
+                _ => {}
+            }
+        }
+
+        form
     }
 
     /// Validates the form, returning the first error in field order
@@ -253,6 +306,43 @@ mod tests {
         assert!(missing.subscriptions.is_empty());
 
         let empty = SubscribeForm::from_json(b"{}").expect("parse form");
+        assert_eq!(empty.validate(), Err(ValidationError::ClientIdRequired));
+    }
+
+    #[test]
+    fn json_field_names_are_case_insensitive_like_go() {
+        let parsed = SubscribeForm::from_json(br#"{"CLIENTID":"abc","Subscriptions":["users/1"]}"#)
+            .expect("parse form");
+        assert_eq!(parsed.client_id, "abc");
+        assert_eq!(parsed.subscriptions, vec!["users/1".to_owned()]);
+
+        // JSON null falls back to the Go zero value instead of failing.
+        let nulls = SubscribeForm::from_json(br#"{"clientId":null,"subscriptions":null}"#)
+            .expect("parse form");
+        assert!(nulls.client_id.is_empty());
+        assert!(nulls.subscriptions.is_empty());
+
+        // Wrong types and non-object payloads stay decoding errors (400).
+        assert!(SubscribeForm::from_json(br#"{"clientId":123}"#).is_err());
+        assert!(SubscribeForm::from_json(br#"{"subscriptions":[1]}"#).is_err());
+        assert!(SubscribeForm::from_json(b"[]").is_err());
+        assert!(SubscribeForm::from_json(b"null").is_err());
+    }
+
+    #[test]
+    fn form_pairs_bind_client_id_and_repeated_subscriptions() {
+        let pairs = vec![
+            ("clientId".to_owned(), "abc".to_owned()),
+            ("subscriptions".to_owned(), "users/1".to_owned()),
+            ("subscriptions".to_owned(), "posts/*".to_owned()),
+            ("ignored".to_owned(), "x".to_owned()),
+        ];
+
+        let form = SubscribeForm::from_pairs(&pairs);
+        assert_eq!(form.client_id, "abc");
+        assert_eq!(form.subscriptions, ["users/1", "posts/*"]);
+
+        let empty = SubscribeForm::from_pairs(&[]);
         assert_eq!(empty.validate(), Err(ValidationError::ClientIdRequired));
     }
 

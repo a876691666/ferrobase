@@ -12,7 +12,7 @@
 | REST paths, status codes, JSON envelopes | Same clients, same SDK | 🟡 `/api/health` done; other routes M1–M4 |
 | Filter DSL, sort, expand, `fields` | Same query strings | ⏳ M2 |
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ⏳ M3 |
-| Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ⏳ M4 |
+| Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ M4 (connect, subscribe options, record fan-out) |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ⏳ M2/M5 |
 | Admin UI assets (`ui/dist`) | Dashboard works unchanged | 🟡 M1 mounted |
 | CLI flags (`serve --http --dir --dev`) | Same ops scripts | 🟡 M0 subset |
@@ -131,7 +131,7 @@ Known **expected** differences at M0/M1:
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
 | Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
-| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe done; record fan-out pending) |
+| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options done; expand rule checks pending) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
