@@ -21,21 +21,175 @@
 //! Responses follow Go's `http.ServeContent`: extension/sniffed `Content-Type`,
 //! `Last-Modified`, `Accept-Ranges: bytes`, RFC 7232 preconditions
 //! (`If-Match`/`If-Unmodified-Since` -> `412`, `If-Modified-Since`/
-//! `If-None-Match: *` -> `304`) and single `Range` requests. No `Cache-Control`
-//! is emitted, exactly like the upstream static route.
+//! `If-None-Match: *` -> `304`), `If-Range`, single `Range` responses and
+//! `multipart/byteranges` for multiple ranges. A malformed `Range` yields
+//! Go's `416` plain-text `invalid range` error; ranges that cannot overlap the
+//! representation yield `416` with `Content-Range: bytes */<size>` and
+//! `invalid range: failed to overlap` (an empty file ignores the range
+//! instead, per Go 1.22+). No `Cache-Control` is emitted, exactly like the
+//! upstream static route.
+//!
+//! One behavior runs *before* routing because it lives in Go's
+//! `net/http.ServeMux`, not in the static handler: literal `.`/`..` segments,
+//! repeated slashes and a missing leading slash are canonicalized with a
+//! `307 Temporary Redirect` (`canonical_path_redirect`, installed as the
+//! router's outermost layer). Percent-encoded dots (`%2e%2e`) are **not**
+//! canonicalized by the mux; they decode later in the static handler, exactly
+//! like Go.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
 
 use crate::error::ApiError;
-use crate::files::{EmptyUnboundedBody, Precondition, check_preconditions_for_headers};
+use crate::files::{
+    EmptyUnboundedBody, Precondition, RangeError, check_preconditions_for_headers, content_range,
+    multipart_body, multipart_boundary, parse_range, range_error, set_header,
+};
+
+/// Go's `net/http.ServeMux` path canonicalization, applied to every request
+/// before any PocketBase middleware or route runs.
+///
+/// `ServeMux.findHandler` cleans `r.URL.EscapedPath()` and, when the cleaned
+/// path differs, answers `307 Temporary Redirect` with a `Location` header and
+/// (for `GET`) a short HTML body. Because this happens in the mux itself the
+/// response carries none of PocketBase's middleware headers (no `Vary`, no
+/// security headers) and no activity-log row.
+///
+/// Only literal path bytes are cleaned. `%2e%2e` stays encoded here (Go cleans
+/// the escaped path), and the static handler decodes and cleans it later.
+pub(crate) async fn canonical_path_redirect(request: Request, next: Next) -> Response {
+    // CONNECT is not canonicalized by Go's ServeMux, and a `*` request target
+    // (OPTIONS *) is not a path.
+    if *request.method() != Method::CONNECT {
+        let raw_path = request.uri().path();
+        if raw_path.starts_with('/') {
+            let escaped = escape_non_ascii(raw_path);
+            let cleaned = clean_path(&escaped);
+            if cleaned != escaped {
+                let mut location = cleaned;
+                if let Some(query) = request.uri().query() {
+                    location.push('?');
+                    location.push_str(query);
+                }
+                let location = escape_non_ascii(&location);
+                return cleaned_redirect(&request, &location);
+            }
+        }
+    }
+    next.run(request).await
+}
+
+/// Go's `net/http.cleanPath`: `path.Clean` with the leading slash guaranteed
+/// and a trailing slash preserved (except for the root).
+fn clean_path(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    let prefixed;
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        prefixed = format!("/{path}");
+        prefixed.as_str()
+    };
+
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                // `path.Clean` clamps `..` at the root instead of failing.
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+
+    let mut cleaned = segments.join("/");
+    cleaned.insert(0, '/');
+    if path.ends_with('/') && cleaned != "/" {
+        cleaned.push('/');
+    }
+    cleaned
+}
+
+/// `net/http.hexEscapeNonASCII`: only bytes outside ASCII are percent-encoded
+/// (uppercase, matching `url.URL.EscapedPath`).
+fn escape_non_ascii(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_owned();
+    }
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for byte in value.bytes() {
+        if byte >= 0x80 {
+            escaped.push('%');
+            escaped.push_str(&format!("{byte:02X}"));
+        } else {
+            escaped.push(char::from(byte));
+        }
+    }
+    escaped
+}
+
+/// Go's `http.Redirect` reply for an incompatible mux path, including its
+/// method-specific body/`Content-Length` asymmetry:
+///
+/// * `GET` -> `text/html` + `<a href="...">Temporary Redirect</a>.\n\n`;
+/// * `HEAD` -> `text/html` and no `Content-Length` (no body was written);
+/// * everything else -> `Location` and `Content-Length: 0`.
+fn cleaned_redirect(request: &Request, location: &str) -> Response {
+    let is_get = request.method() == Method::GET;
+    let is_head = request.method() == Method::HEAD;
+
+    let mut builder = Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, location);
+    if is_get || is_head {
+        builder = builder.header(header::CONTENT_TYPE, "text/html; charset=utf-8");
+    }
+
+    if is_get {
+        // `http.Redirect` writes the line and `fmt.Fprintln` adds a newline.
+        let body = format!(
+            "<a href=\"{}\">Temporary Redirect</a>.\n\n",
+            html_escape(location)
+        );
+        builder = builder.header(header::CONTENT_LENGTH, body.len());
+        return builder
+            .body(Body::from(body))
+            .expect("static redirect response is valid");
+    }
+    if is_head {
+        builder.body(Body::new(EmptyUnboundedBody))
+    } else {
+        builder.body(Body::empty())
+    }
+    .expect("static redirect response is valid")
+}
+
+/// Go's `htmlReplacer` used for the redirect body.
+fn html_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&#34;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
 
 /// Serves the request from the configured public directory, or returns the
 /// PocketBase 404 envelope.
@@ -90,7 +244,7 @@ pub(crate) async fn dispatch(app: &ferrobase_core::App, request: Request) -> Res
 
     if metadata.is_dir() {
         if !raw_path.ends_with('/') {
-            return redirect_to(&safe_redirect_path(&format!("{raw_path}/")));
+            return redirect_to(&safe_redirect_path(&format!("{raw_path}/")), is_head);
         }
         file_path = file_path.join("index.html");
         metadata = match tokio::fs::metadata(&file_path).await {
@@ -109,10 +263,10 @@ pub(crate) async fn dispatch(app: &ferrobase_core::App, request: Request) -> Res
     } else if raw_path.ends_with('/') {
         let trimmed = raw_path.trim_end_matches('/');
         if !trimmed.is_empty() {
-            return redirect_to(&safe_redirect_path(trimmed));
+            return redirect_to(&safe_redirect_path(trimmed), is_head);
         }
     } else if let Some(stripped) = raw_path.strip_suffix("index.html") {
-        return redirect_to(&safe_redirect_path(stripped));
+        return redirect_to(&safe_redirect_path(stripped), is_head);
     }
 
     serve_file(&file_path, &metadata, request.headers(), is_head).await
@@ -171,13 +325,23 @@ fn not_found() -> Response {
     ApiError::file_not_found().into_response()
 }
 
-fn redirect_to(location: &str) -> Response {
-    Response::builder()
+/// PocketBase's `Event.Redirect`: only `Location` and the status, no body or
+/// `Content-Type`. Go's server adds `Content-Length: 0` for `GET` but nothing
+/// for `HEAD`, so the empty body uses an unknown size hint for `HEAD`.
+fn redirect_to(location: &str, is_head: bool) -> Response {
+    let builder = Response::builder()
         .status(StatusCode::MOVED_PERMANENTLY)
-        .header(header::LOCATION, location)
-        .header(header::CONTENT_LENGTH, 0)
-        .body(Body::empty())
-        .expect("static redirect response is valid")
+        .header(header::LOCATION, location);
+    if is_head {
+        builder
+            .body(Body::new(EmptyUnboundedBody))
+            .expect("static redirect response is valid")
+    } else {
+        builder
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .expect("static redirect response is valid")
+    }
 }
 
 /// Collapses leading `//`/`\\` so a crafted path cannot become an open
@@ -202,54 +366,126 @@ async fn serve_file(
     };
 
     let modified = metadata.modified().ok();
-    let len = bytes.len();
+    let size = bytes.len() as u64;
 
     // Go's `http.ServeContent` runs the RFC 7232 checks before anything else:
     // `If-Match`/`If-Unmodified-Since` yield `412`, then
-    // `If-None-Match`/`If-Modified-Since` yield `304`.
-    match check_preconditions_for_headers(headers, modified.map(DateTime::<Utc>::from)) {
-        Precondition::Failed => return precondition_failed(modified),
+    // `If-None-Match`/`If-Modified-Since` yield `304`. `Proceed` carries the
+    // effective `Range` value: `If-Range` that does not match the mtime drops
+    // it (serving the whole representation).
+    let range = match check_preconditions_for_headers(headers, modified.map(DateTime::<Utc>::from))
+    {
+        Precondition::Failed => return precondition_failed(modified, is_head),
         Precondition::NotModified => return not_modified(modified),
-        Precondition::Proceed(_) => {}
-    }
+        Precondition::Proceed(range) => range,
+    };
 
-    let range = parse_range(headers, modified, len);
-    let (status, start, end) = match range {
-        RangeResult::Full => (StatusCode::OK, 0, len.saturating_sub(1)),
-        RangeResult::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, start, end),
-        RangeResult::Unsatisfiable => {
-            return Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
-                .body(Body::empty())
-                .expect("static range response is valid");
+    let mut ranges = match parse_range(range.as_deref(), size) {
+        Ok(ranges) => ranges,
+        // Go 1.22+: an empty file ignores the Range header and returns 200.
+        Err(RangeError::NoOverlap) if size == 0 => Vec::new(),
+        Err(RangeError::NoOverlap) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                axum::http::HeaderValue::from_str(&format!("bytes */{size}"))
+                    .expect("content range is valid"),
+            );
+            return range_error(response, is_head, "invalid range: failed to overlap");
+        }
+        Err(RangeError::Invalid) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            return range_error(response, is_head, "invalid range");
         }
     };
+    // Go ignores ranges whose combined size exceeds the file (range flood
+    // protection) and serves the whole representation instead.
+    if ranges
+        .iter()
+        .fold(0u64, |total, range| total.saturating_add(range.length))
+        > size
+    {
+        ranges.clear();
+    }
 
-    let content_len = if len == 0 { 0 } else { end - start + 1 };
     let content_type = content_type_for(path, &bytes[..bytes.len().min(512)]);
-    let body = if is_head {
-        Body::empty()
-    } else if status == StatusCode::PARTIAL_CONTENT {
-        Body::from(bytes[start..=end].to_vec())
-    } else {
-        Body::from(bytes)
-    };
 
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, content_len)
-        .header(header::ACCEPT_RANGES, "bytes");
-
-    if status == StatusCode::PARTIAL_CONTENT {
-        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
-    }
-    if let Some(modified) = modified {
-        builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified));
+    let mut response = Response::new(Body::empty());
+    {
+        let response_headers = response.headers_mut();
+        set_header(response_headers, header::ACCEPT_RANGES, "bytes");
+        if let Some(modified) = modified {
+            set_header(
+                response_headers,
+                header::LAST_MODIFIED,
+                httpdate::fmt_http_date(modified),
+            );
+        }
     }
 
-    builder.body(body).expect("static file response is valid")
+    match ranges.len() {
+        0 => {
+            *response.status_mut() = StatusCode::OK;
+            {
+                let response_headers = response.headers_mut();
+                set_header(response_headers, header::CONTENT_TYPE, content_type);
+                set_header(response_headers, header::CONTENT_LENGTH, size.to_string());
+            }
+            if !is_head {
+                *response.body_mut() = Body::from(bytes);
+            }
+        }
+        1 => {
+            let range = ranges[0];
+            let start = range.start as usize;
+            let end = (range.start + range.length) as usize;
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            {
+                let response_headers = response.headers_mut();
+                set_header(response_headers, header::CONTENT_TYPE, content_type);
+                set_header(
+                    response_headers,
+                    header::CONTENT_RANGE,
+                    content_range(range, size),
+                );
+                set_header(
+                    response_headers,
+                    header::CONTENT_LENGTH,
+                    range.length.to_string(),
+                );
+            }
+            if !is_head {
+                *response.body_mut() = Body::from(bytes[start..end].to_vec());
+            }
+        }
+        _ => {
+            // Go serves `multipart/byteranges` for two or more satisfiable
+            // ranges; the boundary is random like `mime/multipart`'s.
+            let boundary = multipart_boundary();
+            let body = multipart_body(&ranges, &bytes, size, &content_type, &boundary);
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            {
+                let response_headers = response.headers_mut();
+                set_header(
+                    response_headers,
+                    header::CONTENT_TYPE,
+                    format!("multipart/byteranges; boundary={boundary}"),
+                );
+                set_header(
+                    response_headers,
+                    header::CONTENT_LENGTH,
+                    body.len().to_string(),
+                );
+            }
+            if !is_head {
+                *response.body_mut() = Body::from(body);
+            }
+        }
+    }
+
+    response
 }
 
 /// The bytes used for content sniffing when the extension is unknown.
@@ -272,19 +508,25 @@ fn is_text_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\r') || (0x20..=0x7e).contains(&byte) || byte >= 0x80
 }
 
-/// Go's `http.ServeContent` `412 Precondition Failed` reply: an empty body with
-/// `Content-Length: 0` and the `Last-Modified` header the static handler set
-/// before serving.
-fn precondition_failed(modified: Option<SystemTime>) -> Response {
-    let mut builder = Response::builder()
-        .status(StatusCode::PRECONDITION_FAILED)
-        .header(header::CONTENT_LENGTH, 0);
+/// Go's `http.ServeContent` `412 Precondition Failed` reply: no body and the
+/// `Last-Modified` header the static handler set before serving. Go's server
+/// adds `Content-Length: 0` for `GET` but nothing for `HEAD` (no write
+/// happened), so the empty body uses an unknown size hint for `HEAD`.
+fn precondition_failed(modified: Option<SystemTime>, is_head: bool) -> Response {
+    let mut builder = Response::builder().status(StatusCode::PRECONDITION_FAILED);
     if let Some(modified) = modified {
         builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified));
     }
-    builder
-        .body(Body::empty())
-        .expect("static 412 response is valid")
+    if is_head {
+        builder
+            .body(Body::new(EmptyUnboundedBody))
+            .expect("static 412 response is valid")
+    } else {
+        builder
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .expect("static 412 response is valid")
+    }
 }
 
 /// Go's `writeNotModified`: no `Content-Type`, `Content-Length`,
@@ -303,79 +545,47 @@ fn not_modified(modified: Option<SystemTime>) -> Response {
         .expect("static 304 response is valid")
 }
 
-enum RangeResult {
-    Full,
-    Partial { start: usize, end: usize },
-    Unsatisfiable,
-}
+#[cfg(test)]
+mod tests {
+    use super::{clean_path, escape_non_ascii, html_escape};
 
-fn parse_range(headers: &HeaderMap, modified: Option<SystemTime>, len: usize) -> RangeResult {
-    let Some(value) = header_str(headers, header::RANGE) else {
-        return RangeResult::Full;
-    };
-    let Some(spec) = value.trim().strip_prefix("bytes=") else {
-        return RangeResult::Full;
-    };
-    // Multiple ranges would require a multipart/byteranges body; serve the
-    // whole representation instead, which is valid for a range request.
-    if spec.contains(',') {
-        return RangeResult::Full;
-    }
-    if !if_range_allows(headers, modified) {
-        return RangeResult::Full;
-    }
-
-    let Some((start, end)) = spec.split_once('-') else {
-        return RangeResult::Unsatisfiable;
-    };
-    if len == 0 {
-        return RangeResult::Unsatisfiable;
-    }
-
-    if start.is_empty() {
-        let Ok(suffix) = end.parse::<usize>() else {
-            return RangeResult::Unsatisfiable;
-        };
-        if suffix == 0 {
-            return RangeResult::Unsatisfiable;
+    /// Cases mirror Go's `net/http.cleanPath` (`path.Clean` + trailing slash
+    /// preservation + guaranteed leading slash).
+    #[test]
+    fn clean_path_matches_go_clean_path() {
+        for (input, expected) in [
+            ("", "/"),
+            ("a/b", "/a/b"),
+            ("/", "/"),
+            ("/a/b", "/a/b"),
+            ("/a/./b/../c", "/a/c"),
+            ("/../a", "/a"),
+            ("/a//b", "/a/b"),
+            ("/a/", "/a/"),
+            ("/a/..", "/"),
+            ("/a/../", "/"),
+            ("/docs//", "/docs/"),
+            ("/.", "/"),
+            ("/..", "/"),
+            ("//", "/"),
+            ("/a/b/..", "/a"),
+            ("/a/b/../", "/a/"),
+            ("////a", "/a"),
+        ] {
+            assert_eq!(clean_path(input), expected, "{input:?}");
         }
-        let start = len.saturating_sub(suffix);
-        return RangeResult::Partial {
-            start,
-            end: len - 1,
-        };
     }
 
-    let Ok(start) = start.parse::<usize>() else {
-        return RangeResult::Unsatisfiable;
-    };
-    if start >= len {
-        return RangeResult::Unsatisfiable;
+    #[test]
+    fn escape_non_ascii_matches_go_hex_escape() {
+        assert_eq!(escape_non_ascii("/a/b"), "/a/b");
+        assert_eq!(escape_non_ascii("/aé/b"), "/a%C3%A9/b");
+        assert_eq!(escape_non_ascii("/é/../app.txt"), "/%C3%A9/../app.txt");
     }
 
-    let end = if end.is_empty() {
-        len - 1
-    } else {
-        match end.parse::<usize>() {
-            Ok(end) if end >= start => end.min(len - 1),
-            _ => return RangeResult::Unsatisfiable,
-        }
-    };
-
-    RangeResult::Partial { start, end }
-}
-
-fn if_range_allows(headers: &HeaderMap, modified: Option<SystemTime>) -> bool {
-    let Some(if_range) = header_str(headers, header::IF_RANGE) else {
-        return true;
-    };
-    let Some(modified) = modified else {
-        return false;
-    };
-    httpdate::parse_http_date(if_range.trim())
-        .is_ok_and(|date| date + Duration::from_secs(1) >= modified)
-}
-
-fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+    #[test]
+    fn html_escape_matches_go_redirect_body_escaping() {
+        assert_eq!(html_escape("/app.txt?a=1&b=2"), "/app.txt?a=1&amp;b=2");
+        assert_eq!(html_escape("<\"'>"), "&lt;&#34;&#39;&gt;");
+    }
 }

@@ -190,6 +190,13 @@ pub fn router(app: Arc<App>) -> Router {
         ))
         .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
         .layer(middleware::from_fn_with_state(cors_policy, cors))
+        // Go's `net/http.ServeMux` canonicalizes the request path *before* any
+        // PocketBase middleware runs, so its `307` carries none of the default
+        // headers and is never CORS-processed. Staying outermost (added last)
+        // reproduces that.
+        .layer(middleware::from_fn(
+            crate::public_static::canonical_path_redirect,
+        ))
 }
 
 #[derive(Debug, Serialize)]
@@ -528,8 +535,9 @@ mod tests {
         router(Arc::new(app))
     }
 
-    /// A router whose public directory contains `index.html`, `app.txt` and a
-    /// `docs/index.html` sub-page, plus decoy files under `/api` and `/_`.
+    /// A router whose public directory contains `index.html`, `app.txt`, an
+    /// empty `empty.txt` and a `docs/index.html` sub-page, plus decoy files
+    /// under `/api` and `/_`.
     async fn static_router(index_fallback: bool) -> (Router, std::path::PathBuf) {
         let dir = test_dir();
         let public = dir.join("pb_public");
@@ -542,6 +550,7 @@ mod tests {
         )
         .expect("write index");
         std::fs::write(public.join("app.txt"), "hello static").expect("write asset");
+        std::fs::write(public.join("empty.txt"), "").expect("write empty asset");
         std::fs::write(
             public.join("docs/index.html"),
             "<!doctype html><title>docs</title>",
@@ -1093,6 +1102,28 @@ mod tests {
         assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
         assert_eq!(body_text(response).await, "");
 
+        // The same precondition over HEAD has no body and, like every HEAD
+        // response where nothing was written, no `Content-Length`.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/app.txt")
+                    .header(header::IF_MATCH, "\"does-not-match\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        assert_eq!(
+            response.headers().get(header::LAST_MODIFIED).unwrap(),
+            last_modified.as_str()
+        );
+        assert!(body_text(response).await.is_empty());
+
         // `If-Match: *` always proceeds.
         let response = router
             .clone()
@@ -1385,6 +1416,44 @@ mod tests {
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/docs/");
 
+        // A HEAD redirect carries `Location` but no `Content-Length`, because
+        // PocketBase's `Event.Redirect` writes no body.
+        for path in ["/docs", "/index.html", "/app.txt/"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::HEAD)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+            assert!(response.headers().contains_key(header::LOCATION), "{path}");
+            assert!(
+                !response.headers().contains_key(header::CONTENT_LENGTH),
+                "{path}"
+            );
+            assert!(body_text(response).await.is_empty(), "{path}");
+        }
+
+        // GET keeps the server-computed `Content-Length: 0` for the same
+        // redirects.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+
         let response = router
             .clone()
             .oneshot(
@@ -1469,5 +1538,519 @@ mod tests {
             "bytes 0-4/12"
         );
         assert_eq!(body_text(response).await, "hello");
+    }
+
+    #[tokio::test]
+    async fn static_dot_segments_get_307_like_the_serve_mux() {
+        let (router, _) = static_router(true).await;
+
+        // Go's ServeMux cleans the escaped path before routing and answers
+        // `307` with an HTML body. The redirect bypasses every PocketBase
+        // middleware, so none of the default headers are present.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/../api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/secret.txt"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "51"
+        );
+        assert!(!response.headers().contains_key("vary"));
+        assert!(!response.headers().contains_key("x-frame-options"));
+        assert!(!response.headers().contains_key("x-content-type-options"));
+        assert_eq!(
+            body_text(response).await,
+            "<a href=\"/api/secret.txt\">Temporary Redirect</a>.\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_dot_segments_head_and_post_match_redirect_shapes() {
+        let (router, _) = static_router(true).await;
+
+        // HEAD: same headers as GET but Go wrote no body, so no
+        // `Content-Length` and no body bytes.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/assets/../api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/secret.txt"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        assert!(body_text(response).await.is_empty());
+
+        // Non-GET/HEAD: `Location` plus an empty body (`Content-Length: 0`),
+        // no `Content-Type`.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/assets/../api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/secret.txt"
+        );
+        assert!(!response.headers().contains_key(header::CONTENT_TYPE));
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+        assert!(body_text(response).await.is_empty());
+
+        // Canonicalization also runs before API routing, so a path that only
+        // matches a registered route after cleaning is redirected first.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/../api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/health"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_dot_segments_preserve_query_and_encoded_dots() {
+        let (router, _) = static_router(true).await;
+
+        // The query string is carried into `Location` and HTML-escaped in the
+        // body (`&` -> `&amp;`), like Go's `http.Redirect`.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/../app.txt?a=1&b=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/app.txt?a=1&b=2"
+        );
+        assert_eq!(
+            body_text(response).await,
+            "<a href=\"/app.txt?a=1&amp;b=2\">Temporary Redirect</a>.\n\n"
+        );
+
+        // Repeated slashes and `.` segments are cleaned; a trailing slash is
+        // preserved.
+        for (path, location) in [
+            ("/docs//", "/docs/"),
+            ("/docs/./", "/docs/"),
+            ("/docs/..", "/"),
+            ("/./app.txt", "/app.txt"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                location,
+                "{path}"
+            );
+        }
+
+        // Percent-encoded dot segments are *not* canonicalized by the mux:
+        // they decode inside the static handler and serve the cleaned target.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/%2E%2E/api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert_eq!(body_text(response).await, "api decoy");
+
+        // An encoded traversal that escapes the root falls back to the SPA
+        // index, exactly like Go's `filepath.Clean` + traversal check.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/%2E%2E/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("<title>spa</title>"));
+
+        // Normal paths are untouched.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "hello static");
+    }
+
+    #[tokio::test]
+    async fn static_unsatisfiable_range_matches_serve_content_errors() {
+        let (router, _) = static_router(false).await;
+
+        // `bytes=1000-` on a 12-byte file: Go's `errNoOverlap` path.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=1000-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */12"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "33"
+        );
+        assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
+        assert!(!response.headers().contains_key(header::LAST_MODIFIED));
+        assert_eq!(
+            body_text(response).await,
+            "invalid range: failed to overlap\n"
+        );
+
+        // HEAD keeps the error headers and the body-derived length, but sends
+        // no bytes.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=1000-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "33"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */12"
+        );
+        assert!(body_text(response).await.is_empty());
+
+        // Malformed/mis-ordered ranges use the plain `invalid range` text and
+        // omit `Content-Range`.
+        for value in ["items=0-5", "bytes=abc", "bytes=5-2", "bytes=0-1,xyz"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/app.txt")
+                        .header(header::RANGE, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "{value}"
+            );
+            assert!(
+                !response.headers().contains_key(header::CONTENT_RANGE),
+                "{value}"
+            );
+            assert_eq!(
+                response.headers().get(header::CONTENT_LENGTH).unwrap(),
+                "14",
+                "{value}"
+            );
+            assert_eq!(body_text(response).await, "invalid range\n", "{value}");
+        }
+
+        // Multiple ranges that all miss the representation are unsatisfiable
+        // too (Go only errors when no range overlaps).
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=200-300,400-500")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */12"
+        );
+        assert_eq!(
+            body_text(response).await,
+            "invalid range: failed to overlap\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_range_edge_cases_match_serve_content() {
+        let (router, _) = static_router(false).await;
+
+        // Go 1.22+ ignores a Range header on an empty file and returns 200.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/empty.txt")
+                    .header(header::RANGE, "bytes=0-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+        assert!(response.headers().contains_key(header::ACCEPT_RANGES));
+        assert!(body_text(response).await.is_empty());
+
+        // A malformed range is still an error for an empty file.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/empty.txt")
+                    .header(header::RANGE, "bytes=abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(body_text(response).await, "invalid range\n");
+
+        // `bytes=-0` is a legal zero-length suffix range: 206 with Go's
+        // (deliberately odd) `bytes 12-11/12` Content-Range.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=-0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 12-11/12"
+        );
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+        assert!(body_text(response).await.is_empty());
+
+        // Two satisfiable ranges produce Go's multipart/byteranges response.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=0-0,1-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            content_type.starts_with("multipart/byteranges; boundary="),
+            "{content_type}"
+        );
+        let content_length: usize = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = body_text(response).await;
+        assert_eq!(body.len(), content_length);
+        assert!(body.contains("Content-Range: bytes 0-0/12\r\n"));
+        assert!(body.contains("Content-Range: bytes 1-1/12\r\n"));
+
+        // Range flood protection: combined range size above the file size is
+        // ignored and the whole representation is served.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=0-11,0-11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "12"
+        );
+        assert_eq!(body_text(response).await, "hello static");
+    }
+
+    #[tokio::test]
+    async fn static_if_range_requires_the_exact_mtime_second() {
+        let (router, _) = static_router(false).await;
+
+        let last_modified = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let modified = httpdate::parse_http_date(&last_modified).unwrap();
+
+        // Matching `If-Range` date -> partial content.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=0-4")
+                    .header(header::IF_RANGE, last_modified.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_text(response).await, "hello");
+
+        // Go compares whole seconds for equality, so a date one second newer
+        // (or older) fails the If-Range check and the full body is served.
+        for offset in [
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3600),
+        ] {
+            let future = ModifiedFuture(modified + offset);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/app.txt")
+                        .header(header::RANGE, "bytes=0-4")
+                        .header(header::IF_RANGE, future.to_string())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_text(response).await, "hello static");
+        }
+
+        let past = ModifiedFuture(modified - std::time::Duration::from_secs(1));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=0-4")
+                    .header(header::IF_RANGE, past.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "hello static");
+    }
+
+    /// Formats an `If-Range` date the way `http.TimeFormat` does.
+    struct ModifiedFuture(std::time::SystemTime);
+
+    impl std::fmt::Display for ModifiedFuture {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&httpdate::fmt_http_date(self.0))
+        }
     }
 }
