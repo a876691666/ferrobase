@@ -147,7 +147,15 @@ fn apply_filter(query: &mut LogQuery, filter: &str) {
         if clause.is_empty() {
             continue;
         }
-        let lower = clause.to_ascii_lowercase();
+        // The dashboard writes `created <= "..."` and `level >= 8` with
+        // spaces, while the bare matcher below expects `created<=`.
+        let normalized = clause
+            .replace(" <= ", "<=")
+            .replace(" >= ", ">=")
+            .replace(" < ", "<")
+            .replace(" > ", ">")
+            .replace(" = ", "=");
+        let lower = normalized.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("level>=") {
             if let Ok(level) = value.trim().parse::<i32>() {
                 query.min_level = Some(level);
@@ -168,7 +176,7 @@ fn apply_filter(query: &mut LogQuery, filter: &str) {
             if let Ok(level) = value.trim().parse::<i32>() {
                 query.level = Some(level);
             }
-        } else if let Some(value) = clause.strip_prefix("message~") {
+        } else if let Some(value) = normalized.strip_prefix("message~") {
             query.search = Some(unquote(value.trim()).to_owned());
         } else if let Some(value) = lower.strip_prefix("created>=") {
             if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
@@ -178,7 +186,7 @@ fn apply_filter(query: &mut LogQuery, filter: &str) {
             if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
                 query.created_to = Some(parsed);
             }
-        } else if let Some(value) = clause.strip_prefix("data.auth!=") {
+        } else if let Some(value) = normalized.strip_prefix("data.auth!=") {
             query.auth_not = Some(unquote(value.trim()).to_owned());
         }
     }
@@ -247,5 +255,37 @@ fn hex(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_jobs::logs::LogQuery;
+
+    use super::apply_filter;
+
+    #[test]
+    fn parses_parenthesized_dashboard_filter() {
+        let mut query = LogQuery::default();
+        apply_filter(
+            &mut query,
+            "(data.auth!='_superusers')&&(message~\"probe marker\")&&(created <= \"2026-11-30 11:36:00.000Z\")",
+        );
+        assert_eq!(query.auth_not.as_deref(), Some("_superusers"));
+        assert_eq!(query.search.as_deref(), Some("probe marker"));
+        assert!(query.created_to.is_some());
+        assert!(query.created_from.is_none());
+    }
+
+    #[test]
+    fn parses_bare_level_and_created_clauses() {
+        let mut query = LogQuery::default();
+        apply_filter(
+            &mut query,
+            "level>=8&&level<10&&created>=\"2026-01-01 00:00:00.000Z\"",
+        );
+        assert_eq!(query.min_level, Some(8));
+        assert_eq!(query.max_level, Some(9));
+        assert!(query.created_from.is_some());
     }
 }

@@ -1467,3 +1467,19 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod parse_name_tests {
+    use super::parse_backup_name;
+
+    #[test]
+    fn blank_backup_name_is_treated_as_absent() {
+        // The dashboard always submits `{"name":""}` for auto-generated names.
+        assert_eq!(parse_backup_name(br#"{"name":""}"#).unwrap(), None);
+        assert_eq!(parse_backup_name(br#"{"name":"  "}"#).unwrap(), None);
+        assert_eq!(
+            parse_backup_name(br#"{"name":"nightly.zip"}"#).unwrap(),
+            Some("nightly.zip".to_owned())
+        );
+    }
+}
