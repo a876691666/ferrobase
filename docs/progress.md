@@ -41,3 +41,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Integration fix: unsupported methods (e.g. `POST /api/health`) now return
   PocketBase's 404 envelope instead of axum's 405 + `Allow`; the xfail marker was
   removed and the harness reports **7/7 pass**. Commit `273b695`.
+
+## 2026-11-30 — Lane 4 (realtime)
+
+- `ferrobase-realtime`: broker/client/subscriptions, 40-char CSPRNG ids,
+  prefix fan-out, `PB_CONNECT`, Go-exact SSE framing, 5m/30m sessions,
+  subscribe-form validation, optional axum SSE adapter.
+- Verification: 72 unit + 6 integration + 3 doctests pass; clippy clean.
+- Commit `$(git rev-parse --short HEAD)`.
