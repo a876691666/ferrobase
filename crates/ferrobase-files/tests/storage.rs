@@ -4,12 +4,14 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use base64::Engine as _;
 use ferrobase_files::{
     SaveOptions, Storage, StorageError, ThumbOptions, ThumbSize, Upload, file_key, record_key,
     storage_root, thumb_key, thumbs_dir_key,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use md5::{Digest, Md5};
 
 const COLLECTION: &str = "collection12345";
 const RECORD: &str = "record123456789";
@@ -53,6 +55,21 @@ fn save_text(storage: &Storage, name: &str, body: &str) -> ferrobase_files::Stor
         .unwrap()
 }
 
+fn attrs_path(dir: &Path, stored: &ferrobase_files::StoredFile) -> std::path::PathBuf {
+    storage_root(dir)
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(format!("{}.attrs", stored.name))
+}
+
+fn expected_md5(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Md5::digest(bytes))
+}
+
+fn read_attrs(dir: &Path, stored: &ferrobase_files::StoredFile) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(attrs_path(dir, stored)).unwrap()).unwrap()
+}
+
 fn decoded_dimensions(bytes: &[u8]) -> (u32, u32) {
     let image = image::load_from_memory(bytes).unwrap();
     (image.width(), image.height())
@@ -83,14 +100,19 @@ fn saves_file_using_pocketbase_layout() {
     let attrs_path = format!("{}.attrs", expected.display());
     assert!(Path::new(&attrs_path).is_file());
 
-    // The Go-compatible sidecar carries the content type and original name.
-    let attrs: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&attrs_path).unwrap()).unwrap();
+    // The Go-compatible sidecar carries the content type and original name,
+    // every empty `user.*` key, and the base64 MD5 of the stored bytes.
+    let attrs = read_attrs(dir.path(), &stored);
     assert_eq!(attrs["user.content_type"], "text/plain; charset=utf-8");
     assert_eq!(
         attrs["user.metadata"]["original-filename"],
         "Hello World.txt"
     );
+    assert_eq!(attrs["user.cache_control"], "");
+    assert_eq!(attrs["user.content_disposition"], "");
+    assert_eq!(attrs["user.content_encoding"], "");
+    assert_eq!(attrs["user.content_language"], "");
+    assert_eq!(attrs["md5"], expected_md5(b"hello"));
 }
 
 #[test]
@@ -581,20 +603,74 @@ fn refuses_symlinked_storage_escapes() {
 #[test]
 fn writes_sidecar_compatible_with_go_fileblob() {
     let (dir, storage) = open();
-    let stored = save_image(&storage, "photo.png", png(2, 2));
-    let attrs_path = dir
-        .path()
-        .join("storage")
+    let bytes = png(2, 2);
+    let stored = save_image(&storage, "photo.png", bytes.clone());
+    let attrs = read_attrs(dir.path(), &stored);
+
+    // Exactly the shape Go's `fileblob` driver writes (and reads back): all
+    // five `user.*` strings, metadata and the base64 MD5 digest.
+    assert_eq!(attrs["user.content_type"], "image/png");
+    assert_eq!(
+        attrs["user.metadata"],
+        serde_json::json!({"original-filename": "photo.png"})
+    );
+    assert_eq!(attrs["md5"], expected_md5(&bytes));
+
+    // Field order matches Go's `fileblob.xattrs` struct.
+    let raw = std::fs::read_to_string(attrs_path(dir.path(), &stored)).unwrap();
+    let ordered = [
+        "user.cache_control",
+        "user.content_disposition",
+        "user.content_encoding",
+        "user.content_language",
+        "user.content_type",
+        "user.metadata",
+        "md5",
+    ];
+    let mut cursor = 0;
+    for key in ordered {
+        let position = raw[cursor..]
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} missing from {raw}"));
+        cursor += position + key.len();
+    }
+    assert!(
+        !raw.contains("null"),
+        "Go writes {{}} metadata, not null: {raw}"
+    );
+}
+
+/// Thumbnails are written through Go's `Upload(content)` path, which carries
+/// no metadata: the sidecar must contain `"user.metadata":{}` plus the digest
+/// of the encoded thumbnail, never `null` and never a missing key.
+#[test]
+fn thumbnail_sidecar_matches_go_upload_without_metadata() {
+    let (dir, storage) = open();
+    let stored = save_image(&storage, "photo.png", png(100, 100));
+    let thumb = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let thumb_path = storage_root(dir.path())
         .join(COLLECTION)
         .join(RECORD)
-        .join(format!("{}.attrs", stored.name));
+        .join(format!("thumbs_{}", stored.name))
+        .join(&thumb.name);
     let attrs: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(attrs_path).unwrap()).unwrap();
-
-    // Exactly the keys Go's fileblob driver reads back.
+        serde_json::from_slice(&std::fs::read(format!("{}.attrs", thumb_path.display())).unwrap())
+            .unwrap();
+    let bytes = std::fs::read(&thumb_path).unwrap();
+    assert_eq!(attrs["user.metadata"], serde_json::json!({}));
     assert_eq!(attrs["user.content_type"], "image/png");
-    assert_eq!(attrs["user.metadata"]["original-filename"], "photo.png");
-    assert!(attrs.get("md5").is_none() || attrs["md5"].is_string());
+    assert_eq!(attrs["md5"], expected_md5(&bytes));
+    assert_eq!(attrs["user.cache_control"], "");
 }
 
 #[test]
@@ -640,16 +716,12 @@ fn accepts_zero_byte_uploads_like_pocketbase() {
     assert_eq!(stored.size, 0);
     assert_eq!(stored.content_type, "text/plain");
 
-    let attrs_path = dir
-        .path()
-        .join("storage")
-        .join(COLLECTION)
-        .join(RECORD)
-        .join(format!("{}.attrs", stored.name));
-    let attrs: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&attrs_path).unwrap()).unwrap();
+    let attrs = read_attrs(dir.path(), &stored);
     assert_eq!(attrs["user.content_type"], "text/plain");
     assert_eq!(attrs["user.metadata"]["original-filename"], "empty.bin");
+    assert_eq!(attrs["user.cache_control"], "");
+    // Go hashes the zero-byte body too; the digest is the MD5 of empty input.
+    assert_eq!(attrs["md5"], expected_md5(b""));
 
     let read = storage.read(COLLECTION, RECORD, &stored.name).unwrap();
     assert!(read.data.is_empty());

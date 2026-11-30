@@ -372,9 +372,12 @@ async fn test_s3_filesystem(app: &App, object: Map<String, Value>) -> Response {
     let test_key = format!("{test_prefix}/test.txt");
     let upload_options = S3PutOptions::new("text/plain; charset=utf-8");
     if let Err(error) = client.put_object(&test_key, b"test", &upload_options).await {
+        // Go's blob writer wraps upload failures with `[key: <object>]`
+        // (`tools/filesystem/blob/writer.go`); the API surfaces that text
+        // verbatim after "failed to upload a test file: ".
         return raw_error(
             TEST_S3_ERROR,
-            format!("failed to upload a test file: {error}"),
+            format!("failed to upload a test file: [key: {test_key}] {error}"),
         );
     }
 
@@ -1076,9 +1079,18 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
-        assert_eq!(
-            value["message"],
-            "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)."
+        let message = value["message"].as_str().unwrap();
+        // The random test prefix is generated per request; Go's key-wrapped
+        // error text is `[key: pb_settings_test_XXXXX/test.txt]`.
+        assert!(
+            message.starts_with(
+                "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: [key: pb_settings_test_"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("/test.txt] 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)."),
+            "{message}"
         );
         assert_eq!(value["data"], json!({}));
         // A 500 is transient, so the default retry policy (4 attempts with

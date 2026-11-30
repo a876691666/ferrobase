@@ -675,4 +675,3 @@ fn trim_raw_identifier(raw: &str, extra: &str) -> String {
         .collect::<Vec<_>>()
         .join(".")
 }
-

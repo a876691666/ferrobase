@@ -95,12 +95,12 @@
 //! - S3 record-file storage is wired into the API handlers through
 //!   `ferrobase_core::App::storage`: with `settings.s3.enabled` the same
 //!   [`Storage`] facade stores, serves, thumbnails and deletes objects in the
-//!   bucket, otherwise it stays local. Multipart uploads for >5MB objects are
-//!   not implemented (single `PUT Object` only).
+//!   bucket, otherwise it stays local. Payloads at or above Go's 6 MiB
+//!   threshold use a multipart upload (init/parts/complete/abort).
 //! - EXIF auto-orientation is not applied to thumbnails (Go applies it); see
 //!   [`ThumbOptions`].
-//! - Local `.attrs` sidecars omit the MD5 field (Go computes it but never
-//!   verifies it on read).
+//! - Local `.attrs` sidecars are byte-compatible with Go's `fileblob.xattrs`
+//!   (all `user.*` keys, `{}` metadata and the base64 MD5 digest).
 //! - View-collection file resolution (`FindRecordByViewFile`) is not part of
 //!   this crate because it needs collection metadata; `ferrobase-api` owns the
 //!   equivalent (`files::serve` + `view_query::resolve_view_file_field` /

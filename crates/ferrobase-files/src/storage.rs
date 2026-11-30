@@ -36,10 +36,6 @@ use crate::object_store::{
 };
 use crate::thumbs::{self, ThumbOptions, ThumbSize};
 
-/// Maximum number of filenames tried before giving up on a random-suffix
-/// collision (collisions are astronomically unlikely: 36^10 names).
-const MAX_NAME_ATTEMPTS: usize = 5;
-
 /// Maximum number of bytes of the original filename persisted in the
 /// `.attrs` sidecar (Go's `UploadFile` truncation).
 pub const MAX_STORED_ORIGINAL_NAME_BYTES: usize = 255;
@@ -336,20 +332,11 @@ impl Storage {
 
         let original_name = truncate_original_name(&upload.original_name);
 
-        let mut name = name::normalize_filename_with_content(&upload.original_name, &upload.bytes);
-        let mut key = file_key(collection_id, record_id, &name)?;
-        let mut attempt = 0;
-        while self.store.exists(&key)? {
-            attempt += 1;
-            if attempt >= MAX_NAME_ATTEMPTS {
-                return Err(StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "failed to generate a unique filename",
-                )));
-            }
-            name = name::normalize_filename_with_content(&upload.original_name, &upload.bytes);
-            key = file_key(collection_id, record_id, &name)?;
-        }
+        // Like Go's `normalizeName`, the random suffix makes the name unique;
+        // there is no pre-flight existence check (which would cost an extra
+        // `HEAD` on S3 for every upload and is not what PocketBase does).
+        let name = name::normalize_filename_with_content(&upload.original_name, &upload.bytes);
+        let key = file_key(collection_id, record_id, &name)?;
 
         let write_options = WriteOptions::new(content_type.clone())
             .with_metadata(META_ORIGINAL_FILENAME, original_name.clone());
