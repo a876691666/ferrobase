@@ -60,6 +60,7 @@ rusqlite = { version = "0.43", default-features = false, features = [
     "backup",
     "bundled",
     "cache",
+    "column_decltype",
     "functions",
     "serde_json",
 ] }

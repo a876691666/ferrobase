@@ -77,6 +77,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/logs", any(crate::logs_api::root))
         .route("/api/logs/stats", any(crate::logs_api::root))
         .route("/api/logs/{id}", any(crate::logs_api::item))
+        .route("/api/sql", any(crate::sql_api::dispatch))
         .route("/api/files/token", any(crate::files::token))
         .route(
             "/api/files/{collection}/{record}/{filename}",
