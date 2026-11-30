@@ -154,3 +154,14 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `passwordConfirm` is discarded. `password`/`tokenKey` stay hidden in JSON.
 - Live Go/Rust comparison: create `users` record → `200` with same visible
   fields; `auth-with-password` login for the newly created user succeeds on both.
+
+## 2026-11-30 — record constraint validation
+
+- Before insert/update, unique single-column indexes are pre-checked and
+  reported as `validation_not_unique` on the offending field; relation values
+  are checked against the target collection and reported as
+  `validation_invalid_relation`.
+- Go/Rust comparison for a duplicate `users.email`: identical `400` body with
+  `data.email.code = validation_not_unique` and `"Value must be unique."`.
+- Auth record create now also generates `tokenKey` and hashes `password`
+  (creates and updates), so records created through the API can log in.

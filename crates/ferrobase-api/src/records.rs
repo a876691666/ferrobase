@@ -272,7 +272,11 @@ async fn create(
     }
 
     if let Err(errors) = collection.validate_record_values(&data) {
-        return validation_errors(errors).into_response();
+        return validation_errors(errors, "Failed to create record.").into_response();
+    }
+    let constraint_errors = validate_storage_constraints(&app, &collection, &data, None).await;
+    if !constraint_errors.is_empty() {
+        return validation_errors(constraint_errors, "Failed to create record.").into_response();
     }
 
     let sql = insert_sql(&collection, &data);
@@ -383,7 +387,12 @@ async fn update(
     }
 
     if let Err(errors) = collection.validate_record_values(&merged) {
-        return validation_errors(errors).into_response();
+        return validation_errors(errors, "Failed to update record.").into_response();
+    }
+    let constraint_errors =
+        validate_storage_constraints(&app, &collection, &merged, Some(&id)).await;
+    if !constraint_errors.is_empty() {
+        return validation_errors(constraint_errors, "Failed to update record.").into_response();
     }
 
     let (sql, values) = update_sql(&collection, &merged, &id);
@@ -752,6 +761,99 @@ fn json_to_sql(value: Value) -> SqlValue {
     }
 }
 
+async fn validate_storage_constraints(
+    app: &App,
+    collection: &Collection,
+    data: &Map<String, Value>,
+    exclude_id: Option<&str>,
+) -> Vec<ferrobase_schema::ValidationError> {
+    let unique_fields = collection.unique_field_names();
+    let mut relations: Vec<(String, String)> = Vec::new();
+    for field in &collection.fields {
+        if field.field_type != FieldType::Relation {
+            continue;
+        }
+        if let Ok(options) = field.as_relation() {
+            if let Some(target) = app.collection(&options.collection_id) {
+                relations.push((field.name.clone(), target.name.clone()));
+            }
+        }
+    }
+    if unique_fields.is_empty() && relations.is_empty() {
+        return Vec::new();
+    }
+
+    let table = quote_identifier(&collection.name);
+    let data = data.clone();
+    let exclude_id = exclude_id.map(str::to_owned);
+    app.db()
+        .with_conn(move |conn| {
+            let mut errors = Vec::new();
+
+            for field in unique_fields {
+                let Some(value) = data.get(&field) else {
+                    continue;
+                };
+                if value.is_null() || value.as_str() == Some("") {
+                    continue;
+                }
+                let mut sql = format!(
+                    "SELECT COUNT(*) FROM {table} WHERE {} = ?1",
+                    quote_identifier(&field)
+                );
+                let mut values = vec![json_to_sql(value.clone())];
+                if let Some(id) = &exclude_id {
+                    sql.push_str(" AND id != ?2");
+                    values.push(SqlValue::Text(id.clone()));
+                }
+                let count: i64 =
+                    conn.query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
+                if count > 0 {
+                    errors.push(
+                        ferrobase_schema::ValidationError::new(
+                            "validation_not_unique",
+                            "Value must be unique.",
+                        )
+                        .at(field),
+                    );
+                }
+            }
+
+            for (field, target_table) in relations {
+                let Some(value) = data.get(&field) else {
+                    continue;
+                };
+                let ids: Vec<String> = match value {
+                    Value::String(id) if !id.is_empty() => vec![id.clone()],
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .filter(|id| !id.is_empty())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if ids.is_empty() {
+                    continue;
+                }
+                let exists = ferrobase_schema::relation_ids_exist(conn, &target_table, &ids)
+                    .unwrap_or(false);
+                if !exists {
+                    errors.push(
+                        ferrobase_schema::ValidationError::new(
+                            "validation_invalid_relation",
+                            "Invalid relation value.",
+                        )
+                        .at(field),
+                    );
+                }
+            }
+
+            Ok(errors)
+        })
+        .await
+        .unwrap_or_default()
+}
+
 fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {
     if collection.collection_type != ferrobase_schema::CollectionType::Auth {
         data.remove("passwordConfirm");
@@ -898,7 +1000,7 @@ fn record_sort(collection: &Collection, sort: Option<&str>) -> String {
     )
 }
 
-fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>) -> ApiError {
+fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &str) -> ApiError {
     let mut data = Map::new();
     for error in errors {
         if !error.path.is_empty() {
@@ -908,11 +1010,7 @@ fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>) -> ApiError
             );
         }
     }
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "Failed to create record.",
-        Value::Object(data),
-    )
+    ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
 }
 
 async fn expand_record(

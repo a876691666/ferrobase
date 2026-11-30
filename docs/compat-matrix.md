@@ -75,6 +75,8 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Records `?expand=rel` | one-level/nested relation expansion | works | 🟡 |
 | `GET /api/collections/meta/scaffolds` | base/auth/view templates | equal except random index suffixes | ✅ |
 | Create/update auth record | tokenKey + bcrypt password | works; login verified | ✅ |
+| Duplicate unique value | `400 validation_not_unique` | identical | ✅ |
+| Missing relation id | `400 validation_invalid_relation` | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
