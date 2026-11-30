@@ -98,7 +98,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Auth email endpoints | verification/password reset/email change/OTP | works (send + templates; resend limiter pending) | 🟡 |
 | `POST /api/batch` | record actions, tx, limits, multipart uploads | works | 🟡 |
 | `POST /api/sql` | superuser SQL result shape | works | 🟡 |
-| SMTP/settings tests | test email/S3, Apple secret | works (S3 probe only) | 🟡 |
+| SMTP/settings tests | test email/S3, Apple secret | works (S3 signed PUT/list/delete probe) | 🟡 |
 | `POST .../meta/dry-run-view` | fields + sample | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
@@ -125,6 +125,8 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 - **Batch** accepts JSON only (not multipart `@jsonPayload`/file uploads) and
   does not defer realtime broadcasts until commit.
 
+
+- **S3** has a working SigV4 client and object store, and `settings/test/s3` performs Go's signed upload/list/delete probe. Record-file handlers still open local storage; wiring points are listed in the latest `progress.md` entry, as are multipart uploads.
 - **OAuth2** user-info mapping is generic (GitHub email fallback only), avatar
   download into `file` fields is skipped, and provider-specific edge fields are
   partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
@@ -166,7 +168,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
 | Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email; auth verification/reset/email-change/OTP mails) |
 | SQL endpoint | `apis/sql.go` | `ferrobase-api` | M4 |
-| S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (`test/s3` validation/disabled path + bounded reachability probe; signed upload/delete pending) |
+| S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (SigV4 client + `S3ObjectStore` + signed `test/s3` PUT/list/delete; record-file wiring + multipart pending) |
 | Thumbnails | `tools/filesystem` + imaging | `ferrobase-files` | M5 |
 | JS hooks | `plugins/jsvm` | — | ❌ dropped |
 | Go plugins | `plugins/*` (Go) | `Plugin` trait | replaced |

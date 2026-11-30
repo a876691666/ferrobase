@@ -940,17 +940,21 @@ name = "ferrobase-files"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.3.4",
+ "hmac 0.12.1",
  "image",
  "infer",
  "mime_guess",
  "percent-encoding",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -51,8 +51,8 @@
 //!   allow-list and the `Serve` header helpers.
 //! - [`token`]: [`FileTokenSigner`]/[`FileTokenVerifier`] boundaries so the API
 //!   layer can plug the auth crate's JWT file tokens, plus a test signer.
-//! - [`object_store`]: the [`ObjectStore`] trait, the local backend and an
-//!   explicit (unimplemented) S3 skeleton.
+//! - [`object_store`]: the [`ObjectStore`] trait, the local backend and the
+//!   S3 backend ([`S3ObjectStore`]); [`s3`] holds the SigV4 client behind it.
 //! - [`AsyncStorage`]: `spawn_blocking` wrappers for axum handlers.
 //!
 //! # Integration notes
@@ -92,8 +92,11 @@
 //!
 //! # Known gaps
 //!
-//! - S3 is a skeleton ([`S3ObjectStore`] always returns
-//!   [`StorageError::NotImplemented`]).
+//! - S3 record-file storage is implemented at the store level
+//!   ([`S3ObjectStore`], [`S3Client`]) but the API handlers still always open
+//!   local storage; the exact remaining wiring is documented in
+//!   `docs/progress.md`. Multipart uploads for >5MB objects are not implemented
+//!   (single `PUT Object` only).
 //! - EXIF auto-orientation is not applied to thumbnails (Go applies it); see
 //!   [`ThumbOptions`].
 //! - Local `.attrs` sidecars omit the MD5 field (Go computes it but never
@@ -109,6 +112,7 @@ pub mod error;
 pub mod mime;
 pub mod name;
 pub mod object_store;
+pub mod s3;
 pub mod storage;
 pub mod thumbs;
 pub mod token;
@@ -134,6 +138,9 @@ pub use name::{
 pub use object_store::{
     LocalObjectStore, META_ORIGINAL_FILENAME, ObjectAttributes, ObjectData, ObjectInfo,
     ObjectStore, S3Config, S3ObjectStore, TEMP_FILE_PREFIX, WriteOptions,
+};
+pub use s3::{
+    S3Client, S3Error, S3HeadObject, S3ObjectData, S3ObjectInfo, S3PutOptions, S3ResponseError,
 };
 pub use storage::{
     LocalOptions, MAX_STORED_ORIGINAL_NAME_BYTES, SaveOptions, Storage, StoredFile,
