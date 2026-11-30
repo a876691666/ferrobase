@@ -1,15 +1,16 @@
 //! File serving and short-lived file tokens.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use ferrobase_core::App;
 use ferrobase_files::mime;
-use ferrobase_files::thumbs::generate_thumbnail;
 use ferrobase_files::{Storage, ThumbSize, is_servable_thumb_size};
 use ferrobase_schema::{FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
@@ -64,6 +65,23 @@ pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Resp
 }
 
 /// `GET /api/files/{collection}/{record}/{filename}`
+///
+/// Mirrors `apis/file.go:download` + `tools/filesystem/filesystem.go:Serve`,
+/// which delegates to Go's `http.ServeContent`. That means:
+///
+/// * no `ETag` is ever emitted (PocketBase does not set one for stored files);
+/// * `Last-Modified` is the mtime of the bytes actually served (the lazily
+///   generated thumbnail for `?thumb=`, the original file otherwise);
+/// * `Range`/`If-Range` produce `206` with either a single range or a
+///   `multipart/byteranges` body, and unsatisfiable ranges produce Go's `416`;
+/// * `If-Match`/`If-Unmodified-Since` produce `412`; `If-None-Match` and
+///   `If-Modified-Since` produce a bodyless `304` that keeps `Last-Modified`,
+///   `Cache-Control`, `Content-Disposition` and the CSP but drops
+///   `Content-Type`/`Content-Length` (Go's `writeNotModified`);
+/// * `HEAD` keeps the full metadata but sends no body.
+///
+/// Auth still runs before any of that: an unauthorized request never reaches
+/// the storage read nor any validator/caching header.
 pub(crate) async fn serve(
     State(app): State<Arc<App>>,
     Path((collection_name, record_id, filename)): Path<(String, String, String)>,
@@ -108,10 +126,12 @@ pub(crate) async fn serve(
         .map(|options| options.protected)
         .unwrap_or(false);
     if protected {
-        let token = query_param(&request, "token");
-        let token_key = record
-            .get("tokenKey")
-            .and_then(Value::as_str)
+        let token = query_value(&request, "token");
+        // `row_to_record` redacts `tokenKey` for auth collections (it is a
+        // hidden system field), so read it directly like `POST /api/files/token`
+        // does. Without this every protected file token fails verification.
+        let token_key = load_token_key(&app, &collection, &record_id)
+            .await
             .unwrap_or_default();
         let authorized = token
             .as_deref()
@@ -119,7 +139,7 @@ pub(crate) async fn serve(
                 collection.options.as_auth().ok().and_then(|options| {
                     ferrobase_auth::file_token::verify_file_token(
                         token,
-                        token_key,
+                        &token_key,
                         &options.file_token.secret,
                         ferrobase_auth::now_unix(),
                     )
@@ -134,7 +154,9 @@ pub(crate) async fn serve(
                 )
             });
         if !authorized {
-            return ApiError::forbidden("The request requires a valid file token.").into_response();
+            // PocketBase hides protected files: `CanAccessRecord` failure is
+            // reported as the generic 404, not 403.
+            return ApiError::not_found().into_response();
         }
     }
 
@@ -151,136 +173,539 @@ pub(crate) async fn serve(
         .ok()
         .and_then(|options| options.thumbs)
         .unwrap_or_default();
-    let thumb = query_param(&request, "thumb")
-        .filter(|value| is_servable_thumb_size(value, &allowed_thumbs));
-    let mut file = match storage.read(&collection.id, &record_id, &filename) {
-        Ok(file) => file,
+    let thumb_size = query_value(&request, "thumb")
+        .filter(|value| is_servable_thumb_size(value, &allowed_thumbs))
+        .and_then(|value| ThumbSize::parse(&value).ok());
+
+    // PocketBase resolves the original attributes first and only generates a
+    // thumbnail for the image types it knows how to re-encode. A valid but
+    // unservable/undecodable thumb silently falls back to the original file.
+    let original = match storage.attributes(&collection.id, &record_id, &filename) {
+        Ok(attributes) => attributes,
         Err(_) => return ApiError::file_not_found().into_response(),
     };
-
-    if let Some(size) = thumb
-        .as_deref()
-        .and_then(|value| ThumbSize::parse(value).ok())
+    let mut thumb_file = None;
+    if let Some(size) = &thumb_size
+        && mime::is_image_content_type(&original.content_type)
+        && matches!(
+            storage.ensure_thumb(
+                &collection.id,
+                &record_id,
+                &filename,
+                size,
+                &Default::default()
+            ),
+            Ok(Some(_))
+        )
+        && let Ok(file) = storage.read_thumb(&collection.id, &record_id, &filename, size)
     {
-        if let Ok(thumbnail) =
-            generate_thumbnail(&file.data, &file.content_type, &size, &Default::default())
-        {
-            file.data = thumbnail.data;
-            file.content_type = thumbnail.content_type;
-        }
+        thumb_file = Some(file);
     }
-
-    let content_type = mime::serve_content_type(&filename, &file.content_type);
-    let force_download = query_param(&request, "download").is_some();
-    let disposition = mime::content_disposition(&filename, force_download, &content_type);
-
-    if let Some(modified) = file.modified {
-        if let Some(since) = request
-            .headers()
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
-        {
-            let modified: chrono::DateTime<chrono::Utc> = modified.into();
-            if modified <= since.with_timezone(&chrono::Utc) {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = StatusCode::NOT_MODIFIED;
-                return response;
-            }
-        }
-    }
-
-    let mut start = 0usize;
-    let mut end = file.data.len();
-    let mut partial = false;
-    if let Some(range) = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes="))
-    {
-        let range = range.split(',').next().unwrap_or_default().trim();
-        if let Some((from, to)) = range.split_once('-') {
-            let parsed_from = from.trim().parse::<usize>().ok();
-            let parsed_to = to.trim().parse::<usize>().ok();
-            match (parsed_from, parsed_to) {
-                (Some(from), None) if from < file.data.len() => {
-                    start = from;
-                    partial = true;
-                }
-                (Some(from), Some(to)) if from <= to && from < file.data.len() => {
-                    start = from;
-                    end = (to + 1).min(file.data.len());
-                    partial = true;
-                }
-                (None, Some(suffix)) if suffix > 0 => {
-                    start = file.data.len().saturating_sub(suffix);
-                    partial = true;
-                }
-                _ => {
-                    let mut response = Response::new(Body::empty());
-                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                    let _ = response.headers_mut().insert(
-                        header::CONTENT_RANGE,
-                        HeaderValue::from_str(&format!("bytes */{}", file.data.len())).unwrap(),
-                    );
-                    return response;
-                }
-            }
-        }
-    }
-
-    let data = file.data[start..end].to_vec();
-    let body = if request.method() == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::from(data.clone())
+    let file = match thumb_file {
+        Some(file) => file,
+        None => match storage.read(&collection.id, &record_id, &filename) {
+            Ok(file) => file,
+            Err(_) => return ApiError::file_not_found().into_response(),
+        },
     };
 
-    let mut response = Response::new(body);
-    if partial {
-        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-        response.headers_mut().insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!(
-                "bytes {start}-{}/{total}",
-                end.saturating_sub(1),
-                total = file.data.len()
-            ))
-            .unwrap(),
+    // `Serve` sets these before `http.ServeContent`, so they survive a `304`
+    // (except `Content-Type`, which `writeNotModified` deletes).
+    let content_type = mime::serve_content_type(&file.name, &file.content_type);
+    let disposition =
+        mime::content_disposition(&file.name, download_requested(&request), &content_type);
+    let modified: Option<DateTime<Utc>> = file.modified.map(Into::into);
+
+    let mut response = Response::new(Body::empty());
+    {
+        let headers = response.headers_mut();
+        set_header(headers, header::CONTENT_TYPE, &content_type);
+        set_header(headers, header::CONTENT_DISPOSITION, &disposition);
+        set_header(headers, header::CACHE_CONTROL, mime::SERVED_CACHE_CONTROL);
+        set_header(
+            headers,
+            HeaderName::from_static("content-security-policy"),
+            mime::SERVED_CONTENT_SECURITY_POLICY,
         );
+        if let Some(modified) = modified {
+            set_header(headers, header::LAST_MODIFIED, format_http_date(modified));
+        }
+        headers.remove("x-frame-options");
     }
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&content_type) {
-        headers.insert(header::CONTENT_TYPE, value);
+    response
+        .extensions_mut()
+        .insert(crate::router::ServedFileHeaders);
+
+    let range = match check_preconditions(&request, modified) {
+        Precondition::NotModified => {
+            // Go's writeNotModified: drop representation metadata, keep the
+            // cache-relevant headers. `Last-Modified` is kept because no ETag
+            // is emitted for stored files.
+            let headers = response.headers_mut();
+            headers.remove(header::CONTENT_TYPE);
+            headers.remove(header::CONTENT_LENGTH);
+            headers.remove(header::CONTENT_ENCODING);
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            // A `Body::empty()` has an exact size hint of 0, which makes
+            // axum's top-level route re-add `content-length: 0`; Go's
+            // `writeNotModified` sends no Content-Length for a 304. Use an
+            // empty body with an unknown size hint instead.
+            *response.body_mut() = Body::new(EmptyUnboundedBody);
+            return response;
+        }
+        Precondition::Failed => {
+            *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            return response;
+        }
+        Precondition::Proceed(range) => range,
+    };
+
+    let size = file.data.len() as u64;
+    let mut ranges = match parse_range(range.as_deref(), size) {
+        Ok(ranges) => ranges,
+        // Go 1.22+: an empty file ignores the Range header and returns 200.
+        Err(RangeError::NoOverlap) if size == 0 => Vec::new(),
+        Err(RangeError::NoOverlap) => {
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+            );
+            return range_error(response, &request, "invalid range: failed to overlap");
+        }
+        Err(RangeError::Invalid) => {
+            return range_error(response, &request, "invalid range");
+        }
+    };
+    // Go ignores ranges whose combined size exceeds the file (range flood
+    // protection) and serves the whole representation instead.
+    if ranges
+        .iter()
+        .fold(0u64, |total, range| total.saturating_add(range.length))
+        > size
+    {
+        ranges.clear();
     }
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(mime::SERVED_CACHE_CONTROL) {
-        headers.insert(header::CACHE_CONTROL, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(mime::SERVED_CONTENT_SECURITY_POLICY) {
-        headers.insert(
-            header::HeaderName::from_static("content-security-policy"),
-            value,
-        );
-    }
-    headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&data.len().to_string()).unwrap(),
-    );
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(modified) = file.modified {
-        let modified: chrono::DateTime<chrono::Utc> = modified.into();
-        if let Ok(value) =
-            HeaderValue::from_str(&modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
-        {
-            headers.insert(header::LAST_MODIFIED, value);
+
+    let status;
+    let body_bytes;
+    match ranges.len() {
+        0 => {
+            let headers = response.headers_mut();
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_LENGTH, size.to_string());
+            status = StatusCode::OK;
+            body_bytes = file.data;
+        }
+        1 => {
+            let range = ranges[0];
+            let start = range.start as usize;
+            let end = (range.start + range.length) as usize;
+            let headers = response.headers_mut();
+            set_header(headers, header::CONTENT_RANGE, content_range(range, size));
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_LENGTH, range.length.to_string());
+            status = StatusCode::PARTIAL_CONTENT;
+            body_bytes = file.data[start..end].to_vec();
+        }
+        _ => {
+            let boundary = multipart_boundary();
+            let body = multipart_body(&ranges, &file.data, size, &content_type, &boundary);
+            let headers = response.headers_mut();
+            set_header(
+                headers,
+                header::CONTENT_TYPE,
+                format!("multipart/byteranges; boundary={boundary}"),
+            );
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_LENGTH, body.len().to_string());
+            status = StatusCode::PARTIAL_CONTENT;
+            body_bytes = body;
         }
     }
-    headers.remove("x-frame-options");
+
+    *response.status_mut() = status;
+    if request.method() != Method::HEAD {
+        *response.body_mut() = Body::from(body_bytes);
+    }
     response
+}
+
+/// An always-empty body whose size hint is unknown, so axum does not infer a
+/// `Content-Length` for a `304 Not Modified` response.
+struct EmptyUnboundedBody;
+
+impl HttpBody for EmptyUnboundedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(None)
+    }
+}
+
+/// Outcome of the RFC 7232 precondition checks that `http.ServeContent` runs.
+enum Precondition {
+    /// Continue serving; the value is the `Range` header to honor, when any.
+    Proceed(Option<String>),
+    NotModified,
+    Failed,
+}
+
+/// Implements Go's `checkPreconditions` (`net/http/fs.go`) for a response that
+/// never has an `ETag`.
+fn check_preconditions(request: &Request, modified: Option<DateTime<Utc>>) -> Precondition {
+    let modified = modified.map(truncate_to_second);
+
+    // Go's `Header.Get` returns "" for a missing header and treats an empty
+    // value as absent for If-Match/If-None-Match/If-Range.
+    let if_match = header_str(request, header::IF_MATCH).filter(|value| !value.is_empty());
+    let if_none_match =
+        header_str(request, header::IF_NONE_MATCH).filter(|value| !value.is_empty());
+
+    // checkIfMatch / checkIfUnmodifiedSince
+    if let Some(value) = if_match {
+        if !if_match_proceeds(value) {
+            return Precondition::Failed;
+        }
+    } else if let Some(value) = header_str(request, header::IF_UNMODIFIED_SINCE)
+        && let (Some(modified), Some(date)) = (modified, parse_http_date(value))
+        && modified > date
+    {
+        return Precondition::Failed;
+    }
+
+    // checkIfNoneMatch / checkIfModifiedSince. A present but non-matching
+    // If-None-Match suppresses If-Modified-Since, per RFC 7232 §6.
+    if let Some(value) = if_none_match {
+        if if_none_match_matches(value) {
+            return Precondition::NotModified;
+        }
+    } else if let Some(value) = header_str(request, header::IF_MODIFIED_SINCE)
+        && let (Some(modified), Some(date)) = (modified, parse_http_date(value))
+        && modified <= date
+    {
+        return Precondition::NotModified;
+    }
+
+    let range = header_str(request, header::RANGE).filter(|value| !value.is_empty());
+    let range = match range {
+        Some(value) => match header_str(request, header::IF_RANGE) {
+            Some(if_range) if !if_range.is_empty() && !if_range_allows(if_range, modified) => None,
+            _ => Some(value.to_owned()),
+        },
+        None => None,
+    };
+    Precondition::Proceed(range)
+}
+
+/// Go's `checkIfMatch` for a resource without an `ETag`: `*` proceeds,
+/// any other (well-formed) tag list can never match and yields `412`.
+fn if_match_proceeds(value: &str) -> bool {
+    let mut rest = value;
+    loop {
+        rest = trim_ows(rest);
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next;
+            continue;
+        }
+        if rest.starts_with('*') {
+            return true;
+        }
+        match scan_etag(rest) {
+            Some((_, next)) => rest = next,
+            None => return false,
+        }
+    }
+}
+
+/// Go's `checkIfNoneMatch` for a resource without an `ETag`: only `*` matches.
+fn if_none_match_matches(value: &str) -> bool {
+    let mut rest = value;
+    loop {
+        rest = trim_ows(rest);
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next;
+            continue;
+        }
+        if rest.starts_with('*') {
+            return true;
+        }
+        match scan_etag(rest) {
+            Some((_, next)) => rest = next,
+            None => return false,
+        }
+    }
+}
+
+/// Go's `checkIfRange`: a date form only applies the range when it equals the
+/// representation's mtime (whole seconds); an `ETag` form never matches.
+fn if_range_allows(value: &str, modified: Option<DateTime<Utc>>) -> bool {
+    if scan_etag(value).is_some() {
+        return false;
+    }
+    let Some(modified) = modified else {
+        return false;
+    };
+    parse_http_date(value).is_some_and(|date| date.timestamp() == modified.timestamp())
+}
+
+/// Scans one `ETag` at the start of `value` (`scanETag` in Go), returning the
+/// tag and the unconsumed remainder.
+fn scan_etag(value: &str) -> Option<(&str, &str)> {
+    let value = trim_ows(value);
+    let start = if value.starts_with("W/") { 2 } else { 0 };
+    let bytes = value.as_bytes();
+    if bytes.len() < start + 2 || bytes[start] != b'"' {
+        return None;
+    }
+    for (offset, byte) in bytes.iter().enumerate().skip(start + 1) {
+        match *byte {
+            b'"' => return Some((&value[..=offset], &value[offset + 1..])),
+            // etagc = %x21 / %x23-7E / obs-text
+            0x21 | 0x23..=0x7e | 0x80..=0xff => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+/// Parses the three date formats Go's `http.ParseTime` accepts.
+fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
+    const FORMATS: [&str; 3] = [
+        // net/http.TimeFormat (RFC 1123, GMT)
+        "%a, %d %b %Y %H:%M:%S GMT",
+        // net/http.RFC850 (obsolete RFC 850, two-digit year)
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        // net/http.ANSIC
+        "%a %b %e %H:%M:%S %Y",
+    ];
+    for format in FORMATS {
+        if let Ok(value) = NaiveDateTime::parse_from_str(value, format) {
+            return Some(value.and_utc());
+        }
+    }
+    None
+}
+
+/// Formats `Last-Modified` exactly like Go's `http.TimeFormat`.
+fn format_http_date(value: DateTime<Utc>) -> String {
+    value.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+fn truncate_to_second(value: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(value.timestamp(), 0).unwrap_or(value)
+}
+
+fn header_str(request: &Request, name: HeaderName) -> Option<&str> {
+    request
+        .headers()
+        .get(&name)
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A satisfiable byte range, in Go's `httpRange` shape (`start` + `length`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteRange {
+    start: u64,
+    length: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeError {
+    /// Malformed `Range` header.
+    Invalid,
+    /// Well-formed but nothing overlaps the representation.
+    NoOverlap,
+}
+
+/// Go's `parseRange`: first overlapping range list wins, unsatisfiable ranges
+/// are dropped unless none remains (`errNoOverlap`).
+fn parse_range(header: Option<&str>, size: u64) -> Result<Vec<ByteRange>, RangeError> {
+    let Some(value) = header else {
+        return Ok(Vec::new());
+    };
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(ranges) = value.strip_prefix("bytes=") else {
+        return Err(RangeError::Invalid);
+    };
+
+    let mut parsed = Vec::new();
+    let mut no_overlap = false;
+    for part in ranges.split(',') {
+        let part = trim_ows(part);
+        if part.is_empty() {
+            continue;
+        }
+        let Some((start, end)) = part.split_once('-') else {
+            return Err(RangeError::Invalid);
+        };
+        let start = trim_ows(start);
+        let end = trim_ows(end);
+        if start.is_empty() {
+            // `<suffix-length>`: last `end` bytes.
+            if end.is_empty() || end.starts_with('-') {
+                return Err(RangeError::Invalid);
+            }
+            let suffix = parse_range_int(end)?;
+            let suffix = suffix.min(size);
+            parsed.push(ByteRange {
+                start: size - suffix,
+                length: suffix,
+            });
+            continue;
+        }
+
+        let from = parse_range_int(start)?;
+        if from >= size {
+            no_overlap = true;
+            continue;
+        }
+        if end.is_empty() {
+            parsed.push(ByteRange {
+                start: from,
+                length: size - from,
+            });
+            continue;
+        }
+        let to = parse_range_int(end)?;
+        if from > to {
+            return Err(RangeError::Invalid);
+        }
+        let to = to.min(size - 1);
+        parsed.push(ByteRange {
+            start: from,
+            length: to - from + 1,
+        });
+    }
+
+    if no_overlap && parsed.is_empty() {
+        return Err(RangeError::NoOverlap);
+    }
+    Ok(parsed)
+}
+
+fn parse_range_int(value: &str) -> Result<u64, RangeError> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .map(|value| value as u64)
+        .ok_or(RangeError::Invalid)
+}
+
+/// `Content-Range` value for a single range (Go's `httpRange.contentRange`).
+fn content_range(range: ByteRange, size: u64) -> String {
+    let start = range.start as i64;
+    let end = start + range.length as i64 - 1;
+    format!("bytes {start}-{end}/{size}")
+}
+
+/// Builds the `multipart/byteranges` body exactly like Go's `mime/multipart`
+/// writer (`CreatePart` + `Close`), so `Content-Length` matches as well.
+fn multipart_body(
+    ranges: &[ByteRange],
+    data: &[u8],
+    size: u64,
+    content_type: &str,
+    boundary: &str,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (index, range) in ranges.iter().enumerate() {
+        if index > 0 {
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Range: {}\r\n", content_range(*range, size)).as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+        body.extend_from_slice(b"\r\n");
+        let start = range.start as usize;
+        let end = (range.start + range.length) as usize;
+        body.extend_from_slice(&data[start..end]);
+    }
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Random 60-character hex boundary, matching the shape (and therefore the
+/// `Content-Length` contribution) of Go's `mime/multipart` boundary.
+fn multipart_boundary() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or_default();
+    let mut state = nanos
+        ^ (std::process::id() as u64).rotate_left(17)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 0x2545_f491_4f6c_dd1d;
+    }
+
+    let mut boundary = String::with_capacity(60);
+    for _ in 0..30 {
+        // xorshift64
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        boundary.push_str(&format!("{:02x}", (state & 0xff) as u8));
+    }
+    boundary
+}
+
+/// Go's `http.Error` shape for a bad `Range` request: plain-text body, the
+/// message and a newline, and no `Accept-Ranges`.
+fn range_error(mut response: Response, request: &Request, message: &str) -> Response {
+    let body = format!("{message}\n");
+    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    let headers = response.headers_mut();
+    // Go's `serveError` drops these before delegating to `http.Error`.
+    for name in [
+        header::CACHE_CONTROL,
+        header::CONTENT_ENCODING,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        headers.remove(name);
+    }
+    set_header(headers, header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    headers.remove(header::CONTENT_LENGTH);
+    set_header(headers, header::CONTENT_LENGTH, body.len().to_string());
+    if request.method() == Method::HEAD {
+        response
+    } else {
+        *response.body_mut() = Body::from(body);
+        response
+    }
+}
+
+fn set_header(headers: &mut HeaderMap, name: HeaderName, value: impl AsRef<str>) {
+    if let Ok(value) = HeaderValue::from_str(value.as_ref()) {
+        headers.insert(name, value);
+    }
 }
 
 fn file_field_contains(
@@ -295,44 +720,788 @@ fn file_field_contains(
     }
 }
 
-fn query_param(request: &Request, name: &str) -> Option<String> {
+/// Returns the first decoded `?name=` query value, like Go's `URL.Query().Get`.
+fn query_value(request: &Request, name: &str) -> Option<String> {
     let query = request.uri().query()?;
-    for pair in query.split('&') {
-        let (key, value) = pair.split_once('=')?;
-        if key == name {
-            return Some(percent_decode(value));
-        }
-    }
-    None
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
 }
 
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[index] == b'+' {
-            b' '
-        } else {
-            bytes[index]
-        });
-        index += 1;
+/// `tools/filesystem/filesystem.go:Serve` only honors `?download` when it is
+/// non-empty and parses with `strconv.ParseBool`.
+fn download_requested(request: &Request) -> bool {
+    match query_value(request, "download") {
+        Some(raw) if !raw.is_empty() => go_parse_bool(&raw).unwrap_or(false),
+        _ => false,
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+fn go_parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
         _ => None,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use axum::http::Request as HttpRequest;
+    use base64::Engine as _;
+    use ferrobase_files::{SaveOptions, Upload, storage_root};
+    use ferrobase_schema::{Collection, Field};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// 2024-05-06 07:08:09 UTC, the mtime pinned on every served file.
+    const MODIFIED_SECS: i64 = 1_714_979_289;
+    const MODIFIED_HTTP: &str = "Mon, 06 May 2024 07:08:09 GMT";
+    const EARLIER_HTTP: &str = "Sun, 05 May 2024 07:08:09 GMT";
+    const LATER_HTTP: &str = "Wed, 06 May 2026 07:08:09 GMT";
+    const TEXT_BODY: &[u8] = b"hello go oracle range body 0123456789\n";
+    const TEXT_RECORD: &str = "rec_txt_0000001";
+
+    /// 8x8 red PNG (77 bytes), detectably `image/png`.
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGO8IyfHgA0wYRUdtBIA4FYBKCgCg6AAAAAASUVORK5CYII=";
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestServer {
+        app: Arc<App>,
+        router: axum::Router,
+        data_dir: PathBuf,
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ferrobase-api-files-{label}-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    async fn test_server(label: &str) -> TestServer {
+        let data_dir = temp_dir(label);
+        let config = ferrobase_core::Config::new(&data_dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+        let app = Arc::new(app);
+        let router = crate::router::router(Arc::clone(&app));
+        TestServer {
+            app,
+            router,
+            data_dir,
+        }
+    }
+
+    async fn create_collection(
+        app: &App,
+        name: &str,
+        auth: bool,
+        protected: bool,
+        thumbs: &[&str],
+    ) -> Arc<Collection> {
+        let mut collection = if auth {
+            Collection::new_auth(name)
+        } else {
+            Collection::new_base(name)
+        };
+        collection.add_field(Field::text("title"));
+        let mut field = Field::file("doc", 0).with_option("maxSelect", json!(1));
+        if protected {
+            field = field.with_option("protected", json!(true));
+        }
+        if !thumbs.is_empty() {
+            field = field.with_option("thumbs", json!(thumbs));
+        }
+        collection.add_field(field);
+        collection.view_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+        app.collection(name).expect("persisted collection")
+    }
+
+    /// Stores `bytes` for `record_id` and pins the stored file's mtime.
+    fn save_file(
+        server: &TestServer,
+        collection: &Collection,
+        record_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> String {
+        let storage = Storage::local(&server.data_dir).expect("storage");
+        let stored = storage
+            .save(
+                &collection.id,
+                record_id,
+                Upload::new(bytes.to_vec(), name),
+                &SaveOptions::unlimited(),
+            )
+            .expect("save file");
+        let path = storage_root(&server.data_dir)
+            .join(&collection.id)
+            .join(record_id)
+            .join(&stored.name);
+        set_modified(&path, MODIFIED_SECS);
+        stored.name
+    }
+
+    fn set_modified(path: &Path, seconds: i64) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open stored file");
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(seconds as u64);
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("set mtime");
+    }
+
+    fn modified_time(seconds: i64) -> SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(seconds as u64)
+    }
+
+    async fn seed_record(
+        app: &App,
+        collection: &Collection,
+        record_id: &str,
+        filename: &str,
+        token_key: Option<&str>,
+    ) {
+        let table = quote_identifier(&collection.name);
+        let (sql, values) = match token_key {
+            Some(token_key) => (
+                format!("INSERT INTO {table} (`id`, `tokenKey`, `doc`) VALUES (?1, ?2, ?3)"),
+                vec![
+                    SqlValue::Text(record_id.to_owned()),
+                    SqlValue::Text(token_key.to_owned()),
+                    SqlValue::Text(filename.to_owned()),
+                ],
+            ),
+            None => (
+                format!("INSERT INTO {table} (`id`, `doc`) VALUES (?1, ?2)"),
+                vec![
+                    SqlValue::Text(record_id.to_owned()),
+                    SqlValue::Text(filename.to_owned()),
+                ],
+            ),
+        };
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, rusqlite::params_from_iter(values.iter())))
+            .await
+            .expect("seed record");
+    }
+
+    async fn send(
+        server: &TestServer,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        server
+            .router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .expect("request")
+    }
+
+    async fn send_get(server: &TestServer, uri: &str) -> Response {
+        send(server, Method::GET, uri, &[]).await
+    }
+
+    fn header(response: &Response, name: HeaderName) -> Option<&str> {
+        response
+            .headers()
+            .get(&name)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    async fn read_body(response: Response) -> Vec<u8> {
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    async fn text_fixture(server: &TestServer, name: &str) -> (Arc<Collection>, String) {
+        let collection = create_collection(&server.app, name, false, false, &[]).await;
+        let record_id = TEXT_RECORD;
+        let filename = save_file(server, &collection, record_id, "notes.txt", TEXT_BODY);
+        seed_record(&server.app, &collection, record_id, &filename, None).await;
+        (collection, filename)
+    }
+
+    #[tokio::test]
+    async fn get_serves_go_headers_and_no_etag() {
+        let server = test_server("get").await;
+        let (collection, filename) = text_fixture(&server, "docs_get").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        let response = send_get(&server, &uri).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            header(&response, header::CONTENT_DISPOSITION),
+            Some(format!("attachment; filename=\"{filename}\"").as_str())
+        );
+        assert_eq!(
+            header(&response, header::CACHE_CONTROL),
+            Some(mime::SERVED_CACHE_CONTROL)
+        );
+        assert_eq!(
+            header(
+                &response,
+                HeaderName::from_static("content-security-policy")
+            ),
+            Some(mime::SERVED_CONTENT_SECURITY_POLICY)
+        );
+        assert_eq!(header(&response, header::ACCEPT_RANGES), Some("bytes"));
+        assert_eq!(
+            header(&response, header::CONTENT_LENGTH),
+            Some(TEXT_BODY.len().to_string().as_str())
+        );
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+        // PocketBase's http.ServeContent never sets an ETag for stored files.
+        assert_eq!(header(&response, header::ETAG), None);
+        assert_eq!(header(&response, header::CONTENT_RANGE), None);
+        assert!(header(&response, HeaderName::from_static("x-frame-options")).is_none());
+        assert_eq!(read_body(response).await, TEXT_BODY);
+    }
+
+    #[tokio::test]
+    async fn download_query_uses_go_bool_parsing() {
+        let server = test_server("download").await;
+        let (collection, filename) = text_fixture(&server, "docs_download").await;
+        let base = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        // A non-empty, parseable `download` forces attachment; `0`/`false`
+        // keep the content-type-based disposition; a bare `download` is empty
+        // and therefore ignored (strconv.ParseBool is only called when non-empty).
+        let inline_disposition = format!("attachment; filename=\"{filename}\"");
+        for query in [
+            "?download=0",
+            "?download=false",
+            "?download",
+            "?download=bogus",
+        ] {
+            let response = send_get(&server, &format!("{base}{query}")).await;
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            assert_eq!(
+                header(&response, header::CONTENT_DISPOSITION),
+                Some(inline_disposition.as_str()),
+                "{query}"
+            );
+        }
+        // Text files are always attachments, so use an inline-servable image
+        // to verify `download=true` flips the disposition.
+        let image_collection =
+            create_collection(&server.app, "imgs_download", false, false, &[]).await;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PNG_BASE64)
+            .unwrap();
+        let image = save_file(
+            &server,
+            &image_collection,
+            "rec_img_0000001",
+            "image.png",
+            &png,
+        );
+        seed_record(
+            &server.app,
+            &image_collection,
+            "rec_img_0000001",
+            &image,
+            None,
+        )
+        .await;
+        let image_uri = format!(
+            "/api/files/{}/rec_img_0000001/{image}",
+            image_collection.name
+        );
+        let inline = send_get(&server, &image_uri).await;
+        assert_eq!(
+            header(&inline, header::CONTENT_DISPOSITION),
+            Some(format!("inline; filename=\"{image}\"").as_str())
+        );
+        let forced = send_get(&server, &format!("{image_uri}?download=true")).await;
+        assert_eq!(
+            header(&forced, header::CONTENT_DISPOSITION),
+            Some(format!("attachment; filename=\"{image}\"").as_str())
+        );
+        let ignored = send_get(&server, &format!("{image_uri}?download=no")).await;
+        assert_eq!(
+            header(&ignored, header::CONTENT_DISPOSITION),
+            Some(format!("inline; filename=\"{image}\"").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn if_modified_since_and_if_none_match_conditionals() {
+        let server = test_server("conditional").await;
+        let (collection, filename) = text_fixture(&server, "docs_conditional").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        // Matching / future If-Modified-Since -> bodyless 304 keeping the
+        // cache-relevant headers and dropping Content-Type/Content-Length.
+        for date in [MODIFIED_HTTP, LATER_HTTP] {
+            let response = send(&server, Method::GET, &uri, &[("if-modified-since", date)]).await;
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{date}");
+            assert_eq!(
+                header(&response, header::LAST_MODIFIED),
+                Some(MODIFIED_HTTP)
+            );
+            assert_eq!(
+                header(&response, header::CACHE_CONTROL),
+                Some(mime::SERVED_CACHE_CONTROL)
+            );
+            assert_eq!(
+                header(&response, header::CONTENT_DISPOSITION),
+                Some(format!("attachment; filename=\"{filename}\"").as_str())
+            );
+            assert_eq!(header(&response, header::CONTENT_TYPE), None);
+            assert_eq!(header(&response, header::CONTENT_LENGTH), None);
+            assert_eq!(header(&response, header::ACCEPT_RANGES), None);
+            assert_eq!(header(&response, header::ETAG), None);
+            assert!(read_body(response).await.is_empty());
+        }
+
+        // Older If-Modified-Since -> full 200.
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("if-modified-since", EARLIER_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // If-None-Match: * always matches a representation.
+        let response = send(&server, Method::GET, &uri, &[("if-none-match", "*")]).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+        assert_eq!(header(&response, header::CONTENT_TYPE), None);
+
+        // A specific tag can never match (no ETag exists) and, per RFC 7232,
+        // suppresses If-Modified-Since entirely.
+        for tag in ["\"abc\"", "W/\"abc\""] {
+            let response = send(
+                &server,
+                Method::GET,
+                &uri,
+                &[("if-none-match", tag), ("if-modified-since", MODIFIED_HTTP)],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{tag}");
+        }
+
+        // An empty If-None-Match value is treated as absent, so
+        // If-Modified-Since still applies.
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("if-none-match", ""), ("if-modified-since", MODIFIED_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        // Go's http.ServeContent also accepts RFC 850 and ANSI C dates.
+        for date in ["Monday, 06-May-24 07:08:09 GMT", "Mon May  6 07:08:09 2024"] {
+            let response = send(&server, Method::GET, &uri, &[("if-modified-since", date)]).await;
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{date}");
+        }
+    }
+
+    #[tokio::test]
+    async fn range_requests_match_go_semantics() {
+        let server = test_server("range").await;
+        let (collection, filename) = text_fixture(&server, "docs_range").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+        let total = TEXT_BODY.len();
+
+        // bytes=0-4
+        let response = send(&server, Method::GET, &uri, &[("range", "bytes=0-4")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header(&response, header::CONTENT_RANGE),
+            Some(format!("bytes 0-4/{total}").as_str())
+        );
+        assert_eq!(header(&response, header::CONTENT_LENGTH), Some("5"));
+        assert_eq!(header(&response, header::ACCEPT_RANGES), Some("bytes"));
+        assert_eq!(read_body(response).await, b"hello");
+
+        // suffix range bytes=-5
+        let response = send(&server, Method::GET, &uri, &[("range", "bytes=-5")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header(&response, header::CONTENT_RANGE),
+            Some(format!("bytes {}-{}/{total}", total - 5, total - 1).as_str())
+        );
+        assert_eq!(read_body(response).await, &TEXT_BODY[total - 5..]);
+
+        // open-ended range bytes=33-
+        let response = send(&server, Method::GET, &uri, &[("range", "bytes=33-")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header(&response, header::CONTENT_RANGE),
+            Some(format!("bytes 33-{}/{total}", total - 1).as_str())
+        );
+
+        // unsatisfiable -> 416 with Go's plain-text error body
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("range", format!("bytes={total}-{}", total + 10).as_str())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            header(&response, header::CONTENT_RANGE),
+            Some(format!("bytes */{total}").as_str())
+        );
+        assert_eq!(
+            header(&response, header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(header(&response, header::ACCEPT_RANGES), None);
+        assert_eq!(header(&response, header::CACHE_CONTROL), None);
+        assert_eq!(header(&response, header::LAST_MODIFIED), None);
+        assert_eq!(
+            read_body(response).await,
+            b"invalid range: failed to overlap\n"
+        );
+
+        // malformed unit/value -> 416 without Content-Range
+        let response = send(&server, Method::GET, &uri, &[("range", "items=0-1")]).await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&response, header::CONTENT_RANGE), None);
+        assert_eq!(read_body(response).await, b"invalid range\n");
+
+        // multiple ranges -> multipart/byteranges with Go's exact framing
+        let response = send(&server, Method::GET, &uri, &[("range", "bytes=0-1,3-4")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let content_type = header(&response, header::CONTENT_TYPE)
+            .expect("multipart content type")
+            .to_owned();
+        let boundary = content_type
+            .strip_prefix("multipart/byteranges; boundary=")
+            .expect("boundary");
+        assert_eq!(boundary.len(), 60);
+        let content_length: usize = header(&response, header::CONTENT_LENGTH)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = read_body(response).await;
+        assert_eq!(body.len(), content_length);
+        assert!(body.starts_with(format!("--{boundary}\r\n").as_bytes()));
+        assert!(body.ends_with(format!("\r\n--{boundary}--\r\n").as_bytes()));
+        assert!(body.windows(4).any(|window| window == b"he\r\n"));
+        assert!(body.windows(4).any(|window| window == b"lo\r\n"));
+        assert_eq!(
+            header(&send_get(&server, &uri).await, header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+
+        // If-Range with the matching date applies the range...
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("range", "bytes=0-4"), ("if-range", MODIFIED_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        // An empty If-Range is treated as absent, so the range still applies.
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("range", "bytes=0-4"), ("if-range", "")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        // ...a mismatching date or any ETag form ignores it and serves 200.
+        for value in [EARLIER_HTTP, "\"abc\"", "W/\"abc\""] {
+            let response = send(
+                &server,
+                Method::GET,
+                &uri,
+                &[("range", "bytes=0-4"), ("if-range", value)],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{value}");
+            assert_eq!(read_body(response).await, TEXT_BODY);
+        }
+
+        // If-Match without a current ETag -> 412; If-Match: * proceeds.
+        let response = send(&server, Method::GET, &uri, &[("if-match", "\"abc\"")]).await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(header(&response, header::CONTENT_LENGTH), Some("0"));
+        assert!(read_body(response).await.is_empty());
+        let response = send(&server, Method::GET, &uri, &[("if-match", "*")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("if-unmodified-since", EARLIER_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let response = send(
+            &server,
+            Method::GET,
+            &uri,
+            &[("if-unmodified-since", LATER_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn head_keeps_metadata_without_body() {
+        let server = test_server("head").await;
+        let (collection, filename) = text_fixture(&server, "docs_head").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        let response = send(&server, Method::HEAD, &uri, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, header::CONTENT_LENGTH),
+            Some(TEXT_BODY.len().to_string().as_str())
+        );
+        assert_eq!(header(&response, header::ACCEPT_RANGES), Some("bytes"));
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+        assert!(read_body(response).await.is_empty());
+
+        let response = send(&server, Method::HEAD, &uri, &[("range", "bytes=0-4")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&response, header::CONTENT_LENGTH), Some("5"));
+        assert_eq!(
+            header(&response, header::CONTENT_RANGE),
+            Some(format!("bytes 0-4/{}", TEXT_BODY.len()).as_str())
+        );
+        assert!(read_body(response).await.is_empty());
+
+        let response = send(
+            &server,
+            Method::HEAD,
+            &uri,
+            &[("if-modified-since", MODIFIED_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert!(read_body(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn protected_files_check_auth_before_validators() {
+        let server = test_server("protected").await;
+        let collection = create_collection(&server.app, "docs_protected", true, true, &[]).await;
+        let record_id = "rec_prot_0000001";
+        let token_key = "tokey_protected_0000000000000000000000000001";
+        let filename = save_file(
+            &server,
+            &collection,
+            record_id,
+            "secret.txt",
+            b"top secret\n",
+        );
+        seed_record(
+            &server.app,
+            &collection,
+            record_id,
+            &filename,
+            Some(token_key),
+        )
+        .await;
+        let uri = format!("/api/files/{}/{record_id}/{filename}", collection.name);
+
+        // Unauthorized requests are rejected before storage/validators are
+        // touched: no Last-Modified/Accept-Ranges/Cache-Control leak and no
+        // 304 for a conditional request.
+        for headers in [
+            vec![],
+            vec![("if-modified-since", MODIFIED_HTTP)],
+            vec![("if-none-match", "*")],
+        ] {
+            let response = send(&server, Method::GET, &uri, &headers).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(header(&response, header::LAST_MODIFIED), None);
+            assert_eq!(header(&response, header::ACCEPT_RANGES), None);
+            assert_eq!(header(&response, header::CACHE_CONTROL), None);
+            assert_eq!(header(&response, header::ETAG), None);
+            assert_eq!(header(&response, header::CONTENT_DISPOSITION), None);
+            // PocketBase only deletes X-Frame-Options once a file is served;
+            // early rejections keep the global middleware value.
+            assert_eq!(
+                header(&response, HeaderName::from_static("x-frame-options")),
+                Some("SAMEORIGIN")
+            );
+        }
+        let response = send_get(&server, &format!("{uri}?token=not-a-token")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let options = collection.options.as_auth().expect("auth options");
+        let token = ferrobase_auth::file_token::sign_file_token(
+            record_id,
+            &collection.id,
+            token_key,
+            &options.file_token.secret,
+            Duration::from_secs(180),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+        let authorized_uri = format!("{uri}?token={token}");
+        let response = send_get(&server, &authorized_uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, b"top secret\n");
+
+        let response = send(
+            &server,
+            Method::GET,
+            &authorized_uri,
+            &[("if-modified-since", MODIFIED_HTTP)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+    }
+
+    #[tokio::test]
+    async fn thumbnails_use_the_stored_thumb_metadata() {
+        let server = test_server("thumb").await;
+        let collection =
+            create_collection(&server.app, "docs_thumb", false, false, &["100x100"]).await;
+        let record_id = "rec_thumb_000001";
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PNG_BASE64)
+            .unwrap();
+        let filename = save_file(&server, &collection, record_id, "image.png", &png);
+        seed_record(&server.app, &collection, record_id, &filename, None).await;
+        let uri = format!("/api/files/{}/{record_id}/{filename}", collection.name);
+
+        // First request creates the thumbnail on disk, like PocketBase.
+        let response = send_get(&server, &format!("{uri}?thumb=100x100")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let thumb_name = format!("100x100_{filename}");
+        assert_eq!(
+            header(&response, header::CONTENT_DISPOSITION),
+            Some(format!("inline; filename=\"{thumb_name}\"").as_str())
+        );
+        assert_eq!(header(&response, header::CONTENT_TYPE), Some("image/png"));
+        let thumb_body = read_body(response).await;
+        assert!(!thumb_body.is_empty());
+        assert_ne!(thumb_body, png);
+
+        let thumb_path = storage_root(&server.data_dir)
+            .join(&collection.id)
+            .join(record_id)
+            .join(format!("thumbs_{filename}"))
+            .join(&thumb_name);
+        assert!(thumb_path.exists(), "thumbnail stored on disk");
+
+        // Last-Modified is the thumbnail's mtime, not the original's.
+        set_modified(&thumb_path, MODIFIED_SECS + 60);
+        let response = send_get(&server, &format!("{uri}?thumb=100x100")).await;
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(format_http_date(modified_time(MODIFIED_SECS + 60).into()).as_str())
+        );
+        assert_eq!(
+            header(&response, header::CONTENT_LENGTH),
+            Some(thumb_body.len().to_string().as_str())
+        );
+        assert_eq!(header(&response, header::ACCEPT_RANGES), Some("bytes"));
+
+        // If-Modified-Since on the thumb uses the thumb mtime.
+        let response = send(
+            &server,
+            Method::GET,
+            &format!("{uri}?thumb=100x100"),
+            &[(
+                "if-modified-since",
+                format_http_date(modified_time(MODIFIED_SECS + 60).into()).as_str(),
+            )],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        // Unlisted thumb sizes and non-image files silently serve the original.
+        for query in ["?thumb=999x999", "?thumb=bogus"] {
+            let response = send_get(&server, &format!("{uri}{query}")).await;
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            assert_eq!(
+                header(&response, header::CONTENT_DISPOSITION),
+                Some(format!("inline; filename=\"{filename}\"").as_str()),
+                "{query}"
+            );
+            assert_eq!(
+                header(&response, header::LAST_MODIFIED),
+                Some(MODIFIED_HTTP),
+                "{query}"
+            );
+        }
+
+        let text_collection =
+            create_collection(&server.app, "docs_thumb_text", false, false, &[]).await;
+        let text_record = "rec_thumb_text_1";
+        let text_name = save_file(
+            &server,
+            &text_collection,
+            text_record,
+            "plain.txt",
+            TEXT_BODY,
+        );
+        seed_record(&server.app, &text_collection, text_record, &text_name, None).await;
+        let response = send_get(
+            &server,
+            &format!(
+                "/api/files/{}/{text_record}/{text_name}?thumb=100x100",
+                text_collection.name
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, header::CONTENT_DISPOSITION),
+            Some(format!("attachment; filename=\"{text_name}\"").as_str())
+        );
+        assert_eq!(read_body(response).await, TEXT_BODY);
     }
 }

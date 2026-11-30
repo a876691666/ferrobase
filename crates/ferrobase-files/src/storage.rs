@@ -200,6 +200,11 @@ pub struct ThumbFileInfo {
     pub content_type: String,
     /// Thumbnail size in bytes.
     pub size: i64,
+    /// Last modification time of the stored thumbnail, when available.
+    ///
+    /// PocketBase serves thumbnails as regular files, so this is the value
+    /// `Last-Modified`/`If-Modified-Since` must use for `?thumb=` responses.
+    pub modified: Option<SystemTime>,
 }
 
 /// Returns the storage root for a PocketBase data directory
@@ -553,6 +558,7 @@ impl Storage {
                 key,
                 content_type: attributes.content_type,
                 size: attributes.size,
+                modified: attributes.modified,
             }));
         }
 
@@ -565,12 +571,41 @@ impl Storage {
             &WriteOptions::new(thumbnail.content_type.clone()),
         )?;
 
+        // Re-read the stored object so the returned metadata (and, notably,
+        // the mtime used by HTTP validators) is the one of the bytes now on
+        // disk, exactly like a subsequent `read_thumb`.
+        let attributes = self.store.attributes(&key)?;
         Ok(Some(ThumbFileInfo {
             name,
             key,
-            content_type: thumbnail.content_type,
-            size: thumbnail.data.len() as i64,
+            content_type: attributes.content_type,
+            size: attributes.size,
+            modified: attributes.modified,
         }))
+    }
+
+    /// Reads a thumbnail that [`Storage::ensure_thumb`] already created.
+    ///
+    /// Returns [`StorageError::NotFound`] when the thumbnail does not exist
+    /// (the download handler falls back to the original file in that case).
+    pub fn read_thumb(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        size: &ThumbSize,
+    ) -> Result<StoredFileData> {
+        let key = thumb_key(collection_id, record_id, filename, size)?;
+        let name = thumbs::thumb_filename(size, filename);
+        let object = self.store.read(&key)?;
+        Ok(StoredFileData {
+            name,
+            data: object.data,
+            content_type: object.attributes.content_type,
+            size: object.attributes.size,
+            modified: object.attributes.modified,
+            original_name: None,
+        })
     }
 
     /// Copies a stored object, preserving content type and metadata.

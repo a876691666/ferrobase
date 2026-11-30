@@ -128,7 +128,36 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   the flat PocketBase field JSON and making `protected`/`thumbs`/`mimeTypes`
   effective for collections created through the API.
 - Live test: unprotected text file `200` with correct headers; missing file
-  `404 {"message":"File not found."}`; protected field without a token `403`.
+  `404 {"message":"File not found."}`; protected field without a token `403`
+  (changed to Go's generic `404` by the conditional-responses pass below).
+
+## 2026-11-30 — file conditional responses (M4)
+
+- `GET/HEAD /api/files/{collection}/{record}/{filename}` now reproduces Go's
+  `http.ServeContent` contract end to end: `Last-Modified` from the served
+  file's mtime (thumbnail mtime for `?thumb=`), `Accept-Ranges`, `Range`
+  (`206`, suffix/open ranges, `multipart/byteranges`, Go's `416` error shape),
+  `If-Range`, `If-Match`/`If-Unmodified-Since` (`412`), `If-None-Match` /
+  `If-Modified-Since` (bodyless `304` keeping `Last-Modified`, `Cache-Control`,
+  `Content-Disposition` and the CSP while dropping `Content-Type` /
+  `Content-Length`), and `HEAD` with full metadata but no body. Stored files
+  never emit an `ETag`, matching PocketBase.
+- `?thumb=` now goes through `Storage::ensure_thumb` + `read_thumb` so the
+  lazily stored thumbnail's own sidecar/mtime is served (and its
+  `100x100_<name>` filename is used in `Content-Disposition`), instead of
+  serving in-memory bytes with the original file's mtime.
+- Protected files now answer the generic `404` (Go's `CanAccessRecord`
+  failure), not `403`, and the token is verified against the record's
+  `tokenKey` read directly (`row_to_record` redacts that hidden field, so the
+  previous record-map lookup always failed).
+- Verified with a live differential run against the Go v0.42.3 oracle sharing
+  the same `pb_data`/storage bytes: **37/37** conditional/range/thumbnail/
+  unauthorized cases match on status and headers (only the HTTP/1.1 `416`
+  reason phrase differs: hyper's "Range Not Satisfiable" vs Go's "Requested
+  Range Not Satisfiable").
+- Known gaps: protected files still require a file token even when the
+  collection's `viewRule` would grant access (Go evaluates the view rule);
+  missing-record/field 404 bodies keep Ferrobase's "File not found." message.
 
 ## 2026-11-30 — relations: record `expand`
 
