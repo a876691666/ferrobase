@@ -8,7 +8,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_realtime::{
-    BrokerError, Client, RealtimeSse, SubscribeForm, ValidationError, sse_response_headers,
+    BrokerError, CLIENT_IP_METADATA_KEY, Client, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC,
+    RealtimeSse, SubscribeForm, ValidationError, sse_response_headers,
 };
 use serde_json::json;
 
@@ -29,6 +30,11 @@ pub(crate) async fn dispatch(State(app): State<Arc<App>>, request: Request) -> R
 
 async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
     let client = Arc::new(Client::new());
+    // PocketBase stores the connection IP so the OAuth2 redirect relay can
+    // compare it with the redirect request IP.
+    if let Some(ip) = crate::request_log::client_ip(&app, &request) {
+        client.set_metadata(CLIENT_IP_METADATA_KEY, serde_json::json!(ip));
+    }
     if let Some(auth) = request.extensions().get::<AuthContext>() {
         client.set_auth_id(Some(auth.record.id.clone()));
         client.set_metadata("fbSuperuser", serde_json::json!(auth.record.is_superuser()));
@@ -57,6 +63,8 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
         .extensions()
         .get::<AuthContext>()
         .map(|auth| auth.record.id.clone());
+    // Captured before the request body is consumed.
+    let client_ip = crate::request_log::client_ip(&app, &request);
     let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
         Ok(body) => body,
         Err(_) => return bad_request().into_response(),
@@ -71,6 +79,19 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
         Ok(form) => form,
         Err(error) => return validation_error(error).into_response(),
     };
+
+    // Store the IP of the first `@oauth2` subscription request so the redirect
+    // relay can fall back to it when the connection IP changed (PocketBase
+    // `realtimeSetSubscriptions`).
+    let subscriptions = validated.subscriptions().to_vec();
+    if subscriptions.len() == 1
+        && subscriptions[0] == OAUTH2_TOPIC
+        && let Ok(client) = app.realtime_broker().client_by_id(validated.client_id())
+        && client.subscription_count() == 0
+        && let Some(ip) = client_ip
+    {
+        client.set_metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, json!(ip));
+    }
 
     match app.realtime_broker().update_subscriptions(
         validated.client_id(),

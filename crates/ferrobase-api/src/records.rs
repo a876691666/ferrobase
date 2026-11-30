@@ -445,6 +445,210 @@ async fn update(
     }
 }
 
+/// Creates a record bypassing the collection CRUD rules and without file
+/// uploads.
+///
+/// This is the Rust counterpart of PocketBase's `processInternalRequest` call
+/// to `POST /api/collections/{collection}/records` (used by the OAuth2 flow):
+/// field validation errors keep the regular `Failed to create record.` envelope
+/// and the realtime `create` event is broadcast.
+pub(crate) async fn create_record_internal(
+    app: &App,
+    collection: &Collection,
+    mut data: Map<String, Value>,
+) -> Result<Map<String, Value>, ApiError> {
+    sanitize_input(&mut data);
+    prepare_auth_values(collection, &mut data, true);
+    if !data.contains_key("id") {
+        data.insert("id".to_owned(), json!(generate_id(collection)));
+    }
+    let record_id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let now = now_timestamp();
+    if collection.field("created").is_some() {
+        data.insert("created".to_owned(), json!(now));
+    }
+    if collection.field("updated").is_some() {
+        data.insert("updated".to_owned(), json!(now));
+    }
+
+    if let Err(errors) = collection.validate_record_values(&data) {
+        return Err(validation_errors(errors, "Failed to create record."));
+    }
+    let constraint_errors = validate_storage_constraints(app, collection, &data, None).await;
+    if !constraint_errors.is_empty() {
+        return Err(validation_errors(
+            constraint_errors,
+            "Failed to create record.",
+        ));
+    }
+
+    let sql = insert_sql(collection, &data);
+    let values = sql_values(collection, &data);
+    let collection_for_query = Arc::new(collection.clone());
+    let id_for_query = record_id.clone();
+    let result = app
+        .db()
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+
+    match result {
+        Ok(Some(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            broadcast_record(
+                app,
+                collection,
+                &record,
+                ferrobase_realtime::RecordAction::Create,
+            )
+            .await;
+            Ok(record)
+        }
+        Ok(None) => Err(ApiError::internal(
+            "Something went wrong while processing your request.",
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "internal record create failed");
+            Err(ApiError::bad_request("Failed to create record."))
+        }
+    }
+}
+
+/// Reads the hidden `password`/`tokenKey` columns of an auth record.
+async fn load_raw_auth_columns(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+) -> Result<Option<(String, String)>, ApiError> {
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT password, tokenKey FROM {table} WHERE id = ?1");
+    let id = id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "internal record auth columns load failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })
+}
+
+/// Applies a partial update bypassing the collection CRUD rules and without
+/// file uploads (the OAuth2 flow's record update path).
+pub(crate) async fn update_record_internal(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    patch: Map<String, Value>,
+) -> Result<Map<String, Value>, ApiError> {
+    let table = quote_identifier(&collection.name);
+    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
+    let id_for_query = id.to_owned();
+    let collection_for_query = Arc::new(collection.clone());
+    let existing = app
+        .db()
+        .with_conn(move |conn| {
+            query_one(
+                conn,
+                &select_sql,
+                &[SqlValue::Text(id_for_query)],
+                &collection_for_query,
+            )
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "internal record load failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+
+    let Some(mut existing) = existing else {
+        return Err(ApiError::not_found());
+    };
+
+    // `query_one` hides the `password` and `tokenKey` columns of auth
+    // collections. Restore them for the validation pass so that a partial
+    // update does not fail the required-password check (the existing values are
+    // kept as-is unless the patch replaces them).
+    if collection.collection_type == ferrobase_schema::CollectionType::Auth
+        && let Ok(Some(raw)) = load_raw_auth_columns(app, collection, id).await
+    {
+        existing
+            .entry("password".to_owned())
+            .or_insert_with(|| json!(raw.0));
+        existing
+            .entry("tokenKey".to_owned())
+            .or_insert_with(|| json!(raw.1));
+    }
+
+    let mut merged = existing;
+    for (key, value) in patch {
+        merged.insert(key, value);
+    }
+    sanitize_input(&mut merged);
+    prepare_auth_values(collection, &mut merged, false);
+    merged.insert("id".to_owned(), json!(id));
+    if collection.field("updated").is_some() {
+        merged.insert("updated".to_owned(), json!(now_timestamp()));
+    }
+
+    if let Err(errors) = collection.validate_record_values(&merged) {
+        return Err(validation_errors(errors, "Failed to update record."));
+    }
+    let constraint_errors = validate_storage_constraints(app, collection, &merged, Some(id)).await;
+    if !constraint_errors.is_empty() {
+        return Err(validation_errors(
+            constraint_errors,
+            "Failed to update record.",
+        ));
+    }
+
+    let (sql, values) = update_sql(collection, &merged, id);
+    let collection_for_query = Arc::new(collection.clone());
+    let id_for_query = id.to_owned();
+    let result = app
+        .db()
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+
+    match result {
+        Ok(Some(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            broadcast_record(
+                app,
+                collection,
+                &record,
+                ferrobase_realtime::RecordAction::Update,
+            )
+            .await;
+            Ok(record)
+        }
+        Ok(None) => Err(ApiError::not_found()),
+        Err(error) => {
+            tracing::warn!(%error, "internal record update failed");
+            Err(ApiError::bad_request("Failed to update record."))
+        }
+    }
+}
+
 async fn delete(
     State(app): State<Arc<App>>,
     collection: Arc<Collection>,

@@ -331,6 +331,18 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// Resolves the client IP addressed by PocketBase's `RequestEvent.RealIP`:
+/// the configured trusted proxy headers first, then the connection address.
+pub(crate) fn client_ip(app: &App, request: &Request) -> Option<String> {
+    let settings = app.settings();
+    real_ip(request.headers(), &settings.trusted_proxy).or_else(|| {
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip().to_string())
+    })
+}
+
 /// Resolves the client IP from the configured trusted proxy headers.
 ///
 /// Mirrors `core.RequestEvent.RealIP`: uses the last occurrence of each trusted

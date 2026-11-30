@@ -37,6 +37,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/health", any(health_dispatch))
         .route("/api/realtime", any(crate::realtime::dispatch))
+        .route("/api/oauth2-redirect", any(crate::oauth2_api::redirect))
         .route("/api/settings", any(crate::settings_api::dispatch))
         .route("/api/collections", any(crate::collections::root))
         .route("/api/collections/import", any(crate::collections::import))
@@ -82,6 +83,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/api/collections/{collection}/auth-with-password",
             any(crate::auth_api::with_password),
+        )
+        .route(
+            "/api/collections/{collection}/auth-with-oauth2",
+            any(crate::oauth2_api::with_oauth2),
         )
         .route(
             "/api/collections/{collection}/request-otp",
