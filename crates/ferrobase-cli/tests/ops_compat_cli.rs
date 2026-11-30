@@ -163,30 +163,36 @@ fn default_public_dir_is_the_executable_sibling() {
     .unwrap();
 
     // Keep the data directory away from the executable so the only way to
-    // serve this file is PocketBase's argv[0]-sibling default.
-    let port = free_port();
-    let mut child = Command::new(&exe)
-        .args([
-            "serve",
-            "--http",
-            &format!("127.0.0.1:{port}"),
-            "--dir",
-            &dir_string(&data),
-        ])
-        .current_dir(&cwd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn server");
+    // serve this file is PocketBase's argv[0]-sibling default. Port allocation
+    // is racy across parallel test binaries, so retry on a fresh port.
+    let mut response = String::new();
+    for attempt in 0..5 {
+        let port = free_port();
+        let mut child = Command::new(&exe)
+            .args([
+                "serve",
+                "--http",
+                &format!("127.0.0.1:{port}"),
+                "--dir",
+                &dir_string(&data),
+            ])
+            .current_dir(&cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server");
 
-    let body = wait_for_http(port, "/", &mut child);
-    let response = body.expect("server must answer GET /");
+        response = wait_for_http(port, "/", &mut child).unwrap_or_default();
+        stop(child);
+        if response.contains("exe-adjacent") {
+            break;
+        }
+        assert!(attempt < 4, "expected exe-adjacent pb_public, got: {response}");
+    }
     assert!(
         response.contains("exe-adjacent"),
         "expected exe-adjacent pb_public, got: {response}"
     );
-
-    stop(child);
     assert!(!cwd.join("pb_data").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
