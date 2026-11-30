@@ -6,8 +6,10 @@ runtime**.
 
 - Compatibility target: **PocketBase v0.42.3** (`022d53e` in the reference tree)
 - License: MIT
-- Status: **M0 complete** (bootstrap + `/api/health` wire parity + typed hooks).
-  Not yet usable as a BaaS; see the roadmap.
+- Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
+  filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
+  Differential oracle: 33/33; Playwright admin suite: 15/15. See
+  [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
 
 ## Why
 
