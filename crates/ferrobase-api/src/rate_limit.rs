@@ -676,12 +676,8 @@ mod tests {
 
     #[tokio::test]
     async fn otp_attempt_limiter_allows_five_and_blocks_the_sixth_per_record_and_ip() {
-        let (app, _router) = app_with_rules(
-            vec![rule("/api/health", "", 60, 1)],
-            Vec::new(),
-            Vec::new(),
-        )
-        .await;
+        let (app, _router) =
+            app_with_rules(vec![rule("/api/health", "", 60, 1)], Vec::new(), Vec::new()).await;
         let state = RateLimitState::new(app);
         let now = 1_700_000_000;
 

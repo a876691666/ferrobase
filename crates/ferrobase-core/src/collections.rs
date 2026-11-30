@@ -101,7 +101,6 @@ fn apply_pocketbase_collection_save_hooks(new: &mut Collection, old: Option<&Col
     if auth_rule_changed && let Ok(options) = new.options.as_auth_mut() {
         options.rotate_auth_token_secret();
     }
-
 }
 
 /// Unwraps a [`ferrobase_schema::SchemaError::ValidationErrors`] that the sync

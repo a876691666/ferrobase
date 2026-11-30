@@ -66,7 +66,7 @@ pub(crate) async fn truncate(
     }
 
     let Some(collection) = app.collection(&name) else {
-        return ApiError::not_found().into_response();
+        return ApiError::not_found_row().into_response();
     };
     if collection.collection_type == CollectionType::View {
         return ApiError::bad_request(
@@ -193,7 +193,9 @@ fn collection_sort_key(collection: &Collection, field: &str) -> String {
 fn view(app: &App, name: &str) -> Response {
     match app.collection(name) {
         Some(collection) => Json(collection.to_api_value()).into_response(),
-        None => ApiError::not_found().into_response(),
+        // Go's `FindCollectionByNameOrId` returned `sql.ErrNoRows`, which the
+        // request log records as the raw 404 detail.
+        None => ApiError::not_found_row().into_response(),
     }
 }
 
@@ -252,7 +254,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
 
 async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> Response {
     let Some(old) = app.collection(&name) else {
-        return ApiError::not_found().into_response();
+        return ApiError::not_found_row().into_response();
     };
     let Some(patch) = read_json(request).await else {
         return ApiError::bad_request(
@@ -331,7 +333,7 @@ fn auth_token_secret(collection: &Collection) -> &str {
 
 async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
     let Some(collection) = app.collection(name) else {
-        return ApiError::not_found().into_response();
+        return ApiError::not_found_row().into_response();
     };
 
     if collection.system {
@@ -2714,6 +2716,47 @@ mod tests {
             .collect();
         stored.sort();
         assert_eq!(published, stored);
+    }
+
+    /// A missing collection row is a `sql.ErrNoRows` lookup in Go; the request
+    /// log records the raw driver error while the response stays the generic
+    /// 404 envelope.
+    #[tokio::test]
+    async fn missing_collection_logs_sql_no_rows() {
+        let (router, _app, superuser) = test_router().await;
+
+        for method in [Method::GET, Method::PATCH, Method::DELETE] {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method.clone())
+                        .uri("/api/collections/nope")
+                        .header(axum::http::header::AUTHORIZATION, &superuser)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+            let details = response
+                .extensions()
+                .get::<crate::error::ErrorLogData>()
+                .map(|log| log.details.clone())
+                .unwrap_or(Value::Null);
+            assert_eq!(details, json!("sql: no rows in result set"), "{method}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({
+                    "status": 404,
+                    "message": "The requested resource wasn't found.",
+                    "data": {},
+                }),
+                "{method}"
+            );
+        }
     }
 }
 

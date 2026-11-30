@@ -83,6 +83,16 @@ impl ApiError {
         )
     }
 
+    /// PocketBase's 404 for a failed row lookup (`sql.ErrNoRows`).
+    ///
+    /// Go wraps the driver error in `NotFoundError("", err)`, so the response
+    /// envelope is the generic one but the request log records the raw
+    /// `sql: no rows in result set` detail.
+    #[must_use]
+    pub fn not_found_row() -> Self {
+        Self::not_found().with_raw_data(json!("sql: no rows in result set"))
+    }
+
     /// PocketBase's catch-all 404 payload (`ErrFileNotFound`).
     #[must_use]
     pub fn file_not_found() -> Self {
@@ -176,6 +186,15 @@ fn flatten_validation_details(data: &Value) -> Value {
     match data {
         Value::Object(map) => {
             if map.contains_key("code") && map.contains_key("message") {
+                // `validation_values_mismatch` is the one PocketBase message
+                // whose *raw* text is already sentenized ("Values don't
+                // match."); Go logs `validation.Error.Error()` verbatim.
+                if map.get("code").and_then(Value::as_str) == Some("validation_values_mismatch") {
+                    return map
+                        .get("message")
+                        .cloned()
+                        .unwrap_or(Value::String("Values don't match.".to_owned()));
+                }
                 return match map.get("message").and_then(Value::as_str) {
                     Some(message) => Value::String(raw_validation_message(message)),
                     None => Value::Null,
@@ -359,5 +378,40 @@ mod tests {
             .expect("log extension");
         assert_eq!(log.message, "The requested resource wasn't found.");
         assert_eq!(log.details, Value::Null);
+    }
+
+    #[test]
+    fn missing_row_not_found_logs_the_driver_error() {
+        let response = ApiError::not_found_row().into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let log = response
+            .extensions()
+            .get::<ErrorLogData>()
+            .expect("log extension");
+        assert_eq!(log.message, "The requested resource wasn't found.");
+        assert_eq!(log.details, json!("sql: no rows in result set"));
+    }
+
+    #[test]
+    fn values_mismatch_keeps_go_raw_message_casing() {
+        // Go's `validation_values_mismatch` raw text is already sentenized
+        // ("Values don't match."); the generic inverse-sentenize transformation
+        // must not lowercase it.
+        let error = ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Failed to create record.",
+            json!({
+                "passwordConfirm": {
+                    "code": "validation_values_mismatch",
+                    "message": "Values don't match.",
+                }
+            }),
+        );
+        let response = error.into_response();
+        let log = response.extensions().get::<ErrorLogData>().unwrap();
+        assert_eq!(
+            log.details,
+            json!({"passwordConfirm": "Values don't match."})
+        );
     }
 }

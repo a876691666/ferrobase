@@ -728,6 +728,15 @@ impl BackupManager {
         self.filesystem.download(key)
     }
 
+    /// Downloads a backup archive together with its metadata.
+    ///
+    /// Mirrors Go's `fsys.GetReader`: the returned info carries the blob's
+    /// modification time and size, which the download endpoint uses for
+    /// `Last-Modified` and conditional/range requests.
+    pub fn download_with_info(&self, key: &str) -> Result<(BackupFileInfo, Vec<u8>)> {
+        self.filesystem.download_with_info(key)
+    }
+
     /// Downloads a backup archive to `destination`.
     pub fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
         self.filesystem.download_to(key, destination)

@@ -48,7 +48,9 @@ pub(crate) async fn item(
 
     match with_store(&app, |store| store.find(&id)) {
         Ok(Some(entry)) => Json(entry).into_response(),
-        Ok(None) => ApiError::not_found().into_response(),
+        // Go's `FindLogById` returns `sql.ErrNoRows`, which the request log
+        // records as the raw 404 detail.
+        Ok(None) => ApiError::not_found_row().into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -189,7 +191,7 @@ async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
         match compile_log_filter(&filter) {
             Ok(predicate) => query.predicate = predicate,
             // Go's `logsList` wraps the parse error with `BadRequestError("", err)`.
-            Err(error) => return api_bad_request(error.to_string()),
+            Err(error) => return api_bad_request(error.go_message()),
         }
     }
 
@@ -245,7 +247,7 @@ async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
             // Go's `logsStats` uses an explicit `Invalid filter format.` message.
             Err(error) => {
                 return ApiError::bad_request("Invalid filter format.")
-                    .with_raw_data(Value::String(error.to_string()))
+                    .with_raw_data(Value::String(error.go_message()))
                     .into_response();
             }
         }
@@ -301,19 +303,20 @@ impl Resolver for LogFilterResolver {
                 Ok(ResolvedField::expression("`data`").with_null_fallback(NullFallback::Disabled))
             }
             _ if identifier.starts_with("data.") => {
+                // Go renders log filters against `search.SimpleFieldResolver`,
+                // whose diagnostics say `failed to resolve field "x"` (unlike
+                // the record resolver's `unknown field`).
                 let path =
-                    log_json_path(identifier).ok_or_else(|| FilterError::UnresolvedIdentifier {
+                    log_json_path(identifier).ok_or_else(|| FilterError::UnresolvedField {
                         identifier: identifier.to_owned(),
-                        offset: 0,
                     })?;
                 Ok(
                     ResolvedField::expression(format!("JSON_EXTRACT(`data`, '{path}')"))
                         .with_null_fallback(NullFallback::Disabled),
                 )
             }
-            _ => Err(FilterError::UnresolvedIdentifier {
+            _ => Err(FilterError::UnresolvedField {
                 identifier: identifier.to_owned(),
-                offset: 0,
             }),
         }
     }
@@ -742,5 +745,67 @@ mod tests {
         assert!(compile_log_filter("data.auth=1").is_ok());
         assert!(compile_log_filter("nope.field=1").is_err());
         assert_eq!(compile_log_filter("   ").unwrap(), None);
+    }
+
+    /// Raw `details` strings captured from the Go oracle for a log filter
+    /// failure. Go renders log filters against `search.SimpleFieldResolver`
+    /// (`failed to resolve field`) and logs the raw `fexpr`/resolver error.
+    #[tokio::test]
+    async fn filter_failures_log_go_raw_details() {
+        let (router, _app, token) = test_router().await;
+
+        for (filter, expected) in [
+            (
+                "nope%3D1",
+                "invalid left operand \"nope\" - failed to resolve field \"nope\"",
+            ),
+            (
+                "level%3Dnope",
+                "invalid right operand \"nope\" - failed to resolve field \"nope\"",
+            ),
+            ("level%3E%3E8", "invalid sign operator \">>\""),
+            ("level%3E%3D", "invalid or incomplete filter expression"),
+            (
+                "%28level%3D1",
+                "invalid formatted group - missing 1 closing bracket(s)",
+            ),
+            ("level%3D1%29", "unexpected character ')'"),
+            ("level%3D1+%26+2", "invalid join operator \"&\""),
+            (
+                "%40nope%3D1",
+                "invalid left operand \"@nope\" - failed to resolve field \"@nope\"",
+            ),
+            (
+                "level%3D%22unterminated",
+                "invalid quoted text \"\\\"unterminated\"",
+            ),
+        ] {
+            let (status, body, log) =
+                get(&router, &token, &format!("/api/logs?filter={filter}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{filter}");
+            assert_eq!(body, generic_400(), "{filter}");
+            assert_eq!(
+                log.expect("error log data").details,
+                json!(expected),
+                "{filter}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_log_row_logs_sql_no_rows() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, log) = get(&router, &token, "/api/logs/nope123").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body,
+            json!({
+                "status": 404,
+                "message": "The requested resource wasn't found.",
+                "data": {},
+            })
+        );
+        assert_eq!(log.unwrap().details, json!("sql: no rows in result set"));
     }
 }
