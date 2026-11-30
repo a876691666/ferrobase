@@ -237,7 +237,25 @@ pub struct OAuth2ProviderConfig {
     /// Provider display name.
     pub display_name: String,
     /// Provider extra configuration.
-    pub extra: Option<Map<String, Value>>,
+    ///
+    /// Go's `map[string]any` is never rendered as `null` by
+    /// `encoding/json/v2` (a nil map marshals to `{}`), so Ferrobase stores
+    /// and returns `{}` as well. Legacy rows that hold `null` deserialize to
+    /// the empty map and are rewritten as `{}` on the next save.
+    #[serde(default, deserialize_with = "deserialize_extra")]
+    pub extra: Map<String, Value>,
+}
+
+/// Deserializes an OAuth2 provider `extra` object, treating `null` (the old
+/// Ferrobase representation) as the empty map Go would render as `{}`.
+fn deserialize_extra<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        <Option<Map<String, Value>> as serde::Deserialize>::deserialize(deserializer)?
+            .unwrap_or_default(),
+    )
 }
 
 /// OAuth2 authentication configuration.
@@ -457,6 +475,43 @@ mod tests {
         assert_eq!(
             parsed.extra.get("futureAuthOption"),
             Some(&serde_json::json!({"a": 1}))
+        );
+    }
+
+    #[test]
+    fn oauth2_extra_is_an_empty_object_not_null() {
+        let mut options = AuthOptions::default();
+        options.oauth2.providers = Some(vec![OAuth2ProviderConfig {
+            name: "github".to_owned(),
+            ..OAuth2ProviderConfig::default()
+        }]);
+
+        // Both the DB row and the flattened API JSON match Go's
+        // `encoding/json/v2` nil-map rendering.
+        let db = serde_json::to_value(&options).unwrap();
+        assert_eq!(db["oauth2"]["providers"][0]["extra"], serde_json::json!({}));
+        assert_eq!(
+            options.to_api_value()["oauth2"]["providers"][0]["extra"],
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn legacy_null_oauth2_extra_deserializes_to_empty_object() {
+        let mut raw = serde_json::to_value(AuthOptions::default()).unwrap();
+        raw["oauth2"]["providers"] = serde_json::json!([{
+            "name": "github",
+            "clientId": "id",
+            "extra": null
+        }]);
+
+        let parsed: AuthOptions = serde_json::from_value(raw).unwrap();
+        let provider = &parsed.oauth2.providers.as_ref().unwrap()[0];
+        assert!(provider.extra.is_empty());
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["oauth2"]["providers"][0]["extra"],
+            serde_json::json!({}),
+            "the next save must rewrite null as {{}}"
         );
     }
 }

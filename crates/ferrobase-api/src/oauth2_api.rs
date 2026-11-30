@@ -215,8 +215,8 @@ fn provider_from_config(config: &OAuth2ProviderConfig) -> Result<OAuth2Provider,
     if let Some(pkce) = config.pkce {
         provider.pkce = pkce;
     }
-    if let Some(extra) = &config.extra {
-        provider.extra = extra.clone();
+    if !config.extra.is_empty() {
+        provider.extra = config.extra.clone();
     }
     // Go's `SetExtra` side effects (Microsoft's `openid` scope) must apply to
     // the auth flow, not just to `/auth-methods`.
@@ -2496,7 +2496,7 @@ mod tests {
             token_url: "https://github.com/login/oauth/access_token".to_owned(),
             user_info_url: "https://api.github.com/user".to_owned(),
             display_name: String::new(),
-            extra: None,
+            extra: Map::new(),
         }
     }
 
@@ -4756,7 +4756,7 @@ xBIxbnKQPneuNsgnbv68Jhc=
             token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_owned(),
             user_info_url: format!("{base}/graph/me"),
             display_name: String::new(),
-            extra: extra.as_object().cloned(),
+            extra: extra.as_object().cloned().unwrap_or_default(),
         }
     }
 

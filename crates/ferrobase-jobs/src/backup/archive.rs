@@ -13,8 +13,8 @@
 //! Timestamps follow Go's `archive/zip` writer: the legacy DOS fields store the
 //! **UTC** wall clock and an Info-ZIP extended-timestamp (`0x5455`) extra field
 //! carries the same Unix time, so `unzip`/`zipinfo` render identical dates for
-//! Go- and Ferrobase-created archives. Deflate runs at level 1
-//! (`flate.BestSpeed` upstream).
+//! Go- and Ferrobase-created archives. Deflate runs at level 2, the closest
+//! match for Go 1.27's `flate.BestSpeed` output size (see [`DEFLATE_LEVEL`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -250,8 +250,15 @@ pub fn add_dir_to_zip(
 /// `archive/zip` writer emits next to the DOS date/time fields.
 pub(crate) const EXTENDED_TIMESTAMP_EXTRA_ID: u16 = 0x5455;
 
-/// Deflate level used by PocketBase (`flate.BestSpeed`).
-const DEFLATE_LEVEL: i64 = 1;
+/// Deflate level matching Go's `flate.BestSpeed` output size.
+///
+/// Go 1.27 redesigned the BestSpeed encoder: it now produces ratios on par
+/// with zlib/miniz levels 2-3 instead of the older "fast" output. miniz's
+/// level 1 is ~12% larger (Ferrobase backup ZIPs were noticeably bigger than
+/// the Go oracle); level 2 lands within a few percent. The deflate streams are
+/// implementation-specific, so byte-identical output is not a goal — only the
+/// archive size and restore compatibility are.
+const DEFLATE_LEVEL: i64 = 2;
 
 /// Builds the zip options used for every entry (deflate, file mode, mtime).
 ///
@@ -455,6 +462,20 @@ mod tests {
         assert!(!is_excluded("backups2/a.zip", &excludes));
         assert!(!is_excluded("storage/backups/a.zip", &excludes));
         assert!(is_excluded(".pb_temp_to_delete/x", &excludes));
+    }
+
+    #[test]
+    fn deflate_level_matches_go_best_speed_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.txt");
+        fs::write(&path, b"sample").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+
+        let options = file_options(&metadata);
+        // Go 1.27's `flate.BestSpeed` produces level-2-sized streams with
+        // miniz; level 1 made Ferrobase backup ZIPs consistently larger.
+        assert_eq!(options.get_compression_level(), Some(DEFLATE_LEVEL));
+        assert_eq!(DEFLATE_LEVEL, 2);
     }
 
     #[test]

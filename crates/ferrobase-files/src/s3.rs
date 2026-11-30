@@ -1136,7 +1136,7 @@ impl S3Client {
             secret_key: &self.config.secret_key,
         });
 
-        let mut request = self.http.request(method.clone(), url);
+        let mut request = self.http.request(method.clone(), url.clone());
         for (name, value) in extra_headers {
             request = request.header(name.as_str(), value.as_str());
         }
@@ -1153,10 +1153,100 @@ impl S3Client {
         let response = request
             .send()
             .await
-            .map_err(|error| S3Error::Transport(error.to_string()))?;
+            .map_err(|error| transport_error(&method, &url, &error))?;
 
         Ok(response)
     }
+}
+
+/// Formats a transport failure the way Go's `net/http` client does.
+///
+/// Go's `http.Client.Do` wraps the underlying network error in
+/// `Method "url": <net error>`, e.g.
+/// `Put "http://127.0.0.1:1/bucket/key": dial tcp 127.0.0.1:1: connect:
+/// connection refused`. Exposing reqwest's own wording (`error sending request
+/// for url (...)`) leaked into `/api/settings/test/s3`; this maps the common
+/// dial failures back to the orchestrator-compatible text.
+fn transport_error(method: &Method, url: &Url, error: &reqwest::Error) -> S3Error {
+    let Some(reason) = dial_error_reason(url, error) else {
+        return S3Error::Transport(error.to_string());
+    };
+
+    let verb = match *method {
+        Method::GET => "Get",
+        Method::POST => "Post",
+        Method::PUT => "Put",
+        Method::DELETE => "Delete",
+        Method::HEAD => "Head",
+        Method::PATCH => "Patch",
+        _ => return S3Error::Transport(error.to_string()),
+    };
+
+    S3Error::Transport(format!("{verb} \"{url}\": {reason}"))
+}
+
+/// Returns Go's wording for the dial/connect failure behind `error`, if the
+/// error is one of the recognized network failures.
+fn dial_error_reason(url: &Url, error: &reqwest::Error) -> Option<String> {
+    let host = url.host_str().unwrap_or_default();
+    let address = match url.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+
+    // Collect the source chain: reqwest hides the hyper/io error behind
+    // several layers and the io kind is the most reliable discriminator.
+    let mut io_kind = None;
+    let mut messages = Vec::new();
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if io_kind.is_none() {
+            io_kind = cause
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind);
+        }
+        messages.push(cause.to_string());
+        source = std::error::Error::source(cause);
+    }
+    let haystack = format!("{error} {}", messages.join(" ")).to_ascii_lowercase();
+
+    if error.is_timeout()
+        || io_kind == Some(std::io::ErrorKind::TimedOut)
+        || haystack.contains("timed out")
+    {
+        return Some(format!("dial tcp {address}: i/o timeout"));
+    }
+
+    if haystack.contains("dns")
+        || haystack.contains("failed to lookup")
+        || haystack.contains("nodename nor servname")
+        || haystack.contains("name or service not known")
+        || haystack.contains("no such host")
+    {
+        // Go omits the port for DNS failures.
+        return Some(format!("dial tcp: lookup {host}: no such host"));
+    }
+
+    match io_kind {
+        Some(std::io::ErrorKind::ConnectionRefused) => {
+            return Some(format!("dial tcp {address}: connect: connection refused"));
+        }
+        Some(std::io::ErrorKind::NetworkUnreachable) => {
+            return Some(format!(
+                "dial tcp {address}: connect: network is unreachable"
+            ));
+        }
+        Some(std::io::ErrorKind::HostUnreachable) => {
+            return Some(format!("dial tcp {address}: connect: no route to host"));
+        }
+        _ => {}
+    }
+
+    if haystack.contains("connection refused") {
+        return Some(format!("dial tcp {address}: connect: connection refused"));
+    }
+
+    None
 }
 
 /// A multipart part that has been uploaded successfully.
@@ -2976,6 +3066,38 @@ mod tests {
                 base_delay: Duration::from_millis(5),
                 max_delay: Duration::from_millis(20),
             })
+    }
+
+    #[tokio::test]
+    async fn connection_refused_uses_go_dial_wording() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = S3Client::new(test_config(format!("http://127.0.0.1:{port}"), true))
+            .unwrap()
+            .with_retry_policy(S3RetryPolicy::none());
+
+        let error = client
+            .put_object(
+                "coll/rec/file.txt",
+                b"test",
+                &S3PutOptions::new("text/plain"),
+            )
+            .await
+            .expect_err("connect must fail");
+
+        // Exact text produced by Go's `net/http` client and surfaced by
+        // `/api/settings/test/s3` as `Raw error: \nfailed to upload a test
+        // file: [key: ...] Put "...": dial tcp ...: connect: connection
+        // refused`.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Put \"http://127.0.0.1:{port}/test-bucket/coll/rec/file.txt\": \
+                 dial tcp 127.0.0.1:{port}: connect: connection refused"
+            )
+        );
     }
 
     #[test]

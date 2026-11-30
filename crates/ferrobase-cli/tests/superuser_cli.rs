@@ -55,14 +55,20 @@ fn db(data: &Path) -> rusqlite::Connection {
 }
 
 fn read_settings(data: &Path) -> Value {
-    let raw: String = db(data)
+    let raw: Vec<u8> = db(data)
         .query_row(
             "SELECT value FROM _params WHERE id = 'settings'",
             [],
-            |row| row.get(0),
+            |row| {
+                use rusqlite::types::ValueRef;
+                Ok(match row.get_ref(0).expect("settings value") {
+                    ValueRef::Text(value) | ValueRef::Blob(value) => value.to_vec(),
+                    other => panic!("unexpected settings value type: {other:?}"),
+                })
+            },
         )
         .expect("settings row");
-    serde_json::from_str(&raw).expect("valid settings json")
+    serde_json::from_slice(&raw).expect("valid settings json")
 }
 
 fn enable_superuser_otp(data: &Path) {

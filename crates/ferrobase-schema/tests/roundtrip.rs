@@ -218,8 +218,12 @@ fn auth_db_row_round_trips_and_api_redacts_secrets() {
     let collection = Collection::from_db_value(raw.clone()).unwrap();
     assert!(collection.is_auth());
 
-    // DB shape keeps secrets and the `options` object.
-    assert_eq!(collection.to_db_value(), raw);
+    // DB shape keeps secrets and the `options` object. A legacy `null`
+    // provider `extra` is normalized to `{}` like Go's `encoding/json/v2`
+    // rendering of its `map[string]any`.
+    let mut expected = raw.clone();
+    expected["options"]["oauth2"]["providers"][0]["extra"] = json!({});
+    assert_eq!(collection.to_db_value(), expected);
 
     let api = collection.to_api_value();
     assert!(api.get("options").is_none());
@@ -234,6 +238,7 @@ fn auth_db_row_round_trips_and_api_redacts_secrets() {
         "provider secret leaked"
     );
     assert_eq!(api["oauth2"]["providers"][0]["clientId"], "client-id");
+    assert_eq!(api["oauth2"]["providers"][0]["extra"], json!({}));
 }
 
 #[test]

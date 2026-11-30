@@ -873,6 +873,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crons_include_rate_limiters_cleanup_after_first_limited_request() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.rate_limits.enabled = true;
+        app.save_settings(settings).await.expect("save settings");
+
+        // Superuser requests skip the limiter; use a guest request so the
+        // `/api/` rule initializes the store and registers the job lazily,
+        // exactly like Go's `initRateLimitersStore`. A ConnectInfo address is
+        // required or the limiter cannot derive the client key.
+        let mut guest = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        guest
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                43123,
+            ))));
+        let status = router.clone().oneshot(guest).await.unwrap().status();
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(&router, Method::GET, "/api/crons", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs = body.as_array().expect("cron list");
+        assert_eq!(jobs.len(), 5, "{jobs:?}");
+        assert_eq!(
+            jobs[4],
+            serde_json::json!({
+                "id": "__pbRateLimitersCleanup__",
+                "expression": "2 * * * *",
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn cron_run_executes_the_job_and_returns_204() {
         let (app, router) = test_app().await;
         let token = superuser_token(&app).await;
