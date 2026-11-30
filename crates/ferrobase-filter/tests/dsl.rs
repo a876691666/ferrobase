@@ -58,6 +58,7 @@ fn error_kind(error: &FilterError) -> &'static str {
         FilterError::UnsupportedFunction { .. } => "function",
         FilterError::Unsupported(_) => "unsupported",
         FilterError::NonFilterableField { .. } => "non-filterable-field",
+        FilterError::NonFilterableCollection { .. } => "non-filterable-collection",
     }
 }
 

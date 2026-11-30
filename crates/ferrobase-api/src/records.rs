@@ -32,6 +32,8 @@ const REQUEST_CONTEXT_DEFAULT: &str = "default";
 const REQUEST_CONTEXT_EXPAND: &str = "expand";
 /// Go's `RequestInfoContextRealtime`: set for realtime subscription checks.
 const REQUEST_CONTEXT_REALTIME: &str = "realtime";
+/// Go's `RequestInfoContextOAuth2`: set by the internal OAuth2 record create.
+pub(crate) const REQUEST_CONTEXT_OAUTH2: &str = "oauth2";
 
 /// Go's default client-filter error message.
 ///
@@ -462,14 +464,6 @@ async fn create(
     if collection.create_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
     }
-    if collection
-        .create_rule
-        .as_deref()
-        .is_some_and(|rule| !rule.is_empty())
-        && auth.is_none()
-    {
-        return ApiError::forbidden("Only superusers can perform this action.").into_response();
-    }
 
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
@@ -492,12 +486,15 @@ async fn create(
     let mut data = resolve_modifiers(&collection, &empty, raw.clone());
     prepare_auth_values(&collection, &mut data, true);
     // The admin UI always submits `"id": ""` for new records; Go generates
-    // an id when the submitted value is missing or blank.
-    if data
+    // an id when the submitted value is missing or blank. The create rule is
+    // evaluated against Go's dummy record id (`__temp_id__<random>`) when the
+    // client did not submit one.
+    let submitted_id = data
         .get("id")
         .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if submitted_id.is_none() {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
     }
     let record_id = data
@@ -510,6 +507,22 @@ async fn create(
             Ok(saved) => saved,
             Err(error) => return error.into_response(),
         };
+    // Go's `recordCreate` checks the request and record data against the create
+    // rule right after the form is loaded (before `created`/`updated` are set)
+    // and before the record is inserted.
+    if let Err(error) = ensure_create_rule(
+        &app,
+        &collection,
+        &data,
+        submitted_id.as_deref(),
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        return error.into_response();
+    }
     let now = now_timestamp();
     if collection.field("created").is_some() {
         data.insert("created".to_owned(), json!(now));
@@ -744,25 +757,35 @@ async fn update(
     }
 }
 
-/// Creates a record bypassing the collection CRUD rules and without file
-/// uploads.
+/// Creates a record without file uploads, as PocketBase's internal
+/// `POST /api/collections/{collection}/records` request (used by the OAuth2
+/// flow and other server-side writes).
 ///
-/// This is the Rust counterpart of PocketBase's `processInternalRequest` call
-/// to `POST /api/collections/{collection}/records` (used by the OAuth2 flow):
-/// field validation errors keep the regular `Failed to create record.` envelope
-/// and the realtime `create` event is broadcast.
+/// Go's `processInternalRequest` runs the real `recordCreate` handler, so the
+/// collection `createRule` is evaluated here exactly like a guest request in
+/// the `oauth2` request context (no superuser bypass); `nil` still means
+/// "superusers only". Field validation errors keep the regular
+/// `Failed to create record.` envelope and the realtime `create` event is
+/// broadcast.
 pub(crate) async fn create_record_internal(
     app: &App,
     collection: &Collection,
     mut data: Map<String, Value>,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<Map<String, Value>, ApiError> {
+    // `@request.body.*` sees the payload submitted to the internal request,
+    // before any field preparation mutates it (Go binds `RequestInfo.Body` to
+    // the same map the record is loaded from).
+    let body = data.clone();
     sanitize_input(&mut data);
     prepare_auth_values(collection, &mut data, true);
-    if data
+    let submitted_id = data
         .get("id")
         .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if submitted_id.is_none() {
         data.insert("id".to_owned(), json!(generate_id(collection)));
     }
     let record_id = data
@@ -770,6 +793,24 @@ pub(crate) async fn create_record_internal(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+
+    let request_info = request
+        .cloned()
+        .unwrap_or_else(|| RequestInfo {
+            context: REQUEST_CONTEXT_DEFAULT.to_owned(),
+            ..RequestInfo::default()
+        })
+        .with_body(body);
+    ensure_create_rule(
+        app,
+        collection,
+        &data,
+        submitted_id.as_deref(),
+        auth,
+        Some(&request_info),
+    )
+    .await?;
+
     let now = now_timestamp();
     if collection.field("created").is_some() {
         data.insert("created".to_owned(), json!(now));
@@ -1086,6 +1127,106 @@ fn only_superusers() -> ApiError {
     ApiError::forbidden("Only superusers can perform this action.")
 }
 
+/// Enforces the collection `createRule` before a record is inserted.
+///
+/// This is Go's `recordCreate` create-rule block: it runs for every
+/// non-superuser once the submitted data has been loaded into the record, and
+/// only when the rule is non-empty (`nil` is the "superusers only" gate handled
+/// by the caller, `""` means public). The rule is evaluated against a one-row
+/// export of the submitted record — Go's `WITH <dummy> AS (SELECT ...)` — so
+/// `@request.*` macros, relation paths and `@collection.*` joins resolve
+/// exactly like the list/view rules. A failing (or unbuildable) rule is
+/// PocketBase's `400 {"data":{},"message":"Failed to create record."}`.
+async fn ensure_create_rule(
+    app: &App,
+    collection: &Collection,
+    data: &Map<String, Value>,
+    submitted_id: Option<&str>,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> Result<(), ApiError> {
+    if is_superuser(auth) {
+        return Ok(());
+    }
+    let Some(rule) = collection.create_rule.as_deref() else {
+        return Err(only_superusers());
+    };
+    if rule.is_empty() {
+        return Ok(());
+    }
+
+    let collections = app.collections();
+    let (rule_sql, rule_values) =
+        compile_expression(collection, collections.as_slice(), rule, auth, request).map_err(
+            |error| {
+                // Go wraps the build error in a `BadRequestError` whose detail is
+                // never exposed to the client.
+                tracing::warn!(%error, "create rule build failed");
+                ApiError::bad_request("Failed to create record.")
+            },
+        )?;
+
+    let (row_sql, mut values) = create_rule_dummy_row(collection, data, submitted_id);
+    values.extend(rule_values);
+    let table_alias = quote_identifier(&collection.name);
+    let sql = format!("SELECT COUNT(*) FROM ({row_sql}) AS {table_alias} WHERE ({rule_sql})");
+    let matched = app
+        .db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, params_from_iter(values.iter()), |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "create rule query failed");
+            ApiError::bad_request("Failed to create record.")
+        })?;
+
+    if matched > 0 {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request("Failed to create record."))
+    }
+}
+
+/// Builds Go's dummy create-rule row (`WITH <collection> AS (SELECT ...)`).
+///
+/// Go exports the loaded record (`Record.DBExport`) into a one-row CTE before
+/// the insert, so the rule sees the submitted values and `NULL` for fields that
+/// were not submitted. Two values are forced like in `recordCreate`: a missing
+/// record id becomes `__temp_id__<random>` and the auth `verified` flag is
+/// unset so a create rule cannot be satisfied by manage-access flags.
+fn create_rule_dummy_row(
+    collection: &Collection,
+    data: &Map<String, Value>,
+    submitted_id: Option<&str>,
+) -> (String, Vec<SqlValue>) {
+    let is_auth = collection.collection_type == ferrobase_schema::CollectionType::Auth;
+    let mut columns = Vec::with_capacity(collection.fields.len());
+    let mut values = Vec::with_capacity(collection.fields.len());
+    for field in &collection.fields {
+        let value = if field.name == "id" {
+            submitted_id.map_or_else(
+                || {
+                    Value::String(format!(
+                        "__temp_id__{}",
+                        ferrobase_auth::random::random_string(6)
+                    ))
+                },
+                |id| Value::String(id.to_owned()),
+            )
+        } else if field.name == "verified" && is_auth {
+            Value::Bool(false)
+        } else {
+            data.get(&field.name).cloned().unwrap_or(Value::Null)
+        };
+        columns.push(format!("? AS {}", quote_identifier(&field.name)));
+        values.push(json_to_sql(value));
+    }
+    (format!("SELECT {}", columns.join(", ")), values)
+}
+
 pub(crate) async fn record_satisfies_rule(
     app: &App,
     collection: &Collection,
@@ -1288,7 +1429,9 @@ fn client_filter_error(error: FilterError) -> ApiError {
     match error {
         // PocketBase wraps the resolver error with an empty `BadRequestError`
         // message, which is normalized to the generic text.
-        FilterError::NonFilterableField { .. } => ApiError::bad_request(GENERIC_BAD_REQUEST),
+        FilterError::NonFilterableField { .. } | FilterError::NonFilterableCollection { .. } => {
+            ApiError::bad_request(GENERIC_BAD_REQUEST)
+        }
         other => ApiError::bad_request(other.to_string()),
     }
 }
@@ -3045,6 +3188,20 @@ mod realtime_tests {
         record.insert("collectionId".to_owned(), json!(collection_id));
         record.insert("collectionName".to_owned(), json!(collection_name));
         record
+    }
+
+    /// Counts all rows of a collection table (used to prove a denied create
+    /// never inserted a record).
+    async fn count_rows(app: &App, collection: &str) -> i64 {
+        let table = quote_identifier(collection);
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .expect("count records")
     }
 
     struct TestClient {
@@ -5832,5 +5989,382 @@ mod realtime_tests {
             .await
             .expect("superuser hidden sort request");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn create_rule_denies_guests_and_users_without_inserting() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let members = save_collection(&app, {
+            let mut collection = Collection::new_auth("create_members");
+            collection.add_field(Field::text("name"));
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let member_token = seed_auth_record(
+            &app,
+            &members,
+            "create_member_01",
+            "create_member@example.com",
+            false,
+        )
+        .await;
+        save_collection(&app, {
+            let mut collection = base_collection("create_gate", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some("title = 'allowed'".to_owned());
+            collection
+        })
+        .await;
+        let super_token = superuser_token(&app, "create_su_01").await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let uri = "/api/collections/create_gate/records";
+        let denied = json!({
+            "status": 400,
+            "message": "Failed to create record.",
+            "data": {},
+        });
+
+        // Go's `recordCreate` evaluates the rule for guests and regular users
+        // alike and reports a plain 400 (the row is never inserted).
+        for authorization in [None, Some(member_token.as_str())] {
+            let response = router
+                .clone()
+                .oneshot(http_request(
+                    "POST",
+                    uri,
+                    authorization,
+                    &[],
+                    Some(json!({"title": "blocked"})),
+                ))
+                .await
+                .expect("denied create request");
+            let status = response.status();
+            let body = json_response(response).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "authorization {authorization:?}"
+            );
+            assert_eq!(body, denied, "authorization {authorization:?}");
+        }
+        assert_eq!(
+            count_rows(&app, "create_gate").await,
+            0,
+            "a denied create must not insert a row"
+        );
+
+        // The same rule allows a matching record.
+        let (status, body) = send(
+            &router,
+            http_request("POST", uri, None, &[], Some(json!({"title": "allowed"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], "allowed");
+        assert_eq!(count_rows(&app, "create_gate").await, 1);
+
+        // Superusers bypass the create rule entirely.
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                uri,
+                Some(&super_token),
+                &[],
+                Some(json!({"title": "blocked"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], "blocked");
+        assert_eq!(count_rows(&app, "create_gate").await, 2);
+    }
+
+    #[tokio::test]
+    async fn create_rule_binds_request_macros_and_empty_or_nil_rules_match_go() {
+        let app = test_app().await;
+        save_collection(&app, {
+            let mut collection = base_collection("create_macro", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some(
+                "@request.method = 'POST' && @request.context = 'default' \
+                 && @request.body.title = 'draft' && @request.headers.x_token = 'let-me-in'"
+                    .to_owned(),
+            );
+            collection
+        })
+        .await;
+        let mut members = Collection::new_auth("create_macro_users");
+        members.add_field(Field::text("name"));
+        members.list_rule = Some(String::new());
+        members.view_rule = Some(String::new());
+        members.create_rule = Some(String::new());
+        let members = save_collection(&app, members).await;
+        let member_token = seed_auth_record(
+            &app,
+            &members,
+            "create_macro_user",
+            "create_macro@example.com",
+            false,
+        )
+        .await;
+        save_collection(&app, {
+            let mut collection = base_collection("create_auth_gate", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some("@request.auth.id = 'create_macro_user'".to_owned());
+            collection
+        })
+        .await;
+        // An empty create rule means public, a nil rule means superusers only.
+        save_collection(&app, {
+            let mut collection = base_collection("create_public", vec![Field::text("title")]);
+            collection.create_rule = Some(String::new());
+            collection
+        })
+        .await;
+        save_collection(&app, {
+            let mut collection = base_collection("create_private", vec![Field::text("title")]);
+            collection.create_rule = None;
+            collection
+        })
+        .await;
+        let super_token = superuser_token(&app, "create_macro_su").await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let uri = "/api/collections/create_macro/records";
+        let denied = json!({
+            "status": 400,
+            "message": "Failed to create record.",
+            "data": {},
+        });
+
+        // Body, header, method and context macros all bind to the request.
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                uri,
+                None,
+                &[("X-Token", "let-me-in")],
+                Some(json!({"title": "draft"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        let (status, body) = send(
+            &router,
+            http_request("POST", uri, None, &[], Some(json!({"title": "draft"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body, denied);
+
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                uri,
+                None,
+                &[("X-Token", "let-me-in")],
+                Some(json!({"title": "other"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body, denied);
+        assert_eq!(count_rows(&app, "create_macro").await, 1);
+
+        // `@request.auth.*` binds the authenticated record: users pass, guests
+        // are denied (Go evaluates the rule for both, never a blanket 403).
+        let auth_uri = "/api/collections/create_auth_gate/records";
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                auth_uri,
+                Some(&member_token),
+                &[],
+                Some(json!({"title": "user"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let (status, body) = send(
+            &router,
+            http_request("POST", auth_uri, None, &[], Some(json!({"title": "guest"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body, denied);
+
+        // Empty rule: public for guests.
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                "/api/collections/create_public/records",
+                None,
+                &[],
+                Some(json!({"title": "public"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], "public");
+
+        // Nil rule: superusers only (Go's `Only superusers ...` 403).
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                "/api/collections/create_private/records",
+                None,
+                &[],
+                Some(json!({"title": "private"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+        assert_eq!(
+            body,
+            json!({
+                "status": 403,
+                "message": "Only superusers can perform this action.",
+                "data": {},
+            })
+        );
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                "/api/collections/create_private/records",
+                Some(&super_token),
+                &[],
+                Some(json!({"title": "private"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn client_filter_rejects_joined_collection_without_list_rule() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        // The authors collection is restricted to superusers (`listRule` nil).
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("join_authors", vec![Field::text("name")]);
+            collection.list_rule = None;
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "join_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "join_author_01", "name": "Alice"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "join_post_01", "title": "One", "author": "join_author_01"}),
+        )
+        .await;
+        let super_token = superuser_token(&app, "join_su_01").await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let uri = "/api/collections/join_posts/records?filter=author.name%20%3D%20%22Alice%22";
+        let generic_denied = json!({
+            "status": 400,
+            "message": GENERIC_BAD_REQUEST,
+            "data": {},
+        });
+
+        // A client filter may not join a collection without a list rule.
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", uri, None, &[], None))
+            .await
+            .expect("joined list filter request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_response(response).await, generic_denied);
+
+        // Superusers keep full access to the same filter.
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", uri, Some(&super_token), &[], None))
+            .await
+            .expect("superuser joined filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+
+        // Collection rules are not subject to the client-filter gate: a list
+        // rule may traverse the restricted collection (hidden fields allowed).
+        let mut updated = (*app.collection("join_posts").expect("join_posts")).clone();
+        let old = updated.clone();
+        updated.list_rule = Some("author.name = 'Alice'".to_owned());
+        app.save_collection(&mut updated, Some(&old))
+            .await
+            .expect("save rule");
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                "/api/collections/join_posts/records",
+                None,
+                &[],
+                None,
+            ))
+            .await
+            .expect("rule list request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+
+        // Once the joined collection defines a list rule, the same client
+        // filter is allowed.
+        let mut updated = (*app.collection("join_authors").expect("join_authors")).clone();
+        let old = updated.clone();
+        updated.list_rule = Some(String::new());
+        app.save_collection(&mut updated, Some(&old))
+            .await
+            .expect("save joined list rule");
+        let response = router
+            .oneshot(http_request("GET", uri, None, &[], None))
+            .await
+            .expect("allowed joined filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert_eq!(body["items"][0]["id"], "join_post_01", "{body:?}");
     }
 }

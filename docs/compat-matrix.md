@@ -64,7 +64,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `PATCH /api/settings` | `200`, partial merge/persist | same | ✅ |
 | `GET /api/collections` (superuser) | paginated envelope + 6 items | equal (timestamps excluded) | ✅ |
 | `/api/collections` CRUD | create/view/update/delete/truncate | works | 🟡 basic parity |
-| Records list/create/view/patch/delete | paginated + filter/sort/rules | works | 🟡 basic parity |
+| Records list/create/view/patch/delete | paginated + filter/sort/rules (incl. `createRule`) | works | 🟡 basic parity |
 | Guest `users` records list | `200` empty envelope | same | ✅ |
 | `GET .../auth-methods` | password/oauth2/mfa/otp | deep equal | ✅ |
 | `POST .../auth-with-password` | `200 {token,record}` / `400` | same (JWT header order only) | ✅ |
@@ -87,7 +87,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `GET /api/collections/meta/oauth2-providers` | 32 providers + logos | deep equal | ✅ |
 | View collection create/query/delete | materialized fields + SQLite view | works | 🟡 |
 | Superuser impersonate | static non-refreshable token | works | ✅ |
-| Superuser rule bypass | list/view/update/delete ignore rules | works | ✅ |
+| Superuser rule bypass | list/view/create/update/delete ignore rules | works | ✅ |
 | Invalid token writes | rejected before handler | no side effects | ✅ |
 | `PUT /api/collections/import` | upsert + deleteMissing | works (204) | 🟡 |
 | OAuth2 redirect + auth | state/PKCE, links, token envelope | works | 🟡 |
@@ -146,12 +146,15 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   `@request.context|method|headers|query|body` are bound from the real HTTP
   request (and from the mock realtime request) and client filters/sorts reject
   hidden fields for non-superusers with Go's generic `400 {"data":{}}` envelope,
-  while collection rules and superusers may still reference them. Remaining
-  deviations: joined collections' own `listRule` restrictions are not enforced
-  when `allowHiddenFields` is disabled, `@request.body.<relation>.<field>` reads
-  the raw body instead of joining the relation collection, time macros other
-  than `@now` are unresolved, and SQL functions with relation-path arguments
-  are rejected. The standalone `:each` modifier keeps the compiler crate's
+  while collection rules and superusers may still reference them. Client
+  filters also cannot traverse a relation whose joined collection has a `nil`
+  `listRule` (Go's `registerJoin` gate), rejected with the same generic
+  `400 {"data":{}}` envelope; rules and superusers bypass it. Remaining
+  deviations: a joined collection's non-empty `listRule` is only gated, not
+  applied as an extra constraint like Go does, `@request.body.<relation>.<field>`
+  reads the raw body instead of joining the relation collection, time macros
+  other than `@now` are unresolved, and SQL functions with relation-path
+  arguments are rejected. The standalone `:each` modifier keeps the compiler crate's
   documented any-value semantics (Go additionally applies its all-match guard
   for multi-valued fields) and `:length` keeps `LENGTH()` for non-multi
   fields (Go ignores the modifier there).
@@ -173,7 +176,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
-| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden/listRule joins pending) |
+| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, joined `listRule` constraint pending) |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction; hooks and urlencoded bodies pending) |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |

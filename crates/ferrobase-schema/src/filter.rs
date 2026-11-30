@@ -55,14 +55,16 @@
 //! Client `?filter=`/`?sort=` parameters are compiled with
 //! [`FilterCompiler::with_allow_hidden_fields`]`(false)` for non-superusers, so
 //! a reference to a hidden field fails with
-//! [`FilterError::NonFilterableField`]. Collection rules keep the default
-//! (`true`) and may reference hidden fields.
+//! [`FilterError::NonFilterableField`]. Every traversed relation (forward or
+//! back relation, `@collection.*` or `@request.auth.*` join) is gated the same
+//! way: PocketBase's `registerJoin` also requires the joined collection to have
+//! a non-nil `listRule` when `allowHiddenFields` is disabled, so a nil rule
+//! fails with [`FilterError::NonFilterableCollection`]. Collection rules keep
+//! the default (`true`) and may reference hidden fields and restricted
+//! collections.
 //!
 //! # Known gaps
 //!
-//! - Joined collections' own `listRule` restrictions are not enforced
-//!   (PocketBase additionally requires a non-nil `listRule` on a joined
-//!   collection when `allowHiddenFields` is disabled).
 //! - Time macros other than `@now` are not resolved.
 //! - SQL functions with relation-path arguments are rejected.
 //! - The standalone `:each` modifier keeps `ferrobase-filter`'s documented
@@ -333,6 +335,24 @@ impl<'a> RecordFilterResolver<'a> {
         Ok(())
     }
 
+    /// Rejects a join to a collection without a `listRule` when hidden-field
+    /// filtering is disabled.
+    ///
+    /// This is Go's `RecordFieldResolver.registerJoin` gate: when
+    /// `allowHiddenFields` is `false` (a non-superuser client filter) the
+    /// resolver treats the whole joined collection like a hidden field and
+    /// requires `listRule != nil`. A nil rule means "superusers only", so the
+    /// join would leak records the caller may not list; the returned error is
+    /// reported as PocketBase's generic client-filter 400.
+    fn check_join_collection(&self, collection: &Collection) -> Result<(), FilterError> {
+        if !self.allow_hidden_fields && collection.list_rule.is_none() {
+            return Err(FilterError::NonFilterableCollection {
+                name: collection.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
     fn find_collection(&self, name_or_id: &str) -> Option<&'a Collection> {
         self.collections
             .iter()
@@ -386,6 +406,7 @@ impl<'a> RecordFilterResolver<'a> {
         let target = self
             .find_collection(collection)
             .ok_or_else(|| unresolved_macro(canonical))?;
+        self.check_join_collection(target)?;
         if path.is_empty() {
             return Err(unresolved_macro(canonical));
         }
@@ -438,6 +459,7 @@ impl<'a> RecordFilterResolver<'a> {
         let Some(collection) = self.find_collection(&auth.collection_id) else {
             return Ok(null_field());
         };
+        self.check_join_collection(collection)?;
         let alias = format!("__auth_{}", columnify(&collection.name));
         let auth_join = RelationJoin::new(
             quote_identifier(&collection.name),
@@ -519,6 +541,7 @@ impl<'a> RecordFilterResolver<'a> {
         let target = self
             .find_collection(&options.collection_id)
             .ok_or_else(|| unresolved(&field.name))?;
+        self.check_join_collection(target)?;
         let alias = format!("{}_{}", state.alias, columnify(&field.name));
         let table = quote_identifier(&target.name);
         let leaf = format!(
@@ -574,6 +597,7 @@ impl<'a> RecordFilterResolver<'a> {
         let back_collection = self
             .find_collection(back_collection_name)
             .ok_or_else(|| unresolved(identifier))?;
+        self.check_join_collection(back_collection)?;
         let back_field = back_collection
             .field(back_field_name)
             .ok_or_else(|| unresolved(identifier))?;
