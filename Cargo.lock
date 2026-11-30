@@ -840,6 +840,7 @@ dependencies = [
  "ferrobase-ui",
  "http",
  "http-body-util",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
