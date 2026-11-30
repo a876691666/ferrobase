@@ -1,0 +1,196 @@
+# Architecture
+
+> Ferrobase replicates PocketBase's **observable contract**, not its Go code
+> shape. This document records the mapping between the two and the Rust design
+> decisions behind it.
+
+## 1. Goals and non-goals
+
+**Goals**
+
+1. Open an existing PocketBase `pb_data` directory and serve it.
+2. Speak the same REST/SSE protocol, JSON envelopes, filter DSL and JWT format.
+3. Serve the same admin UI assets, so the dashboard works unchanged.
+4. Keep the single-binary, SQLite-first operational model.
+5. Replace Go/JS extensions with typed, compile-time Rust hooks.
+
+**Non-goals (v1)**
+
+- goja or any JavaScript server runtime; `pb_hooks/` is ignored.
+- Go plugin ABI compatibility.
+- Line-by-line translation of `core.App` / `BaseApp`.
+- Dynamic plugin loading (WASM/native). The boundary is prepared, not enabled.
+
+## 2. Layering
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ ferrobase-cli        clap: serve / superuser / migrate ...    │
+├──────────────────────────────────────────────────────────────┤
+│ ferrobase-api        axum: CORS → security → body limit →     │
+│                      auth → routes → ApiError                 │
+├──────────────────────────────────────────────────────────────┤
+│ ferrobase-core       App, Config, hooks, Plugin, collections, │
+│                      records, rules, settings                 │
+│  ├─ ferrobase-filter   lexer → AST → SQL + bound params       │
+│  ├─ ferrobase-db       rusqlite pool(s), pragmas, migrations  │
+│  └─ ferrobase-plugin-api  stable event/Expr boundary          │
+├──────────────────────────────────────────────────────────────┤
+│ SQLite (native, WAL)   pb_data/data.db + storage/ + backups/  │
+└──────────────────────────────────────────────────────────────┘
+```
+
+The Go `App` interface (199 methods, 88 hooks) is **not** mirrored one-to-one.
+Methods are grouped by capability on `App` (config, db, collections, records,
+auth, files, logs, jobs) and the hook surface is typed per event.
+
+## 3. Bootstrap sequence
+
+`App::bootstrap()` follows the order that affects compatibility:
+
+```text
+ensure data dir
+→ open SQLite (WAL, busy_timeout, foreign_keys, synchronous=NORMAL)
+→ ensure bootstrap schema (_params, _collections, _migrations)
+→ register compile-time plugins
+→ fire on_bootstrap hooks
+→ (M1+) run system migrations
+→ (M1+) reload cached collections
+→ (M1+) reload settings
+```
+
+`App::shutdown()` fires `on_terminate` and releases the pool.
+
+The idempotent `IF NOT EXISTS` bootstrap schema means an existing PocketBase
+database is not modified on first open. M1 adds the full set of system
+collections and migration-history recognition so an old `pb_data` can be served
+without replaying migrations.
+
+## 4. Data model
+
+PocketBase is **self-describing**: `_collections` stores each collection as JSON
+(fields, indexes, rules, options), and collection saves physically add/alter
+columns and indexes.
+
+Ferrobase keeps that source of truth:
+
+- `Collection` deserializes the exact `_collections` JSON shape.
+- 14 field types map to columns and validation/JSON conversion:
+  `text`, `number`, `bool`, `email`, `url`, `date`, `autodate`, `select`,
+  `file`, `relation`, `json`, `editor`, `geoPoint`, `password`.
+- `SyncRecordTableSchema` (M1) diffs old/new collection definitions in a
+  transaction and emits `CREATE TABLE` / `ADD COLUMN` / index changes.
+- Record tables keep PocketBase's conventions: `id TEXT PRIMARY KEY`,
+  `created`/`updated` text timestamps (`YYYY-MM-DD HH:MM:SS.sssZ`).
+
+Physical schema compatibility is verified by dumping `sqlite_master` from both
+servers after identical operations.
+
+## 5. Request pipeline
+
+The middleware order mirrors `apis/base.go`:
+
+```text
+CORS → security headers → body limit → rate limit → load auth token
+→ reject unknown token → superuser IP allowlist → route handler
+→ activity log
+```
+
+Route groups (same paths as PocketBase):
+
+```text
+/api/health
+/api/settings
+/api/collections[/{collection}][/records[/{id}]][/auth-*]
+/api/logs, /api/crons, /api/backups, /api/files, /api/batch,
+/api/realtime (SSE), /api/sql
+/_/  (admin UI)
+```
+
+**Errors** use PocketBase's envelope:
+
+```json
+{"status": 404, "message": "File not found.", "data": {}}
+```
+
+The health endpoint is the exception and returns `{"code":200,...}`.
+
+**Auth** uses `Authorization: <token>` (no `Bearer` prefix), HS256 JWT with
+PocketBase's claim names, and bcrypt hashes generated with the `$2a$` prefix for
+Go compatibility.
+
+## 6. Filter DSL and rules
+
+`filter` and collection rules share one compiler:
+
+```text
+input → tokens → AST → resolver (identifier + relation join) → SQL + params
+```
+
+Operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `!~`, `?=`, `?!=`, `?~`, `?!~`,
+`&&`, `||`, parentheses, `@now`, `@request.*`, `@collection.*`, and field
+modifiers (`:lower`, `:each`, `:length`, `:excerpt`, ...).
+
+The resolver is where compatibility is won or lost: it registers relation joins
+and applies the joined collection's `viewRule`. This is M2's highest-risk area
+and is developed against the Go oracle plus fuzzed expressions.
+
+Hooks receive an opaque `Expr`; raw SQL strings are not part of the public hook
+API. `and_where` / `or_where` compose predicates structurally.
+
+## 7. Hooks and plugins
+
+```rust
+pub trait Plugin: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn register(&self, app: &mut App) -> Result<()> { Ok(()) }
+}
+```
+
+`Hook<E>` keeps PocketBase's semantics:
+
+- priority ascending; ties preserve registration order;
+- optional collection tag;
+- first error aborts the chain (no `next()` ambiguity).
+
+There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
+versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can
+run untrusted extensions without changing the core.
+
+The reference tree's custom `OnRecords*Query` hooks are kept as typed Rust
+hooks (`RecordsListQuery` etc.) with the same “safe query builder” constraint.
+
+## 8. SQLite strategy
+
+- Native SQLite via `rusqlite` (`bundled`), not `modernc.org/sqlite`.
+- WAL, `busy_timeout=10s`, `foreign_keys=ON`, `synchronous=NORMAL`.
+- M0 uses one pool (max 8). M1 introduces PocketBase's two-pool model:
+  a write pool (serialized) and a read pool, with a `NonconcurrentDB` wrapper
+  for transactional writes.
+- Queries are prepared statements with bound parameters; no ORM.
+- List/search uses `COUNT(*)` + `SELECT` unless `skipTotal=1`, matching
+  PocketBase's two-statement behavior.
+
+## 9. Verification strategy
+
+1. **Contract tests** (`cargo test`): status, headers, exact JSON.
+2. **Differential oracle** (`scripts/oracle.sh`): run Go PocketBase and
+   Ferrobase on cloned data dirs, replay requests, normalize volatile fields
+   (ids/timestamps), diff JSON and `sqlite_master`.
+3. **Official SDK**: `pocketbase` npm client as a black box.
+4. **Admin UI**: Playwright over the reused `ui/dist` assets.
+5. **Filter fuzzing**: random expressions compared between both servers.
+
+No endpoint is considered done without an oracle case.
+
+## 10. Milestone map
+
+| Phase | Crates touched | Key deliverable |
+|---|---|---|
+| M0 | core, db, api, cli | Bootstrap + health/CORS/security parity |
+| M1 | core, db, api, cli, ui | Collections, schema sync, settings, admin UI |
+| M2 | filter, core, api | Records CRUD/rules/expand/files/batch |
+| M3 | auth, core, api | Full auth surface + JWT compatibility |
+| M4 | realtime, jobs, api | SSE, logs, cron, backups, mailer, SQL |
+| M5 | files, auth, api | S3, thumbnails, long tail |
+| M6 | all | Hardening, benchmark, cross-platform builds |

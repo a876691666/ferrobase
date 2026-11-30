@@ -1,0 +1,12 @@
+[package]
+name = "ferrobase-plugin-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stable compile-time plugin/hook boundary for Ferrobase (no JS, no dynamic loading in v1)."
+
+[dependencies]
+ferrobase-filter.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,15 @@
+//! HTTP layer for Ferrobase.
+//!
+//! M0 intentionally implements only the surface needed to prove wire-level
+//! parity: `/api/health`, PocketBase's security headers, and the `ApiError`
+//! envelope (`status`, `message`, `data`). Collections, records and auth are
+//! added in later milestones.
+
+pub mod error;
+pub mod router;
+
+pub use error::ApiError;
+pub use router::router;
+
+/// Content type used by PocketBase for JSON responses (no charset suffix).
+pub const JSON_CONTENT_TYPE: &str = "application/json";

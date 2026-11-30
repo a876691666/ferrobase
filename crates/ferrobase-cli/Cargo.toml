@@ -1,0 +1,20 @@
+[package]
+name = "ferrobase-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferrobase"
+path = "src/main.rs"
+
+[dependencies]
+ferrobase-api.workspace = true
+ferrobase-core.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,218 @@
+//! Application lifecycle: bootstrap order and the plugin entry point.
+//!
+//! Bootstrap mirrors PocketBase's sequence that matters for compatibility:
+//! ensure data directory → open SQLite → apply PRAGMAs/bootstrap schema →
+//! register plugins → fire the bootstrap hook. Later milestones append
+//! collection cache reload, settings load and system migrations in the same
+//! order as `core/base.go`.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use ferrobase_db::Database;
+
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::hooks::Hook;
+
+/// Event fired once after bootstrap completes.
+#[derive(Debug, Clone)]
+pub struct BootstrapEvent {
+    /// Timestamp of completion.
+    pub at: DateTime<Utc>,
+}
+
+/// Event fired while the process shuts down.
+#[derive(Debug, Clone)]
+pub struct TerminateEvent {
+    /// Timestamp of shutdown.
+    pub at: DateTime<Utc>,
+}
+
+/// All app-level hooks.
+#[derive(Default)]
+pub struct AppHooks {
+    /// Runs after the database and plugins are ready.
+    pub on_bootstrap: Hook<BootstrapEvent>,
+    /// Runs during graceful shutdown.
+    pub on_terminate: Hook<TerminateEvent>,
+}
+
+/// Compile-time extension point.
+///
+/// Implement this trait in your own crate and register it with
+/// [`App::use_plugin`]. Registration runs before the bootstrap hook, so a
+/// plugin can bind hooks and add routes.
+pub trait Plugin: Send + Sync {
+    /// Stable plugin name used in logs and diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Called once during bootstrap.
+    fn register(&self, _app: &mut App) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The Ferrobase application.
+pub struct App {
+    config: Config,
+    db: Option<Database>,
+    plugins: Vec<Arc<dyn Plugin>>,
+    hooks: AppHooks,
+    started_at: DateTime<Utc>,
+}
+
+impl App {
+    /// Creates an unbootstrapped app.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            db: None,
+            plugins: Vec::new(),
+            hooks: AppHooks::default(),
+            started_at: Utc::now(),
+        }
+    }
+
+    /// Registers a compile-time plugin.
+    pub fn use_plugin<P: Plugin + 'static>(&mut self, plugin: P) -> &mut Self {
+        tracing::debug!(plugin = plugin.name(), "registering plugin");
+        self.plugins.push(Arc::new(plugin));
+        self
+    }
+
+    /// Bootstraps the app (idempotent).
+    pub async fn bootstrap(&mut self) -> Result<()> {
+        if self.db.is_some() {
+            self.shutdown();
+        }
+
+        tokio::fs::create_dir_all(&self.config.data_dir).await?;
+
+        let db_path = self.config.data_dir.join("data.db");
+        let db = Database::open(db_path).await?;
+        db.ping().await?;
+        self.db = Some(db);
+
+        let plugins = self.plugins.clone();
+        for plugin in &plugins {
+            plugin.register(self)?;
+        }
+
+        let mut event = BootstrapEvent { at: Utc::now() };
+        self.hooks.on_bootstrap.trigger(&mut event)?;
+
+        let sqlite_version = self.db().sqlite_version().await?;
+        tracing::info!(
+            version = crate::VERSION,
+            compat = crate::COMPAT_POCKETBASE_VERSION,
+            data_dir = %self.config.data_dir.display(),
+            sqlite = %sqlite_version,
+            "Ferrobase bootstrapped"
+        );
+        Ok(())
+    }
+
+    /// Releases resources and fires the terminate hook.
+    pub fn shutdown(&mut self) {
+        let mut event = TerminateEvent { at: Utc::now() };
+        if let Err(err) = self.hooks.on_terminate.trigger(&mut event) {
+            tracing::warn!(error = %err, "terminate hook failed");
+        }
+        self.db = None;
+    }
+
+    /// Returns the configuration.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Returns the database handle, panicking if the app is not bootstrapped.
+    #[must_use]
+    pub fn db(&self) -> &Database {
+        self.db
+            .as_ref()
+            .expect("app accessed before bootstrap completed")
+    }
+
+    /// Returns the database handle when bootstrapped.
+    #[must_use]
+    pub fn try_db(&self) -> Option<&Database> {
+        self.db.as_ref()
+    }
+
+    /// Returns the hooks registry.
+    #[must_use]
+    pub fn hooks(&self) -> &AppHooks {
+        &self.hooks
+    }
+
+    /// Returns the mutable hooks registry.
+    pub fn hooks_mut(&mut self) -> &mut AppHooks {
+        &mut self.hooks
+    }
+
+    /// Time when the app object was created.
+    #[must_use]
+    pub fn started_at(&self) -> DateTime<Utc> {
+        self.started_at
+    }
+
+    /// Current uptime in seconds.
+    #[must_use]
+    pub fn uptime_seconds(&self) -> i64 {
+        (Utc::now() - self.started_at).num_seconds().max(0)
+    }
+
+    /// Returns a bootstrap error for code paths that require a plugin.
+    pub fn unsupported(feature: &'static str) -> Error {
+        Error::NotImplemented(feature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPlugin {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for CountingPlugin {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn register(&self, _app: &mut App) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_creates_data_dir_and_runs_plugins_once() {
+        let dir = std::env::temp_dir().join(format!("ferrobase-core-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new(config);
+        app.use_plugin(CountingPlugin {
+            calls: Arc::clone(&calls),
+        });
+
+        app.bootstrap().await.expect("bootstrap");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(dir.join("data.db").exists());
+        assert!(app.try_db().is_some());
+
+        app.shutdown();
+        assert!(app.try_db().is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

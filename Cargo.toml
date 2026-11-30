@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferrobase-auth",
+    "crates/ferrobase-core",
+    "crates/ferrobase-db",
+    "crates/ferrobase-files",
+    "crates/ferrobase-filter",
+    "crates/ferrobase-jobs",
+    "crates/ferrobase-api",
+    "crates/ferrobase-plugin-api",
+    "crates/ferrobase-realtime",
+    "crates/ferrobase-schema",
+    "crates/ferrobase-ui",
+    "crates/ferrobase-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+authors = ["Ferrobase contributors"]
+repository = "https://github.com/ferrobase/ferrobase"
+description = "Ferrobase — a drop-in, PocketBase-compatible BaaS written in Rust, without JS hooks."
+
+[workspace.dependencies]
+ferrobase-api = { path = "crates/ferrobase-api" }
+ferrobase-core = { path = "crates/ferrobase-core" }
+ferrobase-db = { path = "crates/ferrobase-db" }
+ferrobase-filter = { path = "crates/ferrobase-filter" }
+ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
+
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
+http = "1"
+http-body-util = "0.1"
+rusqlite = { version = "0.43", default-features = false, features = [
+    "backup",
+    "bundled",
+    "cache",
+    "functions",
+    "serde_json",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = [
+    "compression-gzip",
+    "cors",
+    "limit",
+    "set-header",
+    "trace",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
