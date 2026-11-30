@@ -341,3 +341,767 @@ pub(crate) async fn oauth2_providers(State(_app): State<Arc<App>>, request: Requ
         serde_json::from_str(include_str!("oauth2_providers.json")).unwrap_or_else(|_| json!([]));
     Json(providers).into_response()
 }
+
+/// `PUT /api/collections/import` — imports (upserts) a collections configuration.
+///
+/// Mirrors PocketBase's `collectionsImport` + `core.ImportCollections`:
+/// existing collections are matched by id or name and merged, views are saved
+/// after the other collections (their query may reference them), and when
+/// `deleteMissing` is set every non-system collection that is not part of the
+/// import is removed.
+pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::PUT {
+        return ApiError::not_found().into_response();
+    }
+    if let Err(error) = require_superuser(&request) {
+        return error.into_response();
+    }
+
+    let Some(body) = read_json(request).await else {
+        return import_load_error();
+    };
+    let Value::Object(mut body) = body else {
+        return import_load_error();
+    };
+
+    // encoding/json treats a missing/null `deleteMissing` as false.
+    let delete_missing = match body.remove("deleteMissing") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => value,
+        Some(_) => return import_load_error(),
+    };
+
+    // `validation.Field(&form.Collections, validation.Required)`.
+    let items = match body.remove("collections") {
+        None | Some(Value::Null) => return import_blank_collections(),
+        Some(Value::Array(items)) if items.is_empty() => return import_blank_collections(),
+        Some(Value::Array(items)) => items,
+        // A non-array value fails to unmarshal into the form's slice.
+        Some(_) => return import_load_error(),
+    };
+
+    let mut raw_items = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Object(map) => raw_items.push(Value::Object(map)),
+            _ => return import_load_error(),
+        }
+    }
+
+    match import_collections(&app, raw_items, delete_missing).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    }
+}
+
+struct PlannedCollection {
+    collection: Collection,
+    original: Option<Collection>,
+}
+
+async fn import_collections(
+    app: &App,
+    raw_items: Vec<Value>,
+    delete_missing: bool,
+) -> Result<(), Response> {
+    let existing = app.collections();
+    let mut planned: Vec<PlannedCollection> = Vec::with_capacity(raw_items.len());
+    let mut imported_ids = std::collections::HashSet::new();
+
+    for raw in raw_items {
+        let identifier = raw
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| raw.get("name").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+
+        let original = existing
+            .iter()
+            .find(|collection| collection.id == identifier || collection.name == identifier)
+            .cloned();
+
+        // Existing collections are deep-copied and the import payload is
+        // unmarshaled on top of them (partial imports keep omitted settings).
+        let mut base = match &original {
+            Some(collection) => collection.to_db_value(),
+            None => json!({}),
+        };
+
+        if original.is_some()
+            && delete_missing
+            && !raw
+                .as_object()
+                .is_some_and(|object| object.contains_key("fields"))
+            && let Value::Object(map) = &mut base
+        {
+            map.insert("fields".to_owned(), Value::Array(Vec::new()));
+        }
+
+        merge_json(&mut base, raw);
+
+        let mut collection = match Collection::from_api_value(base) {
+            Ok(collection) => collection,
+            Err(error) => {
+                return Err(import_failure(format!(
+                    "Failed to import the collections configuration. Raw error:\n{error}"
+                )));
+            }
+        };
+
+        if let Some(original) = &original {
+            extend_imported_fields(&mut collection, original, delete_missing);
+        }
+
+        collection.prepare_for_save();
+
+        let validation = match &original {
+            Some(original) => collection.validate_update(original),
+            None => collection.validate(),
+        };
+        if let Err(error) = validation {
+            return Err(import_validation_failure(&collection, error));
+        }
+
+        imported_ids.insert(collection.id.clone());
+        planned.push(PlannedCollection {
+            collection,
+            original: original.clone(),
+        });
+    }
+
+    // A rename must not collide with a collection that stays behind.
+    for planned in &planned {
+        let collides = existing.iter().any(|other| {
+            other.name == planned.collection.name
+                && other.id != planned.collection.id
+                && !(delete_missing && !other.system && !imported_ids.contains(&other.id))
+        });
+        if collides {
+            return Err(import_failure(
+                "Failed to import the collections configuration. Raw error:\nsql: UNIQUE constraint failed: _collections.name"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    // Delete missing non-system collections before saving imports (a freed
+    // name/id can be reused by the imported configuration).
+    if delete_missing {
+        for collection in existing.iter() {
+            if collection.system || imported_ids.contains(&collection.id) {
+                continue;
+            }
+            if let Err(error) = app.delete_collection(collection).await {
+                return Err(import_failure(format!(
+                    "Failed to import the collections configuration. Raw error:\n{error}"
+                )));
+            }
+        }
+    }
+
+    // Views last: their query may depend on the other imported collections.
+    planned.sort_by_key(|planned| planned.collection.is_view());
+
+    for mut planned in planned {
+        if let Err(error) = app
+            .save_collection(&mut planned.collection, planned.original.as_ref())
+            .await
+        {
+            return Err(import_failure(format!(
+                "Failed to import the collections configuration. Raw error:\n{error}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Merges the existing fields into the imported collection like
+/// `core.ImportCollections` does.
+///
+/// With `deleteMissing` only system fields are kept; otherwise all omitted
+/// fields are restored, reusing the existing id when the same name+type is
+/// present in the import (to avoid an accidental column drop/recreate).
+fn extend_imported_fields(
+    collection: &mut Collection,
+    original: &Collection,
+    delete_missing: bool,
+) {
+    for field in &original.fields {
+        if !field.system && delete_missing {
+            continue;
+        }
+        if collection.field_by_id(&field.id).is_some() {
+            continue;
+        }
+        if let Some(found) = collection.field_mut(&field.name)
+            && found.field_type == field.field_type
+        {
+            found.id = field.id.clone();
+            continue;
+        }
+        collection.add_field(field.clone());
+    }
+}
+
+/// Mirrors PocketBase's `inflector.Sentenize`: ensures the message ends with
+/// sentence punctuation (the API error helper applies this to every message).
+fn sentenized(mut message: String) -> String {
+    match message.chars().last() {
+        Some('.') | Some('!') | Some('?') | None => {}
+        Some(_) => message.push('.'),
+    }
+    message
+}
+
+fn import_blank_collections() -> Response {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "An error occurred while validating the submitted data.",
+        json!({"collections": {"code": "validation_required", "message": "Cannot be blank."}}),
+    )
+    .into_response()
+}
+
+fn import_load_error() -> Response {
+    ApiError::bad_request("An error occurred while loading the submitted data.").into_response()
+}
+
+fn import_failure(raw_message: String) -> Response {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "Failed to import collections.",
+        json!({
+            "collections": {
+                "code": "validation_collections_import_failure",
+                "message": sentenized(raw_message),
+            }
+        }),
+    )
+    .into_response()
+}
+
+fn import_validation_failure(
+    collection: &Collection,
+    error: ferrobase_schema::SchemaError,
+) -> Response {
+    let mut data = serde_json::Map::new();
+    for validation_error in error.validation_errors() {
+        let key = if validation_error.path.is_empty() {
+            "collections".to_owned()
+        } else {
+            validation_error.path.clone()
+        };
+        data.insert(
+            key,
+            json!({
+                "code": validation_error.code,
+                "message": validation_error.message,
+            }),
+        );
+    }
+
+    let serialized =
+        serde_json::to_string_pretty(&Value::Object(data)).unwrap_or_else(|_| "{}".to_owned());
+
+    import_failure(format!(
+        "Data validations failed for collection {:?} ({}):\n{}",
+        collection.name, collection.id, serialized
+    ))
+}
+
+/// `POST /api/collections/meta/dry-run-view` — executes a candidate view query
+/// and returns its inferred fields plus a 10-record sample.
+pub(crate) async fn dry_run_view(State(app): State<Arc<App>>, request: Request) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+    if let Err(error) = require_superuser(&request) {
+        return error.into_response();
+    }
+
+    let Some(body) = read_json(request).await else {
+        return ApiError::bad_request("An error occurred while loading the submitted data.")
+            .into_response();
+    };
+    let Some(query) = body.get("query").and_then(Value::as_str) else {
+        return ApiError::bad_request("An error occurred while loading the submitted data.")
+            .into_response();
+    };
+
+    if query.trim().is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "An error occurred while validating the submitted data.",
+            json!({"query": {"code": "validation_required", "message": "Cannot be blank."}}),
+        )
+        .into_response();
+    }
+    if query.chars().count() > 5000 {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "An error occurred while validating the submitted data.",
+            json!({
+                "query": {
+                    "code": "validation_length_too_long",
+                    "message": "The length must be no more than 5000.",
+                    "params": {"max": 5000, "min": 0},
+                }
+            }),
+        )
+        .into_response();
+    }
+
+    match crate::view_query::dry_run(&app, query, 10).await {
+        Ok(result) => Json(json!({
+            "fields": result.fields,
+            "sample": result.sample,
+        }))
+        .into_response(),
+        Err(message) => ApiError::bad_request(sentenized(format!(
+            "Invalid view query. Raw error: \n{message}"
+        )))
+        .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use ferrobase_auth::jwt;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn test_router() -> (Router, Arc<App>, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-collections-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('su_test', '', 'tokenkey_test', 'su@example.com', 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let collection = app.collection("_superusers").expect("superusers");
+        let secret = collection
+            .options
+            .as_auth()
+            .unwrap()
+            .auth_token
+            .secret
+            .clone();
+        let claims = jwt::auth_claims("su_test", collection.id.clone());
+        let token = jwt::sign_for(
+            claims,
+            &format!("tokenkey_test{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+
+        let app = Arc::new(app);
+        (router(Arc::clone(&app)), app, token)
+    }
+
+    async fn send(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn import_requires_superuser() {
+        let (router, _app, _token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            None,
+            Some(json!({"collections": [{"name": "x", "type": "base"}]})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["status"], 401);
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn import_basic_collection() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "imported_basic",
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}]
+                }]
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(body, Value::Null);
+
+        let (status, collection) = send(
+            &router,
+            Method::GET,
+            "/api/collections/imported_basic",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(collection["name"], "imported_basic");
+        assert_eq!(collection["type"], "base");
+        let names: Vec<&str> = collection["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"id"));
+        assert!(names.contains(&"title"));
+
+        // A second import updates the existing collection in place.
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "id": collection["id"],
+                    "fields": [
+                        {"name": "title", "type": "text"},
+                        {"name": "body", "type": "text"}
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (_, updated) = send(
+            &router,
+            Method::GET,
+            "/api/collections/imported_basic",
+            Some(&token),
+            None,
+        )
+        .await;
+        let names: Vec<&str> = updated["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"body"));
+    }
+
+    #[tokio::test]
+    async fn import_delete_missing_keeps_system_collections() {
+        let (router, _app, token) = test_router().await;
+        let _ = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {"name": "keep_me", "type": "base"},
+                    {"name": "remove_me", "type": "base"}
+                ]
+            })),
+        )
+        .await;
+
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "keep_me", "type": "base"}],
+                "deleteMissing": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/remove_me",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/keep_me",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/_superusers",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn import_empty_collections_is_rejected() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({"collections": []})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "An error occurred while validating the submitted data.",
+                "data": {
+                    "collections": {
+                        "code": "validation_required",
+                        "message": "Cannot be blank."
+                    }
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_requires_superuser() {
+        let (router, _app, _token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            None,
+            Some(json!({"query": "select 1 as id"})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_returns_fields_and_sample() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": "select 1 as id"})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["fields"],
+            json!([{
+                "autogeneratePattern": "",
+                "help": "",
+                "hidden": false,
+                "id": "text3208210256",
+                "max": 0,
+                "min": 0,
+                "name": "id",
+                "pattern": "^[a-z0-9]+$",
+                "presentable": false,
+                "primaryKey": true,
+                "required": true,
+                "system": true,
+                "type": "text"
+            }])
+        );
+        assert_eq!(body["sample"][0]["id"], "1");
+        assert!(
+            body["sample"][0]["collectionName"]
+                .as_str()
+                .unwrap()
+                .starts_with("temp_view_")
+        );
+        assert!(
+            body["sample"][0]["collectionId"]
+                .as_str()
+                .unwrap()
+                .starts_with("pbc_")
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_clones_referenced_collection_fields() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": "select id, users.email as mail from users"})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["fields"][1]["name"], "mail");
+        assert_eq!(body["fields"][1]["type"], "email");
+        assert!(
+            body["fields"][1]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("_clone_")
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_requires_id_column() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": "select 1 as foo"})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["status"], 400);
+        assert_eq!(body["data"], json!({}));
+        assert_eq!(
+            body["message"],
+            "Invalid view query. Raw error: \nmissing required id column (you can use `(ROW_NUMBER() OVER()) as id` if you don't have one)."
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_rejects_invalid_query() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": "select 1 as id from does_not_exist"})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["data"], json!({}));
+        let message = body["message"].as_str().unwrap();
+        assert!(message.starts_with("Invalid view query. Raw error: \n"));
+        assert!(message.contains("no such table"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_rejects_empty_query() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": ""})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "An error occurred while validating the submitted data.",
+                "data": {
+                    "query": {
+                        "code": "validation_required",
+                        "message": "Cannot be blank."
+                    }
+                }
+            })
+        );
+    }
+}

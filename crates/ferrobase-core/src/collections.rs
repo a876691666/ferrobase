@@ -20,21 +20,17 @@ pub async fn save(db: &Database, collection: &Collection, old: Option<&Collectio
     .map_err(Error::Db)
 }
 
-/// Deletes a non-view collection table and its `_collections` row.
+/// Deletes a collection table/view and its `_collections` row.
 pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
     if collection.system {
         return Err(Error::Schema(
             "system collections cannot be deleted".to_owned(),
         ));
     }
-    if collection.collection_type == CollectionType::View {
-        return Err(Error::Schema(
-            "view collections cannot be deleted with this helper".to_owned(),
-        ));
-    }
 
     let collection = collection.clone();
     db.with_write(move |conn| {
+        // `delete_table` drops a view when the collection is a view.
         delete_table(conn, &collection.name).map_err(schema_to_sqlite)?;
         conn.execute("DELETE FROM _collections WHERE id = ?1", [&collection.id])?;
         Ok(())

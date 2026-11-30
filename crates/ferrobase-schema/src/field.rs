@@ -954,10 +954,21 @@ impl Field {
         let system = take_bool(&mut options, "system");
         let hidden = take_bool(&mut options, "hidden");
         let presentable = take_bool(&mut options, "presentable");
-        let help = options
-            .remove("help")
-            .and_then(|value| value.as_str().map(str::to_owned));
-        let required = options.remove("required").and_then(|value| value.as_bool());
+        let help = match options.remove("help") {
+            Some(value) => value.as_str().map(str::to_owned),
+            None => field_type.has_help().then(String::new),
+        };
+        let required = match options.remove("required") {
+            Some(value) => value.as_bool(),
+            None => field_type.has_required().then_some(false),
+        };
+
+        // Missing type specific options fall back to PocketBase's zero values
+        // (the Go field structs are flat with zero-initialized option fields).
+        let mut resolved = default_options(field_type);
+        for (key, value) in options {
+            resolved.insert(key, value);
+        }
 
         Ok(Self {
             id,
@@ -968,7 +979,7 @@ impl Field {
             presentable,
             help,
             required,
-            options: options.into_iter().collect(),
+            options: resolved,
         })
     }
 
@@ -1282,6 +1293,20 @@ mod tests {
         assert!(validate_field_name("expand").is_err());
         assert!(validate_field_name("with_via_thing").is_err());
         assert!(validate_field_name(&"a".repeat(101)).is_err());
+    }
+
+    #[test]
+    fn sparse_field_json_falls_back_to_pocketbase_zero_values() {
+        let field: Field =
+            serde_json::from_str(r#"{"name":"title","type":"text"}"#).expect("field");
+        let value = serde_json::to_value(&field).unwrap();
+        assert_eq!(value["min"], 0);
+        assert_eq!(value["max"], 0);
+        assert_eq!(value["pattern"], "");
+        assert_eq!(value["autogeneratePattern"], "");
+        assert_eq!(value["primaryKey"], false);
+        assert_eq!(value["help"], "");
+        assert_eq!(value["required"], false);
     }
 
     #[test]

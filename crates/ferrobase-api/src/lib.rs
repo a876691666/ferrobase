@@ -16,6 +16,7 @@ pub mod realtime;
 pub mod records;
 pub mod router;
 pub mod settings_api;
+pub mod view_query;
 
 pub use error::ApiError;
 pub use router::router;
