@@ -92,6 +92,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | MFA password flow | `401 {mfaId}` + second factor | works | 🟡 |
 | Admin UI E2E | login/collections/create/settings/logs | 7/7 Playwright | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
+| Auth email endpoints | verification/password reset/email change | works | 🟡 |
 | `POST .../meta/dry-run-view` | fields + sample | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |

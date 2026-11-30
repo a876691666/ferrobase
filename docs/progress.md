@@ -336,3 +336,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   creates a collection, settings and logs; **7/7 pass** against a fresh dir.
 - `ferrobase-api` now has 99 tests; workspace tests and Go differential
   **16/16** remain green.
+
+## 2026-11-30 — auth email verification/reset
+
+- Merged `lane/email`: request/confirm verification, request/confirm password
+  reset, request/confirm email change. All confirm endpoints return Go's `204`
+  (not `{token,record}`); tokens are JWT claims signed with the collection's
+  per-type secrets and the record `tokenKey`.
+- Verification sets `verified`; password reset re-hashes with the field cost and
+  rotates `tokenKey`; email change validates the new address and rotates
+  `tokenKey`. No SMTP: request handlers generate the token but do not send mail.
+- Verified: 108 `ferrobase-api` tests, workspace green, Go differential
+  **16/16**, live reset/verify/email-change guards.
