@@ -26,6 +26,7 @@ description = "Ferrobase — a drop-in, PocketBase-compatible BaaS written in Ru
 
 [workspace.dependencies]
 ferrobase-api = { path = "crates/ferrobase-api" }
+ferrobase-auth = { path = "crates/ferrobase-auth" }
 ferrobase-core = { path = "crates/ferrobase-core" }
 ferrobase-db = { path = "crates/ferrobase-db" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }

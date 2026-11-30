@@ -5,9 +5,11 @@
 //! envelope (`status`, `message`, `data`). Collections, records and auth are
 //! added in later milestones.
 
+pub mod auth;
 pub mod error;
 pub mod realtime;
 pub mod router;
+pub mod settings_api;
 
 pub use error::ApiError;
 pub use router::router;

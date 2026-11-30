@@ -11,8 +11,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use ferrobase_db::Database;
-use ferrobase_schema::Collection;
 use ferrobase_schema::sync_table;
+use ferrobase_schema::{Collection, CollectionOptions};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
@@ -51,6 +51,11 @@ pub async fn bootstrap(db: &Database) -> Result<()> {
                 let now = now_timestamp();
                 collection.created = now.clone();
                 collection.updated = now;
+                // Never reuse the fixture's secrets: a fresh installation must
+                // generate per-instance auth token secrets like PocketBase.
+                if let CollectionOptions::Auth(options) = &mut collection.options {
+                    options.generate_secrets();
+                }
                 insert_collection(&tx, &collection)?;
             }
             tx.commit()?;

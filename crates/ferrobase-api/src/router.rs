@@ -33,11 +33,13 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/health", any(health_dispatch))
         .route("/api/realtime", any(crate::realtime::dispatch))
+        .route("/api/settings", any(crate::settings_api::dispatch))
         .fallback(not_found)
-        .with_state(app)
+        .with_state(app.clone())
         .merge(ui)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(cors))
+        .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
 }
 
 #[derive(Debug, Serialize)]

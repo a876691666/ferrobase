@@ -807,12 +807,15 @@ name = "ferrobase-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ferrobase-auth",
  "ferrobase-core",
  "ferrobase-plugin-api",
  "ferrobase-realtime",
+ "ferrobase-schema",
  "ferrobase-ui",
  "http",
  "http-body-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
