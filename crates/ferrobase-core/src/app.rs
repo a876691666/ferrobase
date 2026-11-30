@@ -121,15 +121,18 @@ impl App {
         self.settings.store(Arc::new(settings));
 
         // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
-        // cleanup). Registration never starts the ticker: `serve` calls
-        // `start_cron` explicitly, keeping unit-test bootstraps deterministic.
+        // cleanup) and the conditional automatic backup job
+        // (`settings.backups.cron`, absent by default). Registration never
+        // starts the ticker: `serve` calls `start_cron` explicitly, keeping
+        // unit-test bootstraps deterministic.
         let runtime = Arc::new(CronRuntime::new(
             self.db().clone(),
             Arc::clone(&self.settings),
             Arc::clone(&self.collections),
             &self.config.data_dir,
         ));
-        cron::register_default_jobs(&self.cron, runtime)?;
+        cron::register_default_jobs(&self.cron, Arc::clone(&runtime))?;
+        cron::register_autobackup_job(&self.cron, runtime);
 
         let plugins = self.plugins.clone();
         for plugin in &plugins {
@@ -238,20 +241,44 @@ impl App {
     pub async fn reload_settings(&self) -> Result<SharedSettings> {
         let settings = Arc::new(Settings::load_or_create(self.db()).await?);
         self.settings.store(Arc::clone(&settings));
+        self.sync_autobackup_job();
         Ok(settings)
     }
 
     /// Persists settings and updates the in-memory snapshot.
+    ///
+    /// Saving also re-synchronizes `__pbAutoBackup__` with
+    /// `settings.backups.cron`, so a `PATCH /api/settings` changes the backup
+    /// schedule without a restart (PocketBase's `OnSettingsReload` hook).
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
         settings.save(self.db()).await?;
         self.settings.store(Arc::new(settings));
+        self.sync_autobackup_job();
         Ok(())
+    }
+
+    /// Applies the current `settings.backups.cron` to the scheduler.
+    ///
+    /// No-op before bootstrap (no database to back up); the bootstrap path
+    /// registers the job itself once the initial settings are loaded.
+    fn sync_autobackup_job(&self) {
+        let Some(db) = self.try_db() else {
+            return;
+        };
+        let runtime = Arc::new(CronRuntime::new(
+            db.clone(),
+            Arc::clone(&self.settings),
+            Arc::clone(&self.collections),
+            &self.config.data_dir,
+        ));
+        cron::register_autobackup_job(&self.cron, runtime);
     }
 
     /// Returns the cron scheduler shared by `/api/crons` and plugins.
     ///
-    /// Bootstrap registers PocketBase's four internal jobs; the ticker is
-    /// started only by [`App::start_cron`] (`serve`).
+    /// Bootstrap registers PocketBase's four default jobs plus the conditional
+    /// automatic backup job; the ticker is started only by [`App::start_cron`]
+    /// (`serve`).
     #[must_use]
     pub fn cron(&self) -> &Scheduler {
         &self.cron

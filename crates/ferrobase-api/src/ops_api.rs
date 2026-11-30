@@ -388,6 +388,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_patch_updates_the_autobackup_schedule() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        // `PATCH /api/settings` goes through App::save_settings, which
+        // re-synchronizes the conditional `__pbAutoBackup__` job.
+        let request = HttpRequest::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header(header::AUTHORIZATION, &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"backups":{"cron":"*/10 * * * *"}}"#))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (status, body) = send(&router, Method::GET, "/api/crons", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.as_array().and_then(|jobs| jobs.last()).cloned(),
+            Some(serde_json::json!({
+                "id": "__pbAutoBackup__",
+                "expression": "*/10 * * * *",
+            }))
+        );
+
+        // Clearing the expression removes the job again.
+        let request = HttpRequest::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header(header::AUTHORIZATION, &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"backups":{"cron":""}}"#))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (status, body) = send(&router, Method::GET, "/api/crons", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body
+                .as_array()
+                .expect("cron list")
+                .iter()
+                .any(|job| job["id"] == "__pbAutoBackup__")
+        );
+
+        let _ = app;
+    }
+
+    #[tokio::test]
     async fn crons_require_superuser_auth() {
         let (_app, router) = test_app().await;
 

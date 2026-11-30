@@ -10,10 +10,19 @@
 //! | `__pbOTPCleanup__` | `0 * * * *` | delete expired `_otps` rows |
 //! | `__pbLogsCleanup__` | `0 */6 * * *` | apply `Settings.Logs` retention |
 //!
+//! A fifth, *conditional* job mirrors `registerAutobackupHooks` in
+//! `core/backup.go`: `__pbAutoBackup__` is registered with
+//! `Settings.Backups.Cron` (the default is empty, so the job is absent on a
+//! fresh install) and removed again when the expression is cleared. It creates
+//! an `@auto_pb_backup_<snake_app>_<UTC yyyymmddHHMMSS>.zip` archive and then
+//! applies `Settings.Backups.CronMaxKeep` (`0` = unlimited) to the generated
+//! backups, newest first.
+//!
 //! [`CronRuntime`] owns the handles a job body needs ([`Database`], the shared
 //! settings snapshot, the collection cache and the auxiliary database path).
-//! [`register_default_jobs`] installs the four jobs into an existing
-//! [`Scheduler`]; it never starts the ticker. Starting is an explicit app/CLI
+//! [`register_default_jobs`] installs the four unconditional jobs into an
+//! existing [`Scheduler`] and [`register_autobackup_job`] synchronizes the
+//! conditional one; neither starts the ticker. Starting is an explicit app/CLI
 //! decision so unit-test bootstraps stay deterministic.
 
 use std::path::{Path, PathBuf};
@@ -23,6 +32,7 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use ferrobase_db::Database;
 use ferrobase_jobs::JobsError;
+use ferrobase_jobs::backup::{AUTO_BACKUP_NAME_PREFIX, BackupManager};
 use ferrobase_jobs::cleanup::{self, ExpiringCollection};
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::logs::{LogStore, RetentionPolicy};
@@ -52,6 +62,12 @@ pub const LOGS_CLEANUP_JOB: &str = "__pbLogsCleanup__";
 /// Cron expression of [`LOGS_CLEANUP_JOB`].
 pub const LOGS_CLEANUP_EXPRESSION: &str = "0 */6 * * *";
 
+/// Job id of the conditional automatic backup job (`settings.backups.cron`).
+///
+/// PocketBase's `core/backup.go` uses this exact id; the job only exists while
+/// the configured expression is non-empty.
+pub const AUTO_BACKUP_JOB: &str = "__pbAutoBackup__";
+
 /// The ids/expressions of PocketBase's default jobs, in registration order.
 pub const DEFAULT_JOBS: [(&str, &str); 4] = [
     (DB_OPTIMIZE_JOB, DB_OPTIMIZE_EXPRESSION),
@@ -71,6 +87,7 @@ pub struct CronRuntime {
     db: Database,
     settings: Arc<ArcSwap<Settings>>,
     collections: Arc<CollectionsCache>,
+    data_dir: PathBuf,
     auxiliary_path: PathBuf,
 }
 
@@ -86,6 +103,7 @@ impl CronRuntime {
             db,
             settings,
             collections,
+            data_dir: data_dir.to_path_buf(),
             auxiliary_path: data_dir.join("auxiliary.db"),
         }
     }
@@ -94,6 +112,66 @@ impl CronRuntime {
     #[must_use]
     pub fn auxiliary_path(&self) -> &Path {
         &self.auxiliary_path
+    }
+
+    /// Builds a [`BackupManager`] from the *current* settings snapshot.
+    ///
+    /// PocketBase reads `Settings().Meta.AppName` at backup time, so a settings
+    /// rename applies to the next run without re-registering the job.
+    fn backup_manager(&self) -> BackupManager {
+        let app_name = self.settings.load_full().meta.app_name.clone();
+        BackupManager::new(self.data_dir.clone()).with_app_name(app_name)
+    }
+
+    /// `__pbAutoBackup__`: creates one `@auto_pb_backup_*` archive and then
+    /// enforces `Settings.Backups.CronMaxKeep`.
+    ///
+    /// Failures are logged and swallowed (the scheduler's fire-and-forget
+    /// contract must never surface a panic); retention still runs after a
+    /// failed creation, matching `core/backup.go`.
+    async fn run_auto_backup(&self) {
+        let manager = self.backup_manager();
+        let name = manager.generate_backup_name(AUTO_BACKUP_NAME_PREFIX);
+        let aux_path = self.auxiliary_path.clone();
+
+        let created = self
+            .db
+            .with_conn(|connection| {
+                // The logs DB is optional (it only exists once a log was
+                // written); VACUUM INTO it when present like PocketBase does.
+                let aux = aux_path
+                    .is_file()
+                    .then(|| rusqlite::Connection::open(&aux_path).ok())
+                    .flatten();
+                manager
+                    .create_with_snapshot(Some(&name), connection, aux.as_ref())
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            })
+            .await;
+
+        match created {
+            Ok(info) => {
+                tracing::debug!(name = %info.key, size = info.size, "automatic backup created");
+            }
+            Err(error) => {
+                tracing::error!(%error, name, "Failed to create automatic backup");
+            }
+        }
+
+        let max_keep = self.settings.load_full().backups.cron_max_keep as usize;
+        if max_keep == 0 {
+            return; // no explicit limit
+        }
+
+        match manager.prune_auto_backups(max_keep) {
+            Ok(deleted) if !deleted.is_empty() => {
+                tracing::info!(deleted = deleted.len(), "old automatic backups removed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, "Failed to remove old automatic backups");
+            }
+        }
     }
 
     /// One cleanup target per auth collection using the OTP lifetime.
@@ -273,6 +351,39 @@ pub(crate) fn register_default_jobs(
     })?;
 
     Ok(())
+}
+
+/// Synchronizes the conditional `__pbAutoBackup__` job with
+/// `Settings.Backups.Cron`.
+///
+/// PocketBase's `loadJob` removes the job for an empty expression and calls
+/// `Cron.Add` otherwise (which replaces the existing job, moving it to the end
+/// of the `/api/crons` list). An invalid expression is logged and leaves the
+/// previously registered job untouched, because `Cron.Add` parses before it
+/// removes; this function has the same behavior.
+///
+/// The job body re-reads the settings snapshot, so `CronMaxKeep` and
+/// `Meta.AppName` changes apply without re-registering it. Registration never
+/// starts the ticker.
+pub(crate) fn register_autobackup_job(scheduler: &Scheduler, runtime: Arc<CronRuntime>) {
+    let expression = runtime.settings.load_full().backups.cron.clone();
+
+    if expression.is_empty() {
+        scheduler.remove(AUTO_BACKUP_JOB);
+        return;
+    }
+
+    let state = Arc::clone(&runtime);
+    if let Err(error) = scheduler.add(AUTO_BACKUP_JOB, &expression, move || {
+        let state = Arc::clone(&state);
+        async move { state.run_auto_backup().await }
+    }) {
+        tracing::warn!(
+            %error,
+            expression = %expression,
+            "Failed to register the automatic backup cron job"
+        );
+    }
 }
 
 /// Maps a jobs error onto the rusqlite error slot of [`Database::with_write`].
@@ -536,5 +647,226 @@ mod tests {
         ));
         app.stop_cron();
         assert!(!app.cron().has_started());
+    }
+
+    async fn configure_backups(app: &App, cron: &str, max_keep: u32) {
+        let mut settings = (*app.settings()).clone();
+        settings.backups.cron = cron.to_owned();
+        settings.backups.cron_max_keep = max_keep;
+        app.save_settings(settings)
+            .await
+            .expect("save backup settings");
+    }
+
+    fn auto_backup_keys(dir: &Path) -> Vec<String> {
+        BackupManager::new(dir)
+            .list_with_prefix(AUTO_BACKUP_NAME_PREFIX)
+            .expect("list auto backups")
+            .into_iter()
+            .map(|info| info.key)
+            .collect()
+    }
+
+    fn seed_auto_backup(dir: &Path, index: usize) -> String {
+        let key = format!("{AUTO_BACKUP_NAME_PREFIX}acme_2026010100{index:04}.zip");
+        BackupManager::new(dir)
+            .create(Some(&key))
+            .expect("seed auto backup");
+        key
+    }
+
+    #[tokio::test]
+    async fn autobackup_job_is_absent_by_default_and_added_when_configured() {
+        let (app, dir) = test_app("autobackup-register").await;
+
+        // PocketBase's default `settings.backups.cron` is empty, so a fresh
+        // install only exposes the four unconditional jobs.
+        assert!(app.cron().get(AUTO_BACKUP_JOB).is_none());
+        assert_eq!(app.cron().job_summaries().len(), 4);
+
+        configure_backups(&app, "*/5 * * * *", 3).await;
+
+        let job = app.cron().get(AUTO_BACKUP_JOB).expect("autobackup job");
+        assert_eq!(job.expression(), "*/5 * * * *");
+        assert_eq!(job.id(), AUTO_BACKUP_JOB);
+        assert_eq!(app.cron().total(), 5);
+
+        // Internal `__pb*` jobs sort last in `/api/crons` order, and the
+        // autobackup job was registered after the four defaults.
+        let summaries = app.cron().job_summaries();
+        assert_eq!(summaries.len(), 5);
+        assert_eq!(summaries[4].id, AUTO_BACKUP_JOB);
+        assert_eq!(summaries[4].expression, "*/5 * * * *");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_registers_a_persisted_autobackup_cron() {
+        let (app, dir) = test_app("autobackup-bootstrap").await;
+        configure_backups(&app, "0 2 * * *", 3).await;
+        drop(app);
+
+        let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut restarted = App::new(config);
+        restarted.bootstrap().await.expect("rebootstrap");
+
+        let job = restarted
+            .cron()
+            .get(AUTO_BACKUP_JOB)
+            .expect("autobackup job after bootstrap");
+        assert_eq!(job.expression(), "0 2 * * *");
+
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn autobackup_job_creates_an_auto_backup_with_pocketbase_name() {
+        let (app, dir) = test_app("autobackup-create").await;
+        configure_backups(&app, "0 * * * *", 3).await;
+
+        run_job(&app, AUTO_BACKUP_JOB).await;
+
+        let keys = auto_backup_keys(&dir);
+        assert_eq!(keys.len(), 1);
+
+        // `@auto_pb_backup_<snake(appName)>_<UTC yyyymmddHHMMSS>.zip`
+        let prefix = format!("{AUTO_BACKUP_NAME_PREFIX}acme_");
+        let key = &keys[0];
+        assert!(key.starts_with(&prefix), "unexpected name: {key}");
+        assert!(key.ends_with(".zip"), "unexpected name: {key}");
+        let stamp = &key[prefix.len()..key.len() - ".zip".len()];
+        assert_eq!(stamp.len(), 14, "unexpected timestamp: {stamp}");
+        assert!(
+            stamp.chars().all(|c| c.is_ascii_digit()),
+            "unexpected timestamp: {stamp}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn autobackup_retention_deletes_oldest_beyond_max_keep() {
+        let (app, dir) = test_app("autobackup-retention").await;
+        configure_backups(&app, "0 * * * *", 2).await;
+
+        let seeded: Vec<String> = (0..4).map(|i| seed_auto_backup(&dir, i)).collect();
+        assert_eq!(auto_backup_keys(&dir).len(), 4);
+
+        run_job(&app, AUTO_BACKUP_JOB).await;
+
+        // One fresh backup + the newest seeded one; the three oldest seeded
+        // files are removed.
+        let keys = auto_backup_keys(&dir);
+        assert_eq!(keys.len(), 2, "remaining backups: {keys:?}");
+        assert!(keys.contains(&seeded[3]));
+        let fresh = keys
+            .iter()
+            .find(|key| !seeded.contains(key))
+            .expect("freshly created backup");
+        assert!(fresh.starts_with(&format!("{AUTO_BACKUP_NAME_PREFIX}acme_")));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn autobackup_retention_zero_means_unlimited() {
+        let (app, dir) = test_app("autobackup-unlimited").await;
+        configure_backups(&app, "0 * * * *", 0).await;
+
+        let seeded: Vec<String> = (0..4).map(|i| seed_auto_backup(&dir, i)).collect();
+        run_job(&app, AUTO_BACKUP_JOB).await;
+
+        let keys = auto_backup_keys(&dir);
+        assert_eq!(keys.len(), 5, "remaining backups: {keys:?}");
+        for key in &seeded {
+            assert!(keys.contains(key), "missing {key}");
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_cron_keeps_the_previous_autobackup_schedule() {
+        let (app, dir) = test_app("autobackup-invalid").await;
+        configure_backups(&app, "0 * * * *", 3).await;
+
+        // `Cron.Add` parses before replacing, so a bad expression must not
+        // drop the working job (the API layer rejects it before saving in Go).
+        configure_backups(&app, "not a cron", 3).await;
+
+        assert_eq!(
+            app.cron().get(AUTO_BACKUP_JOB).unwrap().expression(),
+            "0 * * * *"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn empty_cron_removes_the_autobackup_job() {
+        let (app, dir) = test_app("autobackup-remove").await;
+        configure_backups(&app, "0 * * * *", 3).await;
+        assert!(app.cron().get(AUTO_BACKUP_JOB).is_some());
+
+        configure_backups(&app, "", 3).await;
+
+        assert!(app.cron().get(AUTO_BACKUP_JOB).is_none());
+        assert_eq!(app.cron().total(), 4);
+        assert!(
+            app.cron()
+                .job_summaries()
+                .iter()
+                .all(|summary| summary.id != AUTO_BACKUP_JOB)
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saving_settings_updates_the_autobackup_schedule_without_restart() {
+        let (app, dir) = test_app("autobackup-reload").await;
+
+        // PATCH /api/settings -> App::save_settings.
+        configure_backups(&app, "0 * * * *", 3).await;
+        assert_eq!(
+            app.cron().get(AUTO_BACKUP_JOB).unwrap().expression(),
+            "0 * * * *"
+        );
+
+        configure_backups(&app, "@daily", 5).await;
+
+        let job = app.cron().get(AUTO_BACKUP_JOB).expect("autobackup job");
+        // Macros are normalized when the job is registered.
+        assert_eq!(job.expression(), "0 0 * * *");
+        assert_eq!(app.cron().total(), 5);
+        assert_eq!(
+            app.cron()
+                .job_summaries()
+                .iter()
+                .filter(|summary| summary.id == AUTO_BACKUP_JOB)
+                .count(),
+            1
+        );
+
+        // `reload_settings` performs the same synchronization as a write.
+        let mut settings = (*app.settings()).clone();
+        settings.backups.cron = "30 4 * * *".to_owned();
+        settings.save(app.db()).await.expect("persist settings");
+        app.reload_settings().await.expect("reload settings");
+        assert_eq!(
+            app.cron().get(AUTO_BACKUP_JOB).unwrap().expression(),
+            "30 4 * * *"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
