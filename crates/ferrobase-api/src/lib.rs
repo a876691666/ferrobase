@@ -21,6 +21,7 @@ pub mod records;
 pub mod request_log;
 pub mod router;
 pub mod settings_api;
+pub mod sql_api;
 pub mod view_query;
 
 pub use error::ApiError;
