@@ -315,7 +315,10 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
             continue;
         };
 
-        if let Some(filename) = field.file_name().map(str::to_owned) {
+        if let Some(filename) = field.file_name() {
+            // `mime/multipart.Part.FileName()` applies `filepath.Base` before
+            // the outer form is normalized (`NewFileFromMultipart`).
+            let filename = ferrobase_files::name::filepath_base(filename).to_owned();
             let content_type = field.content_type().map(str::to_owned);
             let data = field.bytes().await.map_err(|_| read_body_error())?;
             if let Some((index, key)) = request_part_suffix(&name) {
@@ -1758,6 +1761,46 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"first file\n");
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_basenames_path_like_file_fields() {
+        let server = test_server().await;
+        let payload = json!({
+            "requests": [{
+                "method": "POST",
+                "url": "/api/collections/batch_files/records",
+                "body": {"title": "traversal"}
+            }]
+        })
+        .to_string();
+
+        let (status, body) = post_multipart_batch(
+            &server,
+            "batch-boundary-evil",
+            &[("@jsonPayload", &payload)],
+            &[("requests.0.files", "../../evil.txt", b"evil file\n")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let name = body[0]["body"]["files"][0].as_str().expect("file name");
+        assert!(!name.contains('/') && !name.contains(".."), "{name}");
+        // Go applies `filepath.Base` while parsing the outer multipart form,
+        // then normalizes the generated name a second time when the internal
+        // request is bound, hence the two random suffixes.
+        let stem = name.strip_suffix(".txt").expect("txt extension");
+        let rest = stem.strip_prefix("evil_").expect("basenamed stem");
+        let parts: Vec<&str> = rest.split('_').collect();
+        assert_eq!(parts.len(), 2, "{name}");
+        assert!(
+            parts.iter().all(|part| part.len() == 10
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())),
+            "{name}"
+        );
     }
 
     #[tokio::test]

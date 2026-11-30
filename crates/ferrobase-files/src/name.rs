@@ -3,6 +3,9 @@
 //! The normalization algorithm is a faithful port of
 //! `tools/filesystem/file.go:normalizeName` from PocketBase v0.42.3:
 //!
+//! 0. Reduce the name to its final path component (`filepath.Base`, mirroring
+//!    Go's `mime/multipart.Part.FileName()`), so `../../evil.png` becomes
+//!    `evil.png` and can never introduce a path separator.
 //! 1. Keep at most the last 300 bytes of the original name.
 //! 2. Extract the extension (double extensions such as `.tar.gz` are kept).
 //! 3. Strip every character outside `[\w.*\-+=#]` from the extension, trim
@@ -100,6 +103,38 @@ fn fill_random(dest: &mut [u8]) {
     }
 }
 
+/// Returns the last element of `name`, like Go's `filepath.Base`.
+///
+/// PocketBase receives upload filenames through Go's
+/// `mime/multipart.Part.FileName()`, which applies `filepath.Base` before the
+/// name ever reaches `normalizeName`. That is why a multipart upload named
+/// `../../evil.png` is stored as `evil_<rand>.png` (and its
+/// `original-filename` metadata is `evil.png`) instead of keeping any path
+/// component.
+///
+/// This is a byte-for-byte port of `filepath.Base` on Unix: only `/` is a
+/// separator (`\` is an ordinary character, exactly like the Go oracle on
+/// macOS/Linux), trailing slashes are dropped, an all-slashes input yields
+/// `/`, and an empty input yields `.`.
+pub fn filepath_base(name: &str) -> &str {
+    if name.is_empty() {
+        return ".";
+    }
+
+    let mut end = name.len();
+    while end > 0 && name.as_bytes()[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == 0 {
+        return "/";
+    }
+
+    match name[..end].rfind('/') {
+        Some(index) => &name[index + 1..end],
+        None => &name[..end],
+    }
+}
+
 /// Extracts the extension (with leading dot) from `name`, supporting double
 /// extensions (`test.tar.gz` → `.tar.gz`).
 ///
@@ -160,7 +195,11 @@ pub fn normalize_filename_with_content(original_name: &str, content: &[u8]) -> S
 }
 
 fn normalize_inner(original_name: &str, content: Option<&[u8]>) -> String {
-    let name = cut_tail(original_name, MAX_ORIGINAL_NAME_BYTES);
+    // Go applies `filepath.Base` while parsing the multipart form, before
+    // `normalizeName` runs. Applying it here as well keeps every entry point
+    // (including `Upload::new` with a trusted caller-supplied name) free of
+    // path components and makes the stem/extension rules identical.
+    let name = cut_tail(filepath_base(original_name), MAX_ORIGINAL_NAME_BYTES);
     let original_ext = extract_extension(name);
 
     let mut clean_ext = format!(".{}", sanitize_extension(original_ext).trim_matches('.'));
@@ -442,6 +481,96 @@ mod tests {
                 .unwrap();
             is_rand(stem)
         });
+    }
+
+    #[test]
+    fn filepath_base_matches_go_on_unix() {
+        assert_eq!(filepath_base("../../evil.png"), "evil.png");
+        assert_eq!(filepath_base("./evil.png"), "evil.png");
+        assert_eq!(filepath_base("a/b/c.tar.gz"), "c.tar.gz");
+        assert_eq!(filepath_base("plain.png"), "plain.png");
+        assert_eq!(filepath_base("trailing/slash/"), "slash");
+        assert_eq!(filepath_base("trailing/slash///"), "slash");
+        assert_eq!(filepath_base(""), ".");
+        assert_eq!(filepath_base("/"), "/");
+        assert_eq!(filepath_base("////"), "/");
+        // Go's `filepath.Base` on Unix does not treat `\` as a separator.
+        assert_eq!(filepath_base("..\\evil.png"), "..\\evil.png");
+    }
+
+    #[test]
+    fn normalizes_path_like_names_like_the_multipart_oracle() {
+        // `mime/multipart.Part.FileName()` applies `filepath.Base`, so the
+        // traversal prefix disappears before normalizeName runs.
+        assert_normalized("../../evil.png", b"", |name| {
+            let stem = name.strip_suffix(".png").unwrap();
+            stem.starts_with("evil_") && is_rand(&stem["evil_".len()..])
+        });
+        assert_normalized("a/b/c.tar.gz", b"", |name| {
+            let stem = name.strip_suffix(".tar.gz").unwrap();
+            stem.len() == 22
+                && stem.starts_with('c')
+                && stem.as_bytes().get(11) == Some(&b'_')
+                && is_rand(&stem[1..11])
+                && is_rand(&stem[12..])
+        });
+
+        // Double extension: the last two dot-separated components become the
+        // extension and the short stem gets Go's extra random prefix.
+        assert_normalized("a.b.c", b"", |name| {
+            let stem = name.strip_suffix(".b.c").unwrap();
+            stem.len() == 22
+                && stem.starts_with('a')
+                && stem.as_bytes().get(11) == Some(&b'_')
+                && is_rand(&stem[1..11])
+                && is_rand(&stem[12..])
+        });
+
+        // Dotfiles: the whole name is treated as the extension, leaving an
+        // empty stem (so the random prefix is added).
+        for (original, ext) in [(".hidden", ".hidden"), (".png", ".png")] {
+            assert_normalized(original, b"", |name| {
+                let stem = name.strip_suffix(ext).unwrap();
+                let p = parts(stem);
+                p.len() == 2 && is_rand(p[0]) && is_rand(p[1])
+            });
+        }
+
+        // Unicode stems do not survive snake_case, exactly like Go's inflector.
+        assert_normalized("测试.png", b"", |name| {
+            let stem = name.strip_suffix(".png").unwrap();
+            let p = parts(stem);
+            p.len() == 2 && is_rand(p[0]) && is_rand(p[1])
+        });
+        assert_normalized("照片 归档.tar.gz", b"", |name| {
+            let stem = name.strip_suffix(".tar.gz").unwrap();
+            let p = parts(stem);
+            p.len() == 2 && is_rand(p[0]) && is_rand(p[1])
+        });
+
+        // A backslash is not a path separator on Unix; the trailing `.png`
+        // part still counts as the extension and the leading `..\` is trimmed.
+        assert_normalized("..\\evil3.png", b"", |name| {
+            let stem = name.strip_suffix(".evil3.png").unwrap();
+            let p = parts(stem);
+            p.len() == 2 && is_rand(p[0]) && is_rand(p[1])
+        });
+    }
+
+    #[test]
+    fn normalized_names_never_contain_path_separators() {
+        for original in [
+            "../../evil.png",
+            "..%2fevil.png",
+            "a/b/c.tar.gz",
+            "..\\evil.png",
+            "照片/../../x.png",
+        ] {
+            let name = normalize_filename_with_content(original, b"");
+            assert!(!name.contains('/'), "{original:?} -> {name:?}");
+            assert!(!name.starts_with('.'), "{original:?} -> {name:?}");
+            assert!(!name.contains(".."), "{original:?} -> {name:?}");
+        }
     }
 
     #[test]

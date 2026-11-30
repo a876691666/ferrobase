@@ -1,0 +1,40 @@
+{
+  "captured_at": "2026-11-30T13:51:33Z",
+  "case": "files.route_empty_filename_post",
+  "description": "Non-GET/HEAD methods never reach the static catch-all and keep the generic router 404 envelope.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "pocketbase-go version (untracked)",
+  "request": {
+    "headers": {},
+    "method": "POST",
+    "path": "/api/files/compat_serve/${public_record_id}/"
+  },
+  "response": {
+    "body_text": "{\"data\":{},\"message\":\"The requested resource wasn't found.\",\"status\":404}",
+    "headers": {
+      "content-length": [
+        "73"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 404
+  },
+  "schema": 1
+}

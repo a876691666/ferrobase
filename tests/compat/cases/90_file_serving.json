@@ -406,6 +406,46 @@
       "path": "/api/files/compat_serve_deny/${deny_record_id}/${deny_file}?token=${file_token}",
       "expected_status": 404,
       "compare_body": "json"
+    },
+    {
+      "name": "files.route_token_get",
+      "description": "Only POST /api/files/token is bound; an unmatched GET falls through to the static catch-all (no index.html in the compat public dir -> File not found).",
+      "method": "GET",
+      "path": "/api/files/token",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.route_token_head",
+      "description": "HEAD /api/files/token takes the same unmatched static path as GET.",
+      "method": "HEAD",
+      "path": "/api/files/token",
+      "expected_status": 404,
+      "compare_body": "none"
+    },
+    {
+      "name": "files.route_empty_filename",
+      "description": "An empty trailing filename segment does not match the three-parameter file route; it falls through to the static catch-all.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.route_trailing_slash_after_filename",
+      "description": "A trailing slash after an existing filename is not served as the file; it falls through to the static catch-all.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}/",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.route_empty_filename_post",
+      "description": "Non-GET/HEAD methods never reach the static catch-all and keep the generic router 404 envelope.",
+      "method": "POST",
+      "path": "/api/files/compat_serve/${public_record_id}/",
+      "expected_status": 404,
+      "compare_body": "json"
     }
   ]
 }

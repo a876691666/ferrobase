@@ -1,0 +1,37 @@
+{
+  "captured_at": "2026-11-30T13:51:33Z",
+  "case": "files.route_token_head",
+  "description": "HEAD /api/files/token takes the same unmatched static path as GET.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "pocketbase-go version (untracked)",
+  "request": {
+    "headers": {},
+    "method": "HEAD",
+    "path": "/api/files/token"
+  },
+  "response": {
+    "body_text": "",
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 404
+  },
+  "schema": 1
+}
