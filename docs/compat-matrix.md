@@ -14,7 +14,7 @@
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ⏳ M3 |
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ⏳ M4 |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ⏳ M2/M5 |
-| Admin UI assets (`ui/dist`) | Dashboard works unchanged | ⏳ M1 |
+| Admin UI assets (`ui/dist`) | Dashboard works unchanged | 🟡 M1 mounted |
 | CLI flags (`serve --http --dir --dev`) | Same ops scripts | 🟡 M0 subset |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
@@ -52,8 +52,12 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `_params` DDL | exact | exact (whitespace/backtick differences only) | ✅ |
 | `_collections` DDL + index | exact | exact | ✅ |
 | `_migrations` DDL | exact | exact | ✅ |
+| `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
+| `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
+| `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
+| `GET /_/index.html` | `301` → `/_/` | `301` → `/_/` | ✅ |
 
-Known **expected** differences at M0:
+Known **expected** differences at M0/M1:
 
 - Only `/api/health` is mounted. `/api/collections` currently returns `404`
   instead of PocketBase's `401`; M1 mounts the auth middleware and route.
@@ -61,7 +65,12 @@ Known **expected** differences at M0:
   require auth (M3).
 - Go creates 8 additional system tables (`_superusers`, `_mfas`, `_otps`,
   `_externalAuths`, `_authOrigins`, `users`, ...). M1 adds them.
-- No admin UI yet; `ui/dist` is mounted in M1.
+- Admin UI is mounted and byte-identical for the index/redirect/asset probes.
+  Known gaps: no `Accept-Ranges`/`Range`/`ETag`/`Last-Modified` (the dashboard
+  does not range-request), OS-dependent `.md` MIME in Go vs `text/markdown`,
+  and `/_/../x` returns 404 instead of Go's 307 path normalization.
+- `GET /api/collections` still returns `404` until the collections route lands
+  in M1; `GET /api/settings` likewise (settings model/storage is done).
 - Header order/casing and the `Date` value are transport details and are not
   compared byte-for-byte.
 
@@ -73,9 +82,9 @@ Known **expected** differences at M0:
 | Health | `apis/health.go` | `ferrobase-api` | M0 ✅ |
 | Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 |
 | Physical schema sync | `core/collection_record_table_sync.go` | `ferrobase-core` | M1 |
-| Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core` | M1 |
-| System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 |
-| Admin UI | `ui/` | `ferrobase-ui` | M1 |
+| Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core` | M1 🟡 (model/storage done) |
+| System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
+| Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 |
 | Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter` | M2 |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
