@@ -148,12 +148,22 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   `@request.context|method|headers|query|body` are bound from the real HTTP
   request (and from the mock realtime request) and client filters/sorts reject
   hidden fields for non-superusers with Go's generic `400 {"data":{}}` envelope,
-  while collection rules and superusers may still reference them. Remaining
-  deviations: joined collections' own `listRule` restrictions are not enforced
-  when `allowHiddenFields` is disabled, `@request.body.<relation>.<field>` reads
-  the raw body instead of joining the relation collection, time macros other
-  than `@now` are unresolved, and SQL functions with relation-path arguments
-  are rejected. The standalone `:each` modifier keeps the compiler crate's
+  while collection rules and superusers may still reference them. Every
+  PocketBase time macro (`@now`, `@yesterday`, `@tomorrow`, `@second`,
+  `@minute`, `@hour`, `@day`, `@month`, `@weekday`, `@year`, `@todayStart`,
+  `@todayEnd`, `@monthStart`, `@monthEnd`, `@yearStart`, `@yearEnd`) is
+  resolved with Go's exact UTC date semantics and
+  `YYYY-MM-DD HH:MM:SS.sssZ` formatting, and
+  `@request.body.<relation>.<field>` joins the relation collection against the
+  submitted relation id(s) (including the multi-value all-match rule). Client
+  `?filter=` parse errors (syntax, unknown fields, invalid macros/modifiers)
+  and `?sort=` errors (empty names, unknown/non-column keys, hidden fields for
+  non-superusers) return Go's generic `400 {"data":{}}` envelope, and
+  `@random`/`@rowid` sorts are supported. Remaining deviations: joined
+  collections' own `listRule` restrictions are not enforced when
+  `allowHiddenFields` is disabled, SQL functions with relation-path arguments
+  are rejected, and client sorts by dotted relation/JSON paths are rejected
+  instead of resolved (Go joins them). The standalone `:each` modifier keeps the compiler crate's
   documented any-value semantics (Go additionally applies its all-match guard
   for multi-valued fields) and `:length` keeps `LENGTH()` for non-multi
   fields (Go ignores the modifier there).

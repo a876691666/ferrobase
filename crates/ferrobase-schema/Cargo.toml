@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 ferrobase-filter.workspace = true
 rusqlite = { workspace = true }
 serde = { workspace = true }

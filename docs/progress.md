@@ -1024,3 +1024,47 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verification: `cargo test -p ferrobase-jobs -p ferrobase-api`,
   `cargo check -p ferrobase-cli`, `cargo fmt --all --check`, clippy on the
   touched crates.
+
+## 2026-11-30 — M2 time macros and client filter errors
+
+- All PocketBase time macros are resolved by the schema filter compiler:
+  `@now`, `@yesterday`, `@tomorrow`, `@second`, `@minute`, `@hour`, `@day`,
+  `@month`, `@weekday`, `@year`, `@todayStart`, `@todayEnd`, `@monthStart`,
+  `@monthEnd`, `@yearStart` and `@yearEnd` evaluate against the compiler's UTC
+  "now" (overridable via `with_now`), match Go's `time.Now().UTC()` date
+  arithmetic (day/month/year rollover, leap February) and format datetimes as
+  `YYYY-MM-DD HH:MM:SS.sssZ` with Go's truncated milliseconds and
+  `23:59:59.999Z` end-of-period boundaries. Component macros bind integers and
+  `@weekday` uses Go's Sunday=0 numbering. Modifiers on time macros are
+  rejected like Go (where `@now:upper` is not a macro), and `@today`/`@week`
+  stay invalid because PocketBase does not define them.
+- Client `?filter=` errors now always return Go's generic
+  `400 {"status":400,"message":"Something went wrong while processing your request.","data":{}}`
+  envelope instead of exposing parser text; this covers syntax errors, unknown
+  fields, invalid macros/modifiers and unsupported expressions for guests,
+  users and superusers. Collection-rule compilation is unchanged.
+- Client `?sort=` now mirrors Go's `ParseSortFromString`/`SortField.BuildExpr`:
+  `@random`/`@rowid` are supported, comma-separated multi-field sorts are
+  applied, and empty names (`sort=,`, `sort=-`), unknown fields, macros and
+  other non-column keys fail with the same generic 400. Hidden fields stay
+  superuser-only.
+- `@request.body.<relation>.<field>` now joins the referenced collection
+  against the submitted relation id(s) (string, JSON array or a JSON array
+  encoded in a multipart string; empty ids and duplicates dropped) instead of
+  reading the raw body, reproducing Go's `processRequestBodyRelationField`,
+  including the multi-value all-match rule (`reviewers=[alice,bob]` does not
+  satisfy `@request.body.reviewers.name = 'Alice'`).
+- Tests: `crates/ferrobase-schema/tests/filter_time.rs` (all macro values,
+  UTC/leap/rollover boundaries, macro modifiers, unknown macros) plus additions
+  to `filter_request.rs` (body relation joins) and API end-to-end tests for
+  macro filters/rules, generic client filter/sort errors and update rules that
+  resolve submitted relation fields. A/B probes against the Go oracle matched
+  for every macro filter, invalid filter/sort envelope and body-relation rule.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-schema` (all green),
+  `cargo test --workspace`, `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`, clippy on the changed crates, and the differential
+  harness `SKIP_BUILD=1 ... ./scripts/compat/oracle.sh` → 33/33.
+- Known gaps: dotted client sort paths (`sort=author.name`, `sort=data.x`) are
+  rejected with the generic 400 instead of joined/resolved like Go; the
+  pre-existing `createRule` handling, joined-collection `listRule` enforcement
+  and SQL-function relation arguments remain unchanged.
