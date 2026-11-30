@@ -215,13 +215,6 @@ async fn view(
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
             }
-            broadcast_record(
-                &app,
-                &collection,
-                &record,
-                ferrobase_realtime::RecordAction::Update,
-            )
-            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -385,6 +378,7 @@ async fn update(
         }
     }
 
+    let existing_files = record_file_names(&collection, &existing);
     let mut merged = existing;
     for (key, value) in patch {
         merged.insert(key, value);
@@ -424,6 +418,7 @@ async fn update(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
+            cleanup_replaced_files(&app, &collection, &id, &existing_files, &record).await;
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
             }
@@ -503,6 +498,7 @@ async fn delete(
     match result {
         Ok(0) => ApiError::not_found().into_response(),
         Ok(_) => {
+            cleanup_record_files(&app, &collection, &id).await;
             broadcast_record(
                 &app,
                 &collection,
@@ -908,6 +904,52 @@ async fn validate_storage_constraints(
         })
         .await
         .unwrap_or_default()
+}
+
+fn record_file_names(collection: &Collection, record: &Map<String, Value>) -> Vec<String> {
+    let mut names = Vec::new();
+    for field in &collection.fields {
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        match record.get(&field.name) {
+            Some(Value::String(name)) if !name.is_empty() => names.push(name.clone()),
+            Some(Value::Array(values)) => {
+                for value in values {
+                    if let Some(name) = value.as_str().filter(|name| !name.is_empty()) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+async fn cleanup_record_files(app: &App, collection: &Collection, record_id: &str) {
+    if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
+        let _ = storage.delete_record_dir(&collection.id, record_id);
+    }
+}
+
+async fn cleanup_replaced_files(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    before: &[String],
+    after: &Map<String, Value>,
+) {
+    let after = record_file_names(collection, after);
+    let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
+    if removed.is_empty() {
+        return;
+    }
+    if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
+        for name in removed {
+            let _ = storage.delete(&collection.id, record_id, name);
+        }
+    }
 }
 
 fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {

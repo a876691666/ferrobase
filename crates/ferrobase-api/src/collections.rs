@@ -219,7 +219,12 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
     }
 
     match app.delete_collection(&collection).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) {
+                let _ = storage.delete_collection_dir(&collection.id);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, "delete collection failed");
             ApiError::bad_request("Failed to delete collection").into_response()

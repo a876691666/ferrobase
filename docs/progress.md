@@ -193,3 +193,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   a private `viewRule=null` collection.
 - Known gaps: wildcard subscriptions are filtered with the view rule (not list
   rule); `?filter=`/`?expand=`/`?fields=` subscription options are not applied.
+
+## 2026-11-30 — file lifecycle cleanup
+
+- Updating a record deletes file blobs that are no longer referenced by the new
+  field values; deleting a record removes its whole storage directory; deleting
+  a collection removes its storage prefix.
+- Verified on `docs.attachment`: replacing the file removes the previous blob;
+  deleting the record removes the record directory.
