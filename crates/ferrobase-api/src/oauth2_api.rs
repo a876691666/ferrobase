@@ -77,7 +77,10 @@ use crate::auth::AuthContext;
 use crate::auth_api::{auth_collection, issue_token, missing_auth_collection};
 use crate::avatar_download::{DownloadedFile, SafeFileError, SafeFileOptions, safe_file_from_url};
 use crate::error::ApiError;
-use crate::records::{create_record_internal, generate_id, now_timestamp, query_one_by_id};
+use crate::records::{
+    REQUEST_CONTEXT_OAUTH2, RequestInfo, create_record_internal, generate_id, now_timestamp,
+    query_one_by_id,
+};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -867,6 +870,10 @@ pub(crate) async fn with_oauth2(
         .filter(|auth| auth.record.collection_id == collection.id)
         .map(|auth| auth.record.id.clone());
     let expand_spec = query_param(&request, "expand");
+    // Go's internal OAuth2 record request reuses the OAuth2 HTTP request's
+    // method, headers, query and auth state with the `oauth2` request context.
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_OAUTH2);
+    let internal_auth = request.extensions().get::<AuthContext>().cloned();
     let client = request
         .extensions()
         .get::<OAuth2ClientHandle>()
@@ -1032,7 +1039,17 @@ pub(crate) async fn with_oauth2(
 
     let mut is_new = false;
     if record_id.is_empty() {
-        match create_oauth2_record(&app, &collection, &create_data, &user, &avatar_options).await {
+        match create_oauth2_record(
+            &app,
+            &collection,
+            &create_data,
+            &user,
+            &avatar_options,
+            internal_auth.as_ref(),
+            &request_info,
+        )
+        .await
+        {
             Ok(id) => {
                 record_id = id;
                 is_new = true;
@@ -1213,6 +1230,8 @@ async fn create_oauth2_record(
     create_data: &Map<String, Value>,
     user: &OAuth2User,
     avatar_options: &SafeFileOptions,
+    auth: Option<&AuthContext>,
+    request_info: &RequestInfo,
 ) -> Result<String, ApiError> {
     // Extra check so that a superuser record can never be created through OAuth2.
     if collection.name == "_superusers" {
@@ -1296,15 +1315,16 @@ async fn create_oauth2_record(
         }
     }
 
-    let record = match create_record_internal(app, collection, payload).await {
-        Ok(record) => record,
-        Err(error) => {
-            if let Some(saved) = saved_avatar.as_ref() {
-                cleanup_saved_avatar(app, collection, saved).await;
+    let record =
+        match create_record_internal(app, collection, payload, auth, Some(request_info)).await {
+            Ok(record) => record,
+            Err(error) => {
+                if let Some(saved) = saved_avatar.as_ref() {
+                    cleanup_saved_avatar(app, collection, saved).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let record_id = record
         .get("id")
         .and_then(Value::as_str)

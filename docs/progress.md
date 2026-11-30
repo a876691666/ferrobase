@@ -1068,3 +1068,41 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   rejected with the generic 400 instead of joined/resolved like Go; the
   pre-existing `createRule` handling, joined-collection `listRule` enforcement
   and SQL-function relation arguments remain unchanged.
+
+## 2026-11-30 — M2 create rule and joined list rule enforcement
+
+- The record create handler now evaluates `createRule` with Go's
+  `recordCreate` semantics: `nil` stays "superusers only" (`403`), `""` is
+  public, and a non-empty rule is evaluated before the insert against a
+  one-row export of the loaded record (Go's dummy `WITH ... AS (SELECT ...)`
+  CTE, `__temp_id__<random>` when no id was submitted and `verified=false` for
+  auth collections) with the real `RequestInfo` (`POST`, context `default`,
+  body/headers/query). A denied rule is Go's exact
+  `400 {"data":{},"message":"Failed to create record."}` and the row is never
+  inserted (uploads are cleaned up). Superusers bypass the rule.
+- Batch creates go through the same handler. The internal OAuth2 record create
+  (Go's `processInternalRequest` -> `recordCreate`) now evaluates the rule too,
+  with context `oauth2`, the OAuth2 request headers/query/auth state and the
+  payload as `@request.body`, so the default public `users` rule keeps OAuth2
+  signups working while a custom `createRule` applies as in Go.
+- Non-superuser client `?filter=` compilation now mirrors Go's
+  `RecordFieldResolver.registerJoin` gate: traversing a relation, back
+  relation, `@collection.*` or `@request.auth.*` join whose collection has a
+  `nil` `listRule` fails with the same generic `400 {"data":{}}` envelope as
+  hidden fields. Collection rules (`allowHiddenFields=true`) and superusers
+  bypass the gate. A non-empty joined `listRule` is still only gated, not
+  applied as an extra constraint (pre-existing deviation).
+- Tests: schema `filter_request.rs` forward/back/`@collection` nil-listRule
+  rejection and defined-rule acceptance; API end-to-end create-rule
+  guest/user denial without a row, body/header/method/context/auth macros,
+  empty vs nil rule, superuser bypass, and a joined nil-listRule client filter
+  rejected while the same relation is allowed for a collection rule and a
+  superuser.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-schema` (299 + 84
+  tests), `cargo check -p ferrobase-cli`, `cargo clippy --all-targets -D
+  warnings`, `cargo fmt --all --check`; differential harness 33/33 plus a live
+  Go-oracle probe of createRule allow/deny/bypass and the joined-listRule gate.
+- Known gaps: batch rules still bind `@request.context = "default"` instead of
+  Go's `"batch"`, a joined collection's non-empty `listRule` constraint is not
+  applied to client filters, and time macros other than `@now` remain
+  unresolved.

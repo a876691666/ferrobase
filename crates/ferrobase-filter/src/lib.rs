@@ -292,6 +292,20 @@ pub enum FilterError {
         /// Rejected field name.
         name: String,
     },
+    /// The resolver rejected a join to a collection without a list rule.
+    ///
+    /// PocketBase's `RecordFieldResolver.registerJoin` applies the same
+    /// `allowHiddenFields` gate to whole joined collections: a non-superuser
+    /// client filter may not traverse a relation (or `@collection.*` join)
+    /// whose collection has a `nil` `listRule`, because its records would
+    /// otherwise be readable without the collection's own restriction.
+    #[error(
+        "\"{name}\" fields can be accessed only when allowHiddenFields is enabled or by superusers"
+    )]
+    NonFilterableCollection {
+        /// Joined collection name.
+        name: String,
+    },
 }
 
 impl FilterError {
@@ -312,7 +326,8 @@ impl FilterError {
             | Self::UnresolvedMacro { offset, .. } => Some(*offset),
             Self::UnsupportedFunction { .. }
             | Self::Unsupported(_)
-            | Self::NonFilterableField { .. } => None,
+            | Self::NonFilterableField { .. }
+            | Self::NonFilterableCollection { .. } => None,
         }
     }
 

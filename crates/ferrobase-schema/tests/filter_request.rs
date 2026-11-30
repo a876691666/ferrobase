@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use ferrobase_filter::FilterError;
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field};
 use serde_json::json;
@@ -16,6 +17,11 @@ fn collections() -> Vec<Collection> {
     let mut authors = Collection::new_base("req_authors");
     authors.add_field(Field::text("name"));
     authors.add_field(Field::text("secret").with_hidden(true));
+    // A defined list rule keeps the joined collection gate (`registerJoin`)
+    // out of the hidden-field assertions below; the dedicated
+    // `joined_collections_require_a_list_rule_for_client_filters` test clears
+    // it to exercise that gate.
+    authors.list_rule = Some(String::new());
     authors.prepare_for_save();
 
     let mut posts = Collection::new_base("req_posts");
@@ -255,4 +261,56 @@ fn hidden_fields_are_rejected_only_when_disallowed() {
         .compile("@request.auth.secret = 'x'")
         .expect_err("hidden auth fields must be rejected");
     assert!(error.to_string().contains("secret"), "{error}");
+}
+
+#[test]
+fn joined_collections_require_a_list_rule_for_client_filters() {
+    let mut collections = collections();
+    // `req_authors` is superusers-only again: Go's `registerJoin` requires a
+    // non-nil `listRule` whenever `allowHiddenFields` is disabled.
+    collections[0].list_rule = None;
+    let posts = &collections[1];
+
+    // Collection rules (allowHiddenFields = true) may traverse it.
+    compiler(&collections, posts)
+        .compile("author.name = 'Alice'")
+        .expect("collection rules may traverse restricted collections");
+
+    let error = compiler(&collections, posts)
+        .with_allow_hidden_fields(false)
+        .compile("author.name = 'Alice'")
+        .expect_err("client filters may not join a nil listRule collection");
+    assert!(
+        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_authors"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("allowHiddenFields"), "{error}");
+
+    // Back relations are gated identically: `req_posts_via_author` joins the
+    // posts collection, which has no list rule in this fixture.
+    let error = compiler(&collections, &collections[0])
+        .with_allow_hidden_fields(false)
+        .compile("req_posts_via_author.title = 'x'")
+        .expect_err("back relations must be gated too");
+    assert!(
+        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_posts"),
+        "{error}"
+    );
+
+    // `@collection.*` joins go through the same gate.
+    let error = compiler(&collections, &collections[1])
+        .with_allow_hidden_fields(false)
+        .compile("@collection.req_authors.name = 'Alice'")
+        .expect_err("@collection joins must be gated too");
+    assert!(
+        matches!(&error, FilterError::NonFilterableCollection { name } if name == "req_authors"),
+        "{error}"
+    );
+
+    // A non-nil list rule (even an empty one) satisfies the gate.
+    collections[0].list_rule = Some(String::new());
+    compiler(&collections, &collections[1])
+        .with_allow_hidden_fields(false)
+        .compile("author.name = 'Alice'")
+        .expect("a defined list rule permits the join");
 }

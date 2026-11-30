@@ -906,6 +906,19 @@ mod tests {
             .expect("save file collection");
     }
 
+    /// A collection with a non-empty `createRule` (batch items go through the
+    /// regular record create handler, so the rule is enforced there).
+    async fn create_gated_collection(app: &App, name: &str) {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title").with_required(true));
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        collection.create_rule = Some("title = 'ok'".to_owned());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save gated collection");
+    }
+
     async fn test_server() -> TestServer {
         let dir = temp_dir("server");
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
@@ -915,6 +928,7 @@ mod tests {
         create_collection(&app, "batch_public", true).await;
         create_collection(&app, "batch_private", false).await;
         create_file_collection(&app, "batch_files", true).await;
+        create_gated_collection(&app, "batch_gated").await;
 
         let mut settings = (*app.settings()).clone();
         settings.batch.enabled = true;
@@ -1103,6 +1117,52 @@ mod tests {
             "url": format!("/api/collections/{collection}/records"),
             "body": {"title": title},
         })
+    }
+
+    #[tokio::test]
+    async fn create_rule_is_enforced_for_batch_items() {
+        let server = test_server().await;
+
+        // Denied by the collection create rule: the item reports the regular
+        // record error and nothing is inserted.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [create_request("batch_gated", "nope")]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let inner = &body["data"]["requests"]["0"]["response"];
+        assert_eq!(inner["status"], 400);
+        assert_eq!(inner["message"], "Failed to create record.");
+        assert_eq!(inner["data"], json!({}));
+        assert_eq!(count_records(&server.app, "batch_gated", None).await, 0);
+
+        // A matching item succeeds.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [create_request("batch_gated", "ok")]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["body"]["title"], "ok");
+        assert_eq!(
+            count_records(&server.app, "batch_gated", Some("ok")).await,
+            1
+        );
+
+        // Superusers bypass the rule for batch items too.
+        let token = superuser_token(&server.app).await;
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [create_request("batch_gated", "nope")]}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["status"], 200);
+        assert_eq!(body[0]["body"]["title"], "nope");
     }
 
     #[tokio::test]
