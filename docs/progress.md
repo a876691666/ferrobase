@@ -1106,3 +1106,49 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   Go's `"batch"`, a joined collection's non-empty `listRule` constraint is not
   applied to client filters, and time macros other than `@now` remain
   unresolved.
+
+## 2026-11-30 — M2 batch context, realtime filter gates and dotted sorts
+
+- Batch items now evaluate their collection rules with Go's
+  `@request.context = "batch"` instead of `"default"`: `RequestInfo::from_http`
+  reads a request-extension override that `batch.rs` installs on every internal
+  request, so create/update/delete rules see the batch context while the REST
+  routes keep the default one. `@request.method` remains the internal item
+  method (POST for creates, PATCH for updates; verified against the Go oracle,
+  where a batch update rule requiring PATCH passes and one requiring POST does
+  not) and `@request.body` remains the item payload.
+- Realtime subscription `?filter=` now compiles with
+  `allowHiddenFields=false`, matching `realtimeCanAccessRecord`'s
+  `core.NewRecordFieldResolver(..., false)` for guests **and** superusers: a
+  hidden-field reference, or a relation join to a collection with a `nil`
+  `listRule`, fails compilation and the event is dropped (Go returns no SSE
+  error; the REST client-sort/filter path still returns the generic 400
+  envelope). Collection access rules keep `allowHiddenFields=true`, so a
+  `viewRule`/`listRule` may still gate on hidden fields.
+- Client `?sort=` now mirrors Go's `ParseSortFromString` + `SortField.BuildExpr`
+  beyond plain columns: `FilterCompiler::resolve_sort` resolves dotted relation
+  paths (`author.name`), multi-value relations and JSON/geoPoint paths
+  (`data.x`) with the same resolver as filters, and returns the `LEFT JOIN`s
+  Go's `UpdateQuery` would append. The list query appends those joins
+  (deduplicated by alias across the whole multi-field sort), selects
+  `table.*` so joined columns do not leak, and counts
+  `COUNT(DISTINCT table.id)` like Go's provider. `@random`/`@rowid`, multi-field
+  order, empty `sort=` and the generic-400 error envelope are unchanged; the
+  hidden-field and joined `nil`-`listRule` gates apply to sorts as well.
+- Tests: new `ferrobase-schema/tests/filter_sort.rs` (plain/relation/JSON
+  resolution, hidden and nil-listRule rejection, invalid macros) plus API tests
+  for batch create/update rule context+method+body, dotted relation/JSON sort
+  ordering and gating, and realtime hidden-filter, hidden-rule and
+  nil-listRule join behavior. `cargo test -p ferrobase-api -p ferrobase-schema`
+  green (332 API + 96 schema tests), `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked
+  -- -D warnings` clean.
+- Verification: differential harness **33/33**; a temporary 13-case A/B run
+  against the Go oracle (batch context create/update allow+deny, REST default
+  context, dotted relation/JSON/multi-field sorts, hidden relation sorts for
+  guest/superuser, nil-listRule join sorts for guest/superuser) passed **13/13**
+  with exact bodies, plus live SSE probes of the two realtime filter gates.
+- Known gaps: a joined collection's non-empty `listRule` is still only gated
+  (not applied as an extra constraint) for client filters/sorts;
+  `@collection.*`-style superuser sort keys remain rejected; Go's sort/filter
+  expression-length limits are not enforced.

@@ -89,7 +89,9 @@ pub use field::{
     validate_field_id, validate_field_name,
 };
 pub use field_type::{FieldType, UnknownFieldType};
-pub use filter::{CompiledFilter, FilterAuth, FilterCompiler, RecordFilterResolver};
+pub use filter::{
+    CompiledFilter, CompiledSortField, FilterAuth, FilterCompiler, RecordFilterResolver,
+};
 pub use index::{IndexColumn, IndexExpr, find_single_column_unique_index};
 pub use options::{
     AuthAlertConfig, AuthOptions, BaseOptions, EmailTemplate, MfaConfig, OAuth2Config,

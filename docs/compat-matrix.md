@@ -137,11 +137,17 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 - **Batch** accepts JSON and multipart (`@jsonPayload` plus
   `requests.N.field`/`requests[N].field` uploads); `application/x-www-form-urlencoded`
   batch forms, the `OnBatchRequest` hook, and deferring realtime broadcasts
-  until commit remain pending.
+  until commit remain pending. Batch create/update/delete rules run under Go's
+  `@request.context = "batch"` with the internal item method and payload, while
+  the REST routes keep the `default` context.
 - **Import** is sequential rather than a single transaction and imported view
   fields are not regenerated from the query.
 - **Realtime** subscription `expand` does not enforce the target collection's
-  view rule; hidden fields and auth email visibility are not modeled.
+  view rule; hidden fields and auth email visibility are not modeled in the
+  payload. Subscription `?filter=` is compiled with `allowHiddenFields=false`
+  like Go's `realtimeCanAccessRecord`, so hidden-field references and joins to
+  a collection with a `nil` `listRule` deny the event for guests and superusers
+  alike; collection rules still allow hidden fields.
 - **Filter relation joins** are implemented (dotted relation paths, back
   relations, `@collection.*`, `@request.auth.*` relation paths, `?`/`!`-operator
   multi-match semantics and the Go JSON/array extraction guards).
@@ -159,21 +165,14 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   `?filter=` parse errors (syntax, unknown fields, invalid macros/modifiers)
   and `?sort=` errors (empty names, unknown/non-column keys, hidden fields for
   non-superusers) return Go's generic `400 {"data":{}}` envelope, and
-  `@random`/`@rowid` sorts are supported. Remaining deviations: joined
-  collections' own `listRule` restrictions are not enforced when
-  `allowHiddenFields` is disabled, SQL functions with relation-path arguments
-  are rejected, and client sorts by dotted relation/JSON paths are rejected
-  instead of resolved (Go joins them). The standalone `:each` modifier keeps the compiler crate's
-
-  while collection rules and superusers may still reference them. Client
-  filters also cannot traverse a relation whose joined collection has a `nil`
-  `listRule` (Go's `registerJoin` gate), rejected with the same generic
-  `400 {"data":{}}` envelope; rules and superusers bypass it. Remaining
-  deviations: a joined collection's non-empty `listRule` is only gated, not
-  applied as an extra constraint like Go does, `@request.body.<relation>.<field>`
-  reads the raw body instead of joining the relation collection, time macros
-  other than `@now` are unresolved, and SQL functions with relation-path
-  arguments are rejected. The standalone `:each` modifier keeps the compiler crate's
+  `@random`/`@rowid` multi-field sorts are supported. Client `?sort=` resolves
+  dotted relation paths (shared `LEFT JOIN`s with Go's aliases) and JSON/geoPoint
+  paths (`JSON_EXTRACT`) exactly like `search.ParseSortFromString` +
+  `SortField.BuildExpr`; joined collections still follow the same
+  `nil`-`listRule` gate as filters. Remaining deviations: a joined collection's
+  non-empty `listRule` is only gated, not applied as an extra constraint like
+  Go does, and SQL functions with relation-path arguments are rejected. The
+  standalone `:each` modifier keeps the compiler crate's
   documented any-value semantics (Go additionally applies its all-match guard
   for multi-valued fields) and `:length` keeps `LENGTH()` for non-multi
   fields (Go ignores the modifier there).
@@ -195,12 +194,12 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
-| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, joined `listRule` constraint pending) |
+| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, dotted relation/JSON client sorts done, joined `listRule` constraint pending) |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
-| Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction; hooks and urlencoded bodies pending) |
+| Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction, `batch` rule context; hooks and urlencoded bodies pending) |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
 | Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
-| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options done; expand rule checks pending) |
+| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options done; `?filter=` uses Go's `allowHiddenFields=false` gate; expand rule checks pending) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
