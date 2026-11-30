@@ -140,8 +140,10 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        // Go stores `apiErr.RawData()` as the log `details` attribute; a nil
-        // raw data (the common `{}` envelope) serializes as JSON `null`.
+        // Go stores `apiErr.RawData()` as the log `details` attribute. A nil
+        // raw data serializes as JSON `null`; a wrapped `validation.Errors`
+        // tree is flattened to `{field: "message"}` strings, exactly like
+        // PocketBase's `logger.normalizeLogAttrValue`.
         let details = self.raw_data.clone().unwrap_or_else(|| {
             if self
                 .data
@@ -150,7 +152,7 @@ impl IntoResponse for ApiError {
             {
                 Value::Null
             } else {
-                self.data.clone()
+                flatten_validation_details(&self.data)
             }
         });
         let log = ErrorLogData {
@@ -161,6 +163,52 @@ impl IntoResponse for ApiError {
         response.extensions_mut().insert(log);
         response
     }
+}
+
+/// Flattens an API-error `data` tree into the shape Go writes to the request
+/// log's `details` attribute.
+///
+/// Go's validation leaves are `validation.Error` values (not JSON marshalers),
+/// so `serializeLogError` falls back to `err.Error()`: the *raw*, unsentenized
+/// message (`"cannot be blank"`, not `"Cannot be blank."`). Nested maps stay
+/// nested (`{"meta":{"appName":"cannot be blank"}}`).
+fn flatten_validation_details(data: &Value) -> Value {
+    match data {
+        Value::Object(map) => {
+            if map.contains_key("code") && map.contains_key("message") {
+                return match map.get("message").and_then(Value::as_str) {
+                    Some(message) => Value::String(raw_validation_message(message)),
+                    None => Value::Null,
+                };
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), flatten_validation_details(value)))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+/// Inverse of [`normalize_message`]'s `inflector.Sentenize` step.
+///
+/// `inflector.Sentenize` capitalizes the first character and appends a period
+/// when the message has no final punctuation. Go's raw validation messages are
+/// lowercase without a trailing period (`"cannot be blank"`), which is what the
+/// request log shows.
+fn raw_validation_message(message: &str) -> String {
+    let mut raw = message.trim().to_owned();
+    if raw.ends_with('.') {
+        raw.pop();
+    }
+    if let Some(first) = raw.chars().next() {
+        let lowered: String = first.to_lowercase().collect();
+        if lowered != first.to_string() {
+            raw.replace_range(0..first.len_utf8(), &lowered);
+        }
+    }
+    raw
 }
 
 /// PocketBase's default message per status (`router.NewApiError`).
@@ -247,6 +295,58 @@ mod tests {
         assert_eq!(
             ApiError::bad_request("Already terminated?").message,
             "Already terminated?"
+        );
+    }
+
+    #[test]
+    fn raw_data_wins_for_the_logged_details() {
+        // Go's `NewBadRequestError("", errors.New("invalid login credentials"))`
+        // logs the raw error string, not the empty envelope data.
+        let response = ApiError::bad_request("Failed to authenticate.")
+            .with_raw_data(json!("invalid login credentials"))
+            .into_response();
+        let log = response.extensions().get::<ErrorLogData>().unwrap();
+        assert_eq!(log.details, json!("invalid login credentials"));
+    }
+
+    #[test]
+    fn validation_data_is_flattened_to_raw_messages() {
+        // `PATCH /api/collections` with a blank name logs Go's flattened raw
+        // `validation.Errors` tree: `{"name":"cannot be blank"}`.
+        let error = ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Failed to create collection.",
+            json!({"name": {"code": "validation_required", "message": "Cannot be blank."}}),
+        );
+        let response = error.into_response();
+        let log = response.extensions().get::<ErrorLogData>().unwrap();
+        assert_eq!(log.details, json!({"name": "cannot be blank"}));
+
+        // Nested fields stay nested and drop the `code`/`params` metadata.
+        let error = ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "An error occurred while saving the new settings.",
+            json!({
+                "meta": {
+                    "appName": {"code": "validation_required", "message": "Cannot be blank."},
+                    "accentColor": {
+                        "code": "validation_length_invalid",
+                        "message": "The length must be exactly 7.",
+                        "params": {"min": 7, "max": 7},
+                    },
+                }
+            }),
+        );
+        let response = error.into_response();
+        let log = response.extensions().get::<ErrorLogData>().unwrap();
+        assert_eq!(
+            log.details,
+            json!({
+                "meta": {
+                    "appName": "cannot be blank",
+                    "accentColor": "the length must be exactly 7",
+                }
+            })
         );
     }
 

@@ -14,6 +14,7 @@ pub mod error;
 pub mod hooks;
 pub mod restore;
 pub mod settings;
+pub mod settings_validate;
 pub mod store;
 pub mod system;
 

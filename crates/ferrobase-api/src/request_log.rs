@@ -152,7 +152,7 @@ pub async fn middleware(
     } else {
         LogLevel::Error
     };
-    if level.as_i32() < settings.logs.min_level {
+    if i64::from(level.as_i32()) < settings.logs.min_level {
         return response;
     }
 
@@ -862,7 +862,7 @@ mod tests {
     async fn min_level_drops_info_request_logs() {
         let app = test_app().await;
         let mut settings = (*app.app.settings()).clone();
-        settings.logs.min_level = LogLevel::Warn.as_i32();
+        settings.logs.min_level = i64::from(LogLevel::Warn.as_i32());
         app.app.save_settings(settings).await.unwrap();
 
         let _ = app

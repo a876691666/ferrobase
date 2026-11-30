@@ -278,9 +278,16 @@ impl CronRuntime {
     /// `__pbLogsCleanup__`: applies `Settings.Logs.MaxDays` / `MinLevel`.
     async fn cleanup_logs(&self) {
         let logs = self.settings.load_full().logs.clone();
+        // `LogsConfig` stores Go `int` values (64-bit); the store API keeps the
+        // narrow `i32` level type used by the filter helpers.
+        let min_level = i32::try_from(logs.min_level).unwrap_or(if logs.min_level < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        });
         let policy = RetentionPolicy {
-            max_days: i64::from(logs.max_days),
-            min_level: Some(logs.min_level),
+            max_days: logs.max_days,
+            min_level: Some(min_level),
             max_rows: None,
         };
         let path = self.auxiliary_path.clone();
@@ -674,7 +681,7 @@ mod tests {
         assert!(!app.cron().has_started());
     }
 
-    async fn configure_backups(app: &App, cron: &str, max_keep: u32) {
+    async fn configure_backups(app: &App, cron: &str, max_keep: i64) {
         let mut settings = (*app.settings()).clone();
         settings.backups.cron = cron.to_owned();
         settings.backups.cron_max_keep = max_keep;
@@ -801,7 +808,25 @@ mod tests {
     #[tokio::test]
     async fn autobackup_retention_zero_means_unlimited() {
         let (app, dir) = test_app("autobackup-unlimited").await;
-        configure_backups(&app, "0 * * * *", 0).await;
+
+        // Go rejects `cronMaxKeep=0` while a cron expression is set
+        // (`validation_required`), so the API can never store this state.
+        let mut rejected = (*app.settings()).clone();
+        rejected.backups.cron = "0 * * * *".to_owned();
+        rejected.backups.cron_max_keep = 0;
+        assert!(app.save_settings(rejected).await.is_err());
+
+        // An operator can still restore/patch such a `_params` row by hand;
+        // `ReloadSettings` does not re-validate, and the backup job then keeps
+        // every archive (PocketBase: `if maxKeep > 0 { prune }`).
+        let mut settings = (*app.settings()).clone();
+        settings.backups.cron = "0 * * * *".to_owned();
+        settings.backups.cron_max_keep = 0;
+        settings
+            .save(app.db(), &crate::SettingsEncryption::default())
+            .await
+            .unwrap();
+        app.reload_settings().await.unwrap();
 
         let seeded: Vec<String> = (0..4).map(|i| seed_auto_backup(&dir, i)).collect();
         run_job(&app, AUTO_BACKUP_JOB).await;

@@ -14,6 +14,7 @@ use ferrobase_db::Database;
 use ferrobase_files::{AsyncStorage, S3ObjectStore, Storage};
 use ferrobase_jobs::backup::BackupManager;
 use ferrobase_jobs::cron::Scheduler;
+use ferrobase_jobs::logs::LogStore;
 use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
 use ferrobase_schema::Collection;
@@ -149,6 +150,10 @@ impl App {
 
         let settings =
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?;
+        // PocketBase's bootstrap calls `ReloadSettings`, whose
+        // `OnSettingsReload` hook purges logs that no longer match
+        // `logs.maxDays` / `logs.minLevel`.
+        self.apply_log_retention(&settings);
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
 
@@ -339,6 +344,7 @@ impl App {
         let settings = Arc::new(
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?,
         );
+        self.apply_log_retention(&settings);
         self.settings.store(Arc::clone(&settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
@@ -368,10 +374,62 @@ impl App {
         settings
             .save(self.db(), &self.config.settings_encryption())
             .await?;
+        // PocketBase's `App.Save(settings)` -> `OnModelAfterUpdateSuccess` ->
+        // `ReloadSettings()` -> `__pbAppLoggerOnSettingsReload__`, which deletes
+        // the existing rows that the new `logs` config excludes.
+        self.apply_log_retention(&settings);
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
         Ok(())
+    }
+
+    /// Applies `Settings.Logs.MaxDays` / `MinLevel` to the **existing** log
+    /// rows, mirroring PocketBase's `OnSettingsReload` hook:
+    ///
+    /// ```sql
+    /// DELETE FROM _logs WHERE created <= now - maxDays OR level < minLevel
+    /// ```
+    ///
+    /// followed by an `AuxVacuum()` when `maxDays == 0` (no logs are allowed).
+    /// Failures only log a warning, exactly like PocketBase.
+    fn apply_log_retention(&self, settings: &Settings) {
+        let path = self.config.data_dir.join("auxiliary.db");
+        let max_days = settings.logs.max_days;
+        let min_level =
+            i32::try_from(settings.logs.min_level).unwrap_or(if settings.logs.min_level < 0 {
+                i32::MIN
+            } else {
+                i32::MAX
+            });
+
+        let result = (|| -> ferrobase_jobs::Result<()> {
+            let connection = rusqlite::Connection::open(&path)?;
+            let store = LogStore::new(&connection);
+            store.ensure_schema()?;
+
+            let now = Utc::now();
+            if max_days <= 0 {
+                store.delete_created_before(now)?;
+            } else if let Some(days) = chrono::Duration::try_days(max_days) {
+                if let Some(before) = now.checked_sub_signed(days) {
+                    store.delete_created_before(before)?;
+                }
+            }
+            store.delete_below_level(min_level)?;
+
+            // No logs are allowed -> try to free the unused disk space.
+            if max_days == 0
+                && let Err(error) = store.vacuum()
+            {
+                tracing::warn!(%error, "Failed to VACUUM auxiliary database");
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            tracing::warn!(%error, "Failed to cleanup old logs");
+        }
     }
 
     /// Returns the record-file storage for the current settings snapshot.
@@ -555,7 +613,10 @@ impl App {
             Arc::new(SmtpMailer::new(SmtpConfig {
                 enabled: true,
                 host: settings.smtp.host.clone(),
-                port: settings.smtp.port,
+                // Go keeps the SMTP port as a plain `int` and lets the dial
+                // fail for out-of-range values; the transport struct keeps a
+                // `u16`, so clamp instead of failing settings saves.
+                port: u16::try_from(settings.smtp.port).unwrap_or_default(),
                 username: settings.smtp.username.clone(),
                 password: settings.smtp.password.clone(),
                 tls: settings.smtp.tls,
@@ -804,5 +865,131 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    // ---------------------------------------------------------------
+    // Log retention is applied when settings change (Go's
+    // `__pbAppLoggerOnSettingsReload__` hook).
+    // ---------------------------------------------------------------
+
+    async fn retention_app(label: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-core-retention-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            label
+        ));
+        let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+        (app, dir)
+    }
+
+    fn seed_log(
+        app: &App,
+        level: ferrobase_jobs::logs::LogLevel,
+        message: &str,
+        created: DateTime<Utc>,
+    ) {
+        let path = app.config().data_dir.join("auxiliary.db");
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let store = LogStore::new(&connection);
+        store.ensure_schema().unwrap();
+        let entry = ferrobase_jobs::logs::LogEntry::new(level, message).with_created(created);
+        store.insert(&entry).unwrap();
+    }
+
+    fn log_messages(app: &App) -> Vec<String> {
+        let path = app.config().data_dir.join("auxiliary.db");
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let store = LogStore::new(&connection);
+        store
+            .list(&ferrobase_jobs::logs::LogQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn saving_settings_purges_logs_outside_the_new_retention() {
+        use ferrobase_jobs::logs::LogLevel;
+
+        let (app, dir) = retention_app("purge").await;
+        let now = Utc::now();
+        seed_log(
+            &app,
+            LogLevel::Info,
+            "old info",
+            now - chrono::Duration::days(10),
+        );
+        seed_log(
+            &app,
+            LogLevel::Error,
+            "old error",
+            now - chrono::Duration::days(10),
+        );
+        seed_log(&app, LogLevel::Info, "recent info", now);
+        seed_log(&app, LogLevel::Warn, "recent warn", now);
+        assert_eq!(log_messages(&app).len(), 4);
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.logs.max_days = 5;
+        settings.logs.min_level = i64::from(LogLevel::Warn.as_i32());
+        app.save_settings(settings).await.unwrap();
+
+        // `created <= now-5d OR level < 4` leaves only the recent warning.
+        assert_eq!(log_messages(&app), vec!["recent warn"]);
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn max_days_zero_purges_every_log_and_vacuums() {
+        use ferrobase_jobs::logs::LogLevel;
+
+        let (app, dir) = retention_app("vacuum").await;
+        let now = Utc::now();
+        for index in 0..25 {
+            seed_log(&app, LogLevel::Error, &format!("row {index}"), now);
+        }
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.logs.max_days = 0;
+        app.save_settings(settings).await.unwrap();
+
+        assert!(log_messages(&app).is_empty());
+        let path = app.config().data_dir.join("auxiliary.db");
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let freelist: i64 = connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(freelist, 0, "VACUUM should release the deleted pages");
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn failed_settings_save_does_not_purge_logs() {
+        use ferrobase_jobs::logs::LogLevel;
+
+        let (app, dir) = retention_app("no-purge").await;
+        let now = Utc::now();
+        seed_log(
+            &app,
+            LogLevel::Info,
+            "old info",
+            now - chrono::Duration::days(30),
+        );
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.logs.max_days = -1; // invalid: Min(0)
+        assert!(app.save_settings(settings).await.is_err());
+        assert_eq!(log_messages(&app), vec!["old info"]);
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }

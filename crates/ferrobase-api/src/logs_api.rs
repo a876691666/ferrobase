@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_filter::{FilterError, NullFallback, ResolvedField, Resolver};
 use ferrobase_jobs::logs::{LogOrder, LogQuery, LogStore};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::error::ApiError;
 
@@ -53,63 +53,201 @@ pub(crate) async fn item(
     }
 }
 
+/// PocketBase's `search.DefaultPerPage`.
+const DEFAULT_PER_PAGE: i64 = 30;
+/// PocketBase's `search.MaxPerPage`.
+const MAX_PER_PAGE: i64 = 1000;
+/// PocketBase's `search.DefaultSortExprLimit`.
+const MAX_SORT_FIELDS: usize = 8;
+/// PocketBase's `search.MaxFilterLength`.
+const MAX_FILTER_LENGTH: usize = 3500;
+
+/// The parsed `search.Provider` query parameters.
+struct ListParams {
+    page: i64,
+    per_page: i64,
+    skip_total: bool,
+    order: LogOrder,
+}
+
+/// Mirrors `search.Provider.Parse` + the page/perPage normalization in
+/// `search.Provider.Exec`.
+///
+/// Every failure carries the raw Go error text, which is what PocketBase stores
+/// in the request log's `details` attribute.
+fn parse_list_params(query: &str) -> std::result::Result<ListParams, String> {
+    let mut page = 1;
+    let mut per_page = DEFAULT_PER_PAGE;
+    let mut skip_total = false;
+    let mut order = LogOrder::natural();
+
+    // Go only parses a parameter when it is present and non-empty; the URL
+    // query encoder never produces empty values unless the client sent them.
+    if let Some(raw) = param(query, "skipTotal").filter(|value| !value.is_empty()) {
+        skip_total = parse_go_bool(&raw)?;
+    }
+    if let Some(raw) = param(query, "page").filter(|value| !value.is_empty()) {
+        page = parse_go_int(&raw)?;
+    }
+    if let Some(raw) = param(query, "perPage").filter(|value| !value.is_empty()) {
+        per_page = parse_go_int(&raw)?;
+    }
+    if let Some(raw) = param(query, "sort").filter(|value| !value.is_empty()) {
+        order = parse_sort(&raw)?;
+    }
+
+    // `Exec` normalization.
+    if page <= 0 {
+        page = 1;
+    }
+    if per_page <= 0 {
+        per_page = DEFAULT_PER_PAGE;
+    } else if per_page > MAX_PER_PAGE {
+        per_page = MAX_PER_PAGE;
+    }
+
+    Ok(ListParams {
+        page,
+        per_page,
+        skip_total,
+        order,
+    })
+}
+
+/// Go's `strconv.Atoi` (base 10), including its error text.
+fn parse_go_int(raw: &str) -> std::result::Result<i64, String> {
+    raw.parse::<i64>().map_err(|error| {
+        use std::num::IntErrorKind;
+        let reason = match error.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!("strconv.Atoi: parsing {raw:?}: {reason}")
+    })
+}
+
+/// Go's `strconv.ParseBool`.
+fn parse_go_bool(raw: &str) -> std::result::Result<bool, String> {
+    match raw {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(format!(
+            "strconv.ParseBool: parsing {raw:?}: invalid syntax"
+        )),
+    }
+}
+
+/// `search.ParseSortFromString` + `SortField.BuildExpr` for the log field
+/// resolver (`id`, `created`, `level`, `message`, `data`).
+fn parse_sort(raw: &str) -> std::result::Result<LogOrder, String> {
+    let fields: Vec<&str> = raw.split(',').collect();
+    // Go checks the limit before resolving any field.
+    if fields.len() > MAX_SORT_FIELDS {
+        return Err("max sort expressions limit reached".to_owned());
+    }
+
+    let mut clauses = Vec::with_capacity(fields.len());
+    for field in fields {
+        let field = field.trim();
+        let (name, descending) = match field.strip_prefix('-') {
+            Some(name) => (name, true),
+            None => (field.strip_prefix('+').unwrap_or(field), false),
+        };
+        let column = match name {
+            "id" => "`id`",
+            "created" => "`created`",
+            "level" => "`level`",
+            "message" => "`message`",
+            // `data` is a JSON column; sorting uses its raw text, like Go.
+            "data" => "`data`",
+            _ => return Err(format!("invalid sort field {name:?}")),
+        };
+        clauses.push((column, descending));
+    }
+    Ok(LogOrder::from_clauses(clauses))
+}
+
 async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
     let params = request.uri().query().unwrap_or_default();
-    let page = param(params, "page")
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let per_page = param(params, "perPage")
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(30)
-        .clamp(1, 500);
-    let order = match param(params, "sort").as_deref() {
-        Some("created") => LogOrder::CreatedAsc,
-        Some("-created") => LogOrder::CreatedDesc,
-        Some("level") => LogOrder::LevelAsc,
-        Some("-level") => LogOrder::LevelDesc,
-        // Go's `search.Provider` has no default sort and keeps `rowid` order.
-        _ => LogOrder::Natural,
+
+    let parsed = match parse_list_params(params) {
+        Ok(parsed) => parsed,
+        Err(details) => return api_bad_request(details),
     };
 
     let mut query = LogQuery {
-        limit: Some(per_page),
-        offset: (page - 1).saturating_mul(per_page),
-        order,
+        limit: Some(u32::try_from(parsed.per_page).unwrap_or(u32::MAX)),
+        offset: (parsed.page - 1).saturating_mul(parsed.per_page),
+        order: parsed.order,
         ..LogQuery::default()
     };
-    if let Some(filter) = param(params, "filter") {
+    if let Some(filter) = param(params, "filter").filter(|value| !value.is_empty()) {
+        // `search.Provider.Exec` rejects overlong filters before parsing.
+        if filter.len() > MAX_FILTER_LENGTH {
+            return api_bad_request("max filter length limit reached".to_owned());
+        }
         match compile_log_filter(&filter) {
             Ok(predicate) => query.predicate = predicate,
             // Go's `logsList` wraps the parse error with `BadRequestError("", err)`.
-            Err(_) => return ApiError::bad_request("").into_response(),
+            Err(error) => return api_bad_request(error.to_string()),
         }
     }
+
     let (total, items) = match with_store(&app, |store| {
-        Ok((store.count(&query)?, store.list(&query)?))
+        if parsed.skip_total {
+            // `skipTotal` leaves the count queries unexecuted: Go reports
+            // `-1` for both counters.
+            Ok((None, store.list(&query)?))
+        } else {
+            Ok((Some(store.count(&query)?), store.list(&query)?))
+        }
     }) {
         Ok(result) => result,
         Err(error) => return error.into_response(),
     };
-    let total = u64::try_from(total).unwrap_or(0);
+
+    let (total_items, total_pages) = match total {
+        Some(total) => {
+            let total = u64::try_from(total).unwrap_or(0);
+            let pages = total.div_ceil(u64::try_from(parsed.per_page).unwrap_or(1));
+            (Value::from(total), Value::from(pages))
+        }
+        None => (Value::from(-1), Value::from(-1)),
+    };
+
     Json(json!({
-        "page": page,
-        "perPage": per_page,
-        "totalItems": total,
-        "totalPages": total.div_ceil(u64::from(per_page)),
+        "page": parsed.page,
+        "perPage": parsed.per_page,
+        "totalItems": total_items,
+        "totalPages": total_pages,
         "items": items,
     }))
     .into_response()
 }
 
+/// PocketBase's `BadRequestError("", rawErr)`: generic 400 envelope with the raw
+/// error kept for the request log's `details`.
+fn api_bad_request(details: String) -> Response {
+    ApiError::bad_request("")
+        .with_raw_data(Value::String(details))
+        .into_response()
+}
+
 async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
     let params = request.uri().query().unwrap_or_default();
     let mut query = LogQuery::default();
-    if let Some(filter) = param(params, "filter") {
+    if let Some(filter) = param(params, "filter").filter(|value| !value.is_empty()) {
+        if filter.len() > MAX_FILTER_LENGTH {
+            return api_bad_request("max filter length limit reached".to_owned());
+        }
         match compile_log_filter(&filter) {
             Ok(predicate) => query.predicate = predicate,
             // Go's `logsStats` uses an explicit `Invalid filter format.` message.
-            Err(_) => return ApiError::bad_request("Invalid filter format.").into_response(),
+            Err(error) => {
+                return ApiError::bad_request("Invalid filter format.")
+                    .with_raw_data(Value::String(error.to_string()))
+                    .into_response();
+            }
         }
     }
     match with_store(&app, |store| store.stats(&query)) {
@@ -228,8 +366,12 @@ fn with_store<T>(
 
 fn param(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (key, value) = pair.split_once('=')?;
-        if key == name {
+        // Go's `url.ParseQuery` keeps a bare key with an empty value.
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        if percent_decode(key) == name {
             return Some(percent_decode(value));
         }
     }
@@ -268,6 +410,296 @@ fn hex(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use ferrobase_jobs::logs::{LogEntry, LogLevel};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn test_router() -> (axum::Router, Arc<App>, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-logs-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('su_test', '', 'tokenkey_test', 'su@example.com', 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let collection = app.collection("_superusers").expect("superusers");
+        let secret = collection
+            .options
+            .as_auth()
+            .unwrap()
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims("su_test", collection.id.clone());
+        let token = ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("tokenkey_test{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+        let app = Arc::new(app);
+        (crate::router(Arc::clone(&app)), app, token)
+    }
+
+    /// Inserts `count` logs with increasing timestamps (oldest first).
+    fn seed_logs(app: &App, count: usize) {
+        let path = app.config().data_dir.join("auxiliary.db");
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let store = LogStore::new(&connection);
+        store.ensure_schema().unwrap();
+        let base = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let entries: Vec<LogEntry> = (0..count)
+            .map(|index| {
+                LogEntry::new(LogLevel::Info, format!("message {index}"))
+                    .with_created(base + chrono::Duration::seconds(index as i64))
+            })
+            .collect();
+        store.insert_batch(&entries).unwrap();
+    }
+
+    async fn get(
+        router: &axum::Router,
+        token: &str,
+        uri: &str,
+    ) -> (StatusCode, Value, Option<crate::error::ErrorLogData>) {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(axum::http::header::AUTHORIZATION, token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let log = response
+            .extensions()
+            .get::<crate::error::ErrorLogData>()
+            .cloned();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, log)
+    }
+
+    fn generic_400() -> Value {
+        json!({
+            "status": 400,
+            "message": "Something went wrong while processing your request.",
+            "data": {},
+        })
+    }
+
+    #[tokio::test]
+    async fn list_pagination_envelope_matches_go() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 3);
+
+        let (status, body, _) = get(&router, &token, "/api/logs?perPage=2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["page"], 1);
+        assert_eq!(body["perPage"], 2);
+        assert_eq!(body["totalItems"], 3);
+        assert_eq!(body["totalPages"], 2);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["items"][0]["message"], "message 0");
+    }
+
+    #[tokio::test]
+    async fn page_and_per_page_normalization_matches_go() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 3);
+
+        for (query, page, per_page) in [
+            ("perPage=0", 1, 30),
+            ("perPage=-5", 1, 30),
+            ("perPage=5000", 1, 1000),
+            ("page=0&perPage=2", 1, 2),
+            ("page=-3&perPage=2", 1, 2),
+            ("page=%2B2&perPage=1", 2, 1),
+        ] {
+            let (status, body, _) = get(&router, &token, &format!("/api/logs?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["page"], page, "{query}");
+            assert_eq!(body["perPage"], per_page, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_total_reports_go_minus_one() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 3);
+
+        for skip in ["1", "TRUE"] {
+            let (status, body, _) = get(
+                &router,
+                &token,
+                &format!("/api/logs?perPage=2&skipTotal={skip}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["totalItems"], -1, "skipTotal={skip}");
+            assert_eq!(body["totalPages"], -1, "skipTotal={skip}");
+            assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        }
+
+        for skip in ["0", ""] {
+            let (status, body, _) = get(
+                &router,
+                &token,
+                &format!("/api/logs?perPage=2&skipTotal={skip}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["totalItems"], 3, "skipTotal={skip}");
+            assert_eq!(body["totalPages"], 2, "skipTotal={skip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_numeric_pagination_is_a_generic_400_with_the_raw_detail() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 1);
+
+        for (query, detail) in [
+            ("page=abc", "strconv.Atoi: parsing \"abc\": invalid syntax"),
+            (
+                "perPage=abc",
+                "strconv.Atoi: parsing \"abc\": invalid syntax",
+            ),
+            (
+                "skipTotal=abc",
+                "strconv.ParseBool: parsing \"abc\": invalid syntax",
+            ),
+        ] {
+            let (status, body, log) = get(&router, &token, &format!("/api/logs?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body, generic_400(), "{query}");
+            assert_eq!(
+                log.expect("400 responses are logged").details,
+                json!(detail),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_sort_is_a_generic_400_with_the_go_message() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 1);
+
+        for (query, detail) in [
+            ("sort=nope", "invalid sort field \"nope\""),
+            ("sort=,", "invalid sort field \"\""),
+            ("sort=created,nope", "invalid sort field \"nope\""),
+        ] {
+            let (status, body, log) = get(&router, &token, &format!("/api/logs?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body, generic_400(), "{query}");
+            assert_eq!(
+                log.expect("400 responses are logged").details,
+                json!(detail),
+                "{query}"
+            );
+        }
+
+        let too_many = vec!["level"; 9].join(",");
+        let (status, body, log) = get(&router, &token, &format!("/api/logs?sort={too_many}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, generic_400());
+        assert_eq!(
+            log.unwrap().details,
+            json!("max sort expressions limit reached")
+        );
+    }
+
+    #[tokio::test]
+    async fn sort_supports_every_go_log_field() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 3);
+
+        for query in [
+            "sort=created",
+            "sort=-created",
+            "sort=level",
+            "sort=-level",
+            "sort=id",
+            "sort=-message",
+            "sort=-created,level",
+            "sort=+level",
+            "sort=%20level%20",
+            "sort=data",
+        ] {
+            let (status, body, _) = get(&router, &token, &format!("/api/logs?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["totalItems"], 3, "{query}");
+        }
+
+        let (status, body, _) = get(&router, &token, "/api/logs?sort=-created,level").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["items"][0]["message"], "message 2");
+    }
+
+    #[tokio::test]
+    async fn overlong_filters_are_rejected_like_go() {
+        let (router, _app, token) = test_router().await;
+        let filter = "a".repeat(3600);
+
+        let (status, body, log) = get(&router, &token, &format!("/api/logs?filter={filter}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, generic_400());
+        assert_eq!(
+            log.unwrap().details,
+            json!("max filter length limit reached")
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_invalid_filter_keeps_the_go_envelope() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, log) = get(&router, &token, "/api/logs/stats?filter=level%3E%3D").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Invalid filter format.",
+                "data": {},
+            })
+        );
+        assert!(log.unwrap().details.is_string());
+    }
 
     #[test]
     fn log_json_path_matches_go_simple_field_resolver() {

@@ -978,6 +978,7 @@ dependencies = [
  "ferrobase-plugin-api",
  "ferrobase-realtime",
  "ferrobase-schema",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
