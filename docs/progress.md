@@ -282,3 +282,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - `GET /api/health` now returns `{canBackup, realIP, possibleProxyHeader}` for
   superuser tokens (guest data stays `{}`), matching Go's healthCheck; realIP
   uses trusted-proxy headers then peer address.
+
+## 2026-11-30 — backup upload & superuser health
+
+- `POST /api/backups/upload` accepts a multipart zip (`backup`/`file` field),
+  stores it under `pb_data/backups`, and returns `204`; verified upload then
+  list.
+- `GET /api/health` now emits `canBackup` / `realIP` / `possibleProxyHeader`
+  for superusers, matching Go.

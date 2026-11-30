@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
@@ -69,6 +69,50 @@ pub(crate) async fn backups(State(app): State<Arc<App>>, request: Request) -> Re
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
+}
+
+/// `POST /api/backups/upload` — stores an uploaded zip backup.
+pub(crate) async fn backup_upload(State(app): State<Arc<App>>, request: Request) -> Response {
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+    let mut multipart = match Multipart::from_request(request, &()).await {
+        Ok(multipart) => multipart,
+        Err(_) => return ApiError::bad_request("Invalid multipart data.").into_response(),
+    };
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() != Some("backup") && field.name() != Some("file") {
+            continue;
+        }
+        let Some(filename) = field.file_name().map(str::to_owned) else {
+            return ApiError::bad_request("Missing backup file.").into_response();
+        };
+        if !filename.to_ascii_lowercase().ends_with(".zip") {
+            return ApiError::bad_request("Invalid backup file.").into_response();
+        }
+        let key = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("backup.zip")
+            .to_owned();
+        let data = match field.bytes().await {
+            Ok(data) => data,
+            Err(_) => {
+                return ApiError::bad_request("Failed to load the backup file.").into_response();
+            }
+        };
+        let dir = app.config().data_dir.join("backups");
+        if let Err(error) = tokio::fs::create_dir_all(&dir).await {
+            tracing::warn!(%error, "create backups dir failed");
+            return ApiError::internal("Failed to upload backup.").into_response();
+        }
+        if let Err(error) = tokio::fs::write(dir.join(&key), &data).await {
+            tracing::warn!(%error, "write backup failed");
+            return ApiError::internal("Failed to upload backup.").into_response();
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    ApiError::bad_request("Missing backup file.").into_response()
 }
 
 /// `GET/DELETE /api/backups/{key}`

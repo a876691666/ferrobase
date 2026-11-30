@@ -62,6 +62,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/crons", any(crate::ops_api::crons))
         .route("/api/backups", any(crate::ops_api::backups))
+        .route("/api/backups/upload", any(crate::ops_api::backup_upload))
         .route("/api/backups/{key}", any(crate::ops_api::backup_item))
         .route("/api/logs", any(crate::logs_api::root))
         .route("/api/logs/stats", any(crate::logs_api::root))
