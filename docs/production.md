@@ -28,8 +28,11 @@ and the two settings that can lock you out (`--encryptionEnv` and
 
 ## 2. Data directory
 
-`--dir` defaults to `pb_data` relative to the process working directory. Use an
-absolute path in production. Layout:
+`--dir` defaults to `pb_data` **next to the executable** (`argv[0]`'s
+directory), exactly like PocketBase's `DefaultDataDir`. It does not follow the
+process working directory. Invoking through `$PATH` (bare binary name) falls
+back to the working directory and a symlink uses the symlink's directory, like
+Go. Use an explicit absolute `--dir` in production. Layout:
 
 | Path | Contents |
 |---|---|
@@ -38,7 +41,7 @@ absolute path in production. Layout:
 | `storage/<collectionId>/<recordId>/<filename>` | Record files and OAuth avatars, PocketBase-compatible naming. Thumbnails live next to the original under `thumbs_<filename>/<size>_<filename>`. When S3 is enabled this tree is not used for record files. |
 | `backups/*.zip` | Backup archives (`pb_backup_*.zip` manual, `@auto_pb_backup_*.zip` automatic). |
 | `.pb_temp_to_delete/` | Scratch space for archive creation/restore. Safe to remove while the server is stopped. |
-| `pb_migrations/` | Only if `ferrobase migrate create` is used; the default is relative to the working directory, not inside `--dir`. |
+| `<dataDir>/../pb_migrations/` | Only Rust stubs written by `ferrobase migrate create`. PocketBase JS/TS migrations in this directory are detected and rejected (see below). |
 
 Operational rules:
 
@@ -51,6 +54,13 @@ Operational rules:
 - Do not copy `data.db` with `cp` while the server is running: WAL contents may
   live in `data.db-wal`. Use the backup API (below), `sqlite3 data.db ".backup
   copy.db"`, or stop the server first.
+- **JavaScript migrations are not supported.** Ferrobase has no JS runtime, so
+  `serve`, every `superuser` command and `migrate up|down|history` fail with exit
+  code 1 if the default `<dataDir>/../pb_migrations` contains `.js`/`.ts` files,
+  or if `--migrationsDir` is passed. This is intentional: booting without them
+  would silently serve a schema that was never applied. Port the migrations to
+  compiled Rust (`ferrobase migrate create`) or run PocketBase for that step
+  before switching binaries.
 
 ## 3. First run and superusers
 
@@ -64,9 +74,13 @@ ferrobase serve --http 127.0.0.1:8090 --dir /var/lib/ferrobase/pb_data
 ```
 
 `superuser create` fails if the email exists, `upsert` creates or resets the
-password. The superuser CLI opens the same SQLite database; it is safest to run
-it before starting (or after stopping) the server. The admin UI login is at
-`/_/`.
+password. Emails are validated with PocketBase's `is.EmailFormat` rule and
+passwords must contain 8–71 Unicode characters; `delete` refuses to remove the
+last superuser. Messages and exit codes match the Go CLI (for example
+`failed to delete superuser "admin@example.com": You can't delete the only existing superuser.`),
+and `superuser ips` rejects invalid IP/CIDR entries before saving. The superuser
+CLI opens the same SQLite database; it is safest to run it before starting (or
+after stopping) the server. The admin UI login is at `/_/`.
 
 ## 4. Backups
 
@@ -133,11 +147,14 @@ previous directory until the restored instance passes the health check.
 
 `--encryptionEnv NAME` is a **global** flag (`ferrobase --encryptionEnv NAME
 serve ...` or `ferrobase serve ... --encryptionEnv NAME`). It names an
-environment variable; when that variable holds a 32-character key, the
-`_params.settings` row is stored as a Go-compatible AES-256-GCM value
-(`base64(nonce || ciphertext || tag)`). When the variable is unset or empty the
-row is plain JSON, and plain JSON is always tried first on load, so adding the
-flag to an existing unencrypted data directory keeps working.
+environment variable; when that variable holds a **16, 24 or 32 character** key
+(AES-128/192/256, like Go's `aes.NewCipher`), the `_params.settings` row is
+stored as a Go-compatible AES-GCM value (`base64(nonce || ciphertext || tag)`).
+When the variable is unset or empty the row is plain JSON, and plain JSON is
+always tried first on load, so adding the flag to an existing unencrypted data
+directory keeps working. Settings written by PocketBase with any of the three
+key sizes decrypt in Ferrobase, and Ferrobase-written settings decrypt in
+PocketBase with the same key.
 
 ```bash
 # /etc/ferrobase/env (mode 0600, owned by root)
@@ -152,8 +169,8 @@ FERROBASE_SETTINGS_KEY=0123456789abcdef0123456789abcdef
   were saved.
 - Rotation is manual: there is no dual-key mode. Stop the server, decrypt the
   `_params.settings` row with the old key and re-encrypt it with the new one
-  (same AES-256-GCM format), or start from a fresh `_params` row and re-apply
-  settings. Back up `data.db` first.
+  (same AES-GCM format for the key size you choose), or start from a fresh
+  `_params` row and re-apply settings. Back up `data.db` first.
 - `--encryptionEnv` also applies to `superuser` and `migrate` commands.
 
 ## 6. Superuser IP allowlist (`superuserIPs`)

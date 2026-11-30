@@ -10,10 +10,18 @@
 //! - `down [steps]` reverts the last `steps` **registered** migrations;
 //! - `history` lists rows of `_migrations` (works on real PocketBase data
 //!   directories too);
-//! - `create <name>` writes a Rust migration stub into `--migrationsDir`
-//!   (default `pb_migrations`, like PocketBase). The stub is not applied until
-//!   it is registered in [`crate::migrations::system_migrations`] and the binary
-//!   is rebuilt, because Ferrobase has no JavaScript migration loader.
+//! - `create <name>` writes a Rust migration stub into the directory given by
+//!   the global `--migrationsDir` (default `<dataDir>/../pb_migrations`, like
+//!   PocketBase). The stub is not applied until it is registered in
+//!   [`crate::migrations::system_migrations`] and the binary is rebuilt, because
+//!   Ferrobase has no JavaScript migration loader.
+//!
+//! PocketBase's `--migrationsDir` normally points at user JavaScript
+//! migrations. Ferrobase cannot execute those, so every command that would
+//! apply them (`serve`, `superuser`, `migrate up|down|history`) rejects the
+//! flag and refuses to start when the default migrations directory contains
+//! `.js`/`.ts` files. Only `migrate create` accepts the flag (it writes a Rust
+//! stub). This is a deliberate, loud failure instead of a silent no-op.
 //!
 //! Unlike Go's interactive `down`/`create` prompts, the commands never prompt:
 //! they are safe to use from scripts. `migrate` without an action behaves like
@@ -30,8 +38,90 @@ use ferrobase_db::{Database, MigrationsRunner};
 
 use crate::migrations::system_migrations;
 
-/// Default directory for generated migration stubs (PocketBase's default).
+/// Directory name for generated migration stubs (PocketBase's default).
 pub const DEFAULT_MIGRATIONS_DIR: &str = "pb_migrations";
+
+/// Resolves PocketBase's default user-migrations directory.
+///
+/// `plugins/migratecmd` and `plugins/jsvm` both default to
+/// `filepath.Join(app.DataDir(), "../pb_migrations")`, i.e. a sibling of the
+/// data directory (next to the executable when `--dir` is omitted).
+#[must_use]
+pub fn default_migrations_dir(data_dir: &Path) -> PathBuf {
+    match data_dir.parent() {
+        Some(parent) => parent.join(DEFAULT_MIGRATIONS_DIR),
+        None => PathBuf::from(DEFAULT_MIGRATIONS_DIR),
+    }
+}
+
+/// Rejects an explicitly provided `--migrationsDir`.
+///
+/// Go accepts this flag and loads JS/TS migrations from it. Ferrobase has no
+/// JavaScript runtime, so accepting it silently would skip the user's schema
+/// changes. `migrate create` is the only command that still uses the value.
+pub fn reject_explicit_migrations_dir(migrations_dir: Option<&Path>) -> anyhow::Result<()> {
+    let Some(dir) = migrations_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    bail!(
+        "--migrationsDir={} is not supported: Ferrobase has no JavaScript migration loader, \
+         so user JS/TS migrations cannot be applied. Port them to compiled Rust migrations \
+         (`ferrobase migrate create ...`) or run PocketBase for the migration step.",
+        dir.display()
+    );
+}
+
+/// Rejects unsupported user JavaScript migrations for a command that would
+/// apply them.
+///
+/// This covers both an explicit `--migrationsDir` (Ferrobase cannot load it)
+/// and `.js`/`.ts` files sitting in the default `<dataDir>/../pb_migrations`
+/// directory.
+pub fn reject_user_js_migrations(
+    data_dir: &Path,
+    migrations_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    reject_explicit_migrations_dir(migrations_dir)?;
+    reject_js_migrations_in(&default_migrations_dir(data_dir))
+}
+
+/// Rejects JavaScript/TypeScript migration files in `dir`.
+pub fn reject_js_migrations_in(dir: &Path) -> anyhow::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => bail!(
+            "failed to read user migrations directory {}: {err}",
+            dir.display()
+        ),
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        // Go's jsvm skips directories and matches `^.*(\.js|\.ts)$`.
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".js") || name.ends_with(".ts") {
+            files.push(name);
+        }
+    }
+    files.sort();
+
+    if files.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "user JavaScript migrations found in {} ({}): Ferrobase has no JavaScript migration \
+         loader and will not apply them. Refusing to continue rather than silently skipping \
+         schema changes; port these migrations to compiled Rust migrations (`ferrobase migrate \
+         create ...`) or run PocketBase for the migration step.",
+        dir.display(),
+        files.join(", ")
+    );
+}
 
 /// Arguments of the `migrate` command.
 #[derive(Debug, Args)]
@@ -67,14 +157,6 @@ pub struct DownArgs {
 pub struct CreateArgs {
     /// Migration name used in the generated file name.
     pub name: String,
-
-    /// Directory receiving the Rust stub.
-    #[arg(
-        long = "migrationsDir",
-        default_value = DEFAULT_MIGRATIONS_DIR,
-        value_name = "DIR"
-    )]
-    pub migrations_dir: PathBuf,
 }
 
 /// One row of `_migrations`.
@@ -96,14 +178,26 @@ impl AppliedMigration {
 }
 
 /// Runs the `migrate` command.
-pub async fn run(data_dir: PathBuf, args: MigrateArgs) -> anyhow::Result<()> {
+pub async fn run(
+    data_dir: PathBuf,
+    migrations_dir: Option<PathBuf>,
+    args: MigrateArgs,
+) -> anyhow::Result<()> {
     let action = args.action.unwrap_or(MigrateAction::Up);
 
+    let migrations_dir = migrations_dir.filter(|dir| !dir.as_os_str().is_empty());
+
     if let MigrateAction::Create(create) = action {
-        let path = create_migration(&create.migrations_dir, &create.name)?;
+        // `migrate create` is the one Ferrobase-native use of the flag: it
+        // writes a Rust stub. Keep PocketBase's default directory anchor.
+        let dir = migrations_dir.unwrap_or_else(|| default_migrations_dir(&data_dir));
+        let path = create_migration(&dir, &create.name)?;
         println!("Successfully created file \"{}\"", path.display());
         return Ok(());
     }
+
+    // Every other action would apply (or revert) user JS migrations in Go.
+    reject_user_js_migrations(&data_dir, migrations_dir.as_deref())?;
 
     // Open the database directly instead of bootstrapping a full `App`:
     // migrations are plain `fn(&Connection)` and `Database::open` already

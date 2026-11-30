@@ -3206,7 +3206,7 @@ async fn expand_path(
             children.push(Value::Object(child));
         }
     }
-if children.is_empty() {
+    if children.is_empty() {
         // Go initializes the record's expand store even when nothing was
         // resolved (denied by the target `viewRule`, empty relation), so the
         // serialized record contains `"expand":{}` rather than omitting it.

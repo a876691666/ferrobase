@@ -1148,7 +1148,6 @@ impl Collection {
         map.insert("updated".to_owned(), json!(self.updated));
         map
     }
-
 }
 
 /// Auth-only flattened option keys. Go omits them from base/view collection
