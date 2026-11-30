@@ -31,37 +31,117 @@ use crate::logs::model::{
     DEFAULT_MAX_DATA_SIZE, LOGS_INDEXES_DDL, LOGS_TABLE_DDL, LOGS_TABLE_NAME, LogDbRow, LogEntry,
 };
 
+/// One `ORDER BY` clause of [`LogStore::list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogSortField {
+    /// Column to sort by (`id`, `created`, `level`, `message` or `data`).
+    pub column: LogSortColumn,
+    /// `true` for `DESC`.
+    pub descending: bool,
+}
+
+/// The sortable `_logs` columns (PocketBase's `logFilterFields`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSortColumn {
+    /// Log id.
+    Id,
+    /// Creation timestamp.
+    Created,
+    /// slog level.
+    Level,
+    /// Log message.
+    Message,
+    /// Raw JSON payload column.
+    Data,
+}
+
+impl LogSortColumn {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Id => "`id`",
+            Self::Created => "`created`",
+            Self::Level => "`level`",
+            Self::Message => "`message`",
+            Self::Data => "`data`",
+        }
+    }
+}
+
 /// Sort order for [`LogStore::list`].
 ///
 /// Go's `search.Provider` emits no `ORDER BY` when `?sort=` is absent, so
 /// SQLite returns rows in `rowid` (insertion) order; with an explicit `level`
 /// sort it scans the `level` index, whose equal-level entries are ordered by
 /// `rowid` in the same direction as the scan. The variants below reproduce both
-/// behaviors.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LogOrder {
-    /// No explicit sort: insertion order (`rowid` ascending).
-    #[default]
-    Natural,
-    /// Newest first (`sort=-created`).
-    CreatedDesc,
-    /// Oldest first (`sort=created`).
-    CreatedAsc,
-    /// Highest level first (`sort=-level`).
-    LevelDesc,
-    /// Lowest level first (`sort=level`).
-    LevelAsc,
+/// behaviors, including multi-column `sort=-created,level`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogOrder {
+    fields: Vec<LogSortField>,
 }
 
 impl LogOrder {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::Natural => "`rowid` ASC",
-            Self::CreatedDesc => "`created` DESC, `rowid` DESC",
-            Self::CreatedAsc => "`created` ASC, `rowid` ASC",
-            Self::LevelDesc => "`level` DESC, `rowid` DESC",
-            Self::LevelAsc => "`level` ASC, `rowid` ASC",
+    /// No explicit sort: insertion order (`rowid` ascending).
+    #[must_use]
+    pub fn natural() -> Self {
+        Self::default()
+    }
+
+    /// Builds an order from resolved `(column, descending)` clauses.
+    #[must_use]
+    pub fn from_clauses(clauses: Vec<(&'static str, bool)>) -> Self {
+        let fields = clauses
+            .into_iter()
+            .filter_map(|(column, descending)| {
+                let column = match column {
+                    "`id`" | "id" => LogSortColumn::Id,
+                    "`created`" | "created" => LogSortColumn::Created,
+                    "`level`" | "level" => LogSortColumn::Level,
+                    "`message`" | "message" => LogSortColumn::Message,
+                    "`data`" | "data" => LogSortColumn::Data,
+                    _ => return None,
+                };
+                Some(LogSortField { column, descending })
+            })
+            .collect();
+        Self { fields }
+    }
+
+    /// Whether the order falls back to `rowid`.
+    #[must_use]
+    pub fn is_natural(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Renders the `ORDER BY` body.
+    fn sql(&self) -> String {
+        if self.fields.is_empty() {
+            return "`rowid` ASC".to_owned();
         }
+
+        // Keep the historical `rowid` tie-break for the single `created`/`level`
+        // sorts: it reproduces SQLite's index/table scan order for equal keys.
+        if self.fields.len() == 1 {
+            let field = self.fields[0];
+            match field.column {
+                LogSortColumn::Created | LogSortColumn::Level => {
+                    let direction = if field.descending { "DESC" } else { "ASC" };
+                    return format!("{} {direction}, `rowid` {direction}", field.column.sql());
+                }
+                _ => {
+                    let direction = if field.descending { "DESC" } else { "ASC" };
+                    return format!("{} {direction}", field.column.sql());
+                }
+            }
+        }
+
+        self.fields
+            .iter()
+            .map(|field| {
+                let direction = if field.descending { "DESC" } else { "ASC" };
+                format!("{} {direction}", field.column.sql())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -92,7 +172,7 @@ pub struct LogQuery {
     /// Page size (`None` = no limit).
     pub limit: Option<u32>,
     /// Page offset.
-    pub offset: u32,
+    pub offset: i64,
     /// Sort order.
     pub order: LogOrder,
 }
@@ -130,7 +210,7 @@ impl LogQuery {
     }
 
     /// Builder: page offset.
-    pub fn with_offset(mut self, offset: u32) -> Self {
+    pub fn with_offset(mut self, offset: i64) -> Self {
         self.offset = offset;
         self
     }
@@ -347,7 +427,7 @@ impl<'a> LogStore<'a> {
         }
         if query.offset > 0 {
             sql.push_str(" OFFSET ?");
-            params.push(SqlValue::Integer(i64::from(query.offset)));
+            params.push(SqlValue::Integer(query.offset));
         }
 
         let mut statement = self.connection.prepare(&sql)?;
@@ -644,7 +724,7 @@ mod tests {
 
         // Newest first.
         let desc = store
-            .list(&LogQuery::default().with_order(LogOrder::CreatedDesc))
+            .list(&LogQuery::default().with_order(LogOrder::from_clauses(vec![("created", true)])))
             .unwrap();
         assert_eq!(
             desc.iter()
@@ -655,7 +735,7 @@ mod tests {
 
         // Oldest first.
         let asc = store
-            .list(&LogQuery::default().with_order(LogOrder::CreatedAsc))
+            .list(&LogQuery::default().with_order(LogOrder::from_clauses(vec![("created", false)])))
             .unwrap();
         assert_eq!(asc[0].message, "alpha debug");
 

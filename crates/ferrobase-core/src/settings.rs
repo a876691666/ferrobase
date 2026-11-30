@@ -110,7 +110,7 @@ pub struct SmtpConfig {
     /// Enable outbound email.
     pub enabled: bool,
     /// SMTP port.
-    pub port: u16,
+    pub port: i64,
     /// SMTP host.
     pub host: String,
     /// SMTP username.
@@ -192,7 +192,7 @@ pub struct BackupsConfig {
     pub cron: String,
     /// Max automatic backups to keep.
     #[serde(rename = "cronMaxKeep")]
-    pub cron_max_keep: u32,
+    pub cron_max_keep: i64,
     /// Optional S3 destination.
     pub s3: S3Config,
 }
@@ -264,33 +264,11 @@ impl BackupsConfig {
 }
 
 /// One invalid settings field, in PocketBase's `validation.Errors` shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SettingsValidationError {
-    /// Nested field path, e.g. `["backups", "s3", "bucket"]`.
-    pub path: Vec<&'static str>,
-    /// PocketBase validation code (`"validation_invalid_cron"`).
-    pub code: &'static str,
-    /// Safe message, already sentenized (`"Invalid cron expression ..."`).
-    pub message: String,
-}
-
-impl std::fmt::Display for SettingsValidationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{}: {} ({})",
-            self.path.join("."),
-            self.message,
-            self.code
-        )
-    }
-}
-
-impl std::error::Error for SettingsValidationError {}
+pub use crate::settings_validate::SettingsValidationError;
 
 /// Applies PocketBase's `inflector.Sentenize`: trim, capitalize the first
 /// character and terminate with a period when there is no final punctuation.
-fn sentenize(value: &str) -> String {
+pub(crate) fn sentenize(value: &str) -> String {
     let value = value.trim();
     if value.is_empty() {
         return String::new();
@@ -307,201 +285,6 @@ fn sentenize(value: &str) -> String {
         result.push('.');
     }
     result
-}
-
-/// Validation codes/messages shared with PocketBase's `ozzo-validation` rules.
-const VALIDATION_REQUIRED: &str = "validation_required";
-const VALIDATION_IS_URL: &str = "validation_is_url";
-const VALIDATION_IS_EMAIL: &str = "validation_is_email";
-const VALIDATION_IS_HEX_COLOR: &str = "validation_is_hex_color";
-const VALIDATION_LENGTH_INVALID: &str = "validation_length_invalid";
-const VALIDATION_LENGTH_OUT_OF_RANGE: &str = "validation_length_out_of_range";
-const MESSAGE_REQUIRED: &str = "Cannot be blank.";
-const MESSAGE_INVALID_URL: &str = "Must be a valid URL.";
-const MESSAGE_INVALID_EMAIL: &str = "Must be a valid email address.";
-const MESSAGE_INVALID_HEX_COLOR: &str = "Must be a valid hexadecimal color code.";
-const MESSAGE_LENGTH_EXACT_SEVEN: &str = "The length must be exactly 7.";
-const MESSAGE_LENGTH_ONE_TO_255: &str = "The length must be between 1 and 255.";
-
-impl Settings {
-    /// Validates the settings the way PocketBase's `Settings.Validate` does.
-    ///
-    /// Mirrors the rules that a `PATCH /api/settings` can realistically break:
-    /// `meta` (the UI/branding/sender values), `backups.cron` and the two S3
-    /// configs (`s3` and `backups.s3`). Go collects every field error, so the
-    /// result is a list.
-    pub fn validate(&self) -> std::result::Result<(), Vec<SettingsValidationError>> {
-        let mut errors = Vec::new();
-
-        if let Err(error) = self.backups.validate() {
-            errors.push(SettingsValidationError {
-                path: vec!["backups", "cron"],
-                code: VALIDATION_INVALID_CRON,
-                message: sentenize(&error.message),
-            });
-        }
-
-        self.meta.validate(&mut errors);
-        self.s3.validate("s3", &mut errors);
-        self.backups.s3.validate("backups.s3", &mut errors);
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
-    }
-}
-
-impl MetaConfig {
-    /// Ports `MetaConfig.Validate`.
-    fn validate(&self, errors: &mut Vec<SettingsValidationError>) {
-        if self.accent_color.chars().count() != 7 {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "accentColor"],
-                code: VALIDATION_LENGTH_INVALID,
-                message: MESSAGE_LENGTH_EXACT_SEVEN.to_owned(),
-            });
-        } else if !is_hex_color(&self.accent_color) {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "accentColor"],
-                code: VALIDATION_IS_HEX_COLOR,
-                message: MESSAGE_INVALID_HEX_COLOR.to_owned(),
-            });
-        }
-
-        for (field, value) in [
-            ("appName", &self.app_name),
-            ("senderName", &self.sender_name),
-        ] {
-            if value.is_empty() {
-                errors.push(SettingsValidationError {
-                    path: vec!["meta", field],
-                    code: VALIDATION_REQUIRED,
-                    message: MESSAGE_REQUIRED.to_owned(),
-                });
-            } else if value.chars().count() > 255 {
-                errors.push(SettingsValidationError {
-                    path: vec!["meta", field],
-                    code: VALIDATION_LENGTH_OUT_OF_RANGE,
-                    message: MESSAGE_LENGTH_ONE_TO_255.to_owned(),
-                });
-            }
-        }
-
-        if self.app_url.is_empty() {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "appURL"],
-                code: VALIDATION_REQUIRED,
-                message: MESSAGE_REQUIRED.to_owned(),
-            });
-        } else if !is_absolute_url(&self.app_url) {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "appURL"],
-                code: VALIDATION_IS_URL,
-                message: MESSAGE_INVALID_URL.to_owned(),
-            });
-        }
-
-        if self.sender_address.is_empty() {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "senderAddress"],
-                code: VALIDATION_REQUIRED,
-                message: MESSAGE_REQUIRED.to_owned(),
-            });
-        } else if !is_email(&self.sender_address) {
-            errors.push(SettingsValidationError {
-                path: vec!["meta", "senderAddress"],
-                code: VALIDATION_IS_EMAIL,
-                message: MESSAGE_INVALID_EMAIL.to_owned(),
-            });
-        }
-    }
-}
-
-/// Approximates Go's `govalidator.IsHexcolor` (the length rule above already
-/// pins the value to seven characters, so `#rrggbb` is the accepted shape).
-fn is_hex_color(value: &str) -> bool {
-    value
-        .strip_prefix('#')
-        .is_some_and(|digits| digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-/// Approximates Go's `govalidator.IsEmail` for the sender address.
-fn is_email(value: &str) -> bool {
-    let Some((local, domain)) = value.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && !value.chars().any(char::is_whitespace)
-}
-
-impl S3Config {
-    /// Ports `S3Config.Validate`: a non-empty endpoint must be a URL and, when
-    /// enabled, every connection field is required.
-    fn validate(&self, prefix: &'static str, errors: &mut Vec<SettingsValidationError>) {
-        let mut path = prefix.split('.').collect::<Vec<_>>();
-        if !self.endpoint.is_empty() && !is_absolute_url(&self.endpoint) {
-            let mut field_path = path.clone();
-            field_path.push("endpoint");
-            errors.push(SettingsValidationError {
-                path: field_path,
-                code: VALIDATION_IS_URL,
-                message: MESSAGE_INVALID_URL.to_owned(),
-            });
-        }
-        if !self.enabled {
-            return;
-        }
-        for field in ["endpoint", "bucket", "region", "accessKey"] {
-            let value = match field {
-                "endpoint" => &self.endpoint,
-                "bucket" => &self.bucket,
-                "region" => &self.region,
-                _ => &self.access_key,
-            };
-            if value.is_empty() {
-                let mut field_path = path.clone();
-                field_path.push(field);
-                errors.push(SettingsValidationError {
-                    path: field_path,
-                    code: VALIDATION_REQUIRED,
-                    message: MESSAGE_REQUIRED.to_owned(),
-                });
-            }
-        }
-        if self.secret.is_empty() {
-            path.push("secret");
-            errors.push(SettingsValidationError {
-                path,
-                code: VALIDATION_REQUIRED,
-                message: MESSAGE_REQUIRED.to_owned(),
-            });
-        }
-    }
-}
-
-/// Approximates Go's `is.URL`: an absolute URL with a scheme, a non-empty
-/// authority and no whitespace.
-fn is_absolute_url(value: &str) -> bool {
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !value.chars().any(char::is_whitespace)
 }
 
 /// UI/branding metadata.
@@ -623,7 +406,7 @@ pub struct BatchConfig {
     pub enabled: bool,
     /// Max sub-requests.
     #[serde(rename = "maxRequests")]
-    pub max_requests: u32,
+    pub max_requests: i64,
     /// Timeout in seconds.
     pub timeout: i64,
     /// Max body size in bytes (0 = default).
@@ -651,10 +434,10 @@ pub struct LogsConfig {
     pub max_data_size: i64,
     /// Retention in days.
     #[serde(rename = "maxDays")]
-    pub max_days: i32,
+    pub max_days: i64,
     /// Minimum level.
     #[serde(rename = "minLevel")]
-    pub min_level: i32,
+    pub min_level: i64,
     /// Store client IPs.
     #[serde(rename = "logIP")]
     pub log_ip: bool,
@@ -1072,6 +855,39 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    use crate::settings_validate::{
+        MAX_SAFE_JSON_INT, VALIDATION_CONFLICTING_RATE_LIMIT_RULE, VALIDATION_IN_INVALID,
+        VALIDATION_INVALID_IP_OR_SUBNET, VALIDATION_IS_EMAIL, VALIDATION_IS_HEX_COLOR,
+        VALIDATION_IS_HOST, VALIDATION_IS_URL, VALIDATION_LENGTH_INVALID,
+        VALIDATION_LENGTH_OUT_OF_RANGE, VALIDATION_MATCH_INVALID, VALIDATION_MAX, VALIDATION_MIN,
+        VALIDATION_REQUIRED,
+    };
+
+    /// Runs `Settings::validate` and returns the errors (panics if valid).
+    fn invalid(settings: &Settings) -> Vec<SettingsValidationError> {
+        settings.validate().expect_err("settings must be invalid")
+    }
+
+    /// Finds one nested error by its dotted path.
+    fn find<'a>(errors: &'a [SettingsValidationError], path: &str) -> &'a SettingsValidationError {
+        errors
+            .iter()
+            .find(|error| error.path.join(".") == path)
+            .unwrap_or_else(|| panic!("missing {path}: {errors:?}"))
+    }
+
+    /// Asserts a field error exactly like the Go oracle envelope.
+    fn assert_field(errors: &[SettingsValidationError], path: &str, code: &str, message: &str) {
+        let error = find(errors, path);
+        assert_eq!(error.code, code, "{path}");
+        assert_eq!(error.message, message, "{path}");
+    }
+
+    #[test]
+    fn default_settings_are_valid() {
+        assert!(Settings::default().validate().is_ok());
+    }
+
     #[test]
     fn cron_validation_matches_go_errors() {
         let mut settings = Settings::default();
@@ -1084,69 +900,286 @@ mod tests {
         assert!(settings.validate().is_ok(), "macros are valid");
 
         settings.backups.cron = "invalid".to_owned();
-        let error = settings.validate().expect_err("invalid cron");
-        assert_eq!(error.len(), 1);
-        assert_eq!(error[0].path, vec!["backups", "cron"]);
-        assert_eq!(error[0].code, VALIDATION_INVALID_CRON);
+        let errors = invalid(&settings);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, vec!["backups", "cron"]);
+        assert_eq!(errors[0].code, VALIDATION_INVALID_CRON);
         assert_eq!(
-            error[0].message,
+            errors[0].message,
             "Invalid cron expression - must be a valid macro or to have exactly 5 space separated segments."
         );
 
         // Go's segment text is sentenized by `safeErrorsData`.
         settings.backups.cron = "99 * * * *".to_owned();
-        let error = settings.validate().expect_err("out of range");
+        let errors = invalid(&settings);
         assert_eq!(
-            error[0].message,
+            errors[0].message,
             "Invalid segment value - must be between the min and max of the segment."
         );
     }
 
     #[test]
-    fn meta_validation_matches_go() {
-        // Go-observed fixture: PATCH settings `{"meta":{"senderAddress":
-        // "not-an-email"}}` -> data.meta.senderAddress
-        // `{"code":"validation_is_email","message":"Must be a valid email address."}`.
+    fn meta_validation_matches_go_fixtures() {
+        // `PATCH {"meta":{"appName":""}}` -> validation_required.
         let mut settings = Settings::default();
-        assert!(settings.validate().is_ok(), "default meta is valid");
+        settings.meta.app_name.clear();
+        assert_field(
+            &invalid(&settings),
+            "meta.appName",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
 
-        settings.meta.sender_address = "not-an-email".to_owned();
-        let errors = settings.validate().expect_err("invalid sender address");
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].path, vec!["meta", "senderAddress"]);
-        assert_eq!(errors[0].code, VALIDATION_IS_EMAIL);
-        assert_eq!(errors[0].message, "Must be a valid email address.");
+        // 256 bytes -> validation_length_out_of_range with min/max params.
+        let mut settings = Settings::default();
+        settings.meta.app_name = "a".repeat(256);
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "meta.appName",
+            VALIDATION_LENGTH_OUT_OF_RANGE,
+            "The length must be between 1 and 255.",
+        );
+        let params = find(&errors, "meta.appName").params.as_ref().unwrap();
+        assert_eq!(params["min"], serde_json::json!(1));
+        assert_eq!(params["max"], serde_json::json!(255));
 
-        settings.meta.sender_address = String::new();
-        let errors = settings.validate().expect_err("blank sender address");
-        assert_eq!(errors[0].code, VALIDATION_REQUIRED);
-        assert_eq!(errors[0].message, "Cannot be blank.");
+        // 255 bytes is the upper bound and still valid.
+        let mut settings = Settings::default();
+        settings.meta.app_name = "a".repeat(255);
+        assert!(settings.validate().is_ok());
 
-        settings = Settings::default();
-        settings.meta.sender_address = "support@example.com".to_owned();
-        settings.meta.app_url = "nope".to_owned();
-        let errors = settings.validate().expect_err("invalid app url");
-        assert_eq!(errors[0].path, vec!["meta", "appURL"]);
-        assert_eq!(errors[0].code, VALIDATION_IS_URL);
-        assert_eq!(errors[0].message, "Must be a valid URL.");
+        let mut settings = Settings::default();
+        settings.meta.app_url.clear();
+        assert_field(
+            &invalid(&settings),
+            "meta.appURL",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
 
-        settings = Settings::default();
-        settings.meta.sender_address = "support@example.com".to_owned();
-        settings.meta.app_name = String::new();
-        let errors = settings.validate().expect_err("blank app name");
-        assert_eq!(errors[0].path, vec!["meta", "appName"]);
-        assert_eq!(errors[0].code, VALIDATION_REQUIRED);
+        for url in ["foo/bar", "//foo", "http://", "http://a b"] {
+            let mut settings = Settings::default();
+            settings.meta.app_url = url.to_owned();
+            assert_field(
+                &invalid(&settings),
+                "meta.appURL",
+                VALIDATION_IS_URL,
+                "Must be a valid URL.",
+            );
+        }
+        // govalidator's `IsURL` accepts bare hosts, ports and mailto URLs.
+        for url in [
+            "https://example.com",
+            "example.com",
+            "localhost:8090",
+            "1.2.3.4",
+            "mailto:a@example.com",
+            "http://localhost:8090/",
+        ] {
+            let mut settings = Settings::default();
+            settings.meta.app_url = url.to_owned();
+            assert!(settings.validate().is_ok(), "{url} must be a valid URL");
+        }
 
-        settings = Settings::default();
-        settings.meta.sender_address = "support@example.com".to_owned();
-        settings.meta.accent_color = "#12345".to_owned();
-        let errors = settings.validate().expect_err("bad accent color length");
-        assert_eq!(errors[0].path, vec!["meta", "accentColor"]);
-        assert_eq!(errors[0].code, VALIDATION_LENGTH_INVALID);
+        // `accentColor` is checked with Length(7,7) and then HexColor.
+        let mut settings = Settings::default();
+        settings.meta.accent_color = "red".to_owned();
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "meta.accentColor",
+            VALIDATION_LENGTH_INVALID,
+            "The length must be exactly 7.",
+        );
+        let params = find(&errors, "meta.accentColor").params.as_ref().unwrap();
+        assert_eq!(params["min"], serde_json::json!(7));
+        assert_eq!(params["max"], serde_json::json!(7));
 
-        settings.meta.accent_color = "#12345g".to_owned();
-        let errors = settings.validate().expect_err("bad accent color");
-        assert_eq!(errors[0].code, VALIDATION_IS_HEX_COLOR);
+        let mut settings = Settings::default();
+        settings.meta.accent_color = "#GGGGGG".to_owned();
+        assert_field(
+            &invalid(&settings),
+            "meta.accentColor",
+            VALIDATION_IS_HEX_COLOR,
+            "Must be a valid hexadecimal color code.",
+        );
+
+        // A blank accent color is valid (Length skips empty values).
+        let mut settings = Settings::default();
+        settings.meta.accent_color.clear();
+        assert!(settings.validate().is_ok());
+
+        let mut settings = Settings::default();
+        settings.meta.sender_address = "nope".to_owned();
+        assert_field(
+            &invalid(&settings),
+            "meta.senderAddress",
+            VALIDATION_IS_EMAIL,
+            "Must be a valid email address.",
+        );
+
+        for address in ["a@b", "a b@c.d", "@example.com", "a@", "a@@b.c"] {
+            let mut settings = Settings::default();
+            settings.meta.sender_address = address.to_owned();
+            assert_field(
+                &invalid(&settings),
+                "meta.senderAddress",
+                VALIDATION_IS_EMAIL,
+                "Must be a valid email address.",
+            );
+        }
+        for address in ["a@b.c", "support@example.com", "a+b@example.co.uk"] {
+            let mut settings = Settings::default();
+            settings.meta.sender_address = address.to_owned();
+            assert!(settings.validate().is_ok(), "{address} must be valid");
+        }
+
+        let mut settings = Settings::default();
+        settings.meta.sender_name.clear();
+        assert_field(
+            &invalid(&settings),
+            "meta.senderName",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        let mut settings = Settings::default();
+        settings.meta.sender_name = "b".repeat(256);
+        assert_field(
+            &invalid(&settings),
+            "meta.senderName",
+            VALIDATION_LENGTH_OUT_OF_RANGE,
+            "The length must be between 1 and 255.",
+        );
+    }
+
+    #[test]
+    fn logs_validation_matches_go_fixtures() {
+        for (field, code) in [("maxDataSize", VALIDATION_MIN), ("maxDays", VALIDATION_MIN)] {
+            let mut settings = Settings::default();
+            match field {
+                "maxDataSize" => settings.logs.max_data_size = -1,
+                _ => settings.logs.max_days = -1,
+            }
+            let errors = invalid(&settings);
+            let error = find(&errors, &format!("logs.{field}"));
+            assert_eq!(error.code, code, "{field}");
+            assert_eq!(error.message, "Must be no less than 0.");
+            let params = error.params.as_ref().unwrap();
+            assert_eq!(params["threshold"], serde_json::json!(0));
+        }
+
+        // Above 2^53-1 -> validation_max_less_equal_than_required.
+        for (field, setup) in [("maxDataSize", 0_u8), ("maxDays", 1), ("minLevel", 2)] {
+            let mut settings = Settings::default();
+            match setup {
+                0 => settings.logs.max_data_size = MAX_SAFE_JSON_INT + 1,
+                1 => settings.logs.max_days = MAX_SAFE_JSON_INT + 1,
+                _ => settings.logs.min_level = MAX_SAFE_JSON_INT + 1,
+            }
+            let errors = invalid(&settings);
+            let error = find(&errors, &format!("logs.{field}"));
+            assert_eq!(error.code, VALIDATION_MAX);
+            assert_eq!(
+                error.message,
+                format!("Must be no greater than {MAX_SAFE_JSON_INT}.")
+            );
+        }
+
+        // `2^53-1` itself is accepted, and `minLevel` has no lower bound.
+        let mut settings = Settings::default();
+        settings.logs.max_data_size = MAX_SAFE_JSON_INT;
+        settings.logs.max_days = MAX_SAFE_JSON_INT;
+        settings.logs.min_level = -1;
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn smtp_validation_matches_go_fixtures() {
+        // Enabling without a host/port requires both.
+        let mut settings = Settings::default();
+        settings.smtp.enabled = true;
+        settings.smtp.host.clear();
+        settings.smtp.port = 0;
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "smtp.host",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+        assert_field(
+            &errors,
+            "smtp.port",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        for method in ["CRAM-MD5", "plain", "login"] {
+            let mut settings = Settings::default();
+            settings.smtp.auth_method = method.to_owned();
+            assert_field(
+                &invalid(&settings),
+                "smtp.authMethod",
+                VALIDATION_IN_INVALID,
+                "Must be a valid value.",
+            );
+        }
+        for method in ["", "LOGIN", "PLAIN"] {
+            let mut settings = Settings::default();
+            settings.smtp.auth_method = method.to_owned();
+            assert!(settings.validate().is_ok(), "{method:?} must be valid");
+        }
+
+        for value in ["bad host", "-bad.example.com", "a..b", "[::1]"] {
+            let mut settings = Settings::default();
+            settings.smtp.host = value.to_owned();
+            assert_field(
+                &invalid(&settings),
+                "smtp.host",
+                VALIDATION_IS_HOST,
+                "Must be a valid IP address or DNS name.",
+            );
+        }
+        for value in [
+            "smtp.example.com",
+            "localhost",
+            "127.0.0.1",
+            "under_score.example.com",
+        ] {
+            let mut settings = Settings::default();
+            settings.smtp.host = value.to_owned();
+            assert!(settings.validate().is_ok(), "{value} must be a valid host");
+        }
+
+        let mut settings = Settings::default();
+        settings.smtp.local_name = "bad host".to_owned();
+        assert_field(
+            &invalid(&settings),
+            "smtp.localName",
+            VALIDATION_IS_HOST,
+            "Must be a valid IP address or DNS name.",
+        );
+
+        let mut settings = Settings::default();
+        settings.smtp.port = -1;
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "smtp.port",
+            VALIDATION_MIN,
+            "Must be no less than 0.",
+        );
+        assert_eq!(
+            find(&errors, "smtp.port").params.as_ref().unwrap()["threshold"],
+            0
+        );
+
+        // Go keeps the port as a plain `int`, so 70000 is accepted.
+        let mut settings = Settings::default();
+        settings.smtp.port = 70000;
+        assert!(settings.validate().is_ok());
     }
 
     #[test]
@@ -1156,16 +1189,19 @@ mod tests {
 
         // Endpoint format is checked even when the config is disabled.
         settings.s3.endpoint = "not a url".to_owned();
-        let errors = settings.validate().expect_err("invalid endpoint");
+        let errors = invalid(&settings);
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].path, vec!["s3", "endpoint"]);
-        assert_eq!(errors[0].code, VALIDATION_IS_URL);
-        assert_eq!(errors[0].message, "Must be a valid URL.");
+        assert_field(
+            &errors,
+            "s3.endpoint",
+            VALIDATION_IS_URL,
+            "Must be a valid URL.",
+        );
 
         // Enabling requires every connection field.
         settings.s3.endpoint.clear();
         settings.s3.enabled = true;
-        let errors = settings.validate().expect_err("missing s3 fields");
+        let errors = invalid(&settings);
         let mut fields: Vec<_> = errors.iter().map(|error| error.path.join(".")).collect();
         fields.sort();
         assert_eq!(
@@ -1188,12 +1224,273 @@ mod tests {
         // The same rules apply to the backups S3 config.
         settings.s3 = S3Config::default();
         settings.backups.s3.enabled = true;
-        let errors = settings.validate().expect_err("missing backups s3 fields");
+        let errors = invalid(&settings);
         assert!(
             errors
                 .iter()
-                .all(|error| error.path.first() == Some(&"backups"))
+                .all(|error| error.path.first().map(String::as_str) == Some("backups"))
         );
+    }
+
+    #[test]
+    fn backups_validation_matches_go_fixtures() {
+        // cronMaxKeep is required when cron is set ...
+        let mut settings = Settings::default();
+        settings.backups.cron = "* * * * *".to_owned();
+        settings.backups.cron_max_keep = 0;
+        assert_field(
+            &invalid(&settings),
+            "backups.cronMaxKeep",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        // ... but a zero keep is fine when the scheduler is disabled.
+        let mut settings = Settings::default();
+        settings.backups.cron_max_keep = 0;
+        assert!(settings.validate().is_ok());
+
+        let mut settings = Settings::default();
+        settings.backups.cron_max_keep = -1;
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "backups.cronMaxKeep",
+            VALIDATION_MIN,
+            "Must be no less than 1.",
+        );
+        assert_eq!(
+            find(&errors, "backups.cronMaxKeep")
+                .params
+                .as_ref()
+                .unwrap()["threshold"],
+            1
+        );
+    }
+
+    #[test]
+    fn batch_validation_matches_go_fixtures() {
+        let mut settings = Settings::default();
+        settings.batch.enabled = true;
+        settings.batch.max_requests = 0;
+        settings.batch.timeout = 0;
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "batch.maxRequests",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+        assert_field(
+            &errors,
+            "batch.timeout",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        for (field, expected_params) in [
+            ("timeout", true),
+            ("maxBodySize", true),
+            ("maxRequests", true),
+        ] {
+            let mut settings = Settings::default();
+            match field {
+                "timeout" => settings.batch.timeout = -1,
+                "maxBodySize" => settings.batch.max_body_size = -1,
+                _ => settings.batch.max_requests = -1,
+            }
+            let errors = invalid(&settings);
+            let error = find(&errors, &format!("batch.{field}"));
+            assert_eq!(error.code, VALIDATION_MIN);
+            assert_eq!(error.message, "Must be no less than 0.");
+            if expected_params {
+                assert_eq!(error.params.as_ref().unwrap()["threshold"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limits_validation_matches_go_fixtures() {
+        // Enabling without any rule requires the list.
+        let mut settings = Settings::default();
+        settings.rate_limits.enabled = true;
+        settings.rate_limits.rules.clear();
+        assert_field(
+            &invalid(&settings),
+            "rateLimits.rules",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        // A bad label fails validation.Match.
+        let mut settings = Settings::default();
+        settings.rate_limits.rules = vec![RateLimitRule {
+            label: "bad label!".to_owned(),
+            duration: 1,
+            max_requests: 1,
+            ..RateLimitRule::default()
+        }];
+        assert_field(
+            &invalid(&settings),
+            "rateLimits.rules.0.label",
+            VALIDATION_MATCH_INVALID,
+            "Must be in a valid format.",
+        );
+
+        // Valid label shapes from Go's `rateLimitRuleLabelRegex`.
+        for label in [
+            "/api/",
+            "/api/collections",
+            "users:create",
+            "*:create",
+            "GET /api/collections/",
+            "/",
+            "a",
+            "a:b",
+            "/api/v1-x_y",
+        ] {
+            let mut settings = Settings::default();
+            settings.rate_limits.rules = vec![RateLimitRule {
+                label: label.to_owned(),
+                duration: 1,
+                max_requests: 1,
+                ..RateLimitRule::default()
+            }];
+            assert!(settings.validate().is_ok(), "{label} must be valid");
+        }
+
+        // Duplicate labels conflict and are keyed by the offending index.
+        let mut settings = Settings::default();
+        settings.rate_limits.rules = vec![
+            RateLimitRule {
+                label: "/api/".to_owned(),
+                duration: 1,
+                max_requests: 1,
+                ..RateLimitRule::default()
+            },
+            RateLimitRule {
+                label: "/api/".to_owned(),
+                duration: 2,
+                max_requests: 2,
+                ..RateLimitRule::default()
+            },
+        ];
+        let errors = invalid(&settings);
+        let error = find(&errors, "rateLimits.rules.1.label");
+        assert_eq!(error.code, VALIDATION_CONFLICTING_RATE_LIMIT_RULE);
+        assert_eq!(
+            error.message,
+            "Rate limit rule configuration with label /api/ already exists or conflicts with another rule."
+        );
+        assert_eq!(error.params.as_ref().unwrap()["label"], "/api/");
+
+        // Zero duration/maxRequests are required errors.
+        let mut settings = Settings::default();
+        settings.rate_limits.rules = vec![RateLimitRule {
+            label: "/api/".to_owned(),
+            duration: 0,
+            max_requests: 0,
+            ..RateLimitRule::default()
+        }];
+        let errors = invalid(&settings);
+        assert_field(
+            &errors,
+            "rateLimits.rules.0.duration",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+        assert_field(
+            &errors,
+            "rateLimits.rules.0.maxRequests",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        // Audience must be "", "@guest" or "@auth".
+        let mut settings = Settings::default();
+        settings.rate_limits.rules = vec![RateLimitRule {
+            label: "/api/".to_owned(),
+            duration: 1,
+            max_requests: 1,
+            audience: "bad".to_owned(),
+        }];
+        assert_field(
+            &invalid(&settings),
+            "rateLimits.rules.0.audience",
+            VALIDATION_IN_INVALID,
+            "Must be a valid value.",
+        );
+
+        // Excluded IPs use the same IP/CIDR validator, keyed by index.
+        for value in ["bad", "10.0.0.0/33"] {
+            let mut settings = Settings::default();
+            settings.rate_limits.excluded_ips = vec![value.to_owned()];
+            let errors = invalid(&settings);
+            assert_field(
+                &errors,
+                "rateLimits.excludedIPs.0",
+                VALIDATION_INVALID_IP_OR_SUBNET,
+                "Invalid IP or CIDR subnet.",
+            );
+        }
+
+        // A `null` rules list is normalised to `[]` before validation.
+        let mut settings = Settings::default();
+        settings.rate_limits.rules.clear();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn superuser_ips_validation_matches_go_fixtures() {
+        for value in ["bad", "10.0.0.0/33"] {
+            let mut settings = Settings::default();
+            settings.superuser_ips = vec![value.to_owned()];
+            let errors = invalid(&settings);
+            assert_field(
+                &errors,
+                "superuserIPs.0",
+                VALIDATION_INVALID_IP_OR_SUBNET,
+                "Invalid IP or CIDR subnet.",
+            );
+        }
+
+        let mut settings = Settings::default();
+        settings.superuser_ips = vec![String::new()];
+        assert_field(
+            &invalid(&settings),
+            "superuserIPs.0",
+            VALIDATION_REQUIRED,
+            "Cannot be blank.",
+        );
+
+        let mut settings = Settings::default();
+        settings.superuser_ips = vec![
+            "1.2.3.4".to_owned(),
+            "10.0.0.0/8".to_owned(),
+            "::1".to_owned(),
+            "fd00::/8".to_owned(),
+        ];
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_collects_every_group_at_once() {
+        let mut settings = Settings::default();
+        settings.meta.app_name.clear();
+        settings.logs.max_days = -1;
+        settings.smtp.host = "bad host".to_owned();
+        settings.batch.max_body_size = -1;
+        settings.superuser_ips = vec!["bad".to_owned()];
+        let errors = invalid(&settings);
+        for path in [
+            "superuserIPs.0",
+            "meta.appName",
+            "logs.maxDays",
+            "smtp.host",
+            "batch.maxBodySize",
+        ] {
+            find(&errors, path);
+        }
     }
 
     #[tokio::test]

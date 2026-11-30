@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Settings validation parity: backups.cron, both S3 configs (required fields and URL format even when disabled), redaction on read, and /api/settings/test/s3 form validation plus the disabled-filesystem raw error.",
+  "description": "Settings validation parity: the full Go Settings.Validate surface (superuserIPs, meta, logs, smtp, S3, backups, batch, rateLimits), Go's null/zero-value PATCH semantics, request body/content-type handling and redaction on read.",
   "defaults": {
     "compare_body": "json"
   },
@@ -201,6 +201,314 @@
       "body": {
         "filesystem": "storage"
       }
+    },
+    {
+      "name": "settings.invalid_superuser_ip",
+      "description": "An invalid superuser IP is rejected before it can lock out superusers.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "superuserIPs": [
+          "bad"
+        ]
+      }
+    },
+    {
+      "name": "settings.invalid_superuser_ip_empty",
+      "description": "An empty superuser IP entry fails validation_required at index 0.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "superuserIPs": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "settings.invalid_meta",
+      "description": "Blank appName/appURL plus a short accent color: one error per field.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "meta": {
+          "appName": "",
+          "appURL": "foo/bar",
+          "accentColor": "red"
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_meta_sender",
+      "description": "Blank sender name and an invalid email address.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "meta": {
+          "senderName": "",
+          "senderAddress": "nope"
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_meta_lengths",
+      "description": "appName over 255 bytes: validation_length_out_of_range with params.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "meta": {
+          "appName": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_smtp",
+      "description": "Enabled SMTP with blank host/port plus invalid auth method and local name.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "smtp": {
+          "enabled": true,
+          "host": "",
+          "port": 0,
+          "authMethod": "CRAM-MD5",
+          "localName": "bad host"
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_smtp_port",
+      "description": "A negative SMTP port fails validation_min.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "smtp": {
+          "port": -1
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_logs",
+      "description": "Negative log sizes and an unsafe max level.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "logs": {
+          "maxDays": -1,
+          "maxDataSize": -1,
+          "minLevel": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_batch",
+      "description": "Enabled batch with zero limits and a negative body size.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "batch": {
+          "enabled": true,
+          "maxRequests": 0,
+          "timeout": 0,
+          "maxBodySize": -1
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_rate_limit_conflict",
+      "description": "Duplicate rule labels conflict; the offending index is reported.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "rateLimits": {
+          "rules": [
+            {
+              "label": "/api/",
+              "duration": 1,
+              "maxRequests": 1
+            },
+            {
+              "label": "/api/",
+              "duration": 2,
+              "maxRequests": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_rate_limit_rule",
+      "description": "Bad label format, zero duration/maxRequests and an unknown audience.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "rateLimits": {
+          "rules": [
+            {
+              "label": "bad label!",
+              "duration": 0,
+              "maxRequests": 0,
+              "audience": "bad"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_excluded_ips",
+      "description": "Invalid excluded IPs use the IP/CIDR validator keyed by index.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "rateLimits": {
+          "excludedIPs": [
+            "bad",
+            "10.0.0.0/33"
+          ]
+        }
+      }
+    },
+    {
+      "name": "settings.null_meta",
+      "description": "A null meta object resets to Go's zero value: required fields fail.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "meta": null
+      }
+    },
+    {
+      "name": "settings.smtp_port_out_of_range_accepted",
+      "description": "Go stores the SMTP port as an int, so 70000 is accepted.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "smtp": {
+          "port": 70000
+        }
+      }
+    },
+    {
+      "name": "settings.empty_body_is_noop",
+      "description": "An empty body (any content type) is a successful no-op save.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "text/plain"
+      },
+      "body": ""
+    },
+    {
+      "name": "settings.text_plain_rejected",
+      "description": "A non-JSON content type with a body fails the loading error.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "text/plain"
+      },
+      "body": "{\"meta\":{\"appName\":\"X\"}}"
+    },
+    {
+      "name": "settings.json_null_body_matches_go_500",
+      "description": "A JSON null body makes Go's Save(nil) panic and the router recover with a 500.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 500,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "null"
     }
   ]
 }

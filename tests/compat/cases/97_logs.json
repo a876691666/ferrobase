@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Logs parity: async/batched writer flush, full request-log entries (method/url/status/error/details/auth), the full filter DSL with ||, parentheses and data.* paths, level sorting, hour stats and truncate.",
+  "description": "Logs parity: async/batched writer flush, full request-log entries (method/url/status/error/details), the full filter DSL with || and parentheses, skipTotal, Go's page/perPage normalization and limits, invalid pagination/sort errors, multi-column sort, hour stats and truncate.",
   "defaults": {
     "compare_body": "json"
   },
@@ -195,6 +195,150 @@
       "compare_content_length": false
     },
     {
+      "name": "logs.skip_total",
+      "description": "skipTotal=1 reports -1/-1 and still returns the page slice.",
+      "method": "GET",
+      "path": "/api/logs?perPage=2&skipTotal=1",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.skip_total_false",
+      "description": "skipTotal=0 counts normally.",
+      "method": "GET",
+      "path": "/api/logs?perPage=2&skipTotal=0",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.per_page_zero",
+      "description": "perPage=0 is normalized to Go's default of 30.",
+      "method": "GET",
+      "path": "/api/logs?perPage=0",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.per_page_over_max",
+      "description": "perPage above 1000 is capped at 1000 (not 500).",
+      "method": "GET",
+      "path": "/api/logs?perPage=5000",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.negative_pagination",
+      "description": "page=-3 -> 1 and perPage=-5 -> 30.",
+      "method": "GET",
+      "path": "/api/logs?page=-3&perPage=-5",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.plus_page",
+      "description": "A leading plus sign is accepted by strconv.Atoi.",
+      "method": "GET",
+      "path": "/api/logs?page=%2B2&perPage=1",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.multi_sort",
+      "description": "Multi-column sort: -created,level.",
+      "method": "GET",
+      "path": "/api/logs?sort=-created,level&perPage=2",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.sort_message",
+      "description": "Sorting on the message column is supported.",
+      "method": "GET",
+      "path": "/api/logs?sort=-message&perPage=2",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
       "name": "logs.stats",
       "description": "stats applies the same filter DSL and buckets by hour.",
       "method": "GET",
@@ -262,6 +406,83 @@
         "drop_keys:execTime"
       ],
       "compare_content_length": false
+    },
+    {
+      "name": "logs.invalid_page",
+      "description": "Non-numeric page is a generic 400 (strconv.Atoi error).",
+      "method": "GET",
+      "path": "/api/logs?page=abc",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.invalid_per_page",
+      "description": "Non-numeric perPage is a generic 400.",
+      "method": "GET",
+      "path": "/api/logs?perPage=abc",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.invalid_skip_total",
+      "description": "Non-boolean skipTotal is a generic 400.",
+      "method": "GET",
+      "path": "/api/logs?skipTotal=abc",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.invalid_sort",
+      "description": "Unknown sort field is a generic 400.",
+      "method": "GET",
+      "path": "/api/logs?sort=nope",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.invalid_second_sort",
+      "description": "The second invalid sort field fails the whole query.",
+      "method": "GET",
+      "path": "/api/logs?sort=created,nope",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.too_many_sort_fields",
+      "description": "More than 8 sort expressions is rejected.",
+      "method": "GET",
+      "path": "/api/logs?sort=level,level,level,level,level,level,level,level,level",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.overlong_filter",
+      "description": "A filter over 3500 bytes is rejected before parsing.",
+      "method": "GET",
+      "path": "/api/logs?filter=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
     }
   ]
 }

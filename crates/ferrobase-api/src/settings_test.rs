@@ -768,7 +768,7 @@ mod tests {
         let mut settings = test.app.settings().as_ref().clone();
         settings.smtp.enabled = true;
         settings.smtp.host = "127.0.0.1".to_owned();
-        settings.smtp.port = port;
+        settings.smtp.port = i64::from(port);
         settings.smtp.tls = false;
         settings.smtp.username.clear();
         settings.smtp.password.clear();

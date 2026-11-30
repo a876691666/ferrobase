@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::{App, Settings};
 use serde_json::{Value, json};
@@ -33,24 +33,43 @@ async fn get(State(app): State<Arc<App>>, request: Request) -> Response {
     Json(redacted(&app.settings())).into_response()
 }
 
+/// PocketBase's `BindBody` failure message (`settingsSet`).
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+
 async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
     if let Err(error) = require_superuser(&request) {
         return error.into_response();
     }
 
+    // Go checks `Request.ContentLength == 0` *before* looking at the content
+    // type, so an empty body is a successful no-op even for `text/plain`.
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
         Ok(body) => body,
-        Err(_) => {
-            return ApiError::bad_request("An error occurred while loading the submitted data.")
-                .into_response();
-        }
+        Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
     };
 
-    let patch: Value = match serde_json::from_slice(&body) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => {
-            return ApiError::bad_request("An error occurred while loading the submitted data.")
-                .into_response();
+    let patch = if body.is_empty() {
+        None
+    } else {
+        // Go only accepts a JSON body here; `text/plain` or a missing
+        // `Content-Type` fails with the generic loading error.
+        if !content_type.starts_with("application/json") {
+            return ApiError::bad_request(LOAD_ERROR).into_response();
+        }
+        match serde_json::from_slice::<Value>(&body) {
+            // Go's `e.BindBody(&event.NewSettings)` sets the pointer to nil for
+            // a JSON `null`, then `App.Save(nil)` panics and the router
+            // recovery answers a generic 500. Reproduced for parity.
+            Ok(Value::Null) => return ApiError::internal("").into_response(),
+            Ok(Value::Object(map)) => Some(Value::Object(map)),
+            // Arrays/scalars cannot be bound to the settings struct.
+            Ok(_) | Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
         }
     };
 
@@ -60,13 +79,14 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
             return ApiError::internal("Failed to clone app settings.").into_response();
         }
     };
-    merge_json(&mut base, patch);
+    if let Some(patch) = patch {
+        merge_json(&mut base, patch);
+    }
 
     let settings: Settings = match serde_json::from_value(base) {
         Ok(settings) => settings,
         Err(_) => {
-            return ApiError::bad_request("An error occurred while loading the submitted data.")
-                .into_response();
+            return ApiError::bad_request(LOAD_ERROR).into_response();
         }
     };
 
@@ -78,6 +98,9 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
             "An error occurred while saving the new settings.",
             nested_validation_data(&invalid),
         )
+        // Go logs the raw `validation.Errors` tree: the same nesting with the
+        // unsentenized messages as leaves.
+        .with_raw_data(nested_raw_validation_data(&invalid))
         .into_response();
     }
 
@@ -95,27 +118,49 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
 fn nested_validation_data(errors: &[ferrobase_core::SettingsValidationError]) -> Value {
     let mut root = serde_json::Map::new();
     for error in errors {
-        let leaf = json!({
+        let mut leaf = json!({
             "code": error.code,
             "message": error.message,
         });
-        let mut node = &mut root;
-        let (last, parents) = error
-            .path
-            .split_last()
-            .expect("validation path is never empty");
-        for segment in parents {
-            let entry = node
-                .entry((*segment).to_owned())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !entry.is_object() {
-                *entry = Value::Object(serde_json::Map::new());
-            }
-            node = entry.as_object_mut().expect("object was just ensured");
+        if let Some(params) = &error.params
+            && let Some(leaf) = leaf.as_object_mut()
+        {
+            leaf.insert("params".to_owned(), Value::Object(params.clone()));
         }
-        node.insert((*last).to_owned(), leaf);
+        insert_nested(&mut root, &error.path, leaf);
     }
     Value::Object(root)
+}
+
+/// Builds the `details` tree Go stores on the request log row: the same nesting
+/// with the raw (unsentenized) validation messages as string leaves.
+fn nested_raw_validation_data(errors: &[ferrobase_core::SettingsValidationError]) -> Value {
+    let mut root = serde_json::Map::new();
+    for error in errors {
+        insert_nested(
+            &mut root,
+            &error.path,
+            Value::String(error.raw_message.clone()),
+        );
+    }
+    Value::Object(root)
+}
+
+fn insert_nested(root: &mut serde_json::Map<String, Value>, path: &[String], leaf: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut node = root;
+    for segment in parents {
+        let entry = node
+            .entry(segment.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        node = entry.as_object_mut().expect("object was just ensured");
+    }
+    node.insert(last.clone(), leaf);
 }
 
 /// Serializes settings the way PocketBase's `Settings.MarshalJSON` does:
@@ -140,18 +185,80 @@ fn redacted(settings: &Settings) -> Value {
     value
 }
 
+/// Merges a PATCH document into the current settings the way Go's
+/// `json.Unmarshal` into the cloned `Settings` struct does:
+///
+/// - unknown keys are ignored (Go drops fields without a JSON tag),
+/// - `null` resets the target to its Go zero value (structs are zeroed field by
+///   field, slices become `[]`, scalars become `""`/`0`/`false`),
+/// - objects merge recursively, arrays and scalars replace the old value.
 fn merge_json(base: &mut Value, patch: Value) {
-    match (base, patch) {
-        (Value::Object(base_map), Value::Object(patch_map)) => {
-            for (key, value) in patch_map {
-                if let Some(existing) = base_map.get_mut(&key) {
-                    merge_json(existing, value);
-                } else {
-                    base_map.insert(key, value);
+    let Value::Object(patch_map) = patch else {
+        return;
+    };
+    let Value::Object(base_map) = base else {
+        return;
+    };
+    for (key, value) in patch_map {
+        match base_map.get_mut(&key) {
+            Some(existing) => merge_field(existing, value),
+            // A field missing from the serialized base (e.g. an empty S3
+            // `secret`, which is `omitempty`) is simply inserted.
+            None => {
+                base_map.insert(key, value);
+            }
+        }
+    }
+}
+
+fn merge_field(base: &mut Value, patch: Value) {
+    match patch {
+        Value::Null => *base = zero_value(base),
+        Value::Object(map) if base.is_object() => {
+            let base_map = base.as_object_mut().expect("object was just checked");
+            for (key, value) in map {
+                match base_map.get_mut(&key) {
+                    Some(existing) => merge_field(existing, value),
+                    None => {
+                        base_map.insert(key, value);
+                    }
                 }
             }
         }
-        (base, patch) => *base = patch,
+        Value::Array(items) if base.is_array() => {
+            let base_items = base.as_array().cloned().unwrap_or_default();
+            let merged = items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| match item {
+                    Value::Null => base_items.get(index).map_or_else(
+                        // Go zeroes an out-of-range element from the element
+                        // type; empty strings cover the scalar slices here.
+                        || Value::String(String::new()),
+                        zero_value,
+                    ),
+                    other => other,
+                })
+                .collect();
+            *base = Value::Array(merged);
+        }
+        other => *base = other,
+    }
+}
+
+/// Go's zero value for the JSON shape of `value`.
+fn zero_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), zero_value(value)))
+                .collect(),
+        ),
+        Value::Array(_) => Value::Array(Vec::new()),
+        Value::String(_) => Value::String(String::new()),
+        Value::Number(_) => Value::from(0),
+        Value::Bool(_) => Value::from(false),
+        Value::Null => Value::Null,
     }
 }
 
@@ -414,5 +521,469 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.backups.cron, "*/10 * * * *");
+    }
+
+    // ---------------------------------------------------------------
+    // Full `Settings.Validate` parity (Go oracle v0.42.3 fixtures)
+    // ---------------------------------------------------------------
+
+    /// PATCHes a raw body and returns `(status, body, log details)`.
+    async fn patch_with_details(
+        router: &axum::Router,
+        token: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Value, Value) {
+        let mut builder = HttpRequest::builder()
+            .method("PATCH")
+            .uri("/api/settings")
+            .header(header::AUTHORIZATION, token);
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let details = response
+            .extensions()
+            .get::<crate::error::ErrorLogData>()
+            .map(|log| log.details.clone())
+            .unwrap_or(Value::Null);
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, details)
+    }
+
+    fn save_envelope(data: Value) -> Value {
+        serde_json::json!({
+            "status": 400,
+            "message": "An error occurred while saving the new settings.",
+            "data": data,
+        })
+    }
+
+    #[tokio::test]
+    async fn invalid_superuser_ip_is_rejected_before_it_can_lock_out_superusers() {
+        let (router, app, token) = test_router().await;
+
+        let (status, body, details) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"superuserIPs":["bad"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            save_envelope(serde_json::json!({
+                "superuserIPs": {
+                    "0": {
+                        "code": "validation_invlaid_ip_or_subnet",
+                        "message": "Invalid IP or CIDR subnet.",
+                    }
+                }
+            }))
+        );
+        // The raw log detail is Go's unsentenized message.
+        assert_eq!(
+            details,
+            serde_json::json!({"superuserIPs": {"0": "invalid IP or CIDR subnet"}})
+        );
+
+        // Neither the in-memory snapshot nor the persisted row changed.
+        assert!(app.settings().superuser_ips.is_empty());
+        let loaded = Settings::load(app.db(), &ferrobase_core::SettingsEncryption::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(loaded.superuser_ips.is_empty());
+
+        // The next superuser request is still authorized (no 403 lockout).
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn meta_validation_envelope_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"meta":{"appName":"","appURL":"foo/bar","accentColor":"red","senderName":"","senderAddress":"nope"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            save_envelope(serde_json::json!({
+                "meta": {
+                    "accentColor": {
+                        "code": "validation_length_invalid",
+                        "message": "The length must be exactly 7.",
+                        "params": {"min": 7, "max": 7},
+                    },
+                    "appName": {
+                        "code": "validation_required",
+                        "message": "Cannot be blank.",
+                    },
+                    "appURL": {
+                        "code": "validation_is_url",
+                        "message": "Must be a valid URL.",
+                    },
+                    "senderName": {
+                        "code": "validation_required",
+                        "message": "Cannot be blank.",
+                    },
+                    "senderAddress": {
+                        "code": "validation_is_email",
+                        "message": "Must be a valid email address.",
+                    }
+                }
+            }))
+        );
+
+        // A valid PATCH accepted by the oracle (`accentColor` is blank-tolerant,
+        // `appURL` may be a bare host) is still accepted.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"meta":{"appName":"Acme","appURL":"example.com","accentColor":"","senderName":"Support","senderAddress":"support@example.com"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["meta"]["appURL"], "example.com");
+    }
+
+    #[tokio::test]
+    async fn logs_validation_envelope_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"logs":{"maxDays":-1,"maxDataSize":-1,"minLevel":9007199254740992}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            save_envelope(serde_json::json!({
+                "logs": {
+                    "maxDataSize": {
+                        "code": "validation_min_greater_equal_than_required",
+                        "message": "Must be no less than 0.",
+                        "params": {"threshold": 0},
+                    },
+                    "maxDays": {
+                        "code": "validation_min_greater_equal_than_required",
+                        "message": "Must be no less than 0.",
+                        "params": {"threshold": 0},
+                    },
+                    "minLevel": {
+                        "code": "validation_max_less_equal_than_required",
+                        "message": "Must be no greater than 9007199254740991.",
+                        "params": {"threshold": 9007199254740991_i64},
+                    }
+                }
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_validation_envelope_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"smtp":{"enabled":true,"host":"","port":0,"authMethod":"CRAM-MD5","localName":"bad host"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            save_envelope(serde_json::json!({
+                "smtp": {
+                    "host": {"code": "validation_required", "message": "Cannot be blank."},
+                    "port": {"code": "validation_required", "message": "Cannot be blank."},
+                    "authMethod": {"code": "validation_in_invalid", "message": "Must be a valid value."},
+                    "localName": {"code": "validation_is_host", "message": "Must be a valid IP address or DNS name."},
+                }
+            }))
+        );
+
+        // Go stores the port as a plain `int`: 70000 is accepted while
+        // disabled, and a negative port fails Min(0).
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"smtp":{"port":70000}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["smtp"]["port"], 70000);
+
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"smtp":{"port":-1}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["smtp"]["port"],
+            serde_json::json!({
+                "code": "validation_min_greater_equal_than_required",
+                "message": "Must be no less than 0.",
+                "params": {"threshold": 0},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_validation_envelope_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"batch":{"enabled":true,"maxRequests":0,"timeout":0,"maxBodySize":-1}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            save_envelope(serde_json::json!({
+                "batch": {
+                    "maxRequests": {"code": "validation_required", "message": "Cannot be blank."},
+                    "timeout": {"code": "validation_required", "message": "Cannot be blank."},
+                    "maxBodySize": {
+                        "code": "validation_min_greater_equal_than_required",
+                        "message": "Must be no less than 0.",
+                        "params": {"threshold": 0},
+                    }
+                }
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limits_validation_envelope_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        // Duplicate labels conflict; Go reports the offending index.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"rateLimits":{"rules":[{"label":"/api/","duration":1,"maxRequests":1},{"label":"/api/","duration":2,"maxRequests":2}]}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["rateLimits"]["rules"]["1"]["label"],
+            serde_json::json!({
+                "code": "validation_conflicting_rate_limit_rule",
+                "message": "Rate limit rule configuration with label /api/ already exists or conflicts with another rule.",
+                "params": {"label": "/api/"},
+            })
+        );
+
+        // Per-rule field errors plus excluded IP validation.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"rateLimits":{"rules":[{"label":"bad label!","duration":0,"maxRequests":0,"audience":"bad"}],"excludedIPs":["bad"]}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["rateLimits"]["rules"]["0"],
+            serde_json::json!({
+                "label": {"code": "validation_match_invalid", "message": "Must be in a valid format."},
+                "duration": {"code": "validation_required", "message": "Cannot be blank."},
+                "maxRequests": {"code": "validation_required", "message": "Cannot be blank."},
+                "audience": {"code": "validation_in_invalid", "message": "Must be a valid value."},
+            })
+        );
+        assert_eq!(
+            body["data"]["rateLimits"]["excludedIPs"]["0"],
+            serde_json::json!({
+                "code": "validation_invlaid_ip_or_subnet",
+                "message": "Invalid IP or CIDR subnet.",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn null_fields_reset_to_go_zero_values() {
+        let (router, app, token) = test_router().await;
+
+        // `{"meta":null}` zeroes the whole struct, so its required fields fail.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"meta":null}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let meta = &body["data"]["meta"];
+        for field in ["appName", "appURL", "senderName", "senderAddress"] {
+            assert_eq!(
+                meta[field]["code"], "validation_required",
+                "meta.{field}: {body}"
+            );
+        }
+        assert!(meta.get("accentColor").is_none(), "blank color is valid");
+
+        // `{"smtp":null}` zeroes the struct (port 0, blank host) and is valid
+        // while disabled, matching the oracle.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"smtp":null}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["smtp"]["port"], 0);
+        assert_eq!(body["smtp"]["host"], "");
+        assert_eq!(app.settings().smtp.port, 0);
+
+        // A `null` array is normalised to `[]` (Go's nil slice).
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"superuserIPs":null,"rateLimits":{"excludedIPs":null}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["superuserIPs"], serde_json::json!([]));
+        assert_eq!(body["rateLimits"]["excludedIPs"], serde_json::json!([]));
+
+        // `[null]` becomes `[""]`, which fails Required at index 0.
+        let (status, body, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"superuserIPs":[null]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["superuserIPs"]["0"]["code"],
+            "validation_required"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_body_handling_matches_go() {
+        let (router, _app, token) = test_router().await;
+
+        // Empty body (any content type) is a no-op save.
+        for content_type in [Some("application/json"), Some("text/plain"), None] {
+            let (status, body, _) = patch_with_details(&router, &token, content_type, "").await;
+            assert_eq!(status, StatusCode::OK, "{content_type:?}: {body}");
+            assert_eq!(body["meta"]["appName"], "Acme");
+        }
+
+        // `{}` is a no-op too.
+        let (status, _, _) =
+            patch_with_details(&router, &token, Some("application/json"), "{}").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Non-JSON content type with a body -> generic loading error.
+        for content_type in [Some("text/plain"), None] {
+            let (status, body, _) =
+                patch_with_details(&router, &token, content_type, r#"{"meta":{"appName":"X"}}"#)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "status": 400,
+                    "message": "An error occurred while loading the submitted data.",
+                    "data": {},
+                })
+            );
+        }
+
+        // Malformed JSON and non-object documents fail with the same envelope.
+        for body in ["{not json", "[]", "\"text\"", "42"] {
+            let (status, value, _) =
+                patch_with_details(&router, &token, Some("application/json"), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
+            assert_eq!(
+                value["message"],
+                "An error occurred while loading the submitted data."
+            );
+        }
+
+        // A JSON `null` body makes Go panic inside `App.Save(nil)`; the router
+        // recovery answers a generic 500. Reproduced for parity.
+        let (status, body, _) =
+            patch_with_details(&router, &token, Some("application/json"), "null").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 500,
+                "message": "Something went wrong while processing your request.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_failure_does_not_persist_any_field() {
+        let (router, app, token) = test_router().await;
+
+        // `meta.appName` is valid but `logs.maxDays` is not: nothing is saved.
+        let (status, _, _) = patch_with_details(
+            &router,
+            &token,
+            Some("application/json"),
+            r#"{"meta":{"appName":"Changed"},"logs":{"maxDays":-1}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.settings().meta.app_name, "Acme");
+        assert_eq!(app.settings().logs.max_days, 5);
+
+        let loaded = Settings::load(app.db(), &ferrobase_core::SettingsEncryption::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.meta.app_name, "Acme");
+        assert_eq!(loaded.logs.max_days, 5);
     }
 }

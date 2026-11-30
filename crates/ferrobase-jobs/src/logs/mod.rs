@@ -30,4 +30,7 @@ pub use model::{
     DEFAULT_MAX_DATA_SIZE, DEFAULT_MAX_MESSAGE_SIZE, LOGS_INDEXES_DDL, LOGS_TABLE_DDL,
     LOGS_TABLE_NAME, LogDbRow, LogEntry, LogLevel, TRUNCATED_MARKER,
 };
-pub use store::{LogOrder, LogQuery, LogStore, LogsStats, RetentionPolicy, ensure_logs_table};
+pub use store::{
+    LogOrder, LogQuery, LogSortColumn, LogSortField, LogStore, LogsStats, RetentionPolicy,
+    ensure_logs_table,
+};
