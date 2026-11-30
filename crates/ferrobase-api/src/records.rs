@@ -22,6 +22,8 @@ use crate::error::ApiError;
 use crate::pick_fields::pick_fields;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Go's `recordDelete` fallback message for a rejected/failed delete.
+const DELETE_FAILED_MESSAGE: &str = "Failed to delete record. Make sure that the record is not part of a required relation reference.";
 /// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
 const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
@@ -1508,40 +1510,62 @@ async fn delete(
         }
     };
 
-    // PocketBase dry-caches the delete event before removing the row so the
-    // access rules still see the record (`OnModelDelete` + after-success
-    // broadcast). Prepare the messages here and only send them once the
-    // DELETE succeeds.
-    let pending = prepare_record_broadcast(
-        &app,
-        &collection,
-        &existing,
-        ferrobase_realtime::RecordAction::Delete,
-    )
-    .await;
-
-    let sql = format!("DELETE FROM {table} WHERE id = ?1");
-    let id_for_delete = id.clone();
-    let result = app
-        .db()
-        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id_for_delete)]))
-        .await;
-
-    match result {
-        Ok(0) => ApiError::not_found().into_response(),
-        Ok(_) => {
-            cleanup_record_files(&app, &collection, &id).await;
-            // Go unsets the deleted record's realtime auth in
-            // `OnModelAfterDeleteSuccess` before the broadcast hook runs.
-            unset_clients_auth_for_record(&app, &collection, &id);
-            dispatch_realtime_effect(&app, RealtimeEffect::Send(pending));
-            StatusCode::NO_CONTENT.into_response()
+    // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
+    // relation cascade inside one transaction. A batch item already runs in
+    // the batch transaction (and buffers its realtime effects there), so only
+    // a standalone DELETE opens its own scope.
+    let outcome = if app.db().in_transaction_scope() {
+        crate::cascade::delete_record(&app, &collection, &existing).await
+    } else {
+        match app.db().begin_transaction_scope().await {
+            Ok(scope) => {
+                let result = scope
+                    .run(crate::cascade::delete_record(&app, &collection, &existing))
+                    .await;
+                match result {
+                    Ok(effects) => match scope.commit() {
+                        Ok(()) => Ok(effects),
+                        Err(error) => {
+                            tracing::warn!(%error, "delete transaction commit failed");
+                            Err(crate::cascade::CascadeError::Database(error.to_string()))
+                        }
+                    },
+                    Err(error) => {
+                        if let Err(rollback) = scope.rollback() {
+                            tracing::warn!(%rollback, "delete transaction rollback failed");
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to start delete transaction");
+                Err(crate::cascade::CascadeError::Database(error.to_string()))
+            }
         }
+    };
+
+    let effects = match outcome {
+        Ok(effects) => effects,
         Err(error) => {
+            // Go maps every delete/cascade error to the same 400 envelope.
             tracing::warn!(%error, "delete record failed");
-            ApiError::bad_request("Failed to delete record.").into_response()
+            return ApiError::bad_request(DELETE_FAILED_MESSAGE).into_response();
+        }
+    };
+
+    if realtime_effects_active() {
+        // Inside `POST /api/batch` the effects are buffered and only applied
+        // after the batch transaction commits (or dropped on rollback).
+        for effect in effects {
+            dispatch_realtime_effect(&app, effect);
+        }
+    } else {
+        for effect in effects {
+            apply_realtime_effect(&app, effect).await;
         }
     }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn require_rule(
@@ -2454,7 +2478,7 @@ fn record_file_names(
     names
 }
 
-async fn cleanup_record_files(app: &App, collection: &Collection, record_id: &str) {
+pub(crate) async fn cleanup_record_files(app: &App, collection: &Collection, record_id: &str) {
     if let Ok(storage) = app.async_storage() {
         let _ = storage
             .delete_record_dir(collection.id.clone(), record_id.to_owned())
@@ -3043,9 +3067,9 @@ fn broadcast_prefixes(collection: &Collection, record_id: &str) -> Vec<(String, 
 }
 
 /// One access-checked, shaped record event waiting to be sent.
-struct PendingRecordEvent {
-    client: Arc<ferrobase_realtime::Client>,
-    message: ferrobase_realtime::Message,
+pub(crate) struct PendingRecordEvent {
+    pub(crate) client: Arc<ferrobase_realtime::Client>,
+    pub(crate) message: ferrobase_realtime::Message,
 }
 
 tokio::task_local! {
@@ -3065,14 +3089,14 @@ tokio::task_local! {
 /// Rules and payloads are evaluated at flush time so the committed database
 /// state and the post-commit client auth are observed (like Go's deferred
 /// after-success hooks).
-struct DeferredRecord {
-    collection: Collection,
-    record: Map<String, Value>,
-    action: ferrobase_realtime::RecordAction,
+pub(crate) struct DeferredRecord {
+    pub(crate) collection: Collection,
+    pub(crate) record: Map<String, Value>,
+    pub(crate) action: ferrobase_realtime::RecordAction,
 }
 
 /// A realtime side effect that must happen after the enclosing transaction.
-enum RealtimeEffect {
+pub(crate) enum RealtimeEffect {
     /// A record broadcast deferred until the transaction commits.
     Record(Box<DeferredRecord>),
     /// An already prepared broadcast (the delete handler must prepare before
@@ -3082,6 +3106,15 @@ enum RealtimeEffect {
     UnsetAuthRecord { collection_id: String, id: String },
     /// Clears the auth of every client bound to a collection's auth records.
     UnsetAuthCollection { collection_id: String },
+    /// Deletes the storage directory of a deleted record after commit.
+    ///
+    /// Go's filesystem hook runs from `OnModelAfterDeleteSuccess`, which is
+    /// deferred to transaction completion, so a rolled-back batch keeps the
+    /// files of a deleted (and then restored) record.
+    CleanupRecordFiles {
+        collection: Collection,
+        record_id: String,
+    },
 }
 
 /// Buffers [`RealtimeEffect`]s for one transaction scope.
@@ -3134,12 +3167,12 @@ impl RealtimeEffectQueue {
 }
 
 /// Reports whether a [`RealtimeEffectQueue`] is installed in the current task.
-fn realtime_effects_active() -> bool {
+pub(crate) fn realtime_effects_active() -> bool {
     REALTIME_EFFECTS.try_with(|_| ()).is_ok()
 }
 
 /// Applies a side effect immediately or buffers it for the open transaction.
-fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
+pub(crate) fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
     let mut pending = Some(effect);
     let deferred = REALTIME_EFFECTS
         .try_with(|queue| {
@@ -3170,11 +3203,14 @@ fn apply_realtime_effect_now(app: &App, effect: RealtimeEffect) {
         // Record broadcasts are never dispatched synchronously; `broadcast_record`
         // prepares them before calling this helper.
         RealtimeEffect::Record(_) => {}
+        // Files are only removed from the async flush, never from the
+        // synchronous dispatcher (a transaction is always open when it is used).
+        RealtimeEffect::CleanupRecordFiles { .. } => {}
     }
 }
 
 /// Async application used by [`RealtimeEffectQueue::flush`].
-async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
+pub(crate) async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
     match effect {
         RealtimeEffect::Record(deferred) => {
             let pending = prepare_record_broadcast(
@@ -3186,6 +3222,10 @@ async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
             .await;
             send_record_events(pending);
         }
+        RealtimeEffect::CleanupRecordFiles {
+            collection,
+            record_id,
+        } => cleanup_record_files(app, &collection, &record_id).await,
         other => apply_realtime_effect_now(app, other),
     }
 }
@@ -3270,7 +3310,7 @@ async fn broadcast_record(
 /// The delete handler uses this before `DELETE` so the access checks (and
 /// `expand` lookups) still see the record, then sends only if the delete
 /// succeeded, matching PocketBase's delete dry-cache.
-async fn prepare_record_broadcast(
+pub(crate) async fn prepare_record_broadcast(
     app: &App,
     collection: &Collection,
     record: &Map<String, Value>,
@@ -11109,5 +11149,971 @@ mod query_timeout_tests {
         assert_eq!(body["data"], json!({}));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}
+
+/// Relation `cascadeDelete` coverage for the record delete path.
+///
+/// The expected semantics were captured from the PocketBase v0.42.3 Go oracle
+/// (see the lane report): deleting a record first removes it, then walks the
+/// referencing relations sorted by collection name and recursively deletes
+/// (or unsets) dependent records inside the same transaction.
+#[cfg(test)]
+mod cascade_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use ferrobase_realtime::{Client, Message};
+    use ferrobase_schema::Field;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// Bootstraps a throw-away app in a unique temp directory.
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-cascade-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    fn base_collection(name: &str, fields: Vec<Field>) -> Collection {
+        let mut collection = Collection::new_base(name);
+        for field in fields {
+            collection.add_field(field);
+        }
+        collection
+    }
+
+    async fn save_collection(app: &App, mut collection: Collection) -> Collection {
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+        collection
+    }
+
+    /// Inserts a record directly (no HTTP) and returns its id.
+    async fn insert_record(app: &App, collection: &Collection, data: Value) -> String {
+        let data = data.as_object().cloned().expect("object record");
+        let id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("record id")
+            .to_owned();
+        let sql = insert_sql(collection, &data);
+        let values = sql_values(collection, &data);
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                Ok(())
+            })
+            .await
+            .expect("insert record");
+        id
+    }
+
+    async fn superuser_token(app: &App, id: &str) -> String {
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        let token_key = format!("tokenkey_{id}");
+        insert_record(
+            app,
+            &superusers,
+            json!({
+                "id": id,
+                "email": format!("{id}@example.com"),
+                "emailVisibility": false,
+                "verified": true,
+                "tokenKey": token_key,
+                "password": "",
+                "created": now_timestamp(),
+                "updated": now_timestamp(),
+            }),
+        )
+        .await;
+        let secret = superusers
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims(id.to_owned(), superusers.id.clone());
+        ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("{token_key}{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign superuser token")
+    }
+
+    fn delete_request(collection: &str, id: &str, token: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/collections/{collection}/records/{id}"))
+            .header(axum::http::header::AUTHORIZATION, token)
+            .body(Body::empty())
+            .expect("delete request")
+    }
+
+    async fn send(
+        router: &axum::Router,
+        request: axum::http::Request<Body>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.expect("request");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).expect("json body")
+        };
+        (status, body)
+    }
+
+    async fn count_rows(app: &App, table: &str) -> i64 {
+        let table = quote_identifier(table);
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .expect("count rows")
+    }
+
+    async fn row_field(app: &App, table: &str, id: &str, column: &str) -> String {
+        let table = quote_identifier(table);
+        let column = quote_identifier(column);
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    &format!("SELECT {column} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("row field")
+    }
+
+    fn storage_dir(app: &App, collection_id: &str, record_id: &str) -> std::path::PathBuf {
+        ferrobase_files::storage_root(&app.config().data_dir)
+            .join(collection_id)
+            .join(record_id)
+    }
+
+    fn write_storage_file(app: &App, collection_id: &str, record_id: &str, name: &str) {
+        let dir = storage_dir(app, collection_id, record_id);
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        std::fs::write(dir.join(name), b"cascade file").expect("storage file");
+    }
+
+    struct TestClient {
+        receiver: mpsc::Receiver<Message>,
+    }
+
+    impl TestClient {
+        fn drain(&mut self) -> Vec<(String, Value)> {
+            let mut messages = Vec::new();
+            while let Ok(message) = self.receiver.try_recv() {
+                let data = serde_json::from_slice(&message.data).expect("record payload json");
+                messages.push((message.name.clone(), data));
+            }
+            messages
+        }
+    }
+
+    fn register_client(app: &App, subscriptions: &[&str]) -> TestClient {
+        let client = Client::new().shared();
+        client.subscribe(subscriptions.iter().copied());
+        let receiver = client.take_receiver().expect("receiver");
+        app.realtime_broker().register(Arc::clone(&client));
+        TestClient { receiver }
+    }
+
+    fn relation(name: &str, collection_id: &str, max_select: i64, cascade: bool) -> Field {
+        Field::relation(name, collection_id, max_select)
+            .with_option("cascadeDelete", json!(cascade))
+    }
+
+    /// A post -> comment cascade: deleting the post removes the comment.
+    #[tokio::test]
+    async fn single_relation_cascade_deletes_dependents() {
+        let app = test_app().await;
+        let posts = save_collection(
+            &app,
+            base_collection("cascade_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let comments = save_collection(
+            &app,
+            base_collection(
+                "cascade_comments",
+                vec![Field::text("title"), relation("parent", &posts.id, 1, true)],
+            ),
+        )
+        .await;
+
+        let p1 = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascp0000000001", "title": "p1"}),
+        )
+        .await;
+        let p2 = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascp0000000002", "title": "p2"}),
+        )
+        .await;
+        let c1 = insert_record(
+            &app,
+            &comments,
+            json!({"id": "cascc0000000001", "title": "c1", "parent": p1}),
+        )
+        .await;
+        let c2 = insert_record(
+            &app,
+            &comments,
+            json!({"id": "cascc0000000002", "title": "c2", "parent": p2}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_001").await;
+
+        let (status, body) = send(&router, delete_request("cascade_posts", &p1, &token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+
+        assert_eq!(count_rows(&app, "cascade_posts").await, 1);
+        assert_eq!(count_rows(&app, "cascade_comments").await, 1);
+        let remaining = row_field(&app, "cascade_comments", &c2, "parent").await;
+        assert_eq!(remaining, p2);
+        let _ = c1;
+    }
+
+    /// Multi-value cascades only delete a dependent once *that* field has no
+    /// other reference left; non-cascade fields unset the value instead.
+    #[tokio::test]
+    async fn multi_relation_cascade_keeps_records_with_other_references() {
+        let app = test_app().await;
+        let targets = save_collection(
+            &app,
+            base_collection("cascade_targets", vec![Field::text("title")]),
+        )
+        .await;
+        let refs = save_collection(
+            &app,
+            base_collection(
+                "cascade_refs",
+                vec![Field::text("title"), relation("refs", &targets.id, 5, true)],
+            ),
+        )
+        .await;
+        let keep = save_collection(
+            &app,
+            base_collection(
+                "cascade_keep",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &targets.id, 1, false),
+                ],
+            ),
+        )
+        .await;
+        let two = save_collection(
+            &app,
+            base_collection(
+                "cascade_two",
+                vec![
+                    Field::text("title"),
+                    relation("r1", &targets.id, 1, true),
+                    relation("r2", &targets.id, 1, true),
+                ],
+            ),
+        )
+        .await;
+
+        let a1 = insert_record(
+            &app,
+            &targets,
+            json!({"id": "casct0000000001", "title": "a1"}),
+        )
+        .await;
+        let a2 = insert_record(
+            &app,
+            &targets,
+            json!({"id": "casct0000000002", "title": "a2"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &refs,
+            json!({"id": "cascm0000000001", "title": "m1", "refs": [a1]}),
+        )
+        .await;
+        let m2 = insert_record(
+            &app,
+            &refs,
+            json!({"id": "cascm0000000002", "title": "m2", "refs": [a1, a2]}),
+        )
+        .await;
+        let k1 = insert_record(
+            &app,
+            &keep,
+            json!({"id": "casck0000000001", "title": "k1", "parent": a1}),
+        )
+        .await;
+        let t1 = insert_record(
+            &app,
+            &two,
+            json!({"id": "casct2000000001", "title": "t1", "r1": a1, "r2": a2}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_002").await;
+
+        let (status, body) = send(&router, delete_request("cascade_targets", &a1, &token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+
+        // M1 had only A1 -> cascade-deleted. M2 keeps its remaining reference.
+        assert_eq!(
+            row_field(&app, "cascade_refs", &m2, "refs").await,
+            format!(r#"["{a2}"]"#)
+        );
+        assert_eq!(count_rows(&app, "cascade_refs").await, 1);
+        // K1 is not a cascade field: the id is unset like Go's SaveNoValidate.
+        assert_eq!(row_field(&app, "cascade_keep", &k1, "parent").await, "");
+        // T1 had r1 empty after the removal, so it is cascade-deleted even
+        // though r2 still referenced A2 (Go checks the current field only).
+        assert_eq!(count_rows(&app, "cascade_two").await, 0);
+        assert_eq!(row_field(&app, "cascade_targets", &a2, "title").await, "a2");
+        let _ = t1;
+    }
+
+    /// Self relations recurse through the chain and an A <-> B cycle stops
+    /// because the record is removed before its references are scanned.
+    #[tokio::test]
+    async fn self_relation_chain_and_cross_collection_cycle_terminate() {
+        let app = test_app().await;
+        let self_coll = save_collection(
+            &app,
+            base_collection("cascade_self", vec![Field::text("title")]),
+        )
+        .await;
+        let mut self_coll_next = self_coll.clone();
+        self_coll_next.add_field(relation("parent", &self_coll.id, 1, true));
+        let self_coll = app
+            .save_collection(&mut self_coll_next, Some(&self_coll))
+            .await
+            .map(|()| self_coll_next)
+            .expect("add self relation");
+
+        let s0 = insert_record(
+            &app,
+            &self_coll,
+            json!({"id": "cascs0000000001", "title": "s0"}),
+        )
+        .await;
+        let s1 = insert_record(
+            &app,
+            &self_coll,
+            json!({"id": "cascs0000000002", "title": "s1", "parent": s0}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &self_coll,
+            json!({"id": "cascs0000000003", "title": "s2", "parent": s1}),
+        )
+        .await;
+
+        let x = save_collection(
+            &app,
+            base_collection("cascade_x", vec![Field::text("title")]),
+        )
+        .await;
+        let y = save_collection(
+            &app,
+            base_collection("cascade_y", vec![Field::text("title")]),
+        )
+        .await;
+        let mut x_next = x.clone();
+        x_next.add_field(relation("parent", &y.id, 1, true));
+        let x = app
+            .save_collection(&mut x_next, Some(&x))
+            .await
+            .map(|()| x_next)
+            .expect("add x relation");
+        let mut y_next = y.clone();
+        y_next.add_field(relation("parent", &x.id, 1, true));
+        let y = app
+            .save_collection(&mut y_next, Some(&y))
+            .await
+            .map(|()| y_next)
+            .expect("add y relation");
+
+        let x1 = insert_record(&app, &x, json!({"id": "cascx0000000001", "title": "x1"})).await;
+        let x2 = insert_record(&app, &x, json!({"id": "cascx0000000002", "title": "x2"})).await;
+        let y1 = insert_record(
+            &app,
+            &y,
+            json!({"id": "cascy0000000001", "title": "y1", "parent": x1}),
+        )
+        .await;
+        // X1 <-> Y1 cycle, and X2 also points at Y1.
+        app.db()
+            .with_write({
+                let x = quote_identifier(&x.name);
+                let x1 = x1.clone();
+                let y1 = y1.clone();
+                move |conn| {
+                    conn.execute(
+                        &format!("UPDATE {x} SET parent = ?1 WHERE id = ?2"),
+                        rusqlite::params![y1, x1],
+                    )
+                }
+            })
+            .await
+            .expect("make cycle");
+        app.db()
+            .with_write({
+                let x = quote_identifier(&x.name);
+                let x2 = x2.clone();
+                let y1 = y1.clone();
+                move |conn| {
+                    conn.execute(
+                        &format!("UPDATE {x} SET parent = ?1 WHERE id = ?2"),
+                        rusqlite::params![y1, x2],
+                    )
+                }
+            })
+            .await
+            .expect("point x2 at y1");
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_003").await;
+
+        let (status, body) = send(&router, delete_request("cascade_self", &s0, &token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        assert_eq!(count_rows(&app, "cascade_self").await, 0);
+
+        let (status, body) = send(&router, delete_request("cascade_x", &x1, &token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        // X1 -> Y1 -> X2 chain: all three are gone without infinite recursion.
+        assert_eq!(count_rows(&app, "cascade_x").await, 0);
+        assert_eq!(count_rows(&app, "cascade_y").await, 0);
+    }
+
+    /// A required relation without `cascadeDelete` aborts the whole cascade
+    /// (including records that were already cascade-deleted deeper in the
+    /// tree) and returns Go's 400 envelope.
+    #[tokio::test]
+    async fn required_reference_rolls_back_the_whole_cascade() {
+        let app = test_app().await;
+        let posts = save_collection(
+            &app,
+            base_collection("cascade_block_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let comments = save_collection(
+            &app,
+            base_collection(
+                "cascade_block_comments",
+                vec![Field::text("title"), relation("parent", &posts.id, 1, true)],
+            ),
+        )
+        .await;
+        let reviews = save_collection(
+            &app,
+            base_collection(
+                "cascade_block_reviews",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &comments.id, 1, true),
+                ],
+            ),
+        )
+        .await;
+        let required = save_collection(
+            &app,
+            base_collection(
+                "cascade_block_required",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &comments.id, 1, false).with_required(true),
+                ],
+            ),
+        )
+        .await;
+
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascbp000000001", "title": "post"}),
+        )
+        .await;
+        let comment = insert_record(
+            &app,
+            &comments,
+            json!({"id": "cascbc000000001", "title": "comment", "parent": post}),
+        )
+        .await;
+        let _review = insert_record(
+            &app,
+            &reviews,
+            json!({"id": "cascbr000000001", "title": "review", "parent": comment}),
+        )
+        .await;
+        let blocker = insert_record(
+            &app,
+            &required,
+            json!({"id": "cascbq000000001", "title": "blocker", "parent": comment}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_004").await;
+
+        let (status, body) = send(
+            &router,
+            delete_request("cascade_block_posts", &post, &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["message"],
+            "Failed to delete record. Make sure that the record is not part of a required relation reference."
+        );
+        assert_eq!(count_rows(&app, "cascade_block_posts").await, 1);
+        assert_eq!(count_rows(&app, "cascade_block_comments").await, 1);
+        assert_eq!(count_rows(&app, "cascade_block_reviews").await, 1);
+        assert_eq!(count_rows(&app, "cascade_block_required").await, 1);
+
+        // Removing the blocker lets the same delete fully cascade.
+        app.db()
+            .with_write({
+                let table = quote_identifier("cascade_block_required");
+                let id = blocker.clone();
+                move |conn| conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+            })
+            .await
+            .expect("delete blocker");
+        let (status, body) = send(
+            &router,
+            delete_request("cascade_block_posts", &post, &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        assert_eq!(count_rows(&app, "cascade_block_posts").await, 0);
+        assert_eq!(count_rows(&app, "cascade_block_comments").await, 0);
+        assert_eq!(count_rows(&app, "cascade_block_reviews").await, 0);
+    }
+
+    /// Deleting an auth record as part of a cascade removes its auxiliary
+    /// `_mfas`/`_otps`/`_authOrigins`/`_externalAuths` rows in the same
+    /// transaction (Go's generic `recordRefHooks`).
+    #[tokio::test]
+    async fn cascade_into_auth_collection_cleans_side_tables() {
+        let app = test_app().await;
+        let posts = save_collection(
+            &app,
+            base_collection("cascade_auth_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let mut auth = Collection::new_auth("cascade_auth_members");
+        auth.add_field(relation("parent", &posts.id, 1, true));
+        let auth = save_collection(&app, auth).await;
+
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascap000000001", "title": "post"}),
+        )
+        .await;
+        let member = insert_record(
+            &app,
+            &auth,
+            json!({
+                "id": "cascam000000001",
+                "email": "member@example.com",
+                "emailVisibility": false,
+                "verified": true,
+                "tokenKey": "token-key-member",
+                "password": "",
+                "parent": post,
+                "created": now_timestamp(),
+                "updated": now_timestamp(),
+            }),
+        )
+        .await;
+        app.db()
+            .with_write({
+                let member = member.clone();
+                let auth_id = auth.id.clone();
+                move |conn| {
+                    let now = now_timestamp();
+                    conn.execute(
+                        "INSERT INTO `_mfas` (id, collectionRef, recordRef, method, created, updated)
+                         VALUES ('cascamfa0000001', ?1, ?2, 'password', ?3, ?3)",
+                        rusqlite::params![auth_id, member, now],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO `_authOrigins` (id, collectionRef, recordRef, fingerprint, created, updated)
+                         VALUES ('cascaaorig00001', ?1, ?2, 'fp', ?3, ?3)",
+                        rusqlite::params![auth_id, member, now],
+                    )
+                }
+            })
+            .await
+            .expect("seed side rows");
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_005").await;
+
+        let (status, body) =
+            send(&router, delete_request("cascade_auth_posts", &post, &token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+        assert_eq!(count_rows(&app, "cascade_auth_members").await, 0);
+        assert_eq!(
+            app.db()
+                .with_conn({
+                    let member = member.clone();
+                    move |conn| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM `_mfas` WHERE recordRef = ?1",
+                            [member],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    }
+                })
+                .await
+                .expect("count mfas"),
+            0
+        );
+    }
+
+    /// The realtime `delete` events for a cascade arrive in Go's after-success
+    /// registration order: a record's event follows its dependents, and an
+    /// unset reference emits an `update` at the point it is saved.
+    #[tokio::test]
+    async fn cascade_emits_post_order_delete_events_and_update_events() {
+        let app = test_app().await;
+        let public = |mut collection: Collection| {
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        };
+        let posts = save_collection(
+            &app,
+            public(base_collection(
+                "cascade_events_posts",
+                vec![Field::text("title")],
+            )),
+        )
+        .await;
+        let comments = save_collection(
+            &app,
+            public(base_collection(
+                "cascade_events_comments",
+                vec![Field::text("title"), relation("parent", &posts.id, 1, true)],
+            )),
+        )
+        .await;
+        let replies = save_collection(
+            &app,
+            public(base_collection(
+                "cascade_events_replies",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &comments.id, 1, true),
+                ],
+            )),
+        )
+        .await;
+        let keep = save_collection(
+            &app,
+            public(base_collection(
+                "cascade_events_keep",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &posts.id, 1, false),
+                ],
+            )),
+        )
+        .await;
+
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascop000000001", "title": "post"}),
+        )
+        .await;
+        let comment = insert_record(
+            &app,
+            &comments,
+            json!({"id": "cascoc000000001", "title": "comment", "parent": post}),
+        )
+        .await;
+        let reply = insert_record(
+            &app,
+            &replies,
+            json!({"id": "cascor000000001", "title": "reply", "parent": comment}),
+        )
+        .await;
+        let kept = insert_record(
+            &app,
+            &keep,
+            json!({"id": "cascok000000001", "title": "kept", "parent": post}),
+        )
+        .await;
+
+        let mut client = register_client(
+            &app,
+            &[
+                "cascade_events_posts/*",
+                "cascade_events_comments/*",
+                "cascade_events_replies/*",
+                "cascade_events_keep/*",
+            ],
+        );
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_006").await;
+
+        let (status, body) = send(
+            &router,
+            delete_request("cascade_events_posts", &post, &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body:?}");
+
+        let messages = client.drain();
+        let summary: Vec<(String, Value)> = messages
+            .iter()
+            .map(|(name, data)| {
+                (
+                    name.split('/').next().unwrap_or_default().to_owned(),
+                    data["action"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("cascade_events_replies".to_owned(), json!("delete")),
+                ("cascade_events_comments".to_owned(), json!("delete")),
+                ("cascade_events_keep".to_owned(), json!("update")),
+                ("cascade_events_posts".to_owned(), json!("delete")),
+            ],
+            "{messages:?}"
+        );
+        // The update payload reflects the persisted unset value.
+        let update = messages
+            .iter()
+            .find(|(name, _)| name.starts_with("cascade_events_keep/"))
+            .expect("update event");
+        assert_eq!(update.1["record"]["parent"], "");
+        assert_eq!(update.1["record"]["id"], kept);
+        let delete = messages
+            .iter()
+            .find(|(name, _)| name.starts_with("cascade_events_replies/"))
+            .expect("reply delete event");
+        assert_eq!(delete.1["record"]["id"], reply);
+    }
+
+    /// Storage directories of every deleted record are removed only after a
+    /// successful commit; a rolled-back batch keeps them.
+    #[tokio::test]
+    async fn cascade_cleans_storage_dirs_after_commit_only() {
+        let app = test_app().await;
+        let posts = save_collection(
+            &app,
+            base_collection("cascade_files_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let attachments = save_collection(
+            &app,
+            base_collection(
+                "cascade_files_attachments",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &posts.id, 1, true),
+                    Field::file("doc", 1024),
+                ],
+            ),
+        )
+        .await;
+
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascfp000000001", "title": "post"}),
+        )
+        .await;
+        let attachment = insert_record(
+            &app,
+            &attachments,
+            json!({"id": "cascfa000000001", "title": "attachment", "parent": post, "doc": ["file.txt"]}),
+        )
+        .await;
+        write_storage_file(&app, &attachments.id, &attachment, "file.txt");
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_007").await;
+
+        // Rolled-back transaction: the delete succeeds inside the scope, but
+        // the rollback restores the rows and the storage files.
+        let transaction = app
+            .db()
+            .begin_transaction_scope()
+            .await
+            .expect("begin transaction");
+        let effects = RealtimeEffectQueue::new();
+        let (response, posts_inside, attachments_inside) = effects
+            .scope(transaction.run(async {
+                let response = send(
+                    &router,
+                    delete_request("cascade_files_posts", &post, &token),
+                )
+                .await;
+                // Inside the transaction the cascade is visible through the
+                // scoped connection.
+                let posts = count_rows(&app, "cascade_files_posts").await;
+                let attachments = count_rows(&app, "cascade_files_attachments").await;
+                (response, posts, attachments)
+            }))
+            .await;
+        assert_eq!(response.0, StatusCode::NO_CONTENT, "{response:?}");
+        assert_eq!(posts_inside, 0);
+        assert_eq!(attachments_inside, 0);
+        transaction.rollback().expect("rollback");
+        effects.discard();
+
+        assert_eq!(count_rows(&app, "cascade_files_posts").await, 1);
+        assert_eq!(count_rows(&app, "cascade_files_attachments").await, 1);
+        assert!(
+            storage_dir(&app, &attachments.id, &attachment).exists(),
+            "rollback must keep the record storage directory"
+        );
+
+        // Committed transaction: rows and storage files are gone.
+        let transaction = app
+            .db()
+            .begin_transaction_scope()
+            .await
+            .expect("begin transaction");
+        let effects = RealtimeEffectQueue::new();
+        let response = effects
+            .scope(transaction.run(async {
+                send(
+                    &router,
+                    delete_request("cascade_files_posts", &post, &token),
+                )
+                .await
+            }))
+            .await;
+        assert_eq!(response.0, StatusCode::NO_CONTENT, "{response:?}");
+        transaction.commit().expect("commit");
+        effects.flush(&app).await;
+
+        assert_eq!(count_rows(&app, "cascade_files_posts").await, 0);
+        assert_eq!(count_rows(&app, "cascade_files_attachments").await, 0);
+        assert!(
+            !storage_dir(&app, &attachments.id, &attachment).exists(),
+            "committed cascade must delete the record storage directory"
+        );
+    }
+
+    /// A cascade-deleted record that is referenced by another required
+    /// relation fails the top-level delete even when it is deeper in the tree.
+    #[tokio::test]
+    async fn deep_required_reference_aborts_the_parent_delete() {
+        let app = test_app().await;
+        let posts = save_collection(
+            &app,
+            base_collection("cascade_deep_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let comments = save_collection(
+            &app,
+            base_collection(
+                "cascade_deep_comments",
+                vec![Field::text("title"), relation("parent", &posts.id, 1, true)],
+            ),
+        )
+        .await;
+        let pins = save_collection(
+            &app,
+            base_collection(
+                "cascade_deep_pins",
+                vec![
+                    Field::text("title"),
+                    relation("parent", &comments.id, 1, false).with_required(true),
+                ],
+            ),
+        )
+        .await;
+
+        let post = insert_record(
+            &app,
+            &posts,
+            json!({"id": "cascdp000000001", "title": "post"}),
+        )
+        .await;
+        let comment = insert_record(
+            &app,
+            &comments,
+            json!({"id": "cascdc000000001", "title": "comment", "parent": post}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &pins,
+            json!({"id": "cascdq000000001", "title": "pin", "parent": comment}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_cascade_008").await;
+
+        let (status, body) =
+            send(&router, delete_request("cascade_deep_posts", &post, &token)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(count_rows(&app, "cascade_deep_posts").await, 1);
+        assert_eq!(count_rows(&app, "cascade_deep_comments").await, 1);
     }
 }

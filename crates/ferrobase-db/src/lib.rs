@@ -515,6 +515,18 @@ impl Database {
         f(conn).map_err(Error::Sqlite)
     }
 
+    /// Reports whether the current task already runs inside a
+    /// [`TransactionScope`].
+    ///
+    /// Callers that need a transaction for a multi-statement operation (e.g.
+    /// the record delete cascade) must not open a nested `BEGIN IMMEDIATE`
+    /// while a batch transaction is active: they should reuse the surrounding
+    /// scope instead.
+    #[must_use]
+    pub fn in_transaction_scope(&self) -> bool {
+        SCOPED_CONNECTION.try_with(|_| ()).is_ok()
+    }
+
     /// Starts a dedicated `BEGIN IMMEDIATE` transaction.
     ///
     /// The returned scope can be used with [`TransactionScope::run`] to route
