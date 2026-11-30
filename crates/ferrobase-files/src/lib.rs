@@ -113,9 +113,12 @@
 
 pub mod async_storage;
 pub mod error;
+mod gif_encoder;
+mod jpeg_encoder;
 pub mod mime;
 pub mod name;
 pub mod object_store;
+mod resample;
 pub mod s3;
 pub mod storage;
 pub mod thumbs;

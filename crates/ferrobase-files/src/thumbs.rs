@@ -16,24 +16,33 @@
 //! TIFF stays TIFF, BMP stays BMP and everything else (including WebP, which
 //! the Rust encoder cannot write) becomes PNG.
 //!
-//! Two known deviations from Go's `disintegration/imaging` pipeline are
-//! documented on [`ThumbOptions`]: EXIF auto-orientation is not applied, and
-//! the resampling filter is a triangle filter instead of Go's bilinear kernel
-//! (output dimensions are identical).
+//! The resampling pipeline mirrors PocketBase's `disintegration/imaging`
+//! calls exactly: `imaging.Linear` (bilinear), `Fill`'s crop-first order for
+//! sources of at least 100x100 pixels, and the same aspect-ratio rounding.
+//! Encoders follow Go too: PNG is written as RGB when every pixel is opaque
+//! (Go's `image/png` drops the alpha channel), JPEG uses Go's 4:2:0 baseline
+//! encoder at quality 95, and GIF uses Go's `palette.Plan9` table with
+//! Floyd-Steinberg dithering. Output dimensions were already identical.
+//!
+//! Two decoding differences remain on the input side: EXIF auto-orientation
+//! (`imaging.AutoOrientation(true)`) is not applied, so JPEGs carrying an EXIF
+//! orientation tag are not rotated before resizing; and JPEG sources are
+//! decoded by a different decoder than Go's `image/jpeg` (which upsamples
+//! 4:2:0 chroma with nearest-neighbour sampling), so thumbnails of JPEG
+//! sources land around 40-42 dB PSNR instead of being pixel-identical.
 
 use std::io::Cursor;
 
 use image::ImageEncoder;
 use image::codecs::bmp::BmpEncoder;
-use image::codecs::gif::GifEncoder;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::tiff::TiffEncoder;
-use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, ImageFormat};
 
 use crate::error::{Result, StorageError};
 use crate::mime;
+use crate::resample::{self, Anchor, Nrgba};
+use crate::{gif_encoder, jpeg_encoder};
 
 /// Default thumbnail size used by PocketBase when a `thumb` query parameter
 /// matches neither the field settings nor [`crate::DEFAULT_THUMB_SIZE`].
@@ -232,7 +241,6 @@ pub fn generate_thumbnail(
 }
 
 /// Decides the output format and content type for a thumbnail.
-/// Decides the output format and content type for a thumbnail.
 ///
 /// Only the exact `image/jpeg` type stays JPEG; `image/jpg` falls back to PNG,
 /// matching PocketBase's `switch originalContentType` in
@@ -247,90 +255,54 @@ pub fn output_format(source_content_type: &str) -> (ImageFormat, &'static str) {
     }
 }
 
-fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) -> DynamicImage {
-    let (source_width, source_height) = (source.width(), source.height());
+fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) -> Nrgba {
+    let rgba = source.to_rgba8();
+    let (source_width, source_height) = rgba.dimensions();
+    let source = Nrgba::from_rgba8(source_width, source_height, rgba.into_raw());
     if source_width == 0 || source_height == 0 {
-        return source.clone();
+        return source;
+    }
+
+    // Go: `if width == 0 || height == 0` -> imaging.Resize (the `f`/`t`/`b`
+    // suffix is ignored for aspect-only sizes).
+    if size.width == 0 || size.height == 0 {
+        if !options.allow_upscale
+            && ((size.width == 0 && size.height > source_height)
+                || (size.height == 0 && size.width > source_width))
+        {
+            return source;
+        }
+        return resample::resize(&source, size.width as usize, size.height as usize);
     }
 
     if size.anchor == ThumbAnchor::Fit {
-        if source_width <= size.width && source_height <= size.height {
-            return source.clone();
-        }
-        let source_ratio = f64::from(source_width) / f64::from(source_height);
-        let max_ratio = f64::from(size.width) / f64::from(size.height);
-        let (width, height) = if source_ratio > max_ratio {
-            (size.width, (f64::from(size.width) / source_ratio) as u32)
-        } else {
-            ((f64::from(size.height) * source_ratio) as u32, size.height)
-        };
-        return source.resize_exact(width.max(1), height.max(1), FilterType::Triangle);
+        return resample::fit(&source, size.width as usize, size.height as usize);
     }
 
-    let (width, height) = target_box(source_width, source_height, size, options.allow_upscale);
-    if width == 0 || height == 0 {
-        return source.clone();
-    }
-
-    if size.width == 0 || size.height == 0 {
-        return source.resize_exact(width, height, FilterType::Triangle);
-    }
-
-    let scale = f64::max(
-        f64::from(width) / f64::from(source_width),
-        f64::from(height) / f64::from(source_height),
-    );
-    let scaled_width = ((f64::from(source_width) * scale).round() as u32).max(1);
-    let scaled_height = ((f64::from(source_height) * scale).round() as u32).max(1);
-    let resized = source.resize_exact(scaled_width, scaled_height, FilterType::Triangle);
-
-    if scaled_width == width && scaled_height == height {
-        return resized;
-    }
-
-    let offset_x = (scaled_width.saturating_sub(width)) / 2;
-    let offset_y = match size.anchor {
-        ThumbAnchor::Top => 0,
-        ThumbAnchor::Bottom => scaled_height.saturating_sub(height),
-        _ => (scaled_height.saturating_sub(height)) / 2,
+    let (width, height) = if options.allow_upscale {
+        (size.width as usize, size.height as usize)
+    } else {
+        clamp_box(source_width, source_height, size)
     };
+    if width == 0 || height == 0 {
+        return source;
+    }
 
-    resized.crop_imm(offset_x, offset_y, width, height)
+    let anchor = match size.anchor {
+        ThumbAnchor::Top => Anchor::Top,
+        ThumbAnchor::Bottom => Anchor::Bottom,
+        _ => Anchor::Center,
+    };
+    resample::fill(&source, width, height, anchor)
 }
 
-/// Computes the requested output box, respecting `allow_upscale`.
-fn target_box(
-    source_width: u32,
-    source_height: u32,
-    size: &ThumbSize,
-    allow_upscale: bool,
-) -> (u32, u32) {
-    if size.width == 0 {
-        if !allow_upscale && size.height > source_height {
-            return (source_width, source_height);
-        }
-        let height = size.height;
-        let width = (f64::from(height) * f64::from(source_width) / f64::from(source_height))
-            .round()
-            .max(1.0) as u32;
-        return (width, height);
-    }
-    if size.height == 0 {
-        if !allow_upscale && size.width > source_width {
-            return (source_width, source_height);
-        }
-        let width = size.width;
-        let height = (f64::from(width) * f64::from(source_height) / f64::from(source_width))
-            .round()
-            .max(1.0) as u32;
-        return (width, height);
-    }
-
+/// Clamps the requested viewbox to the source while preserving its aspect
+/// ratio. Only used when `ThumbOptions::allow_upscale` is explicitly disabled;
+/// PocketBase itself always upscales.
+fn clamp_box(source_width: u32, source_height: u32, size: &ThumbSize) -> (usize, usize) {
     let mut width = size.width;
     let mut height = size.height;
-    if !allow_upscale && (width > source_width || height > source_height) {
-        // Clamp the viewbox to the source while keeping the requested aspect
-        // ratio (opt-in only; PocketBase upscales).
+    if width > source_width || height > source_height {
         let scale = f64::min(
             f64::from(source_width) / f64::from(width),
             f64::from(source_height) / f64::from(height),
@@ -338,61 +310,69 @@ fn target_box(
         width = ((f64::from(width) * scale).round() as u32).max(1);
         height = ((f64::from(height) * scale).round() as u32).max(1);
     }
-    (width, height)
+    (width as usize, height as usize)
 }
 
-fn encode(image: &DynamicImage, format: ImageFormat, options: &ThumbOptions) -> Result<Vec<u8>> {
+fn encode(image: &Nrgba, format: ImageFormat, options: &ThumbOptions) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let error =
         |err: image::ImageError| StorageError::Thumbnail(format!("image encoding failed: {err}"));
 
     match format {
         ImageFormat::Jpeg => {
-            let rgb = image.to_rgb8();
-            JpegEncoder::new_with_quality(&mut buffer, options.jpeg_quality)
-                .encode_image(&rgb)
-                .map_err(error)?;
+            // Go's image/jpeg baseline encoder (4:2:0, quality from options).
+            return Ok(jpeg_encoder::encode(image, options.jpeg_quality));
         }
         ImageFormat::Png => {
-            let rgba = image.to_rgba8();
-            PngEncoder::new(&mut buffer)
+            // Go's image/png encoder drops the alpha channel for fully opaque
+            // NRGBA images (colour type 2 instead of 6).
+            if image.is_opaque() {
+                let rgb: Vec<u8> = image
+                    .as_raw()
+                    .chunks_exact(4)
+                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect();
+                PngEncoder::new_with_quality(
+                    &mut buffer,
+                    CompressionType::Default,
+                    FilterType::Adaptive,
+                )
+                .write_image(&rgb, image.width(), image.height(), ExtendedColorType::Rgb8)
+                .map_err(error)?;
+            } else {
+                PngEncoder::new_with_quality(
+                    &mut buffer,
+                    CompressionType::Default,
+                    FilterType::Adaptive,
+                )
                 .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
                     ExtendedColorType::Rgba8,
                 )
                 .map_err(error)?;
+            }
         }
         ImageFormat::Gif => {
-            let rgba = image.to_rgba8();
-            GifEncoder::new(&mut buffer)
-                .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
-                    ExtendedColorType::Rgba8,
-                )
-                .map_err(error)?;
+            return Ok(gif_encoder::encode(image));
         }
         ImageFormat::Tiff => {
-            let rgba = image.to_rgba8();
             TiffEncoder::new(Cursor::new(&mut buffer))
                 .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
                     ExtendedColorType::Rgba8,
                 )
                 .map_err(error)?;
         }
         ImageFormat::Bmp => {
-            let rgba = image.to_rgba8();
             BmpEncoder::new(&mut Cursor::new(&mut buffer))
                 .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
                     ExtendedColorType::Rgba8,
                 )
                 .map_err(error)?;
@@ -422,6 +402,7 @@ pub fn thumbs_dir_name(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::codecs::jpeg::JpegEncoder;
     use image::{Rgba, RgbaImage};
 
     fn png(width: u32, height: u32) -> Vec<u8> {
