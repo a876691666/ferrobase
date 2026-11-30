@@ -907,8 +907,16 @@ async fn update_password(
                   WHERE id = ?4",
                 rusqlite::params![hash, token_key, now, id],
             )?;
+            // Go's `DeleteAllOTPsByRecord` scopes the cleanup to the
+            // `(collectionRef, recordRef)` pair. Filtering only `recordRef`
+            // would also delete OTPs that happen to share the record id in a
+            // different auth collection.
             tx.execute(
-                "DELETE FROM `_otps` WHERE recordRef = ?1",
+                "DELETE FROM `_otps`
+                  WHERE recordRef = ?1
+                    AND collectionRef = (
+                        SELECT id FROM `_collections` WHERE name = '_superusers'
+                    )",
                 rusqlite::params![id],
             )?;
         }

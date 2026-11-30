@@ -477,3 +477,67 @@ fn update_and_upsert_rotate_token_key_and_delete_otps_old_jwt_gets_401() {
     stop(child);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finding I8: the OTP cleanup must scope by `(collectionRef, recordRef)`, like
+/// Go's `DeleteAllOTPsByRecord`. Filtering only `recordRef` deletes an OTP that
+/// belongs to a different auth collection but happens to share the record id.
+#[test]
+fn update_password_only_deletes_otps_for_the_superuser_collection() {
+    let dir = temp_dir("otp-collection-scope");
+    let data = dir.join("pb_data");
+    let data_arg = dir_string(&data);
+    let email = "scoped@example.com";
+    create_superuser(&data_arg, email);
+    enable_superuser_otp(&data);
+
+    let superuser_id = superuser_id(&data, email);
+    let conn = db(&data);
+    let users_collection: String = conn
+        .query_row(
+            "SELECT id FROM `_collections` WHERE name = 'users'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("users collection id");
+    // A foreign-collection OTP that reuses the superuser's record id.
+    conn.execute(
+        "INSERT INTO `_otps`
+            (id, collectionRef, recordRef, password, sentTo, created, updated)
+         VALUES ('foreignotp00001', ?1, ?2, 'hash', 'other@example.com',
+                 '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+        rusqlite::params![users_collection, superuser_id],
+    )
+    .expect("insert foreign otp");
+    drop(conn);
+
+    // A real superuser OTP exists alongside the foreign row.
+    let output = run(&["superuser", "otp", email, "--dir", &data_arg]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(otp_count(&data), 2);
+
+    let output = run(&[
+        "superuser",
+        "update",
+        email,
+        "brandnew789",
+        "--dir",
+        &data_arg,
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    let conn = db(&data);
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT collectionRef, recordRef FROM `_otps` ORDER BY id")
+        .expect("prepare otps")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query otps")
+        .collect::<Result<_, _>>()
+        .expect("otp rows");
+    assert_eq!(
+        rows,
+        vec![(users_collection, superuser_id)],
+        "only the superuser collection's OTP may be deleted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

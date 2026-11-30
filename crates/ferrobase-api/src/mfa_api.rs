@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
-use crate::records::{generate_id, now_timestamp, record_satisfies_rule};
+use crate::records::{RequestInfo, generate_id, now_timestamp, record_satisfies_rule};
 
 const MFA_SESSION_COLLECTION: &str = ferrobase_auth::COLLECTION_NAME_MFAS;
 
@@ -66,6 +66,12 @@ pub(crate) fn resolve_mfa_id(
 ///
 /// Returns `Some(mfaId)` when the caller must answer
 /// `401 {"mfaId": mfaId}`, or `None` when the auth attempt may proceed.
+///
+/// `request` is the real [`RequestInfo`] of the auth request (method, headers,
+/// query, body and the auth context: `password`/`otp`/`oauth2`), exactly like
+/// Go's `checkMFA` -> `e.RequestInfo()`. Without it, `@request.*` macros in the
+/// MFA rule would resolve to NULL and a rule such as
+/// `@request.context = "oauth2"` would silently skip the second factor.
 pub(crate) async fn check_mfa(
     app: &App,
     collection: &Collection,
@@ -73,6 +79,7 @@ pub(crate) async fn check_mfa(
     current_method: &str,
     mfa_id: Option<&str>,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<Option<String>, ApiError> {
     let Ok(options) = collection.options.as_auth() else {
         return Ok(None);
@@ -81,7 +88,7 @@ pub(crate) async fn check_mfa(
         return Ok(None);
     }
 
-    if !wants_mfa(app, collection, record_id, &options.mfa.rule, auth).await? {
+    if !wants_mfa(app, collection, record_id, &options.mfa.rule, auth, request).await? {
         return Ok(None);
     }
 
@@ -135,12 +142,13 @@ async fn wants_mfa(
     record_id: &str,
     rule: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<bool, ApiError> {
     if rule.is_empty() {
         return Ok(true);
     }
 
-    record_satisfies_rule(app, collection, record_id, rule, auth, None)
+    record_satisfies_rule(app, collection, record_id, rule, auth, request)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "MFA rule evaluation failed");
