@@ -300,14 +300,24 @@ impl Default for LogsConfig {
 impl Settings {
     /// Loads settings from `_params`, returning `None` when the row is missing.
     pub async fn load(db: &Database) -> Result<Option<Self>> {
-        let raw: Option<String> = db
+        let raw: Option<Vec<u8>> = db
             .with_conn(|conn| {
                 conn.query_row(
                     "SELECT value FROM _params WHERE id = 'settings'",
                     [],
-                    |row| row.get(0),
+                    |row| {
+                        // PocketBase's Go driver may store the JSON column as a
+                        // BLOB (`[]byte`) even though the schema declares JSON;
+                        // accept both TEXT and BLOB like the Go scanner does.
+                        use rusqlite::types::ValueRef;
+                        Ok(match row.get_ref(0)? {
+                            ValueRef::Text(value) => Some(value.to_vec()),
+                            ValueRef::Blob(value) => Some(value.to_vec()),
+                            ValueRef::Null => None,
+                            _ => None,
+                        })
+                    },
                 )
-                .map(Some)
                 .or_else(|err| match err {
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
                     other => Err(other),
@@ -316,9 +326,13 @@ impl Settings {
             .await?;
 
         match raw {
-            Some(value) => serde_json::from_str(&value)
-                .map(Some)
-                .map_err(|err| Error::Settings(format!("invalid settings JSON: {err}"))),
+            Some(value) => {
+                let value = String::from_utf8(value)
+                    .map_err(|err| Error::Settings(format!("settings is not UTF-8: {err}")))?;
+                serde_json::from_str(&value)
+                    .map(Some)
+                    .map_err(|err| Error::Settings(format!("invalid settings JSON: {err}")))
+            }
             None => Ok(None),
         }
     }
@@ -401,6 +415,29 @@ mod tests {
         // Second load_or_create must not overwrite existing data.
         let same = Settings::load_or_create(&db).await.unwrap();
         assert_eq!(same.meta.app_name, "Ferrobase");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn load_accepts_pocketbase_blob_value() {
+        let dir = temp_dir("blob");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.unwrap();
+
+        let json = serde_json::to_vec(&Settings::default()).unwrap();
+        db.with_write(move |conn| {
+            conn.execute(
+                "INSERT INTO `_params` (id, value) VALUES ('settings', ?1)",
+                [json],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let loaded = Settings::load(&db).await.unwrap().expect("blob settings");
+        assert_eq!(loaded.meta.app_name, "Acme");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

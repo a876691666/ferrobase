@@ -483,3 +483,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   ferrobase-cli`, `cargo fmt --all --check`.
 - Known gaps: the 2 minute resend limiter (`app.Store()` keys) is still not
   implemented, and the `OnMailer*`/`OnRecord*Request*` hooks are not fired.
+
+## 2026-11-30 — open real PocketBase data dirs
+
+- `Settings::load` accepts `_params.value` as either TEXT or BLOB; PocketBase's
+  Go SQLite driver writes the JSON column as a BLOB, which previously made
+  `serve`/`superuser` fail on a real v0.42 `pb_data`. Added a BLOB round-trip
+  test and booted Ferrobase successfully against a copy of a Go-created data
+  directory (`/api/health` 200).
