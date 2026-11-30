@@ -908,6 +908,7 @@ dependencies = [
  "ferrobase-schema",
  "ferrobase-ui",
  "http",
+ "http-body",
  "http-body-util",
  "jsonwebtoken",
  "regex",

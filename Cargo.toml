@@ -46,6 +46,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 jsonwebtoken = { version = "12", default-features = false, features = [
     "rust_crypto",

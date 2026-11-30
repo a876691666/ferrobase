@@ -356,11 +356,18 @@ async fn cors(request: Request, next: Next) -> Response {
     response
 }
 
+/// Response marker set by the file handler once PocketBase's
+/// `X-Frame-Options` deletion point is reached (it deletes the header only for
+/// files that are actually served, not for early 403/404 rejections).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServedFileHeaders;
+
 /// PocketBase's default security headers (`apis/middlewares.go`).
 async fn security_headers(request: Request, next: Next) -> Response {
     let is_served_file = request.uri().path().starts_with("/api/files/")
         && request.uri().path() != "/api/files/token";
     let mut response = next.run(request).await;
+    let served_file = is_served_file && response.extensions().get::<ServedFileHeaders>().is_some();
     let headers = response.headers_mut();
 
     headers.insert(
@@ -371,7 +378,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if !is_served_file {
+    if !served_file {
         headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     }
     headers.insert(
