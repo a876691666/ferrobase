@@ -44,18 +44,32 @@
 //! reference the same relation share one join inside the product (for example
 //! `author.name = author.email` compares fields of the same related record).
 //!
+//! # Request macros
+//!
+//! `@request.context`, `@request.method`, `@request.headers.*`,
+//! `@request.query.*` and `@request.body.*` are bound through
+//! [`FilterCompiler::with_request`]/[`FilterCompiler::with_body`]. Missing
+//! request values (including an unbound method) resolve to `NULL`, matching
+//! PocketBase's `resolveStaticRequestField`.
+//!
+//! Client `?filter=`/`?sort=` parameters are compiled with
+//! [`FilterCompiler::with_allow_hidden_fields`]`(false)` for non-superusers, so
+//! a reference to a hidden field fails with
+//! [`FilterError::NonFilterableField`]. Collection rules keep the default
+//! (`true`) and may reference hidden fields.
+//!
 //! # Known gaps
 //!
-//! - Joined collections' own `listRule`/hidden-field restrictions are not
-//!   enforced (PocketBase enforces them when `allowHiddenFields` is disabled).
-//! - `@request.body.*`, `@request.context|method|query|headers` and the time
-//!   macros other than `@now` are not resolved.
+//! - Joined collections' own `listRule` restrictions are not enforced
+//!   (PocketBase additionally requires a non-nil `listRule` on a joined
+//!   collection when `allowHiddenFields` is disabled).
+//! - Time macros other than `@now` are not resolved.
 //! - SQL functions with relation-path arguments are rejected.
 //! - The standalone `:each` modifier keeps `ferrobase-filter`'s documented
 //!   any-value semantics; PocketBase additionally requires every multi-value
 //!   element to match for non-`?` operators.
-//! - Hidden fields are filterable (PocketBase rejects them in client filters
-//!   when `allowHiddenFields` is disabled).
+//! - `@request.body.<relation>.<field>` paths resolve from the raw submitted
+//!   body instead of joining the relation collection.
 
 use ferrobase_filter::{
     FilterError, MacroKind, MacroRef, NullFallback, RelationJoin, RelationPath, ResolvedField,
@@ -121,6 +135,8 @@ pub struct FilterCompiler<'a> {
     method: Option<String>,
     headers: std::collections::BTreeMap<String, String>,
     query: std::collections::BTreeMap<String, String>,
+    body: Option<serde_json::Map<String, Value>>,
+    allow_hidden_fields: bool,
 }
 
 impl<'a> FilterCompiler<'a> {
@@ -132,10 +148,12 @@ impl<'a> FilterCompiler<'a> {
             base,
             auth: None,
             now: crate::now_timestamp(),
-            context: String::new(),
+            context: "default".to_owned(),
             method: None,
             headers: std::collections::BTreeMap::new(),
             query: std::collections::BTreeMap::new(),
+            body: None,
+            allow_hidden_fields: true,
         }
     }
 
@@ -153,16 +171,16 @@ impl<'a> FilterCompiler<'a> {
         self
     }
 
-    /// Overrides `@request.context` (empty for normal API requests,
-    /// `"expand"` inside relation expansion).
+    /// Overrides `@request.context` (`"default"` for normal API requests,
+    /// `"expand"` inside relation expansion, `"realtime"` for subscriptions).
     #[must_use]
     pub fn with_context(mut self, context: impl Into<String>) -> Self {
         self.context = context.into();
         self
     }
 
-    /// Binds the mock `@request.method`/`@request.headers.*`/`@request.query.*`
-    /// values used by realtime subscription rules.
+    /// Binds the `@request.method`/`@request.headers.*`/`@request.query.*`
+    /// values of the current request (or of the mock realtime request).
     #[must_use]
     pub fn with_request(
         mut self,
@@ -173,6 +191,25 @@ impl<'a> FilterCompiler<'a> {
         self.method = method.map(Into::into);
         self.headers = headers;
         self.query = query;
+        self
+    }
+
+    /// Binds the submitted `@request.body.*` values.
+    #[must_use]
+    pub fn with_body(mut self, body: serde_json::Map<String, Value>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Enables or disables references to hidden fields.
+    ///
+    /// PocketBase constructs the resolver with `allowHiddenFields=true` for
+    /// collection rules and then calls `SetAllowHiddenFields(false)` for
+    /// client-side `?filter=`/`?sort=` parameters of non-superusers. The
+    /// default here is `true` (rules); client filters opt out explicitly.
+    #[must_use]
+    pub fn with_allow_hidden_fields(mut self, allow: bool) -> Self {
+        self.allow_hidden_fields = allow;
         self
     }
 
@@ -193,6 +230,8 @@ impl<'a> FilterCompiler<'a> {
             method: self.method.clone(),
             headers: self.headers.clone(),
             query: self.query.clone(),
+            body: self.body.clone(),
+            allow_hidden_fields: self.allow_hidden_fields,
         };
         let compiled = expr.compile(&mut resolver)?;
         Ok(CompiledFilter {
@@ -213,6 +252,8 @@ pub struct RecordFilterResolver<'a> {
     method: Option<String>,
     headers: std::collections::BTreeMap<String, String>,
     query: std::collections::BTreeMap<String, String>,
+    body: Option<serde_json::Map<String, Value>>,
+    allow_hidden_fields: bool,
 }
 
 impl<'a> RecordFilterResolver<'a> {
@@ -224,10 +265,12 @@ impl<'a> RecordFilterResolver<'a> {
             base,
             auth: None,
             now: crate::now_timestamp(),
-            context: String::new(),
+            context: "default".to_owned(),
             method: None,
             headers: std::collections::BTreeMap::new(),
             query: std::collections::BTreeMap::new(),
+            body: None,
+            allow_hidden_fields: true,
         }
     }
 
@@ -266,10 +309,59 @@ impl<'a> RecordFilterResolver<'a> {
         self
     }
 
+    /// Binds the submitted `@request.body.*` values.
+    #[must_use]
+    pub fn with_body(mut self, body: serde_json::Map<String, Value>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Enables or disables references to hidden fields.
+    #[must_use]
+    pub fn with_allow_hidden_fields(mut self, allow: bool) -> Self {
+        self.allow_hidden_fields = allow;
+        self
+    }
+
+    /// Rejects `field` when hidden-field filtering is disabled.
+    fn check_filterable(&self, field: &Field) -> Result<(), FilterError> {
+        if field.hidden && !self.allow_hidden_fields {
+            return Err(FilterError::NonFilterableField {
+                name: field.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
     fn find_collection(&self, name_or_id: &str) -> Option<&'a Collection> {
         self.collections
             .iter()
             .find(|collection| collection.name == name_or_id || collection.id == name_or_id)
+    }
+
+    /// Resolves `@request.body.<path>` against the submitted request body.
+    ///
+    /// Mirrors `resolveStaticRequestField`: missing keys, a missing body and
+    /// non-object intermediate values all resolve to `NULL`. Plain scalars are
+    /// bound as parameters; arrays and objects are bound as their JSON text
+    /// (Go falls back to `json.Marshal` for non-castable values).
+    fn resolve_body(&self, path: &[String]) -> ResolvedField {
+        let Some(body) = self.body.as_ref() else {
+            return null_field();
+        };
+        let mut current = body.get(path.first().map(String::as_str).unwrap_or_default());
+        for segment in path.iter().skip(1) {
+            current = current
+                .and_then(Value::as_object)
+                .and_then(|object| object.get(segment));
+        }
+        match current {
+            None | Some(Value::Null) => null_field(),
+            Some(value @ (Value::String(_) | Value::Bool(_) | Value::Number(_))) => {
+                param_field(value.clone())
+            }
+            Some(value) => param_field(value.to_string()),
+        }
     }
 
     /// Resolves a plain dotted identifier from the base collection.
@@ -386,21 +478,23 @@ impl<'a> RecordFilterResolver<'a> {
             }
             let collection = state.collection;
             match collection.field(prop) {
-                Some(field)
-                    if matches!(field.field_type, FieldType::Json | FieldType::GeoPoint) =>
-                {
-                    return self.finish_json(&state, field, &segments[index + 1..]);
-                }
-                Some(field) if field.field_type == FieldType::Relation => {
-                    if hops >= MAX_NESTED_RELATIONS {
-                        return Err(FilterError::Unsupported(
-                            "max nested relations reached in filter field",
-                        ));
+                Some(field) => {
+                    self.check_filterable(field)?;
+                    if matches!(field.field_type, FieldType::Json | FieldType::GeoPoint) {
+                        return self.finish_json(&state, field, &segments[index + 1..]);
                     }
-                    hops += 1;
-                    self.join_forward(&mut state, field)?;
+                    if field.field_type == FieldType::Relation {
+                        if hops >= MAX_NESTED_RELATIONS {
+                            return Err(FilterError::Unsupported(
+                                "max nested relations reached in filter field",
+                            ));
+                        }
+                        hops += 1;
+                        self.join_forward(&mut state, field)?;
+                    } else {
+                        return Err(unresolved(identifier));
+                    }
                 }
-                Some(_) => return Err(unresolved(identifier)),
                 None => {
                     if hops >= MAX_NESTED_RELATIONS {
                         return Err(FilterError::Unsupported(
@@ -486,6 +580,7 @@ impl<'a> RecordFilterResolver<'a> {
         if back_field.field_type != FieldType::Relation {
             return Err(unresolved(identifier));
         }
+        self.check_filterable(back_field)?;
         let options = back_field
             .as_relation()
             .map_err(|_| unresolved(identifier))?;
@@ -542,6 +637,7 @@ impl<'a> RecordFilterResolver<'a> {
             .collection
             .field(prop)
             .ok_or_else(|| unresolved(prop))?;
+        self.check_filterable(field)?;
         let leaf = format!(
             "{}.{}",
             quote_identifier(&state.alias),
@@ -596,23 +692,26 @@ impl Resolver for RecordFilterResolver<'_> {
             MacroKind::Request { root, path } if root == "context" && path.is_empty() => {
                 Ok(param_field(self.context.clone()))
             }
-            MacroKind::Request { root, path } if root == "method" && path.is_empty() => self
+            MacroKind::Request { root, path } if root == "method" && path.is_empty() => Ok(self
                 .method
                 .clone()
                 .map(param_field)
-                .ok_or_else(|| unresolved_macro(&mac.canonical())),
-            MacroKind::Request { root, path } if root == "headers" => self
+                .unwrap_or_else(null_field)),
+            // Go's `resolveStaticRequestField` returns `NULL` for missing
+            // request keys (the request data is dynamic), never a hard error.
+            MacroKind::Request { root, path } if root == "headers" => Ok(self
                 .headers
                 .get(&path.join("."))
                 .cloned()
                 .map(param_field)
-                .ok_or_else(|| unresolved_macro(&mac.canonical())),
-            MacroKind::Request { root, path } if root == "query" => self
+                .unwrap_or_else(null_field)),
+            MacroKind::Request { root, path } if root == "query" => Ok(self
                 .query
                 .get(&path.join("."))
                 .cloned()
                 .map(param_field)
-                .ok_or_else(|| unresolved_macro(&mac.canonical())),
+                .unwrap_or_else(null_field)),
+            MacroKind::Request { root, path } if root == "body" => Ok(self.resolve_body(path)),
             MacroKind::Request { .. } => Err(FilterError::UnresolvedMacro {
                 macro_name: mac.canonical_with_modifier(),
                 offset: mac.offset,

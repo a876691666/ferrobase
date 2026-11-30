@@ -755,3 +755,36 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Remaining gaps: S3 object writes are still single `PUT`s (no multipart
   >5MB), there is no retry/backoff, and the backups destination remains
   separate from the record-file filesystem (as in Go).
+
+## 2026-11-30 — M2 HTTP request macros and hidden client filters
+
+- HTTP record endpoints now bind the real request to `@request.*` rule macros:
+  `@request.method`, `@request.context` (`"default"`, `"expand"` inside
+  expansion, `"realtime"` for subscriptions), snake_case-normalized
+  `@request.headers.*`, the first value of every `@request.query.*` param and
+  (`create`/`update`) the submitted `@request.body.*`. The same `RequestInfo`
+  is threaded through list/view/create/update/delete rule checks, client
+  filters, relation expansion (target view rules) and record
+  visibility/`manageRule` serialization; realtime keeps its mock
+  `GET`/`realtime` request with the subscription headers/query.
+- Missing static request values resolve to `NULL` like Go's
+  `resolveStaticRequestField`, so a rule fails closed instead of failing to
+  compile; `@request.body.<relation>.<field>` paths read the raw submitted
+  body (no relation join yet).
+- Client `?filter=`/`?sort=` parameters are compiled with
+  `allowHiddenFields=false` for non-superusers: references to hidden fields
+  (base, relation-path or auth) are rejected with Go's generic
+  `400 {"data":{}}` envelope, while collection rules still see hidden fields
+  and superusers keep full access. `@collection.`/`@request.` client filter
+  rejection stays at `403`.
+- Tests: `crates/ferrobase-schema/tests/filter_request.rs` (macro binding,
+  body values, hidden-field rejection) plus API end-to-end tests for header
+  allow/deny, query/method/context macros, update-rule body macros and
+  hidden filter/sort rejection for guests/users with superuser access.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-schema`,
+  `cargo check -p ferrobase-cli`, `cargo fmt --all --check`; differential
+  harness green.
+- Known gaps: `createRule` is still not evaluated by the Rust create handler
+  (pre-existing; the request body is bound ready for it), joined collections'
+  own `listRule` restrictions are not enforced when `allowHiddenFields=false`,
+  and time macros other than `@now` remain unresolved.

@@ -57,6 +57,7 @@ fn error_kind(error: &FilterError) -> &'static str {
         FilterError::UnresolvedMacro { .. } => "unresolved-macro",
         FilterError::UnsupportedFunction { .. } => "function",
         FilterError::Unsupported(_) => "unsupported",
+        FilterError::NonFilterableField { .. } => "non-filterable-field",
     }
 }
 

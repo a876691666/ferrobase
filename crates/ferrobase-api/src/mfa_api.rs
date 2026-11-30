@@ -140,7 +140,7 @@ async fn wants_mfa(
         return Ok(true);
     }
 
-    record_satisfies_rule(app, collection, record_id, rule, auth)
+    record_satisfies_rule(app, collection, record_id, rule, auth, None)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "MFA rule evaluation failed");

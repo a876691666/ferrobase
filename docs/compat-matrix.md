@@ -140,11 +140,14 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   view rule; hidden fields and auth email visibility are not modeled.
 - **Filter relation joins** are implemented (dotted relation paths, back
   relations, `@collection.*`, `@request.auth.*` relation paths, `?`/`!`-operator
-  multi-match semantics and the Go JSON/array extraction guards). Remaining
-  deviations: joined collections' own `listRule`/hidden-field restrictions are
-  not enforced (Go enforces them when `allowHiddenFields` is disabled, e.g. in
-  realtime subscription filters), `@request.body.*` and
-  `@request.context|method|query|headers` are unresolved, time macros other
+  multi-match semantics and the Go JSON/array extraction guards).
+  `@request.context|method|headers|query|body` are bound from the real HTTP
+  request (and from the mock realtime request) and client filters/sorts reject
+  hidden fields for non-superusers with Go's generic `400 {"data":{}}` envelope,
+  while collection rules and superusers may still reference them. Remaining
+  deviations: joined collections' own `listRule` restrictions are not enforced
+  when `allowHiddenFields` is disabled, `@request.body.<relation>.<field>` reads
+  the raw body instead of joining the relation collection, time macros other
   than `@now` are unresolved, and SQL functions with relation-path arguments
   are rejected. The standalone `:each` modifier keeps the compiler crate's
   documented any-value semantics (Go additionally applies its all-match guard
