@@ -135,8 +135,8 @@ pub const DEFAULT_MAX_FILE_SIZE: i64 = 5 << 20;
 pub use async_storage::AsyncStorage;
 pub use error::{Result, StorageError};
 pub use name::{
-    normalize_filename, normalize_filename_with_content, random_string, validate_filename,
-    validate_key,
+    filepath_base, normalize_filename, normalize_filename_with_content, random_string,
+    validate_filename, validate_key,
 };
 pub use object_store::{
     LocalObjectStore, META_ORIGINAL_FILENAME, ObjectAttributes, ObjectData, ObjectInfo,

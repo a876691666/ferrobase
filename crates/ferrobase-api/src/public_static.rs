@@ -9,8 +9,14 @@
 //! * `.../index.html` redirects to its directory form;
 //! * missing paths fall back to the root `index.html` when `--indexFallback` is
 //!   enabled, and return PocketBase's `File not found.` 404 otherwise;
-//! * `/api`, `/_` and the realtime route are never shadowed by a file even if
-//!   the public directory contains a matching path.
+//! * unmatched `/api/*` paths are served here too: Go's catch-all
+//!   `GET /{path...}` runs after every API route, so an unregistered
+//!   `GET /api/...` (e.g. `GET /api/files/token`) resolves against the public
+//!   directory exactly like any other path. This includes serving a file that
+//!   happens to live under `<publicDir>/api/`; the API routes themselves are
+//!   matched first by the router, so a registered route is never shadowed;
+//! * `/_` (the embedded dashboard) is never served from the public directory,
+//!   matching Go's separate `GET /_/{path...}` UI route.
 //!
 //! Responses follow Go's `http.ServeContent`: extension/sniffed `Content-Type`,
 //! `Last-Modified`, `Accept-Ranges: bytes`, RFC 7232 preconditions
@@ -60,8 +66,8 @@ pub(crate) async fn dispatch(app: &ferrobase_core::App, request: Request) -> Res
         )
         .await;
     };
-    // Re-check after cleaning so `//api/...` or `/a/../api/...` cannot reach a
-    // decoy file either.
+    // Re-check after cleaning so `//_/...` or `/a/../_/...` cannot reach a
+    // dashboard decoy either.
     if is_reserved(&format!("/{relative}")) {
         return not_found();
     }
@@ -112,10 +118,12 @@ pub(crate) async fn dispatch(app: &ferrobase_core::App, request: Request) -> Res
     serve_file(&file_path, &metadata, request.headers(), is_head).await
 }
 
-/// PocketBase serves its catch-all static route last; API/UI prefixed paths are
-/// resolved by their own routers and must never be answered from `pb_public`.
+/// PocketBase serves its catch-all static route last, so any unregistered path
+/// (including `/api/...`) can be answered from `pb_public`. The embedded
+/// dashboard (`/_`) is the one prefix with its own later wildcard route and
+/// must never be answered from the public directory.
 fn is_reserved(path: &str) -> bool {
-    path == "/api" || path.starts_with("/api/") || path == "/_" || path.starts_with("/_/")
+    path == "/_" || path.starts_with("/_/")
 }
 
 /// Lexically cleans a URL path into an `fs`-safe relative path.

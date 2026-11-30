@@ -1230,9 +1230,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_dir_never_shadows_api_or_dashboard_routes() {
+    async fn public_dir_serves_unmatched_api_paths_but_never_the_dashboard() {
         let (router, _) = static_router(true).await;
 
+        // Go's catch-all `GET /{path...}` runs after every API route, so an
+        // unregistered `/api/...` path is resolved against `pb_public` (even
+        // when that means serving a file that happens to live under
+        // `<publicDir>/api/`). API routes themselves match first.
         let response = router
             .clone()
             .oneshot(
@@ -1243,25 +1247,26 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let text = body_text(response).await;
-        assert!(!text.contains("api decoy"));
-        assert!(text.contains("File not found."));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "api decoy");
 
-        // A cleaned path must not smuggle a decoy through the fallback either.
+        // A missing `/api/...` path falls back to the SPA index, not to the
+        // `File not found.` envelope.
         let response = router
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/assets/../api/secret.txt")
+                    .uri("/api/nope")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(!body_text(response).await.contains("api decoy"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("<title>spa</title>"));
 
+        // The embedded dashboard keeps its own route: `/_` is never answered
+        // from `pb_public`, even for a path that does not exist in the UI.
         let response = router
             .oneshot(
                 Request::builder()
@@ -1272,7 +1277,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(!body_text(response).await.contains("dashboard decoy"));
+        let text = body_text(response).await;
+        assert!(!text.contains("dashboard decoy"));
+        assert!(text.contains("File not found."));
+    }
+
+    #[tokio::test]
+    async fn unmatched_file_routes_fall_through_to_the_spa() {
+        let (router, _) = static_router(true).await;
+
+        // D29: Go binds only `POST /api/files/token`; GET/HEAD reach the
+        // static catch-all and serve the SPA index when one exists.
+        for method in [Method::GET, Method::HEAD] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri("/api/files/token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/html; charset=utf-8",
+                "{method}"
+            );
+            let body = body_text(response).await;
+            if method == Method::HEAD {
+                assert!(body.is_empty(), "HEAD must not send a body");
+            } else {
+                assert!(body.contains("<title>spa</title>"), "{method}");
+            }
+        }
+
+        // D30: an empty trailing `filename` segment does not match the
+        // three-parameter file route, so it also falls through to the SPA.
+        for path in [
+            "/api/files/posts/rec1234567890/",
+            "/api/files/posts/rec1234567890/pic.png/",
+            "/api/files/posts/rec1234567890",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                body_text(response).await.contains("<title>spa</title>"),
+                "{path}"
+            );
+        }
+
+        // The matched three-parameter route must keep its own 404 instead of
+        // serving the SPA for missing records/collections.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files/compat/nope/missing.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_text(response).await;
+        assert!(!body.contains("<title>spa</title>"));
+        assert!(body.contains("Missing or invalid collection context."));
     }
 
     #[tokio::test]

@@ -3844,14 +3844,15 @@ async fn read_record_body(
         let Some(name) = field.name().map(str::to_owned) else {
             continue;
         };
-        // Go's `mime/multipart` reader treats a part with an empty `filename`
-        // as a plain form value (`Request.ParseMultipartForm` only fills
-        // `Request.MultipartForm.File` for non-empty names). PocketBase then
-        // binds the raw text as a filename and the file field rejects it with
-        // `validation_invalid_file`.
         if let Some(filename) = field.file_name().map(str::to_owned)
             && !filename.is_empty()
         {
+            // Go's `mime/multipart.Part.FileName()` applies `filepath.Base`
+            // while parsing the form, before `filesystem.NewFileFromMultipart`
+            // normalizes the name. Do the same here so a crafted
+            // `filename="../../evil.png"` is stored as `evil_<rand>.png` and
+            // never leaks a path into the generated name or `.attrs`.
+            let filename = ferrobase_files::name::filepath_base(&filename).to_owned();
             let content_type = field.content_type().map(str::to_owned);
             let bytes = field
                 .bytes()
@@ -9624,6 +9625,98 @@ mod realtime_tests {
             response.headers().get(axum::http::header::CONTENT_LENGTH),
             Some(&axum::http::HeaderValue::from_static("0"))
         );
+    }
+
+    /// `true` for a PocketBase random suffix (`[a-z0-9]{10}`).
+    fn is_rand_suffix(value: &str) -> bool {
+        value.len() == 10
+            && value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    }
+
+    #[tokio::test]
+    async fn multipart_filename_sanitizing_matches_pocketbase() {
+        let app = test_app().await;
+        let collection = upload_compat_collection(&app, "path_files").await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let storage = app.async_storage().expect("storage");
+
+        // Go's `mime/multipart.Part.FileName()` applies `filepath.Base` before
+        // `normalizeName`, so the traversal prefix is stripped and the stem is
+        // `evil` (not the Rust `.evil.png` double extension).
+        let cases: [(&str, &str); 4] = [
+            ("../../evil.png", "traversal"),
+            ("a.b.c", "double"),
+            (".hidden", "dotfile"),
+            ("测试.png", "unicode"),
+        ];
+
+        for (original, title) in cases {
+            let (status, record) = send(
+                &router,
+                multipart_request(
+                    "POST",
+                    "/api/collections/path_files/records",
+                    &[("title", title)],
+                    &[("doc", original, PNG_1X1)],
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{original:?}: {record:?}");
+            let record_id = record["id"].as_str().expect("record id").to_owned();
+            let name = record["doc"].as_str().expect("file name").to_owned();
+            assert!(!name.contains('/'), "{original:?} -> {name:?}");
+            assert!(!name.contains(".."), "{original:?} -> {name:?}");
+
+            match original {
+                "../../evil.png" => {
+                    let rand = name
+                        .strip_suffix(".png")
+                        .and_then(|stem| stem.strip_prefix("evil_"))
+                        .unwrap_or_else(|| panic!("unexpected name {name:?}"));
+                    assert!(is_rand_suffix(rand), "{name:?}");
+                }
+                "a.b.c" => {
+                    let stem = name.strip_suffix(".b.c").expect("double extension");
+                    assert_eq!(stem.len(), 22, "{name:?}");
+                    assert!(stem.starts_with('a'), "{name:?}");
+                    assert_eq!(stem.as_bytes().get(11), Some(&b'_'), "{name:?}");
+                    assert!(is_rand_suffix(&stem[1..11]), "{name:?}");
+                    assert!(is_rand_suffix(&stem[12..]), "{name:?}");
+                }
+                ".hidden" => {
+                    let stem = name.strip_suffix(".hidden").expect("dotfile extension");
+                    let parts: Vec<&str> = stem.split('_').collect();
+                    assert_eq!(parts.len(), 2, "{name:?}");
+                    assert!(parts.iter().all(|part| is_rand_suffix(part)), "{name:?}");
+                }
+                "测试.png" => {
+                    let stem = name.strip_suffix(".png").expect("png extension");
+                    let parts: Vec<&str> = stem.split('_').collect();
+                    assert_eq!(parts.len(), 2, "{name:?}");
+                    assert!(parts.iter().all(|part| is_rand_suffix(part)), "{name:?}");
+                }
+                _ => unreachable!(),
+            }
+
+            // The `.attrs` sidecar keeps the *basenamed* original filename,
+            // exactly like Go (`File.OriginalName` comes from the multipart
+            // header after `filepath.Base`).
+            let attributes = storage
+                .attributes(collection_id.clone(), record_id.clone(), name.clone())
+                .await
+                .expect("attributes");
+            let expected_original = ferrobase_files::name::filepath_base(original);
+            assert_eq!(
+                attributes.original_name.as_deref(),
+                Some(expected_original),
+                "{original:?}"
+            );
+        }
     }
 
     #[tokio::test]

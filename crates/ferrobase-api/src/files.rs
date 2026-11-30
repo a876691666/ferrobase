@@ -28,14 +28,14 @@ pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Resp
         return StatusCode::NO_CONTENT.into_response();
     }
     // Go binds only `POST /api/files/token`; an unmatched GET/HEAD falls
-    // through to the static-file catch-all (`ErrFileNotFound`), while the other
-    // methods get the generic router 404.
+    // through to the static-file catch-all, so with a `pb_public/index.html`
+    // present it serves the SPA index (200 HTML) and otherwise PocketBase's
+    // `File not found.` 404. Other methods get the generic router 404.
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return crate::public_static::dispatch(app.as_ref(), request).await;
+    }
     if request.method() != Method::POST {
-        return if matches!(*request.method(), Method::GET | Method::HEAD) {
-            ApiError::file_not_found().into_response()
-        } else {
-            ApiError::not_found().into_response()
-        };
+        return ApiError::not_found().into_response();
     }
 
     let Some(auth) = request.extensions().get::<AuthContext>().cloned() else {

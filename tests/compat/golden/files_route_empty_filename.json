@@ -1,0 +1,40 @@
+{
+  "captured_at": "2026-11-30T13:51:33Z",
+  "case": "files.route_empty_filename",
+  "description": "An empty trailing filename segment does not match the three-parameter file route; it falls through to the static catch-all.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "pocketbase-go version (untracked)",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/api/files/compat_serve/${public_record_id}/"
+  },
+  "response": {
+    "body_text": "{\"data\":{},\"message\":\"File not found.\",\"status\":404}",
+    "headers": {
+      "content-length": [
+        "52"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 404
+  },
+  "schema": 1
+}
