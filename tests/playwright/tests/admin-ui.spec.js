@@ -14,90 +14,14 @@
 //   npx playwright test
 const { test, expect } = require('@playwright/test');
 
-const UI_PATH = process.env.FERROBASE_UI_PATH || '/_/';
-const SUPERUSER_EMAIL = process.env.FERROBASE_SUPERUSER_EMAIL || 'ui@example.com';
-const SUPERUSER_PASSWORD = process.env.FERROBASE_SUPERUSER_PASSWORD || 'ui-pass-123';
-
-/**
- * Records `pageerror` and `console.error` events for the lifetime of a page.
- *
- * The dashboard is a browser app: a missing API route or a broken asset shows
- * up here long before a locator assertion fails, and the message includes the
- * failing URL so a Ferrobase gap can be reported with evidence.
- */
-function watchBrowserErrors(page) {
-  const errors = [];
-
-  page.on('pageerror', (error) => {
-    errors.push(`pageerror: ${error.message}`);
-  });
-
-  page.on('console', (message) => {
-    if (message.type() !== 'error') {
-      return;
-    }
-    errors.push(`console.error: ${message.text()}`);
-  });
-
-  return {
-    errors,
-    async expectClean(label) {
-      expect(
-        errors,
-        `${label}: unexpected browser errors:\n${errors.join('\n')}`
-      ).toEqual([]);
-    },
-  };
-}
-
-/** Logs in through the real dashboard login form and waits for the app shell. */
-async function login(page) {
-  await page.goto(UI_PATH);
-
-  const identity = page.locator('#login_identity');
-  await expect(identity).toBeVisible({ timeout: 15_000 });
-  await identity.fill(SUPERUSER_EMAIL);
-  await page.locator('#login_pass').fill(SUPERUSER_PASSWORD);
-
-  const authResponsePromise = page.waitForResponse(
-    (response) =>
-      response.url().includes('/auth-with-password') &&
-      response.request().method() === 'POST'
-  );
-  await page.getByRole('button', { name: 'Login', exact: true }).click();
-  const authResponse = await authResponsePromise;
-  expect(
-    authResponse.status(),
-    `POST ${authResponse.url()} should authenticate the superuser`
-  ).toBe(200);
-
-  await expect(page.locator('.app-main-nav')).toBeVisible({ timeout: 15_000 });
-  await page.waitForFunction(() => {
-    const { hash } = window.location;
-    return hash !== '' && hash !== '#/login' && !!document.querySelector('.app-main-nav');
-  });
-}
-
-/** Reads the superuser auth token the dashboard persisted in localStorage. */
-async function superuserToken(page) {
-  return page.evaluate(() => {
-    for (let index = 0; index < window.localStorage.length; index += 1) {
-      const key = window.localStorage.key(index);
-      if (!key || !key.startsWith('__pb_superusers__')) {
-        continue;
-      }
-      try {
-        const value = JSON.parse(window.localStorage.getItem(key));
-        if (value && typeof value.token === 'string' && value.token.length > 0) {
-          return value.token;
-        }
-      } catch {
-        // Ignore malformed storage entries and keep looking.
-      }
-    }
-    return null;
-  });
-}
+const {
+  UI_PATH,
+  SUPERUSER_EMAIL,
+  SUPERUSER_PASSWORD,
+  watchBrowserErrors,
+  login,
+  superuserToken,
+} = require('./support/admin');
 
 /** Expands the collapsed "System" group in the collections sidebar. */
 async function openSystemCollections(page) {
@@ -275,12 +199,10 @@ test.describe('Ferrobase admin UI', () => {
     await monitor.expectClean('settings');
   });
 
-  // NOTE: this covers the page load and the request-logging pipeline. Ferrobase
-  // currently ignores the `filter` query parameter on GET /api/logs and
-  // GET /api/logs/stats, so the dashboard's logs search and "Include requests by
-  // superusers" controls are inert (the page loads, but always shows all rows).
-  // That is a Ferrobase API gap recorded in the lane report, not a UI-load
-  // failure, so it does not gate this smoke suite.
+  // NOTE: this covers the page load and the request-logging pipeline. The
+  // dashboard sends filters wrapped in parentheses, which Ferrobase's
+  // `/api/logs` filter parser currently ignores; that gap is asserted (and
+  // reported) by tests/admin-logs.spec.js instead of being weakened here.
   test('logs page shows request logs after a health request', async ({ page }) => {
     const monitor = watchBrowserErrors(page);
 
