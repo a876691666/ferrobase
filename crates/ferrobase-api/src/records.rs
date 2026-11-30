@@ -540,7 +540,7 @@ fn only_superusers() -> ApiError {
     ApiError::forbidden("Only superusers can perform this action.")
 }
 
-async fn record_satisfies_rule(
+pub(crate) async fn record_satisfies_rule(
     app: &App,
     collection: &Collection,
     id: &str,

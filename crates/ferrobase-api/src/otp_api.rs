@@ -145,6 +145,11 @@ pub(crate) async fn with_otp(
     }
     let duration = options.otp.duration;
     let mfa_enabled = options.mfa.enabled;
+    let query_mfa_id = crate::auth_api::query_param(&request, "mfaId");
+    let auth = request
+        .extensions()
+        .get::<crate::auth::AuthContext>()
+        .cloned();
 
     let body = match read_object(request).await {
         Ok(body) => body,
@@ -283,6 +288,29 @@ pub(crate) async fn with_otp(
     ) && let Err(error) = mark_verified(&app, &collection, &record_ref, !mfa_enabled).await
     {
         tracing::warn!(%error, "failed to mark otp record as verified");
+    }
+
+    // MFA: the OTP is the second factor when a matching `mfaId` is supplied;
+    // otherwise PocketBase starts a new MFA session and answers `401 {mfaId}`.
+    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
+        Ok(mfa_id) => mfa_id,
+        Err(error) => return error.into_response(),
+    };
+    match crate::mfa_api::check_mfa(
+        &app,
+        &collection,
+        &record_ref,
+        ferrobase_auth::mfa::MFA_METHOD_OTP,
+        mfa_id.as_deref(),
+        auth.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(mfa_id)) => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error.into_response(),
     }
 
     match issue_response(&app, &collection, &record_ref, None).await {
