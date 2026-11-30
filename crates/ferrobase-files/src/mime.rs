@@ -250,7 +250,11 @@ pub fn serve_content_type(file_key: &str, stored_content_type: &str) -> String {
     {
         return (*forced).to_string();
     }
-    stored_content_type.to_string()
+    let content_type = stored_content_type.to_string();
+    if content_type.starts_with("text/") && !content_type.contains("charset=") {
+        return format!("{content_type}; charset=utf-8");
+    }
+    content_type
 }
 
 /// Builds the `Content-Disposition` header value used by PocketBase.

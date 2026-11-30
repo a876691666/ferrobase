@@ -85,6 +85,8 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `GET /api/collections/meta/oauth2-providers` | 32 providers + logos | deep equal | ✅ |
 | View collection create/query/delete | materialized fields + SQLite view | works | 🟡 |
 | Superuser impersonate | static non-refreshable token | works | ✅ |
+| Superuser rule bypass | list/view/update/delete ignore rules | works | ✅ |
+| Invalid token writes | rejected before handler | no side effects | ✅ |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |

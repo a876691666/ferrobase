@@ -76,6 +76,15 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
         // `rejectUnknownToken`, so protected routes produce their own message.
         // Public routes fall through to the generic 401 below.
         Ok(None) | Err(_) => {
+            // Reject before handlers that may write: running the handler first
+            // can persist a record and only then replace the response with 401.
+            if !matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+            ) {
+                return ApiError::unauthorized("Missing or invalid authentication.")
+                    .into_response();
+            }
             let response = next.run(request).await;
             if response.status() == axum::http::StatusCode::UNAUTHORIZED {
                 response

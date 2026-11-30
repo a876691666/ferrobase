@@ -244,3 +244,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   non-refreshable static auth token with optional `duration` (falling back to
   the collection auth duration) and returns `{token,record}`; `auth-refresh`
   keeps the static token unchanged.
+
+## 2026-11-30 — differential-test regressions fixed
+
+- Superusers now bypass record `listRule` / `viewRule` / `updateRule` /
+  `deleteRule` (previously rules were still applied after the superuser check).
+- Invalid/expired tokens on mutating requests are rejected before the handler,
+  so a 401 can no longer leave a persisted record behind; public GET routes keep
+  their route-specific 401 behavior.
+- `text/*` file downloads now include `; charset=utf-8` like Go's
+  `mime.TypeByExtension`.

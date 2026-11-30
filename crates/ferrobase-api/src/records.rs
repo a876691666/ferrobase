@@ -82,10 +82,11 @@ async fn list(
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<SqlValue> = Vec::new();
 
-    if let Some(rule) = collection
-        .list_rule
-        .as_deref()
-        .filter(|rule| !rule.is_empty())
+    if !is_superuser(auth.as_ref())
+        && let Some(rule) = collection
+            .list_rule
+            .as_deref()
+            .filter(|rule| !rule.is_empty())
     {
         match compile_rule(&collection, rule, auth.as_ref()) {
             Ok((sql, mut params)) => {
@@ -185,7 +186,9 @@ async fn view(
 
     let expand_spec = query_param(&request, "expand");
     let table = quote_identifier(&collection.name);
-    let (where_sql, values) =
+    let (where_sql, values) = if is_superuser(auth.as_ref()) {
+        ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
+    } else {
         match rule_clause(&collection, collection.view_rule.as_deref(), auth.as_ref()) {
             Ok((sql, params)) => {
                 if sql.is_empty() {
@@ -199,7 +202,8 @@ async fn view(
                 }
             }
             Err(error) => return ApiError::bad_request(error).into_response(),
-        };
+        }
+    };
 
     let sql = format!("SELECT * FROM {table} WHERE {where_sql}");
     let collection_for_query = Arc::clone(&collection);
@@ -366,10 +370,11 @@ async fn update(
         }
     };
 
-    if let Some(rule) = collection
-        .update_rule
-        .as_deref()
-        .filter(|rule| !rule.is_empty())
+    if !is_superuser(auth.as_ref())
+        && let Some(rule) = collection
+            .update_rule
+            .as_deref()
+            .filter(|rule| !rule.is_empty())
     {
         match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
             Ok(true) => {}
@@ -451,10 +456,11 @@ async fn delete(
         return only_superusers().into_response();
     }
 
-    if let Some(rule) = collection
-        .delete_rule
-        .as_deref()
-        .filter(|rule| !rule.is_empty())
+    if !is_superuser(auth.as_ref())
+        && let Some(rule) = collection
+            .delete_rule
+            .as_deref()
+            .filter(|rule| !rule.is_empty())
     {
         match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
             Ok(true) => {}
