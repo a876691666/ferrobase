@@ -115,6 +115,8 @@ async fn list(
     };
 
     let expand_spec = param(&params, "expand").cloned();
+    let skip_total = param(&params, "skipTotal")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let sort = record_sort(&collection, param(&params, "sort").map(String::as_str));
     let offset = (page - 1).saturating_mul(per_page);
     let select_sql = format!(
@@ -127,10 +129,13 @@ async fn list(
     let result = app
         .db()
         .with_conn(move |conn| {
-            let total: i64 =
+            let total: i64 = if skip_total {
+                -1
+            } else {
                 conn.query_row(&count_sql, params_from_iter(values.iter()), |row| {
                     row.get(0)
-                })?;
+                })?
+            };
             let items = query_records(conn, &select_sql, &page_values, &collection_for_query)?;
             Ok((total, items))
         })
@@ -138,7 +143,12 @@ async fn list(
 
     match result {
         Ok((total, items)) => {
-            let total = usize::try_from(total).unwrap_or(0);
+            let (total_items, total_pages) = if total < 0 {
+                (-1_i64, -1_i64)
+            } else {
+                let total = total as u64;
+                (total as i64, total.div_ceil(per_page as u64) as i64)
+            };
             let mut items: Vec<Value> = items
                 .into_iter()
                 .map(|mut item| {
@@ -159,8 +169,8 @@ async fn list(
             Json(json!({
                 "page": page,
                 "perPage": per_page,
-                "totalItems": total,
-                "totalPages": total.div_ceil(per_page),
+                "totalItems": total_items,
+                "totalPages": total_pages,
                 "items": items,
             }))
             .into_response()

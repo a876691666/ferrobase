@@ -448,3 +448,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `200` responses advertise `Accept-Ranges: bytes`. Verified
   `/_/libs/shablon/shablon.iife.js` with `bytes=0-9` → `206`, 10 bytes,
   `bytes 0-9/8007`.
+
+## 2026-11-30 — record list `skipTotal`
+
+- `GET .../records?skipTotal=1` now skips the COUNT query and returns Go's
+  `totalItems: -1` / `totalPages: -1` while still returning the page items.
