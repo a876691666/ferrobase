@@ -12,6 +12,7 @@ pub mod cron;
 pub mod crypto;
 pub mod error;
 pub mod hooks;
+pub mod restore;
 pub mod settings;
 pub mod store;
 pub mod system;
@@ -26,7 +27,11 @@ pub use cron::{
 };
 pub use error::{Error, Result};
 pub use hooks::{Handler, Hook};
-pub use settings::{S3Config, Settings, SettingsEncryption, SharedSettings};
+pub use restore::{RestartHandler, RestoreOutcome};
+pub use settings::{
+    BackupsConfig, CronValidationError, S3Config, Settings, SettingsEncryption,
+    SettingsValidationError, SharedSettings,
+};
 pub use store::ExpiringStore;
 pub use system::CollectionsCache;
 

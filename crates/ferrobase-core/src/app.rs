@@ -12,6 +12,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
 use ferrobase_files::{AsyncStorage, S3ObjectStore, Storage};
+use ferrobase_jobs::backup::BackupManager;
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
@@ -21,6 +22,7 @@ use crate::config::Config;
 use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
+use crate::restore::{self, RestartHandler, RestoreOutcome};
 use crate::settings::{S3Config, Settings, SharedSettings};
 use crate::store::ExpiringStore;
 use crate::system::CollectionsCache;
@@ -82,6 +84,8 @@ pub struct App {
     settings: Arc<ArcSwap<Settings>>,
     collections: Arc<CollectionsCache>,
     cron: Scheduler,
+    backups: BackupManager,
+    restart_handler: RwLock<Option<RestartHandler>>,
     realtime_broker: Arc<Broker>,
     store: ExpiringStore,
     mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
@@ -93,6 +97,12 @@ impl App {
     /// Creates an unbootstrapped app.
     #[must_use]
     pub fn new(config: Config) -> Self {
+        // The manager is shared by every backup endpoint and the automatic
+        // backup cron so PocketBase's single `@activeBackup` guard is
+        // process-wide. Per-request clones only change the app name used by
+        // generated archive names.
+        let backups = BackupManager::new(config.data_dir.clone());
+
         Self {
             config,
             db: None,
@@ -101,6 +111,8 @@ impl App {
             settings: Arc::new(ArcSwap::from_pointee(Settings::default())),
             collections: Arc::new(CollectionsCache::new()),
             cron: Scheduler::new(),
+            backups,
+            restart_handler: RwLock::new(None),
             realtime_broker: Arc::new(Broker::new()),
             store: ExpiringStore::new(),
             mailer_override: RwLock::new(None),
@@ -138,17 +150,38 @@ impl App {
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
 
+        // PocketBase removes `.pb_temp_to_delete` on every bootstrap
+        // (`core/base.go`): it may hold the previous data directory left
+        // behind by a restore, which is safe to delete only once the restored
+        // database is open again.
+        let temp_dir = self
+            .config
+            .data_dir
+            .join(ferrobase_jobs::backup::TEMP_DIR_NAME);
+        match tokio::fs::remove_dir_all(&temp_dir).await {
+            Ok(()) => {
+                tracing::debug!(path = %temp_dir.display(), "removed backup restore scratch directory")
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %temp_dir.display(), error = %err, "failed to remove backup restore scratch directory")
+            }
+        }
+
         // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
         // cleanup) and the conditional automatic backup job
         // (`settings.backups.cron`, absent by default). Registration never
         // starts the ticker: `serve` calls `start_cron` explicitly, keeping
         // unit-test bootstraps deterministic.
-        let runtime = Arc::new(CronRuntime::new(
-            self.db().clone(),
-            Arc::clone(&self.settings),
-            Arc::clone(&self.collections),
-            &self.config.data_dir,
-        ));
+        let runtime = Arc::new(
+            CronRuntime::new(
+                self.db().clone(),
+                Arc::clone(&self.settings),
+                Arc::clone(&self.collections),
+                &self.config.data_dir,
+            )
+            .with_activity(self.backups.activity().clone()),
+        );
         cron::register_default_jobs(&self.cron, Arc::clone(&runtime))?;
         cron::register_autobackup_job(&self.cron, runtime);
 
@@ -319,6 +352,11 @@ impl App {
     /// The `--encryptionEnv` variable is resolved at save time, so a rotated
     /// key encrypts subsequent writes with the new value.
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
+        // PocketBase validates the model in `App.Save`; the API layer checks
+        // `Settings::validate` first so it can return field-level errors.
+        settings
+            .validate()
+            .map_err(|error| Error::Settings(error.to_string()))?;
         settings
             .save(self.db(), &self.config.settings_encryption())
             .await?;
@@ -386,6 +424,64 @@ impl App {
         *cache = None;
     }
 
+    /// Returns the process-wide backup manager.
+    ///
+    /// Clones share the single-active-operation slot
+    /// ([`BackupManager::activity`]); override the app name per request with
+    /// `with_app_name` so generated archives follow `settings.meta.appName`.
+    #[must_use]
+    pub fn backups(&self) -> &BackupManager {
+        &self.backups
+    }
+
+    /// Prevents the process from touching the data directory any more.
+    ///
+    /// Stops the cron ticker and closes the SQLite writer/read pool. Called by
+    /// the live restore before the `pb_data` swap; after it returns the app can
+    /// only be restarted, not used.
+    pub async fn quiesce_for_restore(&self) {
+        self.cron.stop();
+        if let Some(db) = self.try_db() {
+            db.close().await;
+        }
+    }
+
+    /// Replaces the process-restart step used after a live restore.
+    ///
+    /// Tests use this to observe a restore without replacing the test process;
+    /// production should keep the default (re-exec the server binary).
+    pub fn set_restart_handler(&self, handler: RestartHandler) {
+        *self
+            .restart_handler
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+    }
+
+    /// Restores the default re-exec restart step.
+    pub fn clear_restart_handler(&self) {
+        *self
+            .restart_handler
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Runs the configured restart step after a live restore.
+    ///
+    /// The default implementation logs the outcome and re-executes the current
+    /// binary; a custom [`RestartHandler`] may return instead.
+    pub fn restart_after_restore(&self, outcome: &RestoreOutcome) {
+        let handler = self
+            .restart_handler
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        match handler {
+            Some(handler) => handler(outcome),
+            None => restore::default_restart(outcome),
+        }
+    }
+
     /// Applies the current `settings.backups.cron` to the scheduler.
     ///
     /// No-op before bootstrap (no database to back up); the bootstrap path
@@ -394,12 +490,15 @@ impl App {
         let Some(db) = self.try_db() else {
             return;
         };
-        let runtime = Arc::new(CronRuntime::new(
-            db.clone(),
-            Arc::clone(&self.settings),
-            Arc::clone(&self.collections),
-            &self.config.data_dir,
-        ));
+        let runtime = Arc::new(
+            CronRuntime::new(
+                db.clone(),
+                Arc::clone(&self.settings),
+                Arc::clone(&self.collections),
+                &self.config.data_dir,
+            )
+            .with_activity(self.backups.activity().clone()),
+        );
         cron::register_autobackup_job(&self.cron, runtime);
     }
 

@@ -82,6 +82,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/backups", any(crate::ops_api::backups))
         .route("/api/backups/upload", any(crate::ops_api::backup_upload))
         .route("/api/backups/{key}", any(crate::ops_api::backup_item))
+        .route(
+            "/api/backups/{key}/restore",
+            any(crate::ops_api::backup_restore),
+        )
         .route("/api/logs", any(crate::logs_api::root))
         .route("/api/logs/stats", any(crate::logs_api::root))
         .route("/api/logs/{id}", any(crate::logs_api::item))
@@ -156,7 +160,7 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::records::item),
         )
         .route("/api/batch", any(crate::batch::dispatch))
-        .fallback(not_found)
+        .fallback(fallback_not_found)
         .with_state(app.clone())
         .merge(ui)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -283,9 +287,17 @@ async fn method_not_found() -> Response {
     ApiError::not_found().into_response()
 }
 
-/// PocketBase's catch-all 404 envelope (`ErrFileNotFound`).
-async fn not_found() -> Response {
-    ApiError::file_not_found().into_response()
+/// PocketBase's catch-all 404 for unmatched routes.
+///
+/// The Go router resolves a missing route to `ErrFileNotFound` for `GET`/`HEAD`
+/// (the request may have been a dashboard/static-file lookup) and to the
+/// generic "requested resource wasn't found" envelope for every other method.
+async fn fallback_not_found(request: Request) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        ApiError::file_not_found().into_response()
+    } else {
+        ApiError::not_found().into_response()
+    }
 }
 
 /// PocketBase's default CORS middleware (`apis/middlewares_cors.go`).
@@ -450,6 +462,31 @@ mod tests {
             json!({
                 "status": 404,
                 "message": "File not found.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_post_route_uses_the_generic_404() {
+        let response = test_router()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "status": 404,
+                "message": "The requested resource wasn't found.",
                 "data": {},
             })
         );

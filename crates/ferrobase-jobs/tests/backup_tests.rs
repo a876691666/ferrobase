@@ -9,7 +9,7 @@ use std::path::Path;
 
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::backup::{
-    AUTO_BACKUP_NAME_PREFIX, BackupManager, RestoreOptions, create_zip_from_dir,
+    AUTO_BACKUP_NAME_PREFIX, BackupActivity, BackupManager, RestoreOptions, create_zip_from_dir,
     validate_backup_name,
 };
 use tempfile::TempDir;
@@ -311,6 +311,34 @@ fn restore_round_trip_recovers_the_backed_up_state() {
     manager.cleanup_temp().unwrap();
     assert!(!old_data_dir.exists());
     assert!(!manager.temp_dir().exists());
+}
+
+#[test]
+fn restore_reserved_uses_a_pre_reserved_slot() {
+    let temp = sample_data_dir();
+    let activity = BackupActivity::new();
+    // The API and the automatic backup cron share one slot in production.
+    let api = BackupManager::new(temp.path()).with_activity(activity.clone());
+    let cron = BackupManager::new(temp.path()).with_activity(activity);
+
+    api.create(Some("t1.zip")).unwrap();
+    fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+
+    let guard = api.begin_operation("t1.zip").unwrap();
+    assert_eq!(cron.active_operation().as_deref(), Some("t1.zip"));
+    assert!(matches!(
+        cron.begin_operation("other.zip"),
+        Err(JobsError::Busy(_))
+    ));
+
+    // `restore_reserved` assumes the slot is already held and must not fail
+    // with `Busy` against its own reservation.
+    let report = api.restore_reserved("t1.zip").unwrap();
+    assert_eq!(report.backup, "t1.zip");
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+
+    drop(guard);
+    assert!(cron.active_operation().is_none());
 }
 
 #[test]

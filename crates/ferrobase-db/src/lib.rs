@@ -49,6 +49,9 @@ pub enum Error {
     /// Migration bookkeeping error.
     #[error("migration error: {0}")]
     Migration(String),
+    /// The database handles were closed (e.g. before a backup restore).
+    #[error("database is closed")]
+    Closed,
 }
 
 /// Result alias for this crate.
@@ -131,7 +134,8 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 pub struct Database {
     path: PathBuf,
     read_pool: Pool<SqliteManager>,
-    write: Arc<Mutex<Connection>>,
+    /// `None` once [`Database::close`] released the writer.
+    write: Arc<Mutex<Option<Connection>>>,
 }
 
 impl std::fmt::Debug for Database {
@@ -163,7 +167,7 @@ impl Database {
         Ok(Self {
             path,
             read_pool,
-            write: Arc::new(Mutex::new(write_conn)),
+            write: Arc::new(Mutex::new(Some(write_conn))),
         })
     }
 
@@ -171,6 +175,27 @@ impl Database {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Closes the writer and the read pool.
+    ///
+    /// This is the quiesce step of a live backup restore: after it returns no
+    /// new SQLite connection can be opened and future database calls fail with
+    /// [`Error::Closed`]. Connections that are currently checked out stay
+    /// usable until they are returned to the closed pool, at which point they
+    /// are dropped.
+    ///
+    /// The call is idempotent. Use [`Database::is_closed`] to observe the
+    /// state.
+    pub async fn close(&self) {
+        self.read_pool.close();
+        let mut guard = self.write.lock().await;
+        *guard = None;
+    }
+
+    /// Returns `true` once [`Database::close`] released the handles.
+    pub async fn is_closed(&self) -> bool {
+        self.write.lock().await.is_none()
     }
 
     /// Runs a short, blocking read against a pooled connection.
@@ -192,11 +217,10 @@ impl Database {
             return f(&conn).map_err(Error::Sqlite);
         }
 
-        let conn = self
-            .read_pool
-            .get()
-            .await
-            .map_err(|err| Error::Pool(err.to_string()))?;
+        let conn = self.read_pool.get().await.map_err(|err| match err {
+            deadpool::managed::PoolError::Closed => Error::Closed,
+            other => Error::Pool(other.to_string()),
+        })?;
         f(&conn).map_err(Error::Sqlite)
     }
 
@@ -215,8 +239,9 @@ impl Database {
             return f(&mut conn).map_err(Error::Sqlite);
         }
 
-        let mut conn = self.write.lock().await;
-        f(&mut conn).map_err(Error::Sqlite)
+        let mut guard = self.write.lock().await;
+        let conn = guard.as_mut().ok_or(Error::Closed)?;
+        f(conn).map_err(Error::Sqlite)
     }
 
     /// Starts a dedicated `BEGIN IMMEDIATE` transaction.
@@ -227,6 +252,9 @@ impl Database {
     /// for the batch endpoint, where a sequence of independent HTTP handlers
     /// must share one transaction.
     pub async fn begin_transaction_scope(&self) -> Result<TransactionScope> {
+        if self.is_closed().await {
+            return Err(Error::Closed);
+        }
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -239,7 +267,8 @@ impl Database {
     ///
     /// The closure returns [`Result`]; an `Err` rolls the transaction back.
     pub async fn transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut conn = self.write.lock().await;
+        let mut guard = self.write.lock().await;
+        let conn = guard.as_mut().ok_or(Error::Closed)?;
         let tx = conn.transaction()?;
         let value = f(&tx)?;
         tx.commit()?;
@@ -523,6 +552,29 @@ mod tests {
             .await
             .expect("read");
         assert_eq!(value, "{\"ok\":true}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn close_releases_both_pools_and_is_idempotent() {
+        let dir = temp_dir("close");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        assert!(!db.is_closed().await);
+
+        db.close().await;
+        assert!(db.is_closed().await);
+        assert!(matches!(db.ping().await, Err(Error::Closed)));
+        assert!(matches!(
+            db.with_write(|_| Ok(())).await,
+            Err(Error::Closed)
+        ));
+        assert!(db.begin_transaction_scope().await.is_err());
+
+        // Closing twice is a no-op.
+        db.close().await;
+        assert!(db.is_closed().await);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

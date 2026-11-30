@@ -207,6 +207,128 @@ impl Default for BackupsConfig {
     }
 }
 
+/// PocketBase's `validation_invalid_cron` error code.
+pub const VALIDATION_INVALID_CRON: &str = "validation_invalid_cron";
+
+/// Error message PocketBase's `cron.NewSchedule` produces for an expression
+/// that does not have exactly five space separated segments.
+const INVALID_CRON_SEGMENTS: &str =
+    "invalid cron expression - must be a valid macro or to have exactly 5 space separated segments";
+
+/// A cron expression rejected by [`BackupsConfig`] validation.
+///
+/// Mirrors Go's `checkCronExpression`: the raw parser error is wrapped in a
+/// `validation.NewError("validation_invalid_cron", ...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronValidationError {
+    /// Raw parser message (before PocketBase's `Sentenize`).
+    pub message: String,
+}
+
+impl std::fmt::Display for CronValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CronValidationError {}
+
+impl BackupsConfig {
+    /// Validates `backups.cron` like PocketBase's `BackupsConfig.Validate`.
+    ///
+    /// An empty expression disables auto backups and is valid. A non-empty one
+    /// must parse with the same 5-field grammar (and macros) as the cron
+    /// scheduler.
+    pub fn validate(&self) -> std::result::Result<(), CronValidationError> {
+        if self.cron.is_empty() {
+            return Ok(());
+        }
+
+        // Keep the exact Go parser message (`Schedule::parse` already mirrors
+        // `tools/cron/schedule.go`); only the segment-count case needs the
+        // legacy wording PocketBase's error text uses.
+        match ferrobase_jobs::cron::Schedule::parse(&self.cron) {
+            Ok(_) => Ok(()),
+            Err(ferrobase_jobs::JobsError::Cron(message)) => Err(CronValidationError {
+                message: if message.contains("must be a valid macro or to have exactly 5") {
+                    INVALID_CRON_SEGMENTS.to_owned()
+                } else {
+                    message
+                },
+            }),
+            Err(error) => Err(CronValidationError {
+                message: error.to_string(),
+            }),
+        }
+    }
+}
+
+/// One invalid settings field, in PocketBase's `validation.Errors` shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsValidationError {
+    /// Top-level settings section (`"backups"`).
+    pub section: &'static str,
+    /// Field inside the section (`"cron"`).
+    pub field: &'static str,
+    /// PocketBase validation code (`"validation_invalid_cron"`).
+    pub code: &'static str,
+    /// Safe message, already sentenized (`"Invalid cron expression ..."`).
+    pub message: String,
+}
+
+impl std::fmt::Display for SettingsValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}.{}: {} ({})",
+            self.section, self.field, self.message, self.code
+        )
+    }
+}
+
+impl std::error::Error for SettingsValidationError {}
+
+/// Applies PocketBase's `inflector.Sentenize`: trim, capitalize the first
+/// character and terminate with a period when there is no final punctuation.
+fn sentenize(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+
+    let mut result = String::with_capacity(value.len() + 1);
+    let mut chars = value.chars();
+    if let Some(first) = chars.next() {
+        result.extend(first.to_uppercase());
+        result.push_str(chars.as_str());
+    }
+
+    if !matches!(result.chars().last(), Some('.' | '?' | '!')) {
+        result.push('.');
+    }
+    result
+}
+
+impl Settings {
+    /// Validates the settings the way PocketBase's `Settings.Validate` does.
+    ///
+    /// The only rule implemented so far is `backups.cron`; it is the one that
+    /// a `PATCH /api/settings` can realistically break and the one that would
+    /// otherwise silently disable `__pbAutoBackup__`.
+    pub fn validate(&self) -> std::result::Result<(), SettingsValidationError> {
+        if let Err(error) = self.backups.validate() {
+            return Err(SettingsValidationError {
+                section: "backups",
+                field: "cron",
+                code: VALIDATION_INVALID_CRON,
+                message: sentenize(&error.message),
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// UI/branding metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -773,6 +895,36 @@ mod tests {
         assert_eq!(loaded.meta.app_name, "Acme");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn cron_validation_matches_go_errors() {
+        let mut settings = Settings::default();
+        assert!(
+            settings.validate().is_ok(),
+            "empty cron disables auto backups"
+        );
+
+        settings.backups.cron = "@daily".to_owned();
+        assert!(settings.validate().is_ok(), "macros are valid");
+
+        settings.backups.cron = "invalid".to_owned();
+        let error = settings.validate().expect_err("invalid cron");
+        assert_eq!(error.section, "backups");
+        assert_eq!(error.field, "cron");
+        assert_eq!(error.code, VALIDATION_INVALID_CRON);
+        assert_eq!(
+            error.message,
+            "Invalid cron expression - must be a valid macro or to have exactly 5 space separated segments."
+        );
+
+        // Go's segment text is sentenized by `safeErrorsData`.
+        settings.backups.cron = "99 * * * *".to_owned();
+        let error = settings.validate().expect_err("out of range");
+        assert_eq!(
+            error.message,
+            "Invalid segment value - must be between the min and max of the segment."
+        );
     }
 
     #[tokio::test]

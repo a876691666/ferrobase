@@ -813,3 +813,26 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `JobsError::BackupStorage`; download the archive into `pb_data/backups` and
   restore it with a local manager until the S3 download-then-restore flow is
   ported. `/api/backups/{key}/restore` is still unmounted (pre-existing).
+
+## 2026-11-30 — M5 backup restore and cron validation
+
+- `POST /api/backups/{key}/restore`: superuser only, Go `400` envelopes for a
+  missing key and for a busy backup/restore slot, `204` then a background
+  restore that stops cron, closes the SQLite pools, swaps `pb_data` and
+  re-execs the server. Windows returns a documented `400` before touching the
+  data directory.
+- One process-wide `BackupActivity` now guards API create/restore/delete and
+  `__pbAutoBackup__`; deleting the archive a restore is reading answers Go's
+  `400`.
+- `PATCH /api/settings` validates `backups.cron` like Go's
+  `checkCronExpression` (`validation_invalid_cron`, exact sentenized text) and
+  leaves the previous schedule and `__pbAutoBackup__` job untouched on failure.
+  Cron parser errors now mirror `tools/cron/schedule.go`.
+- Tests: missing/busy/auth/method/404 restore envelopes, invalid-cron
+  envelopes, live restore on a disposable data dir with an injected restart
+  handler, and `Database::close`. Compared against a locally built PocketBase
+  v0.42.3 oracle on isolated data dirs: every restore and cron-validation
+  status/body is byte-identical (401/403/400/404/204), and the default
+  re-exec restart was exercised end-to-end against a running Ferrobase server.
+- Known gap left as-is: `POST /api/backups` answers `200` + backup metadata
+  where Go answers `204`, and does not accept the optional `name` body.

@@ -1,13 +1,14 @@
 //! Superuser operations endpoints: cron list and backups.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::{App, RestoreOutcome};
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::backup::{BackupManager, is_valid_api_backup_name};
 
@@ -412,6 +413,141 @@ fn missing_uploaded_file() -> ApiError {
             "message": "Cannot be blank.",
         }),
     )
+}
+
+/// Grace period between the `204` and the destructive part of a restore.
+const RESTORE_RESPONSE_GRACE: Duration = Duration::from_secs(1);
+
+/// `POST /api/backups/{key}/restore` — `400` when another operation is active.
+const BUSY_MESSAGE: &str =
+    "Try again later - another backup/restore process has already been started.";
+
+/// `POST /api/backups/{key}/restore` — `400` for an unknown/invalid key.
+const MISSING_BACKUP_MESSAGE: &str = "Missing or invalid backup file.";
+
+/// `POST /api/backups/{key}/restore` — restores a backup and restarts the app.
+///
+/// # Semantics
+///
+/// Mirrors `apis/backup.go` (`backupRestore`):
+///
+/// - superuser only; a guest gets `401` and a non-superuser token `403`;
+/// - a non-`POST` method is PocketBase's `404`: `GET`/`HEAD` use the
+///   `"File not found."` static-file envelope, other methods the generic
+///   `"The requested resource wasn't found."`;
+/// - `400 {"message":"Try again later - another backup/restore process has
+///   already been started."}` when the shared backup/restore slot is taken (the
+///   busy check comes first, exactly like Go);
+/// - `400 {"message":"Missing or invalid backup file."}` when the key does not
+///   name a file in the backups directory (this also rejects path traversal);
+/// - otherwise `204` and the restore runs in the background.
+///
+/// # Safety
+///
+/// The running process owns open SQLite pools, so the background task
+/// **quiesces** before touching the data directory:
+///
+/// 1. reserve the operation slot synchronously (so concurrent restores and
+///    backups answer `400` immediately instead of racing);
+/// 2. wait [`RESTORE_RESPONSE_GRACE`] so the `204` reaches the client;
+/// 3. stop the cron ticker and close the SQLite writer/read pool
+///    ([`App::quiesce_for_restore`]);
+/// 4. run the two-phase `pb_data` swap from `ferrobase-jobs` (extract to
+///    `.pb_temp_to_delete`, move the old content aside, move the extracted
+///    content in, revert on failure);
+/// 5. re-execute the server binary with the same arguments and environment
+///    (`core/backup_restore.go`'s `App.Restart`). The new process bootstraps
+///    from the restored directory and removes the temporary old-data folder.
+///
+/// Between steps 3 and 5 the app cannot serve database-backed requests; that
+/// window is a few milliseconds. A request that was already inside the
+/// database layer keeps using the old inode (on Unix), so it cannot corrupt the
+/// restored files. Windows is refused with a documented `400` before any file
+/// is moved because its filesystem cannot rename an open database.
+///
+/// Tests replace the restart step with [`App::set_restart_handler`] so the test
+/// process survives; the default handler re-execs or exits.
+pub(crate) async fn backup_restore(
+    State(app): State<Arc<App>>,
+    Path(key): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+    match *request.method() {
+        Method::POST => {}
+        // CORS preflight is normally answered by the middleware before the
+        // handler; keep the branch for direct dispatches.
+        Method::OPTIONS => return StatusCode::NO_CONTENT.into_response(),
+        // PocketBase's missing-route fallback: GET/HEAD look like a static
+        // file lookup and answer `File not found.`, everything else the
+        // generic "requested resource wasn't found" envelope.
+        Method::GET | Method::HEAD => return ApiError::file_not_found().into_response(),
+        _ => return ApiError::not_found().into_response(),
+    }
+
+    // `core/backup_restore.go` refuses on Windows *inside* the restore; doing
+    // it in the handler is safer: a doomed restore never touches `pb_data`.
+    if cfg!(windows) {
+        return ApiError::bad_request("Restore is not supported on Windows.").into_response();
+    }
+
+    let manager = app
+        .backups()
+        .clone()
+        .with_app_name(app.settings().meta.app_name.clone());
+
+    // Go checks the active operation before the file existence, so a busy
+    // instance answers `400` even for a missing key.
+    if manager.active_operation().is_some() {
+        return ApiError::bad_request(BUSY_MESSAGE).into_response();
+    }
+
+    // Reserve the slot before replying so two concurrent restores cannot both
+    // receive `204` (Go has a race there: both pass the `Store().Has` check and
+    // the loser only logs a background error).
+    let guard = match manager.begin_operation(&key) {
+        Ok(guard) => guard,
+        Err(JobsError::Busy(_)) => return ApiError::bad_request(BUSY_MESSAGE).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, backup = %key, "failed to reserve the backup restore slot");
+            return ApiError::internal("Failed to start the backup restore.").into_response();
+        }
+    };
+
+    // `exists` validates the key as well, so `../x` and absolute paths are a
+    // missing backup rather than a filesystem access.
+    if !manager.exists(&key) {
+        drop(guard);
+        return ApiError::bad_request(MISSING_BACKUP_MESSAGE).into_response();
+    }
+
+    let restore_app = Arc::clone(&app);
+    tokio::spawn(async move {
+        // Hold the reservation for the whole background operation: a second
+        // restore/create request answers `400` while this task runs.
+        let _guard = guard;
+
+        tokio::time::sleep(RESTORE_RESPONSE_GRACE).await;
+        tracing::info!(backup = %key, "live backup restore started; quiescing the process");
+        restore_app.quiesce_for_restore().await;
+
+        let outcome = match manager.restore_reserved(&key) {
+            Ok(report) => RestoreOutcome::Restored(report),
+            Err(error) => {
+                tracing::error!(backup = %key, %error, "live backup restore failed");
+                RestoreOutcome::Failed {
+                    backup: key.clone(),
+                    error: error.to_string(),
+                }
+            }
+        };
+
+        restore_app.restart_after_restore(&outcome);
+    });
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]
