@@ -1081,7 +1081,10 @@ mod tests {
             "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)"
         );
         assert_eq!(value["data"], json!({}));
-        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        // A 500 is transient, so the default retry policy (4 attempts with
+        // exponential backoff) sends the upload four times before reporting
+        // the last error.
+        assert_eq!(server.requests.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]
