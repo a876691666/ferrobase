@@ -101,8 +101,11 @@
 //!   [`ThumbOptions`].
 //! - Local `.attrs` sidecars omit the MD5 field (Go computes it but never
 //!   verifies it on read).
-//! - View-collection file fallback (`FindRecordByViewFile`) is not part of this
-//!   crate because it needs collection metadata.
+//! - View-collection file resolution (`FindRecordByViewFile`) is not part of
+//!   this crate because it needs collection metadata; `ferrobase-api` owns the
+//!   equivalent (`files::serve` + `view_query::resolve_view_file_field` /
+//!   `view_query::find_view_file_record`) and passes the resolved base
+//!   collection/record into the same [`Storage`] read/thumbnail APIs.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]

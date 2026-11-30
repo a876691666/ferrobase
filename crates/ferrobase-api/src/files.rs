@@ -128,12 +128,26 @@ pub(crate) async fn serve(
         }
     };
 
-    let Some(field) = collection.fields.iter().find(|field| {
-        field.field_type == FieldType::File && file_field_contains(field, &record, &filename)
-    }) else {
-        // Go's `download` reports a missing record/file-field with
-        // `NotFoundError("", ...)`, i.e. the generic 404 message.
-        return ApiError::not_found().into_response();
+    // Where the bytes live. For ordinary collections that is the record
+    // itself; for views PocketBase serves the underlying base record's file
+    // (`apis/file.go` + `core.FindRecordByViewFile`), which may have a
+    // different collection and record id.
+    let (field, files_collection_id, files_record_id) = if collection.is_view() {
+        let Some(source) = view_file_source(&app, &collection, &record, &filename).await else {
+            // Any resolution failure is Go's generic 404 (the error is only
+            // surfaced through the wrapped `FindRecordByViewFile` error).
+            return ApiError::not_found().into_response();
+        };
+        (source.field, source.collection_id, source.record_id)
+    } else {
+        let Some(field) = collection.fields.iter().find(|field| {
+            field.field_type == FieldType::File && file_field_contains(field, &record, &filename)
+        }) else {
+            // Go's `download` reports a missing record/file-field with
+            // `NotFoundError("", ...)`, i.e. the generic 404 message.
+            return ApiError::not_found().into_response();
+        };
+        (field.clone(), collection.id.clone(), record_id.clone())
     };
 
     let protected = field
@@ -192,7 +206,11 @@ pub(crate) async fn serve(
     // thumbnail for the image types it knows how to re-encode. A valid but
     // unservable/undecodable thumb silently falls back to the original file.
     let original = match storage
-        .attributes(collection.id.clone(), record_id.clone(), filename.clone())
+        .attributes(
+            files_collection_id.clone(),
+            files_record_id.clone(),
+            filename.clone(),
+        )
         .await
     {
         Ok(attributes) => attributes,
@@ -204,8 +222,8 @@ pub(crate) async fn serve(
         && matches!(
             storage
                 .ensure_thumb(
-                    collection.id.clone(),
-                    record_id.clone(),
+                    files_collection_id.clone(),
+                    files_record_id.clone(),
                     filename.clone(),
                     *size,
                     Default::default(),
@@ -215,8 +233,8 @@ pub(crate) async fn serve(
         )
         && let Ok(file) = storage
             .read_thumb(
-                collection.id.clone(),
-                record_id.clone(),
+                files_collection_id.clone(),
+                files_record_id.clone(),
                 filename.clone(),
                 *size,
             )
@@ -227,7 +245,11 @@ pub(crate) async fn serve(
     let file = match thumb_file {
         Some(file) => file,
         None => match storage
-            .read(collection.id.clone(), record_id.clone(), filename.clone())
+            .read(
+                files_collection_id.clone(),
+                files_record_id.clone(),
+                filename.clone(),
+            )
             .await
         {
             Ok(file) => file,
@@ -749,6 +771,73 @@ fn file_field_contains(
     }
 }
 
+/// Whether a view record's field value mentions `filename`.
+///
+/// Ferrobase materializes view fields from the SQLite view column types, so a
+/// multi-value file column arrives as the raw JSON-array string rather than
+/// the `[]string` Go's materialized `FileField` produces. Accept both shapes
+/// (and the array shape for completeness).
+fn record_value_contains(value: Option<&Value>, filename: &str) -> bool {
+    match value {
+        Some(Value::String(value)) => {
+            value == filename
+                || serde_json::from_str::<Vec<String>>(value)
+                    .is_ok_and(|values| values.iter().any(|value| value == filename))
+        }
+        Some(Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(filename)),
+        _ => false,
+    }
+}
+
+/// Base record + file field that back a view-collection file request.
+struct ViewFileSource {
+    /// Base collection's file field (options such as `protected`/`thumbs` are
+    /// inherited by Go's view field clone, so they are authoritative here).
+    field: ferrobase_schema::Field,
+    /// Id of the collection that physically stores the file.
+    collection_id: String,
+    /// Id of the base record that stores the file.
+    record_id: String,
+}
+
+/// Resolves which base record/file a view-collection download must serve.
+///
+/// Mirrors `apis/file.go:download`: `Record.FindFileFieldByFile` picks the
+/// first view *file* field containing the filename, then
+/// `FindRecordByViewFile` maps that field back to the source base record.
+async fn view_file_source(
+    app: &App,
+    view: &ferrobase_schema::Collection,
+    record: &serde_json::Map<String, Value>,
+    filename: &str,
+) -> Option<ViewFileSource> {
+    let collections = app.collections();
+    for field in &view.fields {
+        if !record_value_contains(record.get(&field.name), filename) {
+            continue;
+        }
+        let Some(source) =
+            crate::view_query::resolve_view_file_field(view, &collections, &field.name)
+        else {
+            // Computed/aggregated columns have no source collection field, so
+            // they can never be file fields in Go either.
+            continue;
+        };
+        if source.field.field_type != FieldType::File {
+            continue;
+        }
+        // From here Go has committed to this field: a missing/ambiguous base
+        // record is a 404, not a fallback to the next field.
+        let record_id = crate::view_query::find_view_file_record(app, &source, filename).await?;
+        return Some(ViewFileSource {
+            field: source.field,
+            collection_id: source.collection.id,
+            record_id,
+        });
+    }
+    None
+}
+
 /// Returns the first decoded `?name=` query value, like Go's `URL.Query().Get`.
 fn query_value(request: &Request, name: &str) -> Option<String> {
     let query = request.uri().query()?;
@@ -1104,6 +1193,66 @@ mod tests {
         let filename = save_file(server, &collection, record_id, "notes.txt", TEXT_BODY);
         seed_record(&server.app, &collection, record_id, &filename, None).await;
         (collection, filename)
+    }
+
+    /// Creates a view collection over `query` and returns the persisted copy.
+    async fn create_view(
+        app: &App,
+        name: &str,
+        query: &str,
+        view_rule: Option<&str>,
+    ) -> Arc<Collection> {
+        let mut view = Collection::new_view(name);
+        view.view_options_mut().expect("view options").view_query = query.to_owned();
+        view.view_rule = view_rule.map(str::to_owned);
+        app.save_collection(&mut view, None)
+            .await
+            .expect("save view");
+        app.collection(name).expect("persisted view")
+    }
+
+    /// Asserts a view-collection file response is identical (status, served
+    /// headers and bytes) to the base-collection response.
+    async fn assert_view_matches_base(
+        server: &TestServer,
+        method: Method,
+        view_uri: &str,
+        base_uri: &str,
+        request_headers: &[(&str, &str)],
+    ) {
+        let view = send(server, method.clone(), view_uri, request_headers).await;
+        let base = send(server, method, base_uri, request_headers).await;
+        assert_eq!(view.status(), base.status(), "status for {view_uri}");
+        for name in [
+            "content-type",
+            "content-disposition",
+            "cache-control",
+            "last-modified",
+            "accept-ranges",
+            "content-length",
+            "content-range",
+            "etag",
+            "content-security-policy",
+            "x-frame-options",
+        ] {
+            let header_name = HeaderName::from_static(name);
+            assert_eq!(
+                header(&view, header_name.clone()),
+                header(&base, header_name),
+                "{name} for {view_uri}"
+            );
+        }
+        assert_eq!(
+            read_body(view).await,
+            read_body(base).await,
+            "body for {view_uri}"
+        );
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(PNG_BASE64)
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1923,5 +2072,406 @@ mod tests {
             Some(format!("attachment; filename=\"{text_name}\"").as_str())
         );
         assert_eq!(read_body(response).await, TEXT_BODY);
+    }
+
+    #[tokio::test]
+    async fn view_file_serves_the_base_bytes_and_headers() {
+        let server = test_server("view-basic").await;
+        let (base, filename) = text_fixture(&server, "view_docs_base").await;
+        let view = create_view(
+            &server.app,
+            "view_docs",
+            &format!("select id, title, doc from {}", base.name),
+            Some(""),
+        )
+        .await;
+
+        let view_uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", view.name);
+        let base_uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", base.name);
+
+        // Full body, HEAD, ranges, unsatisfiable ranges and conditional
+        // requests all match the base collection byte-for-byte and
+        // header-for-header.
+        let scenarios: Vec<(Method, Vec<(&str, &str)>)> = vec![
+            (Method::GET, vec![]),
+            (Method::HEAD, vec![]),
+            (Method::GET, vec![("range", "bytes=0-4")]),
+            (Method::GET, vec![("range", "bytes=-5")]),
+            (Method::GET, vec![("range", "bytes=99-")]),
+            (Method::GET, vec![("if-modified-since", MODIFIED_HTTP)]),
+            (Method::GET, vec![("if-none-match", "*")]),
+            (Method::GET, vec![("if-match", "\"nope\"")]),
+            (Method::GET, vec![("if-unmodified-since", EARLIER_HTTP)]),
+        ];
+        for (method, headers) in scenarios {
+            assert_view_matches_base(&server, method, &view_uri, &base_uri, &headers).await;
+        }
+
+        // Sanity-check the resolved representation directly: the bytes and
+        // validators come from the base record's stored file.
+        let response = send_get(&server, &view_uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+        assert_eq!(header(&response, header::ETAG), None);
+        assert_eq!(read_body(response).await, TEXT_BODY);
+    }
+
+    #[tokio::test]
+    async fn view_file_resolves_renamed_nested_and_multi_fields() {
+        let server = test_server("view-renamed").await;
+        let base = create_collection(&server.app, "view_rename_base", false, false, &[]).await;
+        let record_id = "rec_view_rename1";
+        let filename = save_file(&server, &base, record_id, "renamed.txt", TEXT_BODY);
+        seed_record(&server.app, &base, record_id, &filename, None).await;
+
+        // Renamed single-value file field.
+        let renamed = create_view(
+            &server.app,
+            "view_rename_one",
+            &format!("select id, title, doc as attachment from {}", base.name),
+            Some(""),
+        )
+        .await;
+        assert!(
+            renamed.field("attachment").is_some(),
+            "the view field keeps the query alias"
+        );
+        let response = send_get(
+            &server,
+            &format!("/api/files/{}/{record_id}/{filename}", renamed.name),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, TEXT_BODY);
+
+        // Nested view: inner view over the base, outer view over the inner.
+        let inner = create_view(
+            &server.app,
+            "view_rename_inner",
+            &format!("select id, title, doc from {}", base.name),
+            Some(""),
+        )
+        .await;
+        let outer = create_view(
+            &server.app,
+            "view_rename_outer",
+            &format!("select id, doc from {}", inner.name),
+            Some(""),
+        )
+        .await;
+        let response = send_get(
+            &server,
+            &format!("/api/files/{}/{record_id}/{filename}", outer.name),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, TEXT_BODY);
+
+        // Multi-value file field, renamed in the view.
+        let mut multi = Collection::new_base("view_multi_base");
+        multi.add_field(Field::text("title"));
+        multi.add_field(
+            Field::file("gallery", 0)
+                .with_option("maxSelect", json!(3))
+                .with_option("thumbs", json!(["100x100"])),
+        );
+        multi.view_rule = Some(String::new());
+        server
+            .app
+            .save_collection(&mut multi, None)
+            .await
+            .expect("save multi collection");
+        let multi = server.app.collection("view_multi_base").expect("multi");
+        let multi_record = "rec_view_multi1";
+        let png = png_bytes();
+        let first = save_file(&server, &multi, multi_record, "first.png", &png);
+        let second = save_file(&server, &multi, multi_record, "second.png", &png);
+        let sql = format!(
+            "INSERT INTO {} (`id`, `gallery`) VALUES (?1, ?2)",
+            quote_identifier(&multi.name)
+        );
+        let gallery = serde_json::to_string(&[&first, &second]).unwrap();
+        server
+            .app
+            .db()
+            .with_write(move |conn| conn.execute(&sql, rusqlite::params![multi_record, gallery]))
+            .await
+            .expect("seed multi record");
+
+        let multi_view = create_view(
+            &server.app,
+            "view_rename_many",
+            "select id, gallery as pics from view_multi_base",
+            Some(""),
+        )
+        .await;
+        for name in [&first, &second] {
+            let response = send_get(
+                &server,
+                &format!("/api/files/{}/{multi_record}/{name}", multi_view.name),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(read_body(response).await, png, "{name}");
+        }
+        // A filename that no base row references is a generic 404.
+        assert_not_found(
+            send_get(
+                &server,
+                &format!("/api/files/{}/{multi_record}/missing.png", multi_view.name),
+            )
+            .await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn view_file_thumbnails_use_the_base_file_field_options() {
+        let server = test_server("view-thumb").await;
+        let base =
+            create_collection(&server.app, "view_thumb_base", false, false, &["100x100"]).await;
+        let record_id = "rec_view_thumb1";
+        let png = png_bytes();
+        let filename = save_file(&server, &base, record_id, "image.png", &png);
+        seed_record(&server.app, &base, record_id, &filename, None).await;
+        let view = create_view(
+            &server.app,
+            "view_thumb",
+            "select id, doc from view_thumb_base",
+            Some(""),
+        )
+        .await;
+        let uri = format!("/api/files/{}/{record_id}/{filename}", view.name);
+
+        // The thumb allow-list and storage path come from the base field, so
+        // the generated preview lands in the base record's `thumbs_` dir.
+        let response = send_get(&server, &format!("{uri}?thumb=100x100")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let thumb_name = format!("100x100_{filename}");
+        assert_eq!(
+            header(&response, header::CONTENT_DISPOSITION),
+            Some(format!("inline; filename=\"{thumb_name}\"").as_str())
+        );
+        assert_eq!(header(&response, header::CONTENT_TYPE), Some("image/png"));
+        let thumb_body = read_body(response).await;
+        assert!(!thumb_body.is_empty());
+        assert_ne!(thumb_body, png);
+        let thumb_path = storage_root(&server.data_dir)
+            .join(&base.id)
+            .join(record_id)
+            .join(format!("thumbs_{filename}"))
+            .join(&thumb_name);
+        assert!(thumb_path.exists(), "thumbnail stored in the base path");
+
+        // Unlisted sizes fall back to the original bytes and metadata, like
+        // the base-collection handler.
+        let response = send_get(&server, &format!("{uri}?thumb=999x999")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, header::CONTENT_DISPOSITION),
+            Some(format!("inline; filename=\"{filename}\"").as_str())
+        );
+        assert_eq!(
+            header(&response, header::LAST_MODIFIED),
+            Some(MODIFIED_HTTP)
+        );
+        assert_eq!(read_body(response).await, png);
+    }
+
+    #[tokio::test]
+    async fn protected_view_file_uses_the_view_rule_and_file_token() {
+        let server = test_server("view-protected").await;
+        let (base, record_id, filename, token_key) = protected_fixture(
+            &server,
+            "view_prot_base",
+            true,
+            Some("@request.auth.id != ''"),
+        )
+        .await;
+        let view = create_view(
+            &server.app,
+            "view_prot",
+            &format!("select id, title, doc from {}", base.name),
+            Some("@request.auth.id != ''"),
+        )
+        .await;
+        let uri = format!("/api/files/{}/{record_id}/{filename}", view.name);
+
+        // Go evaluates the *view* record against the *view* collection's rule;
+        // without a file token the protected file is hidden.
+        assert_not_found(
+            send_get(&server, &uri).await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+
+        let auth_options = base.options.as_auth().expect("auth options");
+        let token = ferrobase_auth::file_token::sign_file_token(
+            &record_id,
+            &base.id,
+            &token_key,
+            &auth_options.file_token.secret,
+            Duration::from_secs(180),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+        let authorized = format!("{uri}?token={token}");
+        let response = send_get(&server, &authorized).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, b"top secret\n");
+
+        // A nil view rule is superusers-only, even for a valid file token.
+        let view = set_view_rule(&server.app, &view, None).await;
+        assert_not_found(
+            send_get(&server, &authorized).await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+        let _ = view;
+
+        // An empty (public) rule serves the protected base file to guests.
+        let view = create_view(
+            &server.app,
+            "view_prot_public",
+            "select id, title, doc from view_prot_base",
+            Some(""),
+        )
+        .await;
+        let response = send_get(
+            &server,
+            &format!("/api/files/{}/{record_id}/{filename}", view.name),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, b"top secret\n");
+    }
+
+    #[tokio::test]
+    async fn view_file_missing_resources_use_go_404() {
+        let server = test_server("view-missing").await;
+        let (base, filename) = text_fixture(&server, "view_missing_base").await;
+        let view = create_view(
+            &server.app,
+            "view_missing",
+            &format!("select id, title, doc from {}", base.name),
+            Some(""),
+        )
+        .await;
+
+        // Unknown collection keeps the collection-middleware message.
+        assert_not_found(
+            send_get(
+                &server,
+                &format!("/api/files/view_absent/{TEXT_RECORD}/{filename}"),
+            )
+            .await,
+            "Missing or invalid collection context.",
+        )
+        .await;
+
+        // Unknown view record / unknown filename / a record the view query
+        // filters out all use the generic 404.
+        for uri in [
+            format!("/api/files/{}/aaaaaaaaaaaaaaa/{filename}", view.name),
+            format!("/api/files/{}/{TEXT_RECORD}/missing.txt", view.name),
+        ] {
+            assert_not_found(
+                send_get(&server, &uri).await,
+                "The requested resource wasn't found.",
+            )
+            .await;
+        }
+        let filtered = create_view(
+            &server.app,
+            "view_missing_filtered",
+            &format!(
+                "select id, title, doc from {} where title = 'nope'",
+                base.name
+            ),
+            Some(""),
+        )
+        .await;
+        assert_not_found(
+            send_get(
+                &server,
+                &format!("/api/files/{}/{TEXT_RECORD}/{filename}", filtered.name),
+            )
+            .await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+
+        // A computed/renamed text column is not a file field source in Go.
+        let computed = create_view(
+            &server.app,
+            "view_missing_computed",
+            &format!("select id, cast(doc as text) as doc from {}", base.name),
+            Some(""),
+        )
+        .await;
+        assert_not_found(
+            send_get(
+                &server,
+                &format!("/api/files/{}/{TEXT_RECORD}/{filename}", computed.name),
+            )
+            .await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+
+        // The view record still advertises the filename but the base bytes
+        // are gone: Go reports the storage error as the generic 404.
+        let stored = storage_root(&server.data_dir)
+            .join(&base.id)
+            .join(TEXT_RECORD)
+            .join(&filename);
+        std::fs::remove_file(stored).expect("remove stored file");
+        assert_not_found(
+            send_get(
+                &server,
+                &format!("/api/files/{}/{TEXT_RECORD}/{filename}", view.name),
+            )
+            .await,
+            "The requested resource wasn't found.",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn view_file_ambiguous_filename_serves_the_first_base_row() {
+        let server = test_server("view-ambiguous").await;
+        let base = create_collection(&server.app, "view_amb_base", false, false, &[]).await;
+        let first = "rec_amb_first01";
+        let second = "rec_amb_second1";
+        let stored = save_file(&server, &base, first, "dup.txt", TEXT_BODY);
+        // Both base rows advertise the same filename; only the first one owns
+        // the bytes. Go resolves with `LIMIT 1` and no `ORDER BY`.
+        seed_record(&server.app, &base, first, &stored, None).await;
+        seed_record(&server.app, &base, second, &stored, None).await;
+        let view = create_view(
+            &server.app,
+            "view_amb",
+            "select id, doc from view_amb_base",
+            Some(""),
+        )
+        .await;
+
+        for record in [first, second] {
+            let response = send_get(
+                &server,
+                &format!("/api/files/{}/{record}/{stored}", view.name),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{record}");
+            assert_eq!(read_body(response).await, TEXT_BODY, "{record}");
+        }
     }
 }

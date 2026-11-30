@@ -1,0 +1,436 @@
+{
+  "schema": 1,
+  "description": "View-collection file serving parity: GET/HEAD/Range/304/412 on a view record download resolves to the base record bytes, including renamed and multi-value file fields, protected base files evaluated against the view collection rule plus file tokens, and missing view/record/file shapes.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_view_base",
+      "method": "DELETE",
+      "path": "/api/collections/compat_view_base",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_view_base",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_view_base",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "doc",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "thumbs": []
+          },
+          {
+            "name": "gallery",
+            "type": "file",
+            "maxSelect": 3,
+            "maxSize": 1024,
+            "thumbs": []
+          },
+          {
+            "name": "secret",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "protected": true,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_view_one",
+      "method": "DELETE",
+      "path": "/api/collections/compat_view_one",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_view_one",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_view_one",
+        "type": "view",
+        "viewQuery": "SELECT id, title, doc, gallery, secret FROM compat_view_base",
+        "listRule": "",
+        "viewRule": ""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_view_renamed",
+      "method": "DELETE",
+      "path": "/api/collections/compat_view_renamed",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_view_renamed",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_view_renamed",
+        "type": "view",
+        "viewQuery": "SELECT id, title, doc AS attachment, gallery AS pics FROM compat_view_base",
+        "listRule": "",
+        "viewRule": ""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_view_denied",
+      "method": "DELETE",
+      "path": "/api/collections/compat_view_denied",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_view_denied",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_view_denied",
+        "type": "view",
+        "viewQuery": "SELECT id, title, secret FROM compat_view_base",
+        "listRule": "",
+        "viewRule": null
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_view_auth",
+      "method": "DELETE",
+      "path": "/api/collections/compat_view_auth",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_view_auth",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_view_auth",
+        "type": "view",
+        "viewQuery": "SELECT id, title, secret FROM compat_view_base",
+        "listRule": "",
+        "viewRule": "@request.auth.id != \"\""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "upload_compat_view_record",
+      "method": "POST",
+      "path": "/api/collections/compat_view_base/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "title": "viewcase"
+        },
+        "files": [
+          {
+            "field": "doc",
+            "filename": "view.txt",
+            "content": "view file body 0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "content_type": "text/plain"
+          },
+          {
+            "field": "gallery",
+            "filename": "gallery-a.txt",
+            "content": "gallery a\n",
+            "content_type": "text/plain"
+          },
+          {
+            "field": "gallery",
+            "filename": "gallery-b.txt",
+            "content": "gallery b\n",
+            "content_type": "text/plain"
+          },
+          {
+            "field": "secret",
+            "filename": "secret.txt",
+            "content": "protected view secret\n",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "view_record_id": "id",
+        "view_doc": "doc",
+        "view_gallery_first": "gallery.0",
+        "view_gallery_second": "gallery.1",
+        "view_secret": "secret"
+      }
+    },
+    {
+      "name": "create_view_file_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "view-file@example.com",
+        "password": "view-file-pass-123",
+        "passwordConfirm": "view-file-pass-123",
+        "name": "View File User"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "login_view_file_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "view-file@example.com",
+        "password": "view-file-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "view_user_token": "token"
+      }
+    },
+    {
+      "name": "view_file_token",
+      "method": "POST",
+      "path": "/api/files/token",
+      "headers": {
+        "Authorization": "Bearer ${view_user_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "view_file_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "view_files.get",
+      "description": "The view record URL serves the base record bytes with the base file metadata.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.head",
+      "description": "HEAD on a view file keeps the metadata but sends no body.",
+      "method": "HEAD",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 200,
+      "compare_body": "none"
+    },
+    {
+      "name": "view_files.range",
+      "description": "Range on a view file slices the base bytes.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 206,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=0-9"
+      }
+    },
+    {
+      "name": "view_files.not_modified",
+      "description": "If-Modified-Since uses the base file mtime: bodyless 304.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 304,
+      "compare_body": "none",
+      "headers": {
+        "If-Modified-Since": "Mon, 01 Jan 2035 00:00:00 GMT"
+      },
+      "compare_headers": []
+    },
+    {
+      "name": "view_files.if_none_match",
+      "description": "If-None-Match: * matches the served representation: 304.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 304,
+      "compare_body": "none",
+      "headers": {
+        "If-None-Match": "*"
+      },
+      "compare_headers": []
+    },
+    {
+      "name": "view_files.precondition_failed",
+      "description": "If-Match mismatch on a view file: Go's 412 envelope.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}",
+      "expected_status": 412,
+      "compare_body": "json",
+      "headers": {
+        "If-Match": "\"nope\""
+      }
+    },
+    {
+      "name": "view_files.renamed_field",
+      "description": "A view field aliased `doc AS attachment` still resolves the file by filename.",
+      "method": "GET",
+      "path": "/api/files/compat_view_renamed/${view_record_id}/${view_doc}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.multi_first",
+      "description": "Multi-value file field aliased `gallery AS pics`: first stored file.",
+      "method": "GET",
+      "path": "/api/files/compat_view_renamed/${view_record_id}/${view_gallery_first}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.multi_second",
+      "description": "Multi-value file field aliased `gallery AS pics`: second stored file.",
+      "method": "GET",
+      "path": "/api/files/compat_view_renamed/${view_record_id}/${view_gallery_second}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.thumb_falls_back_for_text",
+      "description": "A non-image file with a valid ?thumb size silently serves the original.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_doc}?thumb=100x100",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.protected_public_rule",
+      "description": "Protected base file through a view with an empty viewRule: guest 200.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/${view_secret}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.protected_nil_rule",
+      "description": "Protected base file through a view with a nil viewRule: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_view_denied/${view_record_id}/${view_secret}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "view_files.protected_auth_rule_guest",
+      "description": "Protected base file through an auth-only view rule without a token: 404.",
+      "method": "GET",
+      "path": "/api/files/compat_view_auth/${view_record_id}/${view_secret}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "view_files.protected_auth_rule_token",
+      "description": "Protected base file through a view rule satisfied by the file-token record: 200.",
+      "method": "GET",
+      "path": "/api/files/compat_view_auth/${view_record_id}/${view_secret}?token=${view_file_token}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "view_files.missing_filename",
+      "description": "Unknown filename on an existing view record: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/${view_record_id}/missing.txt",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "view_files.missing_record",
+      "description": "Unknown record id in an existing view collection: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_view_one/aaaaaaaaaaaaaaa/${view_doc}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "view_files.missing_collection",
+      "description": "Unknown collection keeps the collection-middleware 404 message.",
+      "method": "GET",
+      "path": "/api/files/compat_view_nope/${view_record_id}/${view_doc}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "view_files.base_unchanged",
+      "description": "Ordinary base-collection serving is untouched.",
+      "method": "GET",
+      "path": "/api/files/compat_view_base/${view_record_id}/${view_doc}",
+      "expected_status": 200,
+      "compare_body": "text"
+    }
+  ]
+}
