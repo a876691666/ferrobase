@@ -649,12 +649,13 @@ async fn create(
         return validation_errors(constraint_errors, "Failed to create record.").into_response();
     }
     // Hash only after validation succeeded; a hash error must abort before the
-    // write so a plain-text password can never be persisted.
-    let password_submitted = auth_form.password.is_some();
-    if let Err(error) = hash_password_before_write(
+    // write so a plain-text password can never be persisted. Every
+    // `password`-type field is hashed, not just the auth `password` column.
+    let submitted_passwords = submitted_password_fields(&collection, &data);
+    if let Err(error) = hash_password_fields_before_write(
         &collection,
         &mut data,
-        password_submitted,
+        &submitted_passwords,
         "Failed to create record.",
     ) {
         cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
@@ -803,6 +804,9 @@ async fn update(
     // `forms.RecordUpsert` reads the special auth password fields from the
     // submitted data (not from the merged record).
     let auth_form = take_auth_password_form(&collection, &mut patch);
+    // Password values submitted by the client: the merged record also contains
+    // restored (already hashed) columns that must not be hashed again.
+    let submitted_passwords = submitted_password_fields(&collection, &patch);
 
     let original_record = existing.clone();
     let existing_email = existing
@@ -896,23 +900,37 @@ async fn update(
             merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
         }
     }
-    if let Err(error) = hash_password_before_write(
+    if let Err(error) = hash_password_fields_before_write(
         &collection,
         &mut merged,
-        auth_form.password.is_some(),
+        &submitted_passwords,
         "Failed to update record.",
     ) {
         cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return error.into_response();
     }
 
+    let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
+        merged
+            .get("tokenKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            != raw.token_key
+    });
+
     let (sql, values) = update_sql(&collection, &merged, &id);
     let collection_for_query = Arc::clone(&collection);
     let id_for_query = id.clone();
+    let otp_collection_id = collection.id.clone();
     let result = app
         .db()
         .with_write(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
+            if token_key_rotated {
+                // Go deletes every pending OTP of the record in the same
+                // onRecordUpdateExecute hook that observes the key change.
+                delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+            }
             query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
         .await;
@@ -925,13 +943,7 @@ async fn update(
             // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
             // broadcast hook: a rotated token key detaches the record's live
             // clients, so they no longer receive auth-gated events.
-            if raw_auth.as_ref().is_some_and(|raw| {
-                merged
-                    .get("tokenKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    != raw.token_key
-            }) {
+            if token_key_rotated {
                 unset_clients_auth_for_record(&app, &collection, &id);
             }
             if let Some(spec) = expand_spec.as_deref() {
@@ -1064,10 +1076,11 @@ pub(crate) async fn create_record_internal(
             "Failed to create record.",
         ));
     }
-    hash_password_before_write(
+    let submitted_passwords = submitted_password_fields(collection, &data);
+    hash_password_fields_before_write(
         collection,
         &mut data,
-        auth_form.password.is_some(),
+        &submitted_passwords,
         "Failed to create record.",
     )?;
 
@@ -1269,6 +1282,7 @@ pub(crate) async fn update_record_internal(
 
     let mut patch = patch;
     let auth_form = take_auth_password_form(collection, &mut patch);
+    let submitted_passwords = submitted_password_fields(collection, &patch);
     let mut merged = existing;
     for (key, value) in patch {
         merged.insert(key, value);
@@ -1304,20 +1318,32 @@ pub(crate) async fn update_record_internal(
             merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
         }
     }
-    hash_password_before_write(
+    hash_password_fields_before_write(
         collection,
         &mut merged,
-        auth_form.password.is_some(),
+        &submitted_passwords,
         "Failed to update record.",
     )?;
+
+    let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
+        merged
+            .get("tokenKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            != raw.token_key
+    });
 
     let (sql, values) = update_sql(collection, &merged, id);
     let collection_for_query = Arc::new(collection.clone());
     let id_for_query = id.to_owned();
+    let otp_collection_id = collection.id.clone();
     let result = app
         .db()
         .with_write(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
+            if token_key_rotated {
+                delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+            }
             query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
         .await;
@@ -1326,13 +1352,7 @@ pub(crate) async fn update_record_internal(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
-            if raw_auth.as_ref().is_some_and(|raw| {
-                merged
-                    .get("tokenKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    != raw.token_key
-            }) {
+            if token_key_rotated {
                 unset_clients_auth_for_record(app, collection, id);
             }
             broadcast_record(
@@ -2554,45 +2574,76 @@ fn force_superuser_verified(collection: &Collection, data: &mut Map<String, Valu
     }
 }
 
-/// Refuses to write a non-empty password that is not a bcrypt hash.
+/// Names of the submitted values that belong to a `password`-type field.
 ///
-/// This is the hard invariant behind blocker AUTH-05: a hash error must abort
-/// the request before the DB write instead of persisting plain text.
-fn hash_password_before_write(
+/// Only *client-submitted* values are hashed: a partial update restores the
+/// existing (already hashed) column value for every field the client did not
+/// send, and hashing it again would corrupt the record.
+fn submitted_password_fields(
+    collection: &Collection,
+    source: &Map<String, Value>,
+) -> std::collections::BTreeSet<String> {
+    collection
+        .fields
+        .iter()
+        .filter(|field| field.field_type == FieldType::Password)
+        .filter(|field| {
+            source
+                .get(&field.name)
+                .map(|value| !cast_string(value).is_empty())
+                .unwrap_or(false)
+        })
+        .map(|field| field.name.clone())
+        .collect()
+}
+
+/// Hashes **every** submitted `password`-type field value before the DB write.
+///
+/// Go's `PasswordField.setValue` hashes any value set on a `password` field,
+/// regardless of the collection type or field name. Ferrobase used to hash only
+/// the auth `password` column, so custom password fields on base/auth
+/// collections were stored as plain text (finding F6).
+///
+/// A hash error aborts the request before the write (blocker AUTH-05), and the
+/// per-field validation error keeps the regular PocketBase envelope.
+fn hash_password_fields_before_write(
     collection: &Collection,
     data: &mut Map<String, Value>,
-    submitted: bool,
+    submitted: &std::collections::BTreeSet<String>,
     message: &str,
 ) -> Result<(), ApiError> {
-    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        return Ok(());
-    }
-    let Some(password) = data.get("password").and_then(Value::as_str) else {
-        return Ok(());
-    };
-    if password.is_empty() {
-        return Ok(());
-    }
-    // The value restored from the existing row is already hashed; anything
-    // submitted by the client is plain text (Go hashes the submitted string
-    // even when it looks like a hash).
-    if !submitted && is_password_hash(password) {
-        return Ok(());
-    }
-    match ferrobase_auth::password::hash_password(password) {
-        Ok(hash) => {
-            data.insert("password".to_owned(), Value::String(hash));
-            Ok(())
+    let mut errors = Map::new();
+    for field in &collection.fields {
+        if field.field_type != FieldType::Password || !submitted.contains(&field.name) {
+            continue;
         }
-        Err(_) => {
-            tracing::warn!("refusing to persist an unhashed auth password");
-            Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                message,
-                json!({"password": validation_item("validation_invalid_value", "Invalid value.")}),
-            ))
+        let Some(value) = data.get(&field.name).map(cast_string) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match ferrobase_auth::password::hash_password(&value) {
+            Ok(hash) => {
+                data.insert(field.name.clone(), Value::String(hash));
+            }
+            Err(_) => {
+                errors.insert(
+                    field.name.clone(),
+                    validation_item("validation_invalid_value", "Invalid value."),
+                );
+            }
         }
     }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!("refusing to persist an unhashed password field");
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        message,
+        Value::Object(errors),
+    ))
 }
 
 /// Encodes `data["password"]` when it holds a plain-text value.
@@ -2618,11 +2669,6 @@ fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, c
     {
         data.insert("tokenKey".to_owned(), json!(random_auth_token()));
     }
-}
-
-/// Reports whether `value` is already a stored bcrypt hash (`$2a$`/`$2b$`/`$2y$`).
-fn is_password_hash(value: &str) -> bool {
-    value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$")
 }
 
 fn random_auth_token() -> String {
@@ -3024,6 +3070,22 @@ pub(crate) fn unset_clients_auth_for_record(app: &App, collection: &Collection, 
             id: id.to_owned(),
         },
     );
+}
+
+/// Deletes every pending `_otps` row of an auth record inside an existing
+/// transaction.
+///
+/// Mirrors Go's `DeleteAllOTPsByRecord` hook (`core/otp_model.go`), which runs
+/// whenever `tokenKey` changes to minimize token/OTP hijacking (finding F4).
+pub(crate) fn delete_otps_for_record_conn(
+    conn: &rusqlite::Connection,
+    collection_id: &str,
+    record_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM `_otps` WHERE `collectionRef` = ?1 AND `recordRef` = ?2",
+        rusqlite::params![collection_id, record_id],
+    )
 }
 
 /// Clears the realtime auth of every client authenticated against a collection.
@@ -5408,6 +5470,23 @@ mod realtime_tests {
             StatusCode::NO_CONTENT
         );
 
+        // A pending OTP must be deleted by the token-key rotation (F4).
+        let otp_collection_id = members.id.clone();
+        let otp_record_id = user_id.to_owned();
+        let otp_now = now_timestamp();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "INSERT INTO `_otps`
+                        (id, collectionRef, recordRef, password, sentTo, created, updated)
+                     VALUES ('otp_revoke_0001', ?1, ?2, '', '', ?3, ?3)",
+                    rusqlite::params![otp_collection_id, otp_record_id, otp_now],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed otp");
+
         let (status, body) = send(
             &router,
             json_request(
@@ -5435,6 +5514,21 @@ mod realtime_tests {
             stored_key,
             format!("tokenkey_{user_id}"),
             "a password change must rotate the record token key"
+        );
+        let remaining_otps: i64 = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM `_otps` WHERE recordRef = ?1",
+                    [user_id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("otp count");
+        assert_eq!(
+            remaining_otps, 0,
+            "rotating tokenKey must delete the record's pending OTPs (F4)"
         );
 
         // REST rejects the revoked JWT.
@@ -5474,6 +5568,134 @@ mod realtime_tests {
             "a rotated token key must detach the live realtime client"
         );
         drop(live_body);
+    }
+
+    /// Finding F6: `password`-type fields were only hashed for the auth
+    /// `password` column. Every password-type value (any collection, any field
+    /// name) must be bcrypt-hashed on write and never serialized back.
+    #[tokio::test]
+    async fn password_type_fields_are_hashed_on_create_and_update() {
+        let app = test_app().await;
+        let superuser_token = superuser_token(&app, "su_password_field").await;
+
+        let mut collection = Collection::new_base("secret_store");
+        collection.create_rule = Some(String::new());
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        collection.update_rule = Some(String::new());
+        collection.add_field(Field::password("secret"));
+        let collection = save_collection(&app, collection).await;
+        let table = collection.name.clone();
+
+        let app = Arc::new(app);
+        let router = crate::router::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/secret_store/records",
+                json!({"secret": "plain-one"}),
+                Some(&superuser_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["secret"], json!(""), "the hash must never be exported");
+        let record_id = body["id"].as_str().expect("record id").to_owned();
+
+        let stored: String = app
+            .db()
+            .with_conn({
+                let table = table.clone();
+                let record_id = record_id.clone();
+                move |conn| {
+                    conn.query_row(
+                        &format!("SELECT `secret` FROM `{table}` WHERE id = ?1"),
+                        [record_id],
+                        |row| row.get(0),
+                    )
+                }
+            })
+            .await
+            .expect("stored password");
+        assert!(
+            stored.starts_with("$2"),
+            "password fields must be bcrypt hashes, got {stored:?}"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "plain-one",
+            &stored
+        ));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/secret_store/records/{record_id}"),
+                json!({"secret": "plain-two"}),
+                Some(&superuser_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["secret"], json!(""));
+
+        let updated: String = app
+            .db()
+            .with_conn({
+                let table = table.clone();
+                let record_id = record_id.clone();
+                move |conn| {
+                    conn.query_row(
+                        &format!("SELECT `secret` FROM `{table}` WHERE id = ?1"),
+                        [record_id],
+                        |row| row.get(0),
+                    )
+                }
+            })
+            .await
+            .expect("updated password");
+        assert_ne!(updated, stored, "a new value must be hashed again");
+        assert!(ferrobase_auth::password::verify_password(
+            "plain-two",
+            &updated
+        ));
+        assert!(!ferrobase_auth::password::verify_password(
+            "plain-one",
+            &updated
+        ));
+
+        // A PATCH that omits the field keeps the stored hash untouched.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/secret_store/records/{record_id}"),
+                json!({"id": record_id}),
+                Some(&superuser_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let untouched: String = app
+            .db()
+            .with_conn({
+                let table = table.clone();
+                move |conn| {
+                    conn.query_row(
+                        &format!("SELECT `secret` FROM `{table}` WHERE id = ?1"),
+                        [record_id],
+                        |row| row.get(0),
+                    )
+                }
+            })
+            .await
+            .expect("untouched password");
+        assert_eq!(
+            untouched, updated,
+            "omitted password fields must not re-hash"
+        );
     }
 
     #[test]

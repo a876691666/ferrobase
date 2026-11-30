@@ -630,8 +630,20 @@ async fn mark_verified(
     let sql = format!("UPDATE {table} SET {sets} WHERE `id` = ?");
     let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
     values.push(SqlValue::Text(record_id.to_owned()));
+    let otp_collection_id = collection.id.clone();
+    let otp_record_id = record_id.to_owned();
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            if rotate_password {
+                crate::records::delete_otps_for_record_conn(
+                    conn,
+                    &otp_collection_id,
+                    &otp_record_id,
+                )?;
+            }
+            Ok(())
+        })
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -1379,6 +1391,18 @@ mod tests {
             "test@example.com",
         )
         .await;
+        // A second pending OTP must also be cleared: verifying an email-sent
+        // code rotates `tokenKey` (F4).
+        seed_otp(
+            &app,
+            &collection.id,
+            &user_id,
+            "87654321",
+            &now_timestamp(),
+            "",
+        )
+        .await;
+        assert_eq!(otp_count(&app).await, 2);
 
         let (status, body) = send(
             &router,
@@ -1390,6 +1414,10 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["record"]["verified"], true);
-        assert_eq!(otp_count(&app).await, 0);
+        assert_eq!(
+            otp_count(&app).await,
+            0,
+            "rotating tokenKey must delete every pending OTP (F4)"
+        );
     }
 }

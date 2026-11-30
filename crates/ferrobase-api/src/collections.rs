@@ -297,13 +297,17 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         return ApiError::bad_request("Failed to update collection.").into_response();
     }
 
-    let auth_secret_rotated = auth_token_secret(&old) != auth_token_secret(&collection);
-
     match app.save_collection(&mut collection, Some(&old)).await {
         Ok(()) => {
             // Go's `OnCollectionUpdate` hook detaches every live client of an
             // auth collection whose `authToken.secret` changed (all existing
             // JWTs are signed with that secret, so they are invalid anyway).
+            //
+            // Compare **after** the save: `save_collection` applies PocketBase's
+            // collection save hooks, and an `authRule` change rotates the secret
+            // there. Comparing the pre-save options misses that rotation and
+            // leaves the live realtime clients authenticated (finding F5).
+            let auth_secret_rotated = auth_token_secret(&old) != auth_token_secret(&collection);
             if auth_secret_rotated {
                 crate::records::unset_clients_auth_for_collection(&app, &collection);
             }
@@ -1600,6 +1604,123 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Finding F5: changing `authRule` rotates the auth-token secret inside
+    /// `save_collection` (PocketBase's save hook). The handler used to compare
+    /// the *pre-save* options and therefore never detached the live realtime
+    /// clients even though every existing JWT had just been invalidated.
+    #[tokio::test]
+    async fn auth_rule_change_rotates_secret_and_detaches_clients() {
+        let (router, app, superuser) = test_router().await;
+
+        let (status, collection) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&superuser),
+            Some(json!({
+                "name": "f5_members",
+                "type": "auth",
+                "listRule": "",
+                "viewRule": "",
+                "createRule": "",
+                "updateRule": "",
+                "deleteRule": "",
+                "authRule": "",
+                "passwordAuth": {"enabled": true, "identityFields": ["email"]},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{collection}");
+        let collection_id = collection["id"].as_str().expect("collection id").to_owned();
+
+        let old_secret = app
+            .collection("f5_members")
+            .expect("created collection")
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+
+        let user_id = "f5user000000001";
+        let token_key = "f5_token_key_000000000000000000000000000000000";
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "INSERT INTO `f5_members`
+                        (id, password, tokenKey, email, emailVisibility, verified)
+                     VALUES (?1, '', ?2, 'f5@example.com', 1, 1)",
+                    [user_id, token_key],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed auth record");
+
+        let claims = jwt::auth_claims(user_id.to_owned(), collection_id.clone());
+        let user_token = jwt::sign_for(
+            claims,
+            &format!("{token_key}{old_secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign user token");
+
+        let client = ferrobase_realtime::Client::new().shared();
+        client.subscribe(["f5_members/*"]);
+        client.set_auth(Some(ferrobase_realtime::AuthIdentity::new(
+            collection_id.clone(),
+            user_id,
+        )));
+        app.realtime_broker().register(Arc::clone(&client));
+
+        // Changing `authRule` is not an explicit `authToken.secret` patch, so
+        // the rotation only happens inside the save hook.
+        let (status, patched) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/f5_members",
+            Some(&superuser),
+            Some(json!({"authRule": "verified = true"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["authRule"], json!("verified = true"));
+
+        let new_secret = app
+            .collection("f5_members")
+            .expect("collection")
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        assert_ne!(
+            new_secret, old_secret,
+            "changing authRule must rotate the auth token secret"
+        );
+
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/f5_members/records",
+            Some(&user_token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the rotated secret must invalidate the old JWT"
+        );
+        assert!(
+            client.auth_identity().is_none(),
+            "the rotated secret must detach the live realtime client"
+        );
     }
 
     async fn send(
