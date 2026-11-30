@@ -555,7 +555,7 @@ fn query_records(
     Ok(records)
 }
 
-fn query_one(
+pub(crate) fn query_one(
     conn: &Connection,
     sql: &str,
     values: &[SqlValue],

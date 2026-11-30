@@ -810,6 +810,7 @@ dependencies = [
  "chrono",
  "ferrobase-auth",
  "ferrobase-core",
+ "ferrobase-files",
  "ferrobase-filter",
  "ferrobase-plugin-api",
  "ferrobase-realtime",

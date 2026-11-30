@@ -942,6 +942,13 @@ impl Field {
 
         let mut options = map;
         options.remove("type");
+        // Accept the nested `options` shape used by some clients and by older
+        // Ferrobase builds by flattening it onto the canonical flat field JSON.
+        if let Some(Value::Object(nested)) = options.remove("options") {
+            for (key, value) in nested {
+                options.entry(key).or_insert(value);
+            }
+        }
         let id = take_string(&mut options, "id");
         let name = take_string(&mut options, "name");
         let system = take_bool(&mut options, "system");

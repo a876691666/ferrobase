@@ -114,3 +114,18 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `_superusers` and `users`; login/refresh/error envelopes and record keys
   equal; only the JWT header key order differs (`alg`/`typ`), which is not
   semantically significant.
+
+## 2026-11-30 — M4 file serving and file tokens
+
+- `POST /api/files/token` issues PocketBase-compatible short-lived `file` JWTs
+  (`type=file`, record id/collectionId, default 180s).
+- `GET/HEAD /api/files/{collection}/{record}/{filename}` resolves the record
+  file field, serves storage bytes with PocketBase checks/content-type/
+  disposition/cache-control/CSP headers (including the missing `X-Frame-Options`
+  for served files), supports `?download`, and enforces `protected` file fields
+  through a file token.
+- Fixed `Field` parsing to flatten nested `{"options": {...}}` input, matching
+  the flat PocketBase field JSON and making `protected`/`thumbs`/`mimeTypes`
+  effective for collections created through the API.
+- Live test: unprotected text file `200` with correct headers; missing file
+  `404 {"message":"File not found."}`; protected field without a token `403`.

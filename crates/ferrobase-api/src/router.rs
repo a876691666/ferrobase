@@ -43,6 +43,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/collections/{collection}",
             any(crate::collections::item),
         )
+        .route("/api/files/token", any(crate::files::token))
+        .route(
+            "/api/files/{collection}/{record}/{filename}",
+            any(crate::files::serve),
+        )
         .route(
             "/api/collections/{collection}/auth-methods",
             any(crate::auth_api::methods),
@@ -197,6 +202,8 @@ async fn cors(request: Request, next: Next) -> Response {
 
 /// PocketBase's default security headers (`apis/middlewares.go`).
 async fn security_headers(request: Request, next: Next) -> Response {
+    let is_served_file = request.uri().path().starts_with("/api/files/")
+        && request.uri().path() != "/api/files/token";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
 
@@ -208,7 +215,9 @@ async fn security_headers(request: Request, next: Next) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+    if !is_served_file {
+        headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+    }
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),

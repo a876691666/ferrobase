@@ -70,6 +70,8 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `POST .../auth-with-password` | `200 {token,record}` / `400` | same (JWT header order only) | ✅ |
 | `POST .../auth-refresh` | refreshable token renewal | same | ✅ |
 | `ferrobase superuser ...` | create/update/upsert/delete | works | ✅ |
+| `POST /api/files/token` | short-lived file JWT | works | ✅ |
+| `GET /api/files/...` | bytes + headers + protected | works (no Range yet) | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |

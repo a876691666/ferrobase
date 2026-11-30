@@ -9,6 +9,7 @@ pub mod auth;
 pub mod auth_api;
 pub mod collections;
 pub mod error;
+pub mod files;
 pub mod realtime;
 pub mod records;
 pub mod router;
