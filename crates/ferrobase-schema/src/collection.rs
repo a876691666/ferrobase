@@ -705,6 +705,7 @@ impl Collection {
             // Go serializes a saved file field's `mimeTypes`/`thumbs` as `[]`
             // even when the client posted `null` (observed on the Go oracle).
             field.normalize_file_options();
+            field.normalize_date_options();
             self.add_field(field);
         }
 
@@ -758,35 +759,49 @@ impl Collection {
     pub fn validate_update(&self, original: &Collection) -> Result<(), SchemaError> {
         let mut errors = self.collect_validation_errors();
 
-        if original.collection_type != self.collection_type {
-            errors.push(ValidationError::new(
-                "validation_collection_type_change",
-                "Collection type cannot be changed.",
-            ));
+        // Go's `validation.In(base, auth, view)` runs before
+        // `ensureNoTypeChange`, so an unknown type reports `in_invalid` only.
+        if original.collection_type != self.collection_type && self.collection_type.is_known() {
+            errors.push(
+                ValidationError::new(
+                    "validation_collection_type_change",
+                    "Collection type cannot be changed.",
+                )
+                .at("type"),
+            );
         }
         if original.system != self.system {
-            errors.push(ValidationError::new(
-                "validation_collection_system_flag_change",
-                "System collection state cannot be changed.",
-            ));
+            errors.push(
+                ValidationError::new(
+                    "validation_collection_system_flag_change",
+                    "System collection state cannot be changed.",
+                )
+                .at("system"),
+            );
         }
         if original.system && original.name != self.name {
-            errors.push(ValidationError::new(
-                "validation_collection_system_name_change",
-                "System collection name cannot be changed.",
-            ));
+            errors.push(
+                ValidationError::new(
+                    "validation_collection_system_name_change",
+                    "System collection name cannot be changed.",
+                )
+                .at("name"),
+            );
         }
 
-        for old_field in &original.fields {
+        for (index, old_field) in original.fields.iter().enumerate() {
             let new_field = self.field_by_id(&old_field.id);
             if old_field.system {
                 match new_field {
                     Some(new_field) if new_field.name == old_field.name => {}
                     _ => {
-                        errors.push(ValidationError::new(
-                            "validation_system_field_change",
-                            "System fields cannot be deleted or renamed.",
-                        ));
+                        errors.push(
+                            ValidationError::new(
+                                "validation_system_field_change",
+                                "System fields cannot be deleted or renamed.",
+                            )
+                            .at("fields"),
+                        );
                         continue;
                     }
                 }
@@ -794,10 +809,13 @@ impl Collection {
             if let Some(new_field) = new_field
                 && new_field.field_type != old_field.field_type
             {
-                errors.push(ValidationError::new(
-                    "validation_field_type_change",
-                    "Field type cannot be changed.",
-                ));
+                errors.push(
+                    ValidationError::new(
+                        "validation_field_type_change",
+                        "Field type cannot be changed.",
+                    )
+                    .at(format!("fields.{index}")),
+                );
             }
         }
 
@@ -836,13 +854,7 @@ impl Collection {
             errors.push(ValidationError::required("id"));
         } else {
             if self.id.chars().count() > 100 {
-                errors.push(
-                    ValidationError::new(
-                        "validation_length_invalid",
-                        "The length must be between 1 and 100.",
-                    )
-                    .at("id"),
-                );
+                errors.push(crate::field::length_out_of_range_error("id", 1, 100));
             }
             if !crate::field::is_word(&self.id) {
                 errors.push(
@@ -875,10 +887,15 @@ impl Collection {
                 errors.push(ValidationError::required("fields"));
             }
         } else {
+            // Go validates the `Fields` list in stages and returns the first
+            // failing stage, so structural problems (duplicates, PK, reserved
+            // auth names) suppress the per-field `ValidateSettings` pass.
+            let mut structural_error = false;
             let mut ids = Vec::with_capacity(self.fields.len());
             let mut names: Vec<String> = Vec::with_capacity(self.fields.len());
             for (index, field) in self.fields.iter().enumerate() {
                 if ids.contains(&field.id) {
+                    structural_error = true;
                     errors.push(
                         ValidationError::new(
                             "validation_duplicated_field_id",
@@ -889,6 +906,7 @@ impl Collection {
                 }
                 let name_lower = field.name.to_lowercase();
                 if names.contains(&name_lower) {
+                    structural_error = true;
                     errors.push(
                         ValidationError::new(
                             "validation_duplicated_field_name",
@@ -899,17 +917,6 @@ impl Collection {
                 }
                 ids.push(field.id.clone());
                 names.push(name_lower);
-
-                if let Err(field_errors) = field.validate_settings(self) {
-                    for error in field_errors {
-                        let path = if error.path.is_empty() {
-                            format!("fields.{index}")
-                        } else {
-                            format!("fields.{index}.{}", error.path)
-                        };
-                        errors.push(error.at(path));
-                    }
-                }
             }
 
             // id PK field is required (views get it generated from the query)
@@ -923,10 +930,45 @@ impl Collection {
                             .unwrap_or(false)
                 });
                 if !has_id_pk {
-                    errors.push(ValidationError::new(
-                        "validation_missing_primary_key",
-                        "Missing or invalid \"id\" PK field.",
-                    ));
+                    structural_error = true;
+                    errors.push(
+                        ValidationError::new(
+                            "validation_missing_primary_key",
+                            "Missing or invalid \"id\" PK field.",
+                        )
+                        .at("fields"),
+                    );
+                }
+            }
+
+            // `checkReservedAuthKeys` runs before `checkFieldValidators`.
+            if self.is_auth() {
+                for (index, field) in self.fields.iter().enumerate() {
+                    if field.name == "passwordConfirm" || field.name == "oldPassword" {
+                        structural_error = true;
+                        errors.push(
+                            ValidationError::new(
+                                "validation_reserved_field_name",
+                                "The field name is reserved and cannot be used.",
+                            )
+                            .at(format!("fields.{index}.name")),
+                        );
+                    }
+                }
+            }
+
+            if !structural_error {
+                for (index, field) in self.fields.iter().enumerate() {
+                    if let Err(field_errors) = field.validate_settings(self) {
+                        for error in field_errors {
+                            let path = if error.path.is_empty() {
+                                format!("fields.{index}")
+                            } else {
+                                format!("fields.{index}.{}", error.path)
+                            };
+                            errors.push(error.at(path));
+                        }
+                    }
                 }
             }
 
@@ -937,12 +979,16 @@ impl Collection {
 
         // indexes
         if self.is_view() && !self.indexes.is_empty() {
-            errors.push(ValidationError::new(
-                "validation_indexes_not_supported",
-                "View collections don't support indexes.",
-            ));
+            errors.push(
+                ValidationError::new(
+                    "validation_indexes_not_supported",
+                    "View collections don't support indexes.",
+                )
+                .at("indexes"),
+            );
         }
         let mut index_names: Vec<String> = Vec::new();
+        let mut index_definitions: Vec<String> = Vec::new();
         for (index, raw) in self.indexes.iter().enumerate() {
             let parsed = IndexExpr::parse(raw);
             if !parsed.is_valid() {
@@ -953,7 +999,7 @@ impl Collection {
                     )
                     .at(format!("indexes.{index}")),
                 );
-                continue;
+                break;
             }
             let name_lower = parsed.index_name.to_lowercase();
             if index_names.contains(&name_lower) {
@@ -964,8 +1010,28 @@ impl Collection {
                     )
                     .at(format!("indexes.{index}")),
                 );
+                break;
             }
             index_names.push(name_lower);
+
+            // Go resets the schema/index/table names before comparing, so two
+            // differently named indexes over the same columns are duplicates.
+            let mut normalized = parsed.clone();
+            normalized.schema_name = "validator".to_owned();
+            normalized.index_name = "validator".to_owned();
+            normalized.table_name = "validator".to_owned();
+            let definition = normalized.build();
+            if index_definitions.contains(&definition) {
+                errors.push(
+                    ValidationError::new(
+                        "validation_duplicated_index_definition",
+                        "The index definition already exists.",
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+                break;
+            }
+            index_definitions.push(definition);
         }
 
         // view rules must be null
@@ -1056,23 +1122,14 @@ impl Collection {
                     );
                 }
                 None => {
-                    errors.push(ValidationError::new(
-                        format!("validation_missing_{name}_field"),
-                        format!("System {name:?} field is required."),
-                    ));
+                    errors.push(
+                        ValidationError::new(
+                            format!("validation_missing_{name}_field"),
+                            format!("System {name:?} field is required."),
+                        )
+                        .at("fields"),
+                    );
                 }
-            }
-        }
-
-        for (index, field) in self.fields.iter().enumerate() {
-            if field.name == "passwordConfirm" || field.name == "oldPassword" {
-                errors.push(
-                    ValidationError::new(
-                        "validation_reserved_field_name",
-                        "The field name is reserved and cannot be used.",
-                    )
-                    .at(format!("fields.{index}.name")),
-                );
             }
         }
     }
@@ -1177,7 +1234,10 @@ fn is_auth_option_key(key: &str) -> bool {
 
 impl Collection {
     /// Parses a collection from its API representation (flattened options).
-    pub fn from_api_value(value: Value) -> Result<Self, SchemaError> {
+    pub fn from_api_value(mut value: Value) -> Result<Self, SchemaError> {
+        // Go decodes `2.0`/`1e3` into its `int` option fields; normalize the
+        // numeric literals before the typed deserialization below.
+        crate::util::normalize_integral_numbers(&mut value);
         let Value::Object(map) = value else {
             return Err(SchemaError::InvalidCollection(
                 "collection JSON must be an object".to_owned(),
@@ -1192,6 +1252,21 @@ impl Collection {
     /// secrets), so unlike the API shape they must not be overlaid with the
     /// factory defaults: a row with an intentionally empty option would
     /// otherwise change on every load.
+    /// Parses an API payload without overlaying the factory auth defaults.
+    ///
+    /// `ImportCollections` unmarshals over an existing model, so omitted auth
+    /// options stay at their zero values (and fail validation) instead of the
+    /// generated `NewAuthCollection` defaults.
+    pub fn from_api_value_without_defaults(mut value: Value) -> Result<Self, SchemaError> {
+        crate::util::normalize_integral_numbers(&mut value);
+        let Value::Object(map) = value else {
+            return Err(SchemaError::InvalidCollection(
+                "collection JSON must be an object".to_owned(),
+            ));
+        };
+        Self::from_map(map, false)
+    }
+
     pub fn from_db_value(value: Value) -> Result<Self, SchemaError> {
         let Value::Object(map) = value else {
             return Err(SchemaError::InvalidCollection(
@@ -1309,6 +1384,11 @@ impl Collection {
             }
         }
 
+        // A base collection has no options in Go; a stray `viewQuery` (or the
+        // already filtered auth keys) never round-trips.
+        if matches!(collection_type, CollectionType::Base) {
+            options_map.remove("viewQuery");
+        }
         let options = match &collection_type {
             CollectionType::Base => CollectionOptions::Base(
                 serde_json::from_value(Value::Object(options_map)).unwrap_or_default(),
@@ -1327,9 +1407,13 @@ impl Collection {
                 let merged = merge_option_defaults(defaults, Value::Object(options_map));
                 CollectionOptions::Auth(serde_json::from_value(merged).unwrap_or_default())
             }
-            CollectionType::Auth => CollectionOptions::Auth(
-                serde_json::from_value(Value::Object(options_map)).unwrap_or_default(),
-            ),
+            CollectionType::Auth => {
+                // Missing keys keep their zero (Go leftover struct) values.
+                let defaults = serde_json::to_value(AuthOptions::zeroed())
+                    .unwrap_or_else(|_| Value::Object(Map::new()));
+                let merged = merge_option_defaults(defaults, Value::Object(options_map));
+                CollectionOptions::Auth(serde_json::from_value(merged).unwrap_or_default())
+            }
             CollectionType::View => CollectionOptions::View(
                 serde_json::from_value(Value::Object(options_map)).unwrap_or_default(),
             ),
@@ -1483,6 +1567,7 @@ impl AuthOptions {
         collection: &Collection,
         errors: &mut Vec<ValidationError>,
     ) {
+        let start = errors.len();
         for (name, token) in [
             ("authToken", &self.auth_token),
             ("passwordResetToken", &self.password_reset_token),
@@ -1494,25 +1579,15 @@ impl AuthOptions {
             if token.secret.is_empty() {
                 errors.push(ValidationError::required(path));
             } else if !(30..=255).contains(&token.secret.chars().count()) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_length_invalid",
-                        "The length must be between 30 and 255.",
-                    )
-                    .at(path),
-                );
+                errors.push(crate::field::length_out_of_range_error(&path, 30, 255));
             }
             let path = format!("options.{name}.duration");
             if token.duration == 0 {
                 errors.push(ValidationError::required(path));
-            } else if !(10..=94_670_856).contains(&token.duration) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_min_number_constraint",
-                        "Must be between 10 and 94670856.",
-                    )
-                    .at(path),
-                );
+            } else if token.duration < 10 {
+                errors.push(crate::field::min_threshold_error(&path, 10));
+            } else if token.duration > 94_670_856 {
+                errors.push(crate::field::max_threshold_error(&path, 94_670_856));
             }
         }
 
@@ -1543,48 +1618,25 @@ impl AuthOptions {
             ));
         }
 
-        if self.password_auth.enabled {
-            if self.password_auth.identity_fields.is_empty() {
-                errors.push(ValidationError::required(
-                    "options.passwordAuth.identityFields",
-                ));
-            }
-            for (index, field_name) in self.password_auth.identity_fields.iter().enumerate() {
-                let path = format!("options.passwordAuth.identityFields.{index}");
-                match collection.field(field_name) {
-                    None => errors.push(
-                        ValidationError::new(
-                            "validation_missing_field",
-                            format!("Invalid or missing field {field_name}"),
-                        )
-                        .at(path),
-                    ),
-                    Some(_) => {
-                        if collection.unique_index_for(field_name).is_none() {
-                            errors.push(
-                                ValidationError::new(
-                                    "validation_missing_unique_constraint",
-                                    format!(
-                                        "The field {field_name} doesn't have a UNIQUE constraint."
-                                    ),
-                                )
-                                .at(path),
-                            );
-                        }
-                    }
-                }
-            }
+        if self.password_auth.enabled && self.password_auth.identity_fields.is_empty() {
+            errors.push(ValidationError::required(
+                "options.passwordAuth.identityFields",
+            ));
         }
 
         if self.otp.enabled {
-            if !(10..=86_400).contains(&self.otp.duration) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_min_number_constraint",
-                        "Must be between 10 and 86400.",
-                    )
-                    .at("options.otp.duration"),
-                );
+            if self.otp.duration == 0 {
+                errors.push(ValidationError::required("options.otp.duration"));
+            } else if self.otp.duration < 10 {
+                errors.push(crate::field::min_threshold_error(
+                    "options.otp.duration",
+                    10,
+                ));
+            } else if self.otp.duration > 86_400 {
+                errors.push(crate::field::max_threshold_error(
+                    "options.otp.duration",
+                    86_400,
+                ));
             }
             if self.otp.length < 4 {
                 errors.push(
@@ -1597,23 +1649,26 @@ impl AuthOptions {
                 );
             }
         }
-        if self.otp.enabled {
-            validate_template(
-                &self.otp.email_template,
-                "options.otp.emailTemplate",
-                errors,
-            );
-        }
+        // Go always validates the OTP template (it can be used separately).
+        validate_template(
+            &self.otp.email_template,
+            "options.otp.emailTemplate",
+            errors,
+        );
 
         if self.mfa.enabled {
-            if !(10..=86_400).contains(&self.mfa.duration) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_min_number_constraint",
-                        "Must be between 10 and 86400.",
-                    )
-                    .at("options.mfa.duration"),
-                );
+            if self.mfa.duration == 0 {
+                errors.push(ValidationError::required("options.mfa.duration"));
+            } else if self.mfa.duration < 10 {
+                errors.push(crate::field::min_threshold_error(
+                    "options.mfa.duration",
+                    10,
+                ));
+            } else if self.mfa.duration > 86_400 {
+                errors.push(crate::field::max_threshold_error(
+                    "options.mfa.duration",
+                    86_400,
+                ));
             }
             let enabled_methods = usize::from(self.password_auth.enabled)
                 + usize::from(self.oauth2.enabled)
@@ -1634,20 +1689,105 @@ impl AuthOptions {
         {
             let mut seen: Vec<&str> = Vec::new();
             for (index, provider) in providers.iter().enumerate() {
+                let path = format!("options.oauth2.providers.{index}");
                 if !provider.name.is_empty() && seen.contains(&provider.name.as_str()) {
                     errors.push(
                         ValidationError::new(
                             "validation_duplicated_provider",
                             format!("The provider {} is already registered.", provider.name),
                         )
-                        .at(format!("options.oauth2.providers.{index}.name")),
+                        .with_params([("name", json!(provider.name))])
+                        .at(format!("{path}.name")),
                     );
                 }
                 seen.push(provider.name.as_str());
+                if provider.name.is_empty() {
+                    errors.push(ValidationError::required(format!("{path}.name")));
+                } else if !KNOWN_PROVIDERS.contains(&provider.name.as_str()) {
+                    errors.push(
+                        ValidationError::new(
+                            "validation_missing_provider",
+                            format!("Invalid or missing provider with name {}.", provider.name),
+                        )
+                        .with_params([("name", json!(provider.name))])
+                        .at(format!("{path}.name")),
+                    );
+                }
+                if provider.client_id.is_empty() {
+                    errors.push(ValidationError::required(format!("{path}.clientId")));
+                }
+                if provider.client_secret.is_empty() {
+                    errors.push(ValidationError::required(format!("{path}.clientSecret")));
+                }
+            }
+        }
+
+        // Go only runs the identity-field uniqueness checks when the whole
+        // auth options struct passed validation (any earlier option error
+        // short-circuits them).
+        if errors.len() == start && self.password_auth.enabled {
+            for field_name in &self.password_auth.identity_fields {
+                let failure = match collection.field(field_name) {
+                    None => Some(ValidationError::new(
+                        "validation_missing_field",
+                        format!("Invalid or missing field {field_name}"),
+                    )),
+                    Some(_) if collection.unique_index_for(field_name).is_none() => {
+                        Some(ValidationError::new(
+                            "validation_missing_unique_constraint",
+                            format!("The field {field_name} doesn't have a UNIQUE constraint."),
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(error) = failure {
+                    errors.push(
+                        error
+                            .with_params([("fieldName", json!(field_name))])
+                            .at("options.passwordAuth.identityFields"),
+                    );
+                    break;
+                }
             }
         }
     }
 }
+
+/// Providers registered by `tools/auth` in the reference PocketBase build.
+const KNOWN_PROVIDERS: [&str; 32] = [
+    "apple",
+    "bitbucket",
+    "box",
+    "discord",
+    "facebook",
+    "gitea",
+    "gitee",
+    "github",
+    "gitlab",
+    "google",
+    "instagram2",
+    "kakao",
+    "lark",
+    "linear",
+    "livechat",
+    "mailcow",
+    "microsoft",
+    "monday",
+    "notion",
+    "oidc",
+    "oidc2",
+    "oidc3",
+    "patreon",
+    "planningcenter",
+    "spotify",
+    "strava",
+    "trakt",
+    "twitch",
+    "twitter",
+    "vk",
+    "wakatime",
+    "yandex",
+];
 
 fn validate_template(template: &EmailTemplate, path: &str, errors: &mut Vec<ValidationError>) {
     if template.subject.is_empty() {

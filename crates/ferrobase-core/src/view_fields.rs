@@ -51,6 +51,10 @@ pub fn derive_view_fields(
 ) -> Result<DerivedViewFields, String> {
     let query = normalize_select_query(select_query)?;
     let parsed = parse_identifiers(&query)?;
+    // Go rejects wildcard projections while parsing, before the query is run.
+    if parsed.columns.iter().any(|column| column.alias == "*") {
+        return Err(WILDCARD_COLUMNS.to_owned());
+    }
 
     let probe_name = format!("_fb_view_fields_{}", random_string(8));
     conn.execute_batch(&format!(
@@ -332,10 +336,51 @@ fn normalize_id_cast(query: &str, parsed: &ParsedQuery, columns: &[ColumnInfo]) 
 /// Trims the query and rejects multiple statements (`normalizeViewSelectQuery`).
 pub fn normalize_select_query(query: &str) -> Result<String, String> {
     let trimmed = query.trim().trim_matches(';').trim();
+    check_balanced(trimmed)?;
     if statement_count(trimmed) > 1 {
         return Err("multiple statements are not supported".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+/// Ports the tokenizer's unbalanced parenthesis/quote detection (Go returns
+/// the buffered token starting after the last top-level separator).
+fn check_balanced(query: &str) -> Result<(), String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut start = 0usize;
+    let mut parens = 0i32;
+    let mut quote: Option<char> = None;
+    let mut previous = '\0';
+    for (index, &ch) in chars.iter().enumerate() {
+        let escaped = previous == '\\';
+        if !escaped {
+            if ch == '(' && quote.is_none() {
+                parens += 1;
+            } else if ch == ')' && parens > 0 && quote.is_none() {
+                parens -= 1;
+            } else if ch == '\'' || ch == '"' || ch == '`' {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                }
+            }
+        }
+        let separator =
+            matches!(ch, ',' | ' ' | '\n' | '\t') && parens == 0 && quote.is_none() && !escaped;
+        previous = ch;
+        if separator {
+            start = index + 1;
+        }
+    }
+    if parens > 0 || quote.is_some() {
+        let buffered: String = chars[start..].iter().collect();
+        return Err(format!(
+            "unbalanced parenthesis or quoted expression: {}",
+            serde_json::to_string(&buffered).unwrap_or_else(|_| format!("{buffered:?}"))
+        ));
+    }
+    Ok(())
 }
 
 fn statement_count(query: &str) -> usize {
@@ -735,6 +780,22 @@ mod tests {
 
         let parsed = parse_identifiers("select users.* from users").unwrap();
         assert_eq!(parsed.columns[0].alias, "*");
+    }
+
+    #[test]
+    fn unbalanced_parenthesis_matches_go_tokenizer_message() {
+        assert_eq!(
+            normalize_select_query("SELECT ( FROM"),
+            Err("unbalanced parenthesis or quoted expression: \"( FROM\"".to_owned())
+        );
+        assert_eq!(
+            normalize_select_query("select id, ('a' from users"),
+            Err("unbalanced parenthesis or quoted expression: \"('a' from users\"".to_owned())
+        );
+        assert_eq!(
+            normalize_select_query("select 'unterminated"),
+            Err("unbalanced parenthesis or quoted expression: \"'unterminated\"".to_owned())
+        );
     }
 
     #[test]

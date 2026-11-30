@@ -65,6 +65,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bind;
 pub mod collection;
 pub mod error;
 pub mod field;
@@ -77,6 +78,7 @@ pub mod sync;
 pub mod util;
 pub mod value;
 
+pub use bind::{BindError, check_collection_bind_types, check_collection_type_bind};
 pub use collection::{
     Collection, CollectionOptions, CollectionType, DEFAULT_RECORD_ID_AUTOGENERATE_PATTERN,
     DEFAULT_RECORD_ID_PATTERN, validate_view_query,

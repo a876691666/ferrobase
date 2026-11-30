@@ -882,6 +882,10 @@ async fn update(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let existing_files = record_file_names(&collection, &existing);
+    // Go's `TextField.ValidateValue` rejects any PK change on an existing
+    // record (`validation_pk_change`), including an empty/numeric/`null` id
+    // (`PrepareValue` casts the raw value to string first).
+    let submitted_id = patch.get("id").map(cast_string);
     let mut merged = existing;
     for (key, value) in patch {
         merged.insert(key, value);
@@ -943,7 +947,22 @@ async fn update(
     };
     let saved_files = outcome.saved;
 
-    let schema_errors = collection.validate_record_values(&merged).err();
+    let mut schema_errors = collection.validate_record_values(&merged).err();
+    let pk_error = submitted_id
+        .as_deref()
+        .filter(|submitted| *submitted != id)
+        .map(|_| {
+            ferrobase_schema::ValidationError::new(
+                "validation_pk_change",
+                "The record primary key cannot be changed.",
+            )
+            .at("id")
+        });
+    if let Some(pk_error) = pk_error {
+        schema_errors
+            .get_or_insert_with(Vec::new)
+            .insert(0, pk_error);
+    }
     if !outcome.errors.is_empty() {
         cleanup_uploads(&app, &collection, &id, &saved_files).await;
         let errors = combine_upload_errors(outcome.errors, schema_errors);
@@ -1351,6 +1370,7 @@ pub(crate) async fn update_record_internal(
     }
 
     let mut patch = patch;
+    let submitted_id = patch.get("id").map(cast_string);
     normalize_geo_point_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
     let submitted_passwords = submitted_password_fields(collection, &patch);
@@ -1369,7 +1389,21 @@ pub(crate) async fn update_record_internal(
         merged.insert("updated".to_owned(), json!(now_timestamp()));
     }
 
-    if let Err(errors) = collection.validate_record_values(&merged) {
+    let mut schema_errors = collection.validate_record_values(&merged).err();
+    if submitted_id
+        .as_deref()
+        .is_some_and(|submitted| submitted != id)
+    {
+        schema_errors.get_or_insert_with(Vec::new).insert(
+            0,
+            ferrobase_schema::ValidationError::new(
+                "validation_pk_change",
+                "The record primary key cannot be changed.",
+            )
+            .at("id"),
+        );
+    }
+    if let Some(errors) = schema_errors {
         return Err(validation_errors(errors, "Failed to update record."));
     }
     let constraint_errors = validate_storage_constraints(app, collection, &merged, Some(id)).await;

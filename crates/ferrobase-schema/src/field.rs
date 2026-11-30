@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::collection::Collection;
 use crate::error::{SchemaError, ValidationError};
 use crate::field_type::FieldType;
-use crate::util::{field_id_checksum, is_valid_timestamp};
+use crate::util::field_id_checksum;
 
 /// Options of a `text` field.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -167,6 +167,9 @@ pub const DEFAULT_FILE_FIELD_MAX_SIZE: i64 = 5 << 20;
 pub const DEFAULT_TEXT_FIELD_MAX: i64 = 5000;
 /// PocketBase's default bcrypt max password length.
 pub const DEFAULT_PASSWORD_FIELD_MAX: i64 = 71;
+
+/// Go's `maxSafeJSONInt` (`1<<53 - 1`), the upper bound of numeric options.
+const MAX_SAFE_JSON_INT: i64 = (1 << 53) - 1;
 
 /// A single collection field.
 ///
@@ -405,6 +408,29 @@ impl Field {
         }
     }
 
+    /// Normalizes `date` field `min`/`max` options like Go's
+    /// `types.DateTime` decoder: recognized layouts become the canonical
+    /// `YYYY-MM-DD HH:MM:SS.sssZ` form and unparseable values become empty.
+    pub fn normalize_date_options(&mut self) {
+        if self.field_type != FieldType::Date {
+            return;
+        }
+        for key in ["min", "max"] {
+            let Some(raw) = self.option(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let normalized = if raw.is_empty() {
+                String::new()
+            } else {
+                crate::util::parse_datetime(raw)
+                    .map(crate::util::format_datetime)
+                    .unwrap_or_default()
+            };
+            self.options
+                .insert(key.to_owned(), Value::String(normalized));
+        }
+    }
+
     pub fn is_multiple(&self) -> bool {
         let max_select = match self.field_type {
             FieldType::Select => self.as_select().map(|o| o.max_select),
@@ -416,11 +442,18 @@ impl Field {
     }
 
     fn typed<T: serde::de::DeserializeOwned>(&self) -> Result<T, SchemaError> {
-        let map: Map<String, Value> = self
-            .options
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        // `encoding/json` decodes an explicit `null` into the Go zero value, so
+        // the typed accessors ignore null options (the raw map still keeps them
+        // for a lossless DB round-trip).
+        let mut map = Map::new();
+        for (key, value) in &self.options {
+            if value.is_null() {
+                continue;
+            }
+            let mut value = value.clone();
+            crate::util::normalize_integral_numbers(&mut value);
+            map.insert(key.clone(), value);
+        }
         serde_json::from_value(Value::Object(map)).map_err(SchemaError::Json)
     }
 
@@ -573,13 +606,7 @@ impl Field {
             && !help.is_empty()
             && help.chars().count() > 300
         {
-            errors.push(
-                ValidationError::new(
-                    "validation_length_invalid",
-                    "The length must be between 1 and 300.",
-                )
-                .at("help"),
-            );
+            errors.push(length_out_of_range_error("help", 1, 300));
         }
 
         match self.field_type {
@@ -592,8 +619,12 @@ impl Field {
             FieldType::Select => self.validate_select_settings(&mut errors),
             FieldType::File => self.validate_file_settings(&mut errors),
             FieldType::Relation => self.validate_relation_settings(&mut errors),
-            FieldType::Json => self.validate_size_settings("maxSize", 1 << 53, &mut errors),
-            FieldType::Editor => self.validate_size_settings("maxSize", i64::MAX, &mut errors),
+            FieldType::Json => {
+                self.validate_size_settings("maxSize", MAX_SAFE_JSON_INT, &mut errors)
+            }
+            FieldType::Editor => {
+                self.validate_size_settings("maxSize", MAX_SAFE_JSON_INT, &mut errors)
+            }
             FieldType::Password => self.validate_password_settings(&mut errors),
         }
 
@@ -628,7 +659,7 @@ impl Field {
             }
             if self.hidden {
                 errors
-                    .push(ValidationError::new("validation_empty", "Must be empty.").at("hidden"));
+                    .push(ValidationError::new("validation_empty", "Must be blank.").at("hidden"));
             }
 
             let total_primary_keys = collection
@@ -652,13 +683,15 @@ impl Field {
         //   validation.Field(&f.Max, validation.Min(f.Min), validation.Max(maxSafeJSONInt))
         if options.min < 0 {
             errors.push(min_threshold_error("min", 0));
-        } else if options.min > (1 << 53) {
-            errors.push(max_threshold_error("min", 1 << 53));
+        } else if options.min > MAX_SAFE_JSON_INT {
+            errors.push(max_threshold_error("min", MAX_SAFE_JSON_INT));
         }
-        if options.max < options.min {
+        // ozzo's `Min`/`Max` rules ignore empty (zero) values, so the
+        // `max >= min` check only applies to a non-zero `max`.
+        if options.max != 0 && options.max < options.min {
             errors.push(min_threshold_error("max", options.min));
-        } else if options.max > (1 << 53) {
-            errors.push(max_threshold_error("max", 1 << 53));
+        } else if options.max > MAX_SAFE_JSON_INT {
+            errors.push(max_threshold_error("max", MAX_SAFE_JSON_INT));
         }
         if let Err(err) = validate_regex(&options.pattern) {
             errors.push(err.at("pattern"));
@@ -673,38 +706,39 @@ impl Field {
             errors.push(invalid_options_error(self));
             return;
         };
-        if let (Some(min), Some(max)) = (options.min, options.max) {
-            if !min.is_finite() || !max.is_finite() {
-                errors.push(
-                    ValidationError::new("validation_not_a_number", "Invalid number limit.")
-                        .at("min"),
-                );
-            } else if min > max {
+        if let (Some(min), Some(max)) = (options.min, options.max)
+            && (!min.is_finite() || !max.is_finite())
+        {
+            errors.push(
+                ValidationError::new("validation_not_a_number", "Invalid number limit.").at("min"),
+            );
+        } else if let (Some(min), Some(max)) = (options.min, options.max) {
+            // Go's custom rule `similar to validation.Min but doesn't ignore
+            // zero values`.
+            if min > max {
                 errors.push(
                     ValidationError::new(
                         "validation_min_number_constraint",
                         format!("Must be greater or equal than {min}."),
                     )
+                    // Go marshals the `float64` param through `encoding/json`,
+                    // which prints integral values without a fraction.
+                    .with_params([("min", go_float_param(min))])
                     .at("max"),
                 );
             }
-            if options.only_int {
-                if min.fract() != 0.0 {
+        }
+        if options.only_int {
+            for (path, value) in [("min", options.min), ("max", options.max)] {
+                if let Some(value) = value
+                    && value.fract() != 0.0
+                {
                     errors.push(
                         ValidationError::new(
                             "validation_only_int_constraint",
-                            "Decimal numbers are not allowed",
+                            "Decimal numbers are not allowed.",
                         )
-                        .at("min"),
-                    );
-                }
-                if max.fract() != 0.0 {
-                    errors.push(
-                        ValidationError::new(
-                            "validation_only_int_constraint",
-                            "Decimal numbers are not allowed",
-                        )
-                        .at("max"),
+                        .at(path),
                     );
                 }
             }
@@ -724,20 +758,23 @@ impl Field {
 
         let only = options.only_domains.unwrap_or_default();
         let except = options.except_domains.unwrap_or_default();
-        if !only.is_empty() {
-            if !except.is_empty() {
-                errors.push(
-                    ValidationError::new("validation_empty", "Must be empty.").at("exceptDomains"),
-                );
-            }
+        // Go: `When(len(OnlyDomains) > 0, Empty).Else(Each(is.Domain))` for
+        // `ExceptDomains` and the mirror rule for `OnlyDomains`, so setting
+        // both lists reports `validation_empty` on each of them.
+        if !only.is_empty() && !except.is_empty() {
+            errors.push(
+                ValidationError::new("validation_empty", "Must be blank.").at("exceptDomains"),
+            );
+            errors
+                .push(ValidationError::new("validation_empty", "Must be blank.").at("onlyDomains"));
+        } else if !only.is_empty() {
             if let Some(index) = only.iter().position(|domain| !is_domain(domain)) {
                 errors.push(
                     ValidationError::new("validation_invalid_domain", "Invalid domain.")
                         .at(format!("onlyDomains.{index}")),
                 );
             }
-        }
-        if !except.is_empty()
+        } else if !except.is_empty()
             && let Some(index) = except.iter().position(|domain| !is_domain(domain))
         {
             errors.push(
@@ -752,25 +789,12 @@ impl Field {
             errors.push(invalid_options_error(self));
             return;
         };
-        if !options.min.is_empty() && !is_valid_timestamp(&options.min) {
-            errors.push(
-                ValidationError::new("validation_invalid_date", "Invalid date format.").at("min"),
-            );
-        }
-        if !options.max.is_empty() && !is_valid_timestamp(&options.max) {
-            errors.push(
-                ValidationError::new("validation_invalid_date", "Invalid date format.").at("max"),
-            );
-        }
-        if !options.min.is_empty() && !options.max.is_empty() && options.min > options.max {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    format!("Must be greater or equal than {}.", options.min),
-                )
-                .at("max"),
-            );
-        }
+        // Go's `DateField.checkRange` builds the `validation.Date` rule but
+        // discards the `.Min()/.Max()` results (value receivers), so the
+        // settings never reject an invalid or reversed range. Invalid values
+        // are normalized to the zero time by `types.DateTime.UnmarshalJSON`
+        // (see `normalize_date_options`).
+        let _ = options;
     }
 
     fn validate_autodate_settings(&self, errors: &mut Vec<ValidationError>) {
@@ -779,10 +803,11 @@ impl Field {
             return;
         };
         if !options.on_create && !options.on_update {
-            errors.push(ValidationError::new(
-                "validation_required",
-                "either onCreate or onUpdate must be enabled",
-            ));
+            // Go validates both flags, so the same error is reported under
+            // both `onCreate` and `onUpdate`.
+            let message = "either onCreate or onUpdate must be enabled";
+            errors.push(ValidationError::new("validation_required", message).at("onCreate"));
+            errors.push(ValidationError::new("validation_required", message).at("onUpdate"));
         }
     }
 
@@ -815,13 +840,13 @@ impl Field {
         };
         if options.max_size < 0 {
             errors.push(min_threshold_error("maxSize", 0));
-        } else if options.max_size > (1 << 53) {
-            errors.push(max_threshold_error("maxSize", 1 << 53));
+        } else if options.max_size > MAX_SAFE_JSON_INT {
+            errors.push(max_threshold_error("maxSize", MAX_SAFE_JSON_INT));
         }
         if options.max_select < 0 {
             errors.push(min_threshold_error("maxSelect", 0));
-        } else if options.max_select > (1 << 53) {
-            errors.push(max_threshold_error("maxSelect", 1 << 53));
+        } else if options.max_select > MAX_SAFE_JSON_INT {
+            errors.push(max_threshold_error("maxSelect", MAX_SAFE_JSON_INT));
         }
         for (index, thumb) in options.thumbs.unwrap_or_default().iter().enumerate() {
             if !is_valid_thumb(thumb) {
@@ -842,28 +867,23 @@ impl Field {
             errors.push(ValidationError::required("collectionId"));
         }
         if options.min_select < 0 {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid value.")
-                    .at("minSelect"),
-            );
+            errors.push(min_threshold_error("minSelect", 0));
         }
-        if options.min_select > 0 && options.max_select < options.min_select {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    format!("Must be greater or equal than {}.", options.min_select),
-                )
-                .at("maxSelect"),
-            );
+        // Go: `validation.Field(&f.MaxSelect, validation.When(f.MinSelect > 0,
+        // validation.Required), validation.Min(f.MinSelect))`.
+        if options.min_select > 0 && options.max_select == 0 {
+            errors.push(ValidationError::required("maxSelect"));
+        } else if options.max_select != 0 && options.max_select < options.min_select {
+            errors.push(min_threshold_error("maxSelect", options.min_select));
         }
     }
 
     fn validate_size_settings(&self, key: &str, max: i64, errors: &mut Vec<ValidationError>) {
         let value = self.option(key).and_then(Value::as_i64).unwrap_or(0);
-        if value < 0 || value > max {
-            errors.push(
-                ValidationError::new("validation_min_number_constraint", "Invalid size.").at(key),
-            );
+        if value < 0 {
+            errors.push(min_threshold_error(key, 0));
+        } else if value > max {
+            errors.push(max_threshold_error(key, max));
         }
     }
 
@@ -872,34 +892,24 @@ impl Field {
             errors.push(invalid_options_error(self));
             return;
         };
-        if options.min < 1 || options.min > DEFAULT_PASSWORD_FIELD_MAX {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    "Must be greater or equal than 1.",
-                )
-                .at("min"),
-            );
+        if options.min < 0 {
+            errors.push(min_threshold_error("min", 1));
+        } else if options.min > DEFAULT_PASSWORD_FIELD_MAX {
+            errors.push(max_threshold_error("min", DEFAULT_PASSWORD_FIELD_MAX));
         }
-        if options.max > 0
-            && (options.max < options.min || options.max > DEFAULT_PASSWORD_FIELD_MAX)
-        {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    format!("Must be greater or equal than {}.", options.min),
-                )
-                .at("max"),
-            );
+        if options.max != 0 {
+            if options.max < options.min {
+                errors.push(min_threshold_error("max", options.min));
+            } else if options.max > DEFAULT_PASSWORD_FIELD_MAX {
+                errors.push(max_threshold_error("max", DEFAULT_PASSWORD_FIELD_MAX));
+            }
         }
-        if options.cost != 0 && !(4..=31).contains(&options.cost) {
-            errors.push(
-                ValidationError::new(
-                    "validation_min_number_constraint",
-                    "Must be between 4 and 31.",
-                )
-                .at("cost"),
-            );
+        if options.cost != 0 {
+            if options.cost < 4 {
+                errors.push(min_threshold_error("cost", 4));
+            } else if options.cost > 31 {
+                errors.push(max_threshold_error("cost", 31));
+            }
         }
         if let Err(err) = validate_regex(&options.pattern) {
             errors.push(err.at("pattern"));
@@ -972,10 +982,26 @@ impl Field {
 
         // Missing type specific options fall back to PocketBase's zero values
         // (the Go field structs are flat with zero-initialized option fields).
+        // An explicit JSON `null` leaves the Go zero value untouched.
         let mut resolved = default_options(field_type);
         for (key, value) in options {
             resolved.insert(key, value);
         }
+        if field_type == FieldType::Autodate {
+            // Go's `AutodateField` has no `help`/`required` and ignores any
+            // other unknown option key, so they never round-trip.
+            resolved.retain(|key, _| matches!(key.as_str(), "onCreate" | "onUpdate"));
+        }
+        // Go decodes each field into its concrete struct, so option keys of a
+        // *different* field type are dropped (e.g. `min`/`max` on `select`,
+        // `pattern` on `date`). Genuinely unknown keys stay for forward
+        // compatibility.
+        let own = default_options(field_type);
+        resolved.retain(|key, _| {
+            own.contains_key(key) || !CROSS_TYPE_OPTION_KEYS.contains(&key.as_str())
+        });
+        let help = help.filter(|_| field_type.has_help());
+        let required = required.filter(|_| field_type.has_required());
 
         Ok(Self {
             id,
@@ -1022,7 +1048,7 @@ fn invalid_options_error(field: &Field) -> ValidationError {
 
 /// PocketBase's `validation.Min(threshold)` error (ozzo-validation
 /// `ErrMinGreaterEqualThanRequired`).
-fn min_threshold_error(path: &str, threshold: i64) -> ValidationError {
+pub(crate) fn min_threshold_error(path: &str, threshold: i64) -> ValidationError {
     ValidationError::new(
         "validation_min_greater_equal_than_required",
         format!("Must be no less than {threshold}."),
@@ -1031,9 +1057,29 @@ fn min_threshold_error(path: &str, threshold: i64) -> ValidationError {
     .at(path)
 }
 
+/// PocketBase's `validation.Length(min, max)` error (ozzo-validation
+/// `ErrLengthOutOfRange`).
+pub(crate) fn length_out_of_range_error(path: &str, min: usize, max: usize) -> ValidationError {
+    ValidationError::new(
+        "validation_length_out_of_range",
+        format!("The length must be between {min} and {max}."),
+    )
+    .with_params([("max", json!(max)), ("min", json!(min))])
+    .at(path)
+}
+
+/// JSON number for a Go `float64` param (`3.0` is marshaled as `3`).
+fn go_float_param(value: f64) -> Value {
+    if value.fract() == 0.0 && value >= i64::MIN as f64 && value < 9_223_372_036_854_775_808.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
 /// PocketBase's `validation.Max(threshold)` error (ozzo-validation
 /// `ErrMaxLessEqualThanRequired`).
-fn max_threshold_error(path: &str, threshold: i64) -> ValidationError {
+pub(crate) fn max_threshold_error(path: &str, threshold: i64) -> ValidationError {
     ValidationError::new(
         "validation_max_less_equal_than_required",
         format!("Must be no greater than {threshold}."),
@@ -1041,6 +1087,32 @@ fn max_threshold_error(path: &str, threshold: i64) -> ValidationError {
     .with_params([("threshold", threshold)])
     .at(path)
 }
+
+/// Option keys that belong to at least one field type. A known type ignores
+/// the keys it doesn't declare (Go's typed structs drop unknown JSON members).
+const CROSS_TYPE_OPTION_KEYS: [&str; 21] = [
+    "min",
+    "max",
+    "pattern",
+    "autogeneratePattern",
+    "primaryKey",
+    "onlyInt",
+    "exceptDomains",
+    "onlyDomains",
+    "values",
+    "maxSelect",
+    "maxSize",
+    "mimeTypes",
+    "thumbs",
+    "protected",
+    "collectionId",
+    "cascadeDelete",
+    "minSelect",
+    "convertURLs",
+    "cost",
+    "onCreate",
+    "onUpdate",
+];
 
 fn default_options(field_type: FieldType) -> BTreeMap<String, Value> {
     let value = match field_type {
@@ -1091,10 +1163,7 @@ pub fn validate_field_name(name: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::required(""));
     }
     if name.chars().count() > 100 {
-        return Err(ValidationError::new(
-            "validation_length_invalid",
-            "The length must be between 1 and 100.",
-        ));
+        return Err(length_out_of_range_error("", 1, 100));
     }
     if !is_word(name) {
         return Err(ValidationError::new(
@@ -1105,7 +1174,7 @@ pub fn validate_field_name(name: &str) -> Result<(), ValidationError> {
     if EXCLUDED.contains(&name) {
         return Err(ValidationError::new(
             "validation_not_in_invalid",
-            "Invalid value.",
+            "Must not be in list.",
         ));
     }
     if name.to_lowercase().contains("_via_") {
@@ -1124,10 +1193,7 @@ pub fn validate_field_id(id: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::required(""));
     }
     if id.chars().count() > 100 {
-        return Err(ValidationError::new(
-            "validation_length_invalid",
-            "The length must be between 1 and 100.",
-        ));
+        return Err(length_out_of_range_error("", 1, 100));
     }
     Ok(())
 }
@@ -1138,10 +1204,7 @@ pub fn validate_collection_name(name: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::required(""));
     }
     if name.chars().count() > 255 {
-        return Err(ValidationError::new(
-            "validation_length_invalid",
-            "The length must be between 1 and 255.",
-        ));
+        return Err(length_out_of_range_error("", 1, 255));
     }
     if !is_word(name) {
         return Err(ValidationError::new(
@@ -1171,9 +1234,52 @@ fn validate_regex(pattern: &str) -> Result<(), ValidationError> {
     if pattern.is_empty() {
         return Ok(());
     }
-    regex::Regex::new(pattern)
-        .map(|_| ())
-        .map_err(|_| ValidationError::new("validation_invalid_format", "Invalid value format."))
+    regex::Regex::new(pattern).map(|_| ()).map_err(|error| {
+        ValidationError::new(
+            "validation_invalid_regex",
+            format!("Error parsing regexp: {}.", go_regex_error(pattern, &error)),
+        )
+    })
+}
+
+/// Renders a `regex::Error` in Go's `regexp/syntax` wording for the common
+/// unclosed group/class cases (Go's `validators.IsRegex` returns the raw
+/// `error parsing regexp: ...` text and the API renderer sentenizes it).
+fn go_regex_error(pattern: &str, error: &regex::Error) -> String {
+    let text = error.to_string();
+    if text.contains("unclosed character class")
+        && let Some(index) = last_unescaped(pattern, '[')
+    {
+        return format!("missing closing ]: `{}`", &pattern[index..]);
+    }
+    if text.contains("unclosed group")
+        && let Some(index) = last_unescaped(pattern, '(')
+    {
+        return format!("missing closing ): `{}`", &pattern[index..]);
+    }
+    let reason = text
+        .lines()
+        .last()
+        .unwrap_or("invalid expression")
+        .trim_start_matches("error: ");
+    reason.to_owned()
+}
+
+fn last_unescaped(pattern: &str, needle: char) -> Option<usize> {
+    let mut escaped = false;
+    let mut found = None;
+    for (index, ch) in pattern.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == needle {
+            found = Some(index);
+        }
+    }
+    found
 }
 
 fn is_domain(value: &str) -> bool {

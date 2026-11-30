@@ -55,6 +55,30 @@ pub(crate) async fn dry_run(
     temp_collection.assign_generated_id();
     temp_collection.fields = derived.fields.clone();
 
+    // Go's `DryRunView` validates every generated view field with
+    // `Field.ValidateSettings`. A duplicate output column is aliased by SQLite
+    // as `id:1`, whose name fails the `^\w+$` rule, and the whole dry-run is
+    // rejected before the sample query runs.
+    for (index, field) in derived.fields.iter().enumerate() {
+        if let Err(errors) = field.validate_settings(&temp_collection) {
+            let Some(first) = errors.first() else {
+                continue;
+            };
+            let path = if first.path.is_empty() {
+                field.name.clone()
+            } else {
+                first.path.clone()
+            };
+            return Err(format!(
+                "invalid field {:?} ({}): {}: {}",
+                field.name,
+                index,
+                path,
+                go_raw_message(&first.message)
+            ));
+        }
+    }
+
     let sql = format!(
         "SELECT * FROM ({}) LIMIT {sample_size}",
         derived.normalized_query
@@ -69,6 +93,16 @@ pub(crate) async fn dry_run(
         fields: derived.fields,
         sample: sample?,
     })
+}
+
+/// Renders a schema validation message the way Go's raw `error` string does
+/// (lowercase first letter, no `Sentenize`).
+fn go_raw_message(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 fn sample_records(
