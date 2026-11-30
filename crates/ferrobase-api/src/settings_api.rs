@@ -68,8 +68,15 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         match serde_json::from_slice::<Value>(&body) {
             // Go's `e.BindBody(&event.NewSettings)` sets the pointer to nil for
             // a JSON `null`, then `App.Save(nil)` panics and the router
-            // recovery answers a generic 500. Reproduced for parity.
-            Ok(Value::Null) => return ApiError::internal("").into_response(),
+            // recovery answers a generic 500. Reproduced for parity, including
+            // the `[PANIC RECOVER]` prefix Go logs as `details` (the rest of
+            // Go's value is the stack trace of that process, so it is not
+            // reproducible byte-for-byte).
+            Ok(Value::Null) => {
+                return ApiError::internal("")
+                    .with_raw_data(json!(PANIC_RECOVER_DETAIL))
+                    .into_response();
+            }
             Ok(Value::Object(map)) => Some(Value::Object(map)),
             // Arrays/scalars cannot be bound to the settings struct; Go logs
             // the binder's raw type error.
@@ -79,8 +86,30 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
                     .into_response();
             }
             // Malformed JSON uses the Go json/v2 `jsontext` diagnostics; the
-            // response contract is the generic loading error.
-            Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
+            // response contract is the generic loading error, but the raw
+            // diagnostic is what Go stores in the request log's `details`.
+            Err(error) => {
+                let detail = if error.classify() == serde_json::error::Category::Eof {
+                    match first_json_byte(&body) {
+                        // Go checks the top-level token type before it needs
+                        // the rest of an array, so a truncated `[` is a type
+                        // error rather than an EOF diagnostic.
+                        Some(b'[') => {
+                            "json: cannot unmarshal JSON array into Go core.Settings".to_owned()
+                        }
+                        _ => jsontext_eof_detail(&body),
+                    }
+                } else {
+                    // Only truncated input was captured from the oracle. Keep
+                    // the generic contract for the remaining syntax errors
+                    // instead of inventing a diagnostic Go may word
+                    // differently.
+                    return ApiError::bad_request(LOAD_ERROR).into_response();
+                };
+                return ApiError::bad_request(LOAD_ERROR)
+                    .with_raw_data(json!(detail))
+                    .into_response();
+            }
         }
     };
 
@@ -121,6 +150,249 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 
     Json(redacted(&app.settings())).into_response()
+}
+
+/// The stable prefix of the recover value Go's panic middleware wraps in
+/// `InternalServerError` (`apis/middlewares.go`). The remainder is a live
+/// goroutine stack (addresses, goroutine id and build paths), so only the
+/// runtime error text can be matched deterministically.
+const PANIC_RECOVER_DETAIL: &str =
+    "[PANIC RECOVER] runtime error: invalid memory address or nil pointer dereference";
+
+/// Returns the first non-whitespace byte of a JSON body.
+fn first_json_byte(body: &[u8]) -> Option<u8> {
+    body.iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+}
+
+/// Renders Go's `jsontext.SyntacticError` for a truncated body:
+/// `jsontext: unexpected EOF within "/meta" after offset 8`.
+fn jsontext_eof_detail(body: &[u8]) -> String {
+    let pointer = eof_pointer(body);
+    let mut detail = String::from("jsontext: unexpected EOF");
+    if !pointer.is_empty() {
+        detail.push_str(" within \"");
+        detail.push_str(&pointer);
+        detail.push('"');
+    }
+    detail.push_str(" after offset ");
+    detail.push_str(&body.len().to_string());
+    detail
+}
+
+/// Best-effort replay of Go's JSON pointer for the value that was being read
+/// when the body ended. Only the trailing (incomplete) path segment matters:
+/// completed members are popped as the scanner returns.
+fn eof_pointer(body: &[u8]) -> String {
+    let mut index = 0;
+    match scan_json_value(body, &mut index, "") {
+        Err(pointer) => pointer,
+        Ok(()) => String::new(),
+    }
+}
+
+/// Scans a JSON value, returning `Err(pointer)` when the input ends inside it.
+fn scan_json_value(body: &[u8], index: &mut usize, path: &str) -> Result<(), String> {
+    skip_json_ws(body, index);
+    let Some(&byte) = body.get(*index) else {
+        return Err(path.to_owned());
+    };
+    match byte {
+        b'{' => scan_json_object(body, index, path),
+        b'[' => scan_json_array(body, index, path),
+        b'"' => scan_json_string(body, index, path),
+        b't' => scan_json_literal(body, index, b"true", path),
+        b'f' => scan_json_literal(body, index, b"false", path),
+        b'n' => scan_json_literal(body, index, b"null", path),
+        b'-' | b'0'..=b'9' => {
+            scan_json_number(body, index);
+            Ok(())
+        }
+        // A genuinely invalid character is not an EOF diagnostic; the caller
+        // only uses this scan for the EOF branch.
+        _ => Ok(()),
+    }
+}
+
+fn scan_json_object(body: &[u8], index: &mut usize, path: &str) -> Result<(), String> {
+    *index += 1; // '{'
+    loop {
+        skip_json_ws(body, index);
+        if *index >= body.len() {
+            return Err(path.to_owned());
+        }
+        match body[*index] {
+            b'}' => {
+                *index += 1;
+                return Ok(());
+            }
+            b'"' => {
+                let key_start = *index;
+                scan_json_string(body, index, path)?;
+                let key = decode_json_key(&body[key_start..*index]);
+                let child = json_child_path(path, &key);
+                skip_json_ws(body, index);
+                if *index >= body.len() {
+                    return Err(child);
+                }
+                if body[*index] != b':' {
+                    return Ok(());
+                }
+                *index += 1;
+                scan_json_value(body, index, &child)?;
+            }
+            _ => return Ok(()),
+        }
+        skip_json_ws(body, index);
+        if *index >= body.len() {
+            return Err(path.to_owned());
+        }
+        match body[*index] {
+            b',' => {
+                *index += 1;
+            }
+            b'}' => {
+                *index += 1;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn scan_json_array(body: &[u8], index: &mut usize, path: &str) -> Result<(), String> {
+    *index += 1; // '['
+    let mut element = 0usize;
+    loop {
+        skip_json_ws(body, index);
+        if *index >= body.len() {
+            return Err(path.to_owned());
+        }
+        if body[*index] == b']' {
+            *index += 1;
+            return Ok(());
+        }
+        let child = json_child_path(path, &element.to_string());
+        scan_json_value(body, index, &child)?;
+        skip_json_ws(body, index);
+        if *index >= body.len() {
+            return Err(path.to_owned());
+        }
+        match body[*index] {
+            b',' => {
+                element += 1;
+                *index += 1;
+            }
+            b']' => {
+                *index += 1;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn scan_json_string(body: &[u8], index: &mut usize, path: &str) -> Result<(), String> {
+    *index += 1; // opening quote
+    while *index < body.len() {
+        match body[*index] {
+            b'\\' => *index += 2,
+            b'"' => {
+                *index += 1;
+                return Ok(());
+            }
+            _ => *index += 1,
+        }
+    }
+    Err(path.to_owned())
+}
+
+fn scan_json_literal(
+    body: &[u8],
+    index: &mut usize,
+    literal: &[u8],
+    path: &str,
+) -> Result<(), String> {
+    let remaining = &body[*index..];
+    if remaining.len() >= literal.len() {
+        if remaining.starts_with(literal) {
+            *index += literal.len();
+            return Ok(());
+        }
+        return Ok(());
+    }
+    if literal.starts_with(remaining) {
+        return Err(path.to_owned());
+    }
+    Ok(())
+}
+
+fn scan_json_number(body: &[u8], index: &mut usize) {
+    while let Some(&byte) = body.get(*index) {
+        if matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+            *index += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_json_ws(body: &[u8], index: &mut usize) {
+    while body
+        .get(*index)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        *index += 1;
+    }
+}
+
+/// Appends a JSON object member to an RFC 6901 pointer (`~` → `~0`,
+/// `/` → `~1`).
+fn json_child_path(path: &str, member: &str) -> String {
+    let escaped = member.replace('~', "~0").replace('/', "~1");
+    if path.is_empty() {
+        format!("/{escaped}")
+    } else {
+        format!("{path}/{escaped}")
+    }
+}
+
+/// Decodes the object key slice (including its quotes) enough to build the
+/// diagnostic pointer.
+fn decode_json_key(raw: &[u8]) -> String {
+    let inner = raw
+        .strip_prefix(b"\"")
+        .and_then(|rest| rest.strip_suffix(b"\""))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut iter = inner.iter().copied();
+    while let Some(byte) = iter.next() {
+        match byte {
+            b'\\' => match iter.next() {
+                Some(b'"') => out.push('"'),
+                Some(b'\\') => out.push('\\'),
+                Some(b'/') => out.push('/'),
+                Some(b'b') => out.push('\u{8}'),
+                Some(b'f') => out.push('\u{c}'),
+                Some(b'n') => out.push('\n'),
+                Some(b'r') => out.push('\r'),
+                Some(b't') => out.push('\t'),
+                Some(b'u') => {
+                    let digits: String = iter.by_ref().take(4).map(char::from).collect();
+                    if let Ok(code) = u32::from_str_radix(&digits, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(char::from(other)),
+                None => break,
+            },
+            byte => out.push(char::from(byte)),
+        }
+    }
+    out
 }
 
 /// Go's `encoding/json` bind error for a JSON value that cannot be stored in
@@ -990,15 +1262,43 @@ mod tests {
             assert_eq!(details, serde_json::json!(detail), "{body}");
         }
 
-        // Malformed JSON keeps the generic envelope (the Go json/v2
-        // `jsontext` diagnostic is not reproduced).
-        let (status, value, _) =
+        // Truncated JSON keeps the generic envelope but logs the Go json/v2
+        // `jsontext` diagnostic, including its JSON pointer and byte offset.
+        for (payload, detail) in [
+            (
+                r#"{"meta":"#,
+                r#"jsontext: unexpected EOF within "/meta" after offset 8"#,
+            ),
+            ("{", "jsontext: unexpected EOF after offset 1"),
+            (
+                r#"{"meta":{"appName":"#,
+                r#"jsontext: unexpected EOF within "/meta/appName" after offset 19"#,
+            ),
+            (
+                "[",
+                "json: cannot unmarshal JSON array into Go core.Settings",
+            ),
+        ] {
+            let (status, value, details) =
+                patch_with_details(&router, &token, Some("application/json"), payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {value}");
+            assert_eq!(
+                details,
+                serde_json::json!(detail),
+                "raw jsontext detail for {payload}"
+            );
+        }
+
+        // Syntax errors that the oracle audit did not capture keep the generic
+        // contract without inventing a diagnostic.
+        let (status, value, details) =
             patch_with_details(&router, &token, Some("application/json"), "{not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(details, Value::Null);
 
         // A JSON `null` body makes Go panic inside `App.Save(nil)`; the router
-        // recovery answers a generic 500. Reproduced for parity.
-        let (status, body, _) =
+        // recovery answers a generic 500 and logs the panic prefix.
+        let (status, body, details) =
             patch_with_details(&router, &token, Some("application/json"), "null").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
@@ -1008,6 +1308,12 @@ mod tests {
                 "message": "Something went wrong while processing your request.",
                 "data": {},
             })
+        );
+        assert_eq!(
+            details,
+            serde_json::json!(
+                "[PANIC RECOVER] runtime error: invalid memory address or nil pointer dereference"
+            )
         );
     }
 

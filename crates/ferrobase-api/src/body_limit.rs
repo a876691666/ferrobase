@@ -89,6 +89,7 @@ pub(crate) async fn middleware(
     };
 
     let http1 = matches!(request.version(), Version::HTTP_10 | Version::HTTP_11);
+    let head = request.method() == Method::HEAD;
     let content_length = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -99,7 +100,7 @@ pub(crate) async fn middleware(
     // the body is read. The whole body is still unread, so Go always gives up
     // on the connection here (the remaining length exceeds the drain budget).
     if content_length.is_some_and(|length| length > limit as u64) {
-        return entity_too_large(http1);
+        return entity_too_large(http1, head);
     }
 
     let (parts, body) = request.into_parts();
@@ -120,7 +121,10 @@ pub(crate) async fn middleware(
     let mut response = next.run(Request::from_parts(parts, body)).await;
 
     if state.tripped.load(Ordering::Relaxed) {
-        return entity_too_large(http1 && state.close_connection.load(Ordering::Relaxed));
+        return entity_too_large(
+            http1 && state.close_connection.load(Ordering::Relaxed),
+            head,
+        );
     }
 
     // Even for a non-413 response, Go closes the connection when the handler
@@ -141,7 +145,11 @@ pub(crate) async fn middleware(
 }
 
 /// PocketBase's 413 envelope (`ErrRequestEntityTooLarge`).
-fn entity_too_large(close_connection: bool) -> Response {
+///
+/// Go's `net/http` suppresses the body of a `HEAD` response and, because the
+/// body is never written, omits `Content-Length` as well. Axum's `Json`
+/// response would otherwise advertise the unused 62-byte body.
+fn entity_too_large(close_connection: bool, head: bool) -> Response {
     let mut response = ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         "Request entity too large",
@@ -161,6 +169,16 @@ fn entity_too_large(close_connection: bool) -> Response {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    if head {
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        // Axum's top-level route wrapper (`RouteFuture`) re-adds
+        // `Content-Length` from the exact body size hint before suppressing a
+        // HEAD body. Replace the JSON body with an empty stream whose size is
+        // unknown so no header is synthesized, matching Go.
+        *response.body_mut() = Body::from_stream(futures_util::stream::empty::<
+            Result<Bytes, std::convert::Infallible>,
+        >());
     }
     response
 }
