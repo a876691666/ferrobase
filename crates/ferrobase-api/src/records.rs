@@ -3914,7 +3914,7 @@ async fn read_record_body(
     let mut uploads = Vec::new();
     let mut json_payload: Option<Map<String, Value>> = None;
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?
@@ -3932,11 +3932,12 @@ async fn read_record_body(
             // never leaks a path into the generated name or `.attrs`.
             let filename = ferrobase_files::name::filepath_base(&filename).to_owned();
             let content_type = field.content_type().map(str::to_owned);
-            let bytes = field
-                .bytes()
+            // Read the part straight into the buffer `Upload` owns instead of
+            // going through `Field::bytes` + `to_vec` (one copy instead of two).
+            let bytes = crate::request_body::read_multipart_field_bytes(&mut field)
                 .await
                 .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
-            let upload = ferrobase_files::Upload::new(bytes.to_vec(), filename);
+            let upload = ferrobase_files::Upload::new(bytes, filename);
             let upload = if let Some(content_type) = content_type {
                 upload.with_content_type(content_type)
             } else {
@@ -4460,7 +4461,9 @@ async fn apply_uploads(
     let mut saved: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for index in selected {
-        let candidate = &candidates[index];
+        // Move the upload out of the candidate instead of cloning it: a clone
+        // copies the whole file body (1 MiB and up) for every stored field.
+        let candidate = &mut candidates[index];
         let Some(field) = collection.field(&candidate.field) else {
             continue;
         };
@@ -4476,18 +4479,24 @@ async fn apply_uploads(
             max_size: Some(max_size),
             allowed_mime_types: options.mime_types.clone().unwrap_or_default(),
         };
+        let placeholder = candidate.placeholder.clone();
+        let field_name = candidate.field.clone();
+        let upload = std::mem::replace(
+            &mut candidate.upload,
+            ferrobase_files::Upload::new(Vec::new(), String::new()),
+        );
         match storage
             .save(
                 collection.id.clone(),
                 record_id.to_owned(),
-                candidate.upload.clone(),
+                upload,
                 save_options,
             )
             .await
         {
             Ok(stored) => {
-                renames.push((candidate.placeholder.clone(), stored.name.clone()));
-                saved.push((candidate.field.clone(), stored.name));
+                renames.push((placeholder, stored.name.clone()));
+                saved.push((field_name, stored.name));
             }
             Err(error) => {
                 cleanup_uploads(app, collection, record_id, &saved).await;

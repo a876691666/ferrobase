@@ -186,9 +186,10 @@ pub struct LocalObjectStore {
 impl LocalObjectStore {
     /// Opens (and creates when missing) a store rooted at `root`.
     ///
-    /// `fsync` defaults to `true`; see [`LocalObjectStore::with_fsync`].
+    /// `fsync` defaults to `false` (PocketBase's `fileblob` never fsyncs); see
+    /// [`LocalObjectStore::with_fsync`].
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        Self::with_fsync(root, true)
+        Self::with_fsync(root, false)
     }
 
     /// Opens a store and controls whether written files are `fsync`ed before
@@ -196,6 +197,7 @@ impl LocalObjectStore {
     ///
     /// Disabling `fsync` is faster but a crash may lose the most recent
     /// uploads (the rename is still atomic, so files are never torn).
+    /// `false` matches PocketBase's `fileblob` driver, which never fsyncs.
     pub fn with_fsync(root: impl AsRef<Path>, fsync: bool) -> Result<Self> {
         let root = root.as_ref();
         fs::create_dir_all(root).map_err(StorageError::Io)?;

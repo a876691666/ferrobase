@@ -123,17 +123,20 @@ impl SaveOptions {
 }
 
 /// Options for [`Storage::local_with_options`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LocalOptions {
     /// Whether written files are `fsync`ed before being renamed into place.
-    /// Defaults to `true`.
+    ///
+    /// Defaults to `false`, which is what PocketBase's `fileblob` driver does:
+    /// it never calls `Sync`, neither for the blob nor for the `.attrs`
+    /// sidecar, and it never fsyncs the parent directory. The
+    /// temp-file-plus-rename sequence already guarantees that readers never
+    /// observe a partially written file; fsyncing only adds crash durability.
+    ///
+    /// Set this to `true` to trade upload latency for durability: without it a
+    /// machine crash can lose the most recently acknowledged uploads, exactly
+    /// like PocketBase.
     pub fsync: bool,
-}
-
-impl Default for LocalOptions {
-    fn default() -> Self {
-        LocalOptions { fsync: true }
-    }
 }
 
 /// A file successfully stored for a record.
@@ -270,7 +273,11 @@ impl std::fmt::Debug for Storage {
 
 impl Storage {
     /// Opens local storage rooted at `<data_dir>/storage`, creating it when
-    /// missing. Written files are `fsync`ed.
+    /// missing.
+    ///
+    /// Written files are written to a temporary file and renamed into place
+    /// (never torn) but *not* `fsync`ed, matching PocketBase's `fileblob`
+    /// driver; see [`LocalOptions::fsync`] to opt into durability.
     pub fn local(data_dir: impl AsRef<Path>) -> Result<Self> {
         Self::local_with_options(data_dir, LocalOptions::default())
     }

@@ -41,8 +41,9 @@
 //! # What is covered
 //!
 //! - [`Storage`]: save/read/delete/list with PocketBase's exact path layout,
-//!   atomic writes (`temp file + rename`, `fsync` on by default), collision-safe
-//!   random suffixes and path-traversal/symlink protection.
+//!   atomic writes (`temp file + rename`, no `fsync` by default, matching
+//!   PocketBase), collision-safe random suffixes and path-traversal/symlink
+//!   protection.
 //! - [`name`]: `NormalizeFilename` port (snake_case, double extensions,
 //!   content-based extension detection, reserved `.attrs` names).
 //! - [`thumbs`]: `WxH`/`WxHt`/`WxHb`/`WxHf`/`0xH`/`Wx0` thumbnails encoded the
