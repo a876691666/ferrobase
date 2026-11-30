@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "description": "M0 routing and CORS preflight: PocketBase's catch-all 404 envelope and its CORS middleware short-circuit.",
+  "defaults": {
+    "compare_body": "json",
+    "compare_headers": [
+      "content-type",
+      "x-xss-protection",
+      "x-content-type-options",
+      "x-frame-options",
+      "cross-origin-opener-policy",
+      "vary",
+      "access-control-allow-origin",
+      "access-control-allow-methods",
+      "access-control-allow-headers",
+      "allow"
+    ]
+  },
+  "cases": [
+    {
+      "name": "not_found.api_nope",
+      "description": "Unknown /api route uses ErrFileNotFound: 404 + 'File not found.'",
+      "method": "GET",
+      "path": "/api/nope",
+      "expected_status": 404,
+      "golden": "not_found.json"
+    },
+    {
+      "name": "not_found.api_root",
+      "description": "The /api prefix itself is not a route and returns the same 404 envelope.",
+      "method": "GET",
+      "path": "/api",
+      "expected_status": 404,
+      "golden": "not_found_api_root.json"
+    },
+    {
+      "name": "cors.preflight",
+      "description": "CORS preflight: 204 with allow-origin/methods/echoed headers and the three Vary values, no Allow header, no body.",
+      "method": "OPTIONS",
+      "path": "/api/health",
+      "headers": {
+        "Origin": "http://example.com",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization,content-type"
+      },
+      "expected_status": 204,
+      "compare_body": "none",
+      "golden": "preflight.json"
+    }
+  ]
+}

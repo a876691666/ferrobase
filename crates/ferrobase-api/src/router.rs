@@ -7,7 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::any;
 use axum::{Json, Router};
 use ferrobase_core::App;
 use serde::Serialize;
@@ -31,7 +31,7 @@ pub fn router(app: Arc<App>) -> Router {
     let ui = ferrobase_ui::router_with(ui_options);
 
     Router::new()
-        .route("/api/health", get(health).options(preflight))
+        .route("/api/health", any(health_dispatch))
         .fallback(not_found)
         .with_state(app)
         .merge(ui)
@@ -44,6 +44,17 @@ struct HealthResponse {
     message: &'static str,
     code: u16,
     data: Value,
+}
+
+/// Dispatches `/api/health` manually so unsupported methods produce
+/// PocketBase's 404 instead of Axum's 405 + `Allow` header.
+async fn health_dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
+    match *request.method() {
+        Method::GET => health(State(app)).await,
+        Method::HEAD => health_head(),
+        Method::OPTIONS => preflight().await.into_response(),
+        _ => method_not_found().await,
+    }
 }
 
 /// `GET /api/health`
@@ -63,10 +74,32 @@ async fn health(State(_app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-/// Explicit OPTIONS handler: without it Axum's `MethodRouter` appends an
-/// `Allow` header to the CORS preflight response, which PocketBase does not send.
+/// HEAD mirrors GET's status/headers/content-length without a body.
+fn health_head() -> Response {
+    let bytes = serde_json::to_vec(&HealthResponse {
+        message: "API is healthy.",
+        code: 200,
+        data: json!({}),
+    })
+    .expect("health JSON is infallible");
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, crate::JSON_CONTENT_TYPE)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::empty())
+        .expect("static response")
+}
+
+/// Explicit OPTIONS response; PocketBase returns a bare 204 for CORS preflight.
 async fn preflight() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// PocketBase's router falls through to a generic 404 for unsupported methods
+/// (e.g. `POST /api/health`), not a 405 with an `Allow` header.
+async fn method_not_found() -> Response {
+    ApiError::not_found().into_response()
 }
 
 /// PocketBase's catch-all 404 envelope (`ErrFileNotFound`).
@@ -232,6 +265,32 @@ mod tests {
             json!({
                 "status": 404,
                 "message": "File not found.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_method_falls_through_to_404() {
+        let response = test_router()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get(header::ALLOW).is_none());
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "status": 404,
+                "message": "The requested resource wasn't found.",
                 "data": {},
             })
         );

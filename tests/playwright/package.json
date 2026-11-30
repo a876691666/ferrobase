@@ -1,0 +1,14 @@
+{
+  "name": "ferrobase-playwright",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional admin-UI smoke tests for Ferrobase (PocketBase parity).",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "install:browsers": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

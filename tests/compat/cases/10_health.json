@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "description": "M0 health endpoint: guest body, CORS on a simple request, HEAD, and PocketBase's method fallback.",
+  "defaults": {
+    "compare_body": "json",
+    "compare_headers": [
+      "content-type",
+      "x-xss-protection",
+      "x-content-type-options",
+      "x-frame-options",
+      "cross-origin-opener-policy",
+      "vary",
+      "access-control-allow-origin",
+      "allow"
+    ]
+  },
+  "cases": [
+    {
+      "name": "health.get",
+      "description": "Guest health response: 200 with PocketBase's exact JSON envelope.",
+      "method": "GET",
+      "path": "/api/health",
+      "expected_status": 200,
+      "golden": "health.json"
+    },
+    {
+      "name": "health.get_origin",
+      "description": "Simple request with Origin gets Access-Control-Allow-Origin: * and Vary: Origin.",
+      "method": "GET",
+      "path": "/api/health",
+      "headers": {
+        "Origin": "http://example.com"
+      },
+      "expected_status": 200,
+      "golden": "health_origin.json"
+    },
+    {
+      "name": "health.head",
+      "description": "HEAD /api/health keeps GET's status and headers but sends no body.",
+      "method": "HEAD",
+      "path": "/api/health",
+      "expected_status": 200,
+      "compare_body": "none",
+      "golden": "head_health.json"
+    },
+    {
+      "name": "health.post_method",
+      "description": "PocketBase falls through to its 404 envelope for POST /api/health; Ferrobase maps unsupported methods to the same 404 (no Allow header).",
+      "method": "POST",
+      "path": "/api/health",
+      "expected_status": 404,
+      "compare_body": "auto",
+      "golden": "post_health.json"
+    }
+  ]
+}
