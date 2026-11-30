@@ -257,10 +257,10 @@ fn is_text_byte(byte: u8) -> bool {
 }
 
 fn is_not_modified(headers: &HeaderMap, modified: Option<SystemTime>) -> bool {
-    if let Some(if_none_match) = header_str(headers, header::IF_NONE_MATCH) {
-        if if_none_match.trim() == "*" {
-            return true;
-        }
+    if let Some(if_none_match) = header_str(headers, header::IF_NONE_MATCH)
+        && if_none_match.trim() == "*"
+    {
+        return true;
     }
 
     let Some(modified) = modified else {
@@ -356,6 +356,6 @@ fn if_range_allows(headers: &HeaderMap, modified: Option<SystemTime>) -> bool {
         .is_ok_and(|date| date + Duration::from_secs(1) >= modified)
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> Option<&'a str> {
+fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
