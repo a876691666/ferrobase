@@ -1,17 +1,23 @@
 //! Collection persistence: `_collections` rows plus physical table sync.
 
 use ferrobase_db::Database;
-use ferrobase_schema::{Collection, CollectionType, delete_table, sync_table, truncate_table};
+use ferrobase_schema::{
+    Collection, CollectionType, delete_table, materialize_view_fields, quote_identifier,
+    sync_table, truncate_table,
+};
 use rusqlite::{Connection, params};
 
 use crate::error::{Error, Result};
 
 /// Inserts or updates a collection and synchronizes its physical table.
 pub async fn save(db: &Database, collection: &Collection, old: Option<&Collection>) -> Result<()> {
-    let new = collection.clone();
+    let mut new = collection.clone();
     let old = old.cloned();
 
     db.with_write(move |conn| {
+        if new.is_view() {
+            materialize_view_fields(conn, &mut new).map_err(schema_to_sqlite)?;
+        }
         sync_table(conn, old.as_ref(), &new).map_err(schema_to_sqlite)?;
         upsert(conn, &new)?;
         Ok(())
@@ -28,9 +34,18 @@ pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
         ));
     }
     if collection.collection_type == CollectionType::View {
-        return Err(Error::Schema(
-            "view collections cannot be deleted with this helper".to_owned(),
-        ));
+        let collection = collection.clone();
+        return db
+            .with_write(move |conn| {
+                conn.execute_batch(&format!(
+                    "DROP VIEW IF EXISTS {}",
+                    quote_identifier(&collection.name)
+                ))?;
+                conn.execute("DELETE FROM _collections WHERE id = ?1", [&collection.id])?;
+                Ok(())
+            })
+            .await
+            .map_err(Error::Db);
     }
 
     let collection = collection.clone();

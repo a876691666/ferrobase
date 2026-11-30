@@ -159,7 +159,13 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 
     match app.save_collection(&mut collection, None).await {
-        Ok(()) => Json(collection.to_api_value()).into_response(),
+        Ok(()) => {
+            let value = app
+                .collection(&collection.id)
+                .map(|stored| stored.to_api_value())
+                .unwrap_or_else(|| collection.to_api_value());
+            Json(value).into_response()
+        }
         Err(error) => {
             collection_error("Failed to create collection.", error, app.as_ref()).into_response()
         }
@@ -202,7 +208,13 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     }
 
     match app.save_collection(&mut collection, Some(&old)).await {
-        Ok(()) => Json(collection.to_api_value()).into_response(),
+        Ok(()) => {
+            let value = app
+                .collection(&collection.id)
+                .map(|stored| stored.to_api_value())
+                .unwrap_or_else(|| collection.to_api_value());
+            Json(value).into_response()
+        }
         Err(error) => {
             collection_error("Failed to update collection.", error, app.as_ref()).into_response()
         }

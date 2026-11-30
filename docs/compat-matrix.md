@@ -83,6 +83,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `/api/crons` | default task list | equal | ✅ |
 | `/api/backups` | create/list/download/delete | works | 🟡 |
 | `GET /api/collections/meta/oauth2-providers` | 32 providers + logos | deep equal | ✅ |
+| View collection create/query/delete | materialized fields + SQLite view | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |

@@ -228,3 +228,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - JWT signing now writes `{"alg":"HS256","typ":"JWT"}` in Go's key order instead
   of jsonwebtoken's `typ,alg` order, making emitted tokens byte-identical to
   PocketBase while remaining verify-compatible.
+
+## 2026-11-30 — view collections
+
+- Creating/updating `type=view` collections now materializes fields from
+  `viewQuery` before creating the SQLite view; the API response returns the
+  stored field list. View collection delete drops the `VIEW` and row; records
+  list/read through the view works.
+- Verified: `SELECT id, email FROM users` view returned both users and was
+  deleted with `204`.
