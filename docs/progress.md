@@ -1413,3 +1413,23 @@ oracle.
   (43 unit + 49 integration), `cargo fmt --all --check`, `cargo check
   --workspace`, `cargo clippy -p ferrobase-cli --all-targets --no-deps
   -- -D warnings`, full differential **272/272**.
+
+## 2026-12-01 — final independent verification
+
+- Differential suite: **272/272**.
+- Records matrix: **311/311 semantic** (raw id-canonicalisation only).
+- Integrity matrix: **92/92**.
+- Query fuzz: **10,894/10,900 (99.94 %)** — five order-only joined
+  sort+filter cases and one `@random`.
+- Schema fuzz: **19,947/19,988 (99.79 %)** — 41 validation-detail/envelope
+  differences, no record-value divergence.
+- Files: **94 pass / 12 caveat / 0 fail**; PNG/GIF/alpha thumbnail pixels are
+  byte-for-byte identical after decoding, real MinIO S3 success path verified.
+- Realtime: **75/76 semantic**; admin settings 54/54, logs 23/23, backups
+  26/26; Playwright **23/23**; JS SDK **46/46**.
+- Ops/CLI non-JS: **53/53**; the five JS-migration probes are excluded by
+  design and documented as the main day-one friction.
+- `/api/logs` now accepts Go's `@rowid`/`@random` sort keys (the admin UI uses
+  `-@rowid`); this was the last browser-suite regression.
+- See [audit/after.md](audit/after.md) for the full scoreboard, residuals and
+  the honest production-readiness estimate (~93 %, audited non-JS parity ~98 %).
