@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T16:01:43Z",
+  "case": "cascade.required_reference_keeps_target",
+  "description": "The blocked delete leaves the target record untouched.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "pocketbase-go version (untracked)",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "GET",
+    "path": "/api/collections/compat_casc_posts/records/cascpost0000002"
+  },
+  "response": {
+    "body_text": "{\"collectionId\":\"pbc_3525904089\",\"collectionName\":\"compat_casc_posts\",\"id\":\"cascpost0000002\",\"title\":\"post two\"}",
+    "headers": {
+      "content-length": [
+        "112"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

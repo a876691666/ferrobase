@@ -1,0 +1,547 @@
+//! Relation `cascadeDelete` handling for the record delete path.
+//!
+//! Mirrors PocketBase v0.42.3's `core/record_model.go`:
+//!
+//! - `onRecordDeleteExecute` fetches every collection relation that points to
+//!   the deleted collection *before* opening the transaction;
+//! - inside one transaction it deletes the record first, then
+//!   `cascadeRecordDelete` walks the referencing collections sorted by name,
+//!   and for each relation field deletes the referencing records in batches of
+//!   up to 8000 ids;
+//! - `deleteRefRecords` removes the deleted record id from the referencing
+//!   field value and then:
+//!     * recursively deletes the record when `cascadeDelete` is set and no
+//!       other reference remains (`len(ids) == 0`),
+//!     * fails the whole delete with Go's "part of a required relation
+//!       reference" error when the field is `required` and no reference
+//!       remains,
+//!     * otherwise persists the unset value with `SaveNoValidate` (which also
+//!       refreshes the `onUpdate` autodate fields and broadcasts a realtime
+//!       `update` event after commit).
+//!
+//! Deleting the record *before* its dependents is also Go's cycle guard: an
+//! `A <-> B` relation can never recurse forever because one side is already
+//! gone. The explicit `visited` set below additionally makes the recursion
+//! immune to dangling references and duplicate field scans.
+//!
+//! Side effects follow PocketBase's `OnModelAfterDeleteSuccess` semantics,
+//! which are deferred to transaction completion:
+//!
+//! - the delete/update realtime broadcasts are prepared before the row is
+//!   removed (Go's delete "dry cache") and only handed to the queue when the
+//!   whole tree succeeded; a rolled-back batch drops them;
+//! - the record storage directories are removed after commit, so a
+//!   cascade delete that rolls back keeps its files;
+//! - deleting an auth record also deletes its `_authOrigins`,
+//!   `_externalAuths`, `_mfas` and `_otps` rows in the same transaction
+//!   (`core/auth_origin_model.go`'s generic `recordRefHooks`) and clears the
+//!   realtime clients authenticated against it.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use ferrobase_core::App;
+use ferrobase_realtime::RecordAction;
+use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, params};
+use serde_json::{Map, Value, json};
+
+use crate::records::{
+    DeferredRecord, RealtimeEffect, now_timestamp, prepare_record_broadcast, query_one_by_id,
+};
+
+/// Go's `cascadeRecordDelete` batch size.
+const CASCADE_BATCH_SIZE: usize = 8000;
+
+/// The auth side tables Go's `recordRefHooks` cleans on auth record delete.
+const AUTH_SIDE_TABLES: [&str; 4] = ["_authOrigins", "_externalAuths", "_mfas", "_otps"];
+
+/// Why a cascade delete could not be completed.
+#[derive(Debug)]
+pub(crate) enum CascadeError {
+    /// Go: "the record cannot be deleted because it is part of a required
+    /// reference in record %s (%s collection)".
+    RequiredReference {
+        record_id: String,
+        collection_name: String,
+    },
+    /// A database error while deleting/updating a record.
+    Database(String),
+}
+
+impl std::fmt::Display for CascadeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequiredReference {
+                record_id,
+                collection_name,
+            } => write!(
+                f,
+                "the record cannot be deleted because it is part of a required reference in record {record_id} ({collection_name} collection)"
+            ),
+            Self::Database(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<ferrobase_db::Error> for CascadeError {
+    fn from(error: ferrobase_db::Error) -> Self {
+        Self::Database(error.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for CascadeError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.to_string())
+    }
+}
+
+/// One referencing relation field found by
+/// `App.FindCachedCollectionReferences`.
+struct Reference {
+    collection: Collection,
+    fields: Vec<Field>,
+}
+
+/// Deletes `record` from `collection` and recursively applies every relation
+/// `cascadeDelete`/unset rule.
+///
+/// The caller owns the transaction: this function must run inside a
+/// [`ferrobase_db::TransactionScope`] (the batch endpoint or the delete
+/// handler's own scope). It returns the realtime/file side effects in
+/// PocketBase's after-success registration order; the caller applies them only
+/// after a successful commit.
+pub(crate) async fn delete_record(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+) -> Result<Vec<RealtimeEffect>, CascadeError> {
+    let collections = app.collections();
+    let references = reference_map(&collections);
+    let mut effects = Vec::new();
+    let mut visited = HashSet::new();
+
+    delete_tree(
+        app,
+        &collections,
+        &references,
+        collection,
+        record,
+        &mut effects,
+        &mut visited,
+    )
+    .await?;
+
+    Ok(effects)
+}
+
+/// Builds Go's `FindCachedCollectionReferences` result for every collection
+/// in one pass: target collection id -> referencing collections (sorted by
+/// name) and their relation fields in field order.
+fn reference_map(collections: &[Collection]) -> HashMap<String, Vec<Reference>> {
+    let mut map: HashMap<String, Vec<Reference>> = HashMap::new();
+    for candidate in collections {
+        if candidate.is_view() {
+            continue;
+        }
+        for field in &candidate.fields {
+            if field.field_type != FieldType::Relation {
+                continue;
+            }
+            let Ok(options) = field.as_relation() else {
+                continue;
+            };
+            if options.collection_id.is_empty() {
+                continue;
+            }
+            let references = map.entry(options.collection_id.clone()).or_default();
+            match references
+                .iter_mut()
+                .find(|reference| reference.collection.id == candidate.id)
+            {
+                Some(reference) => reference.fields.push(field.clone()),
+                None => references.push(Reference {
+                    collection: candidate.clone(),
+                    fields: vec![field.clone()],
+                }),
+            }
+        }
+    }
+    for references in map.values_mut() {
+        references.sort_by(|left, right| left.collection.name.cmp(&right.collection.name));
+    }
+    map
+}
+
+/// Returns the referencing collections of `collection`, or an empty slice.
+fn references_for<'a>(
+    references: &'a HashMap<String, Vec<Reference>>,
+    collection: &Collection,
+) -> &'a [Reference] {
+    references
+        .get(&collection.id)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Deletes one record, then cascades into its dependents (post-order).
+///
+/// The effects appended for this record (its `delete` broadcast, auth client
+/// reset and storage cleanup) are appended *after* the effects of its
+/// dependents, matching Go's `txInfo.OnComplete` registration order: the
+/// after-success hook of a record runs once its whole cascade has completed.
+#[allow(clippy::too_many_arguments)]
+fn delete_tree<'a>(
+    app: &'a App,
+    collections: &'a [Collection],
+    reference_map: &'a HashMap<String, Vec<Reference>>,
+    collection: &'a Collection,
+    record: &'a Map<String, Value>,
+    effects: &'a mut Vec<RealtimeEffect>,
+    visited: &'a mut HashSet<(String, String)>,
+) -> Pin<Box<dyn Future<Output = Result<(), CascadeError>> + Send + 'a>> {
+    Box::pin(async move {
+        let id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if id.is_empty() {
+            return Ok(());
+        }
+        if !visited.insert((collection.id.clone(), id.clone())) {
+            // Already handled (or being handled) in this cascade.
+            return Ok(());
+        }
+
+        // Go's delete dry-cache: prepare the access-checked broadcast while the
+        // row still exists, send it only after the transaction commits.
+        let pending = prepare_record_broadcast(app, collection, record, RecordAction::Delete).await;
+
+        let table = quote_identifier(&collection.name);
+        let sql = format!("DELETE FROM {table} WHERE id = ?1");
+        let deleted_id = id.clone();
+        let deleted = app
+            .db()
+            .with_write(move |conn| conn.execute(&sql, params![deleted_id]))
+            .await?;
+        if deleted == 0 {
+            // The record disappeared while the cascade was running (Go's
+            // `deleteRefRecords` skips `sql.ErrNoRows`).
+            return Ok(());
+        }
+
+        if collection.is_auth() {
+            delete_auth_side_tables(app, &collection.id, &id).await?;
+        }
+
+        // Go fetches the collections referencing *each* deleted record's own
+        // collection; the reference map covers the whole collection snapshot.
+        let references = references_for(reference_map, collection);
+
+        // The cascade rules are per-record: `same_collection` excludes the record
+        // itself, exactly like Go's `refCollection.Id == mainRecord.Collection().Id`
+        // branch.
+        for reference in references {
+            for field in &reference.fields {
+                let Ok(options) = field.as_relation() else {
+                    continue;
+                };
+                let multiple = options.max_select > 1;
+                let same_collection = reference.collection.id == collection.id;
+
+                loop {
+                    let ids = select_reference_ids(
+                        app,
+                        &reference.collection,
+                        field,
+                        &id,
+                        multiple,
+                        same_collection,
+                    )
+                    .await?;
+                    if ids.is_empty() {
+                        break;
+                    }
+                    let total = ids.len();
+                    for reference_id in ids {
+                        delete_or_unset_reference(
+                            app,
+                            collections,
+                            reference_map,
+                            &reference.collection,
+                            field,
+                            multiple,
+                            options.cascade_delete,
+                            &reference_id,
+                            &id,
+                            effects,
+                            visited,
+                        )
+                        .await?;
+                    }
+                    if total < CASCADE_BATCH_SIZE {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Go's `OnModelAfterDeleteSuccess` is deferred to transaction completion,
+        // so the side effects of a record are registered after its whole subtree.
+        effects.push(RealtimeEffect::CleanupRecordFiles {
+            collection: collection.clone(),
+            record_id: id.clone(),
+        });
+        if collection.is_auth() {
+            effects.push(RealtimeEffect::UnsetAuthRecord {
+                collection_id: collection.id.clone(),
+                id: id.clone(),
+            });
+        }
+        effects.push(RealtimeEffect::Send(pending));
+
+        Ok(())
+    })
+}
+
+/// Handles one referencing record: cascade-delete it, fail on a required
+/// reference, or unset the deleted id from its relation value.
+#[allow(clippy::too_many_arguments)]
+async fn delete_or_unset_reference(
+    app: &App,
+    collections: &[Collection],
+    reference_map: &HashMap<String, Vec<Reference>>,
+    ref_collection: &Collection,
+    field: &Field,
+    multiple: bool,
+    cascade_delete: bool,
+    reference_id: &str,
+    deleted_id: &str,
+    effects: &mut Vec<RealtimeEffect>,
+    visited: &mut HashSet<(String, String)>,
+) -> Result<(), CascadeError> {
+    // Go re-fetches the record right before acting so the field value is
+    // fresh; a previously cascaded record is simply skipped.
+    let Some(mut reference) = load_record(app, ref_collection, reference_id).await? else {
+        return Ok(());
+    };
+
+    let mut ids = relation_ids(&reference, field, multiple);
+    // Go walks the slice backwards and removes the first match from the end.
+    if let Some(position) = ids.iter().rposition(|value| value == deleted_id) {
+        ids.remove(position);
+    }
+
+    // Go only cascades when *this* field has no other references left; a
+    // multi-value record that still points to another record is kept, even
+    // when another field of the same record still references the deleted row.
+    if cascade_delete && ids.is_empty() {
+        return delete_tree(
+            app,
+            collections,
+            reference_map,
+            ref_collection,
+            &reference,
+            effects,
+            visited,
+        )
+        .await;
+    }
+
+    if field.required == Some(true) && ids.is_empty() {
+        return Err(CascadeError::RequiredReference {
+            record_id: reference_id.to_owned(),
+            collection_name: ref_collection.name.clone(),
+        });
+    }
+
+    save_unset_reference(app, ref_collection, field, &mut reference, &ids, multiple).await?;
+    effects.push(RealtimeEffect::Record(Box::new(DeferredRecord {
+        collection: ref_collection.clone(),
+        record: reference,
+        action: RecordAction::Update,
+    })));
+    Ok(())
+}
+
+/// Persists the new relation value with Go's `SaveNoValidate` side effects:
+/// the `onUpdate` autodate fields are refreshed and no field validation runs.
+async fn save_unset_reference(
+    app: &App,
+    collection: &Collection,
+    field: &Field,
+    record: &mut Map<String, Value>,
+    ids: &[String],
+    multiple: bool,
+) -> Result<(), CascadeError> {
+    let value = if multiple {
+        Value::Array(ids.iter().map(|id| json!(id)).collect())
+    } else {
+        Value::String(ids.first().cloned().unwrap_or_default())
+    };
+
+    let now = now_timestamp();
+    let mut assignments: Vec<(String, SqlValue)> = vec![(
+        field.name.clone(),
+        match &value {
+            Value::String(text) => SqlValue::Text(text.clone()),
+            other => SqlValue::Text(other.to_string()),
+        },
+    )];
+    for candidate in &collection.fields {
+        if candidate.field_type != FieldType::Autodate {
+            continue;
+        }
+        if candidate
+            .as_autodate()
+            .is_ok_and(|options| options.on_update)
+        {
+            assignments.push((candidate.name.clone(), SqlValue::Text(now.clone())));
+            record.insert(candidate.name.clone(), json!(now));
+        }
+    }
+    record.insert(field.name.clone(), value);
+
+    let table = quote_identifier(&collection.name);
+    let columns: Vec<String> = assignments
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| format!("{} = ?{}", quote_identifier(name), index + 1))
+        .collect();
+    let sql = format!(
+        "UPDATE {table} SET {} WHERE id = ?{}",
+        columns.join(", "),
+        assignments.len() + 1
+    );
+    let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
+    values.push(SqlValue::Text(
+        record
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    ));
+
+    app.db()
+        .with_write(move |conn| {
+            conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Loads a record through the scoped transaction connection.
+async fn load_record(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+) -> Result<Option<Map<String, Value>>, CascadeError> {
+    let collection = Arc::new(collection.clone());
+    let id = id.to_owned();
+    Ok(app
+        .db()
+        .with_conn(move |conn| query_one_by_id(conn, &collection, &id))
+        .await?)
+}
+
+/// Returns the `id`s of the records referencing `deleted_id` through `field`.
+///
+/// Single-value relations are compared directly, multi-value relations use
+/// `json_each` like Go's `dbutils.JSONEach` query. Records of the same
+/// collection are excluded when the deleted record itself would match.
+async fn select_reference_ids(
+    app: &App,
+    collection: &Collection,
+    field: &Field,
+    deleted_id: &str,
+    multiple: bool,
+    same_collection: bool,
+) -> Result<Vec<String>, CascadeError> {
+    let table = quote_identifier(&collection.name);
+    let column = quote_identifier(&field.name);
+    let mut sql = if multiple {
+        format!(
+            "SELECT id FROM {table} WHERE EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?1)"
+        )
+    } else {
+        format!("SELECT id FROM {table} WHERE {column} = ?1")
+    };
+    if same_collection {
+        sql.push_str(" AND id <> ?1");
+    }
+    sql.push_str(" LIMIT ");
+    sql.push_str(&CASCADE_BATCH_SIZE.to_string());
+
+    let deleted_id = deleted_id.to_owned();
+    Ok(app
+        .db()
+        .with_conn(move |conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map(params![deleted_id], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .await?)
+}
+
+/// Extracts the relation ids of a stored field value.
+fn relation_ids(record: &Map<String, Value>, field: &Field, multiple: bool) -> Vec<String> {
+    let value = record.get(&field.name);
+    if multiple {
+        return match value {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+            // Defensive: a multi field read without JSON parsing.
+            Some(Value::String(text)) if !text.is_empty() => {
+                serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+    }
+    match value {
+        Some(Value::String(id)) if !id.is_empty() => vec![id.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// Deletes the auxiliary rows Go's `recordRefHooks` removes for an auth
+/// record, inside the same transaction.
+async fn delete_auth_side_tables(
+    app: &App,
+    collection_id: &str,
+    record_id: &str,
+) -> Result<(), CascadeError> {
+    let collection_id = collection_id.to_owned();
+    let record_id = record_id.to_owned();
+    app.db()
+        .with_write(move |conn| {
+            for table in AUTH_SIDE_TABLES {
+                delete_auth_side_rows(conn, table, &collection_id, &record_id)?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+fn delete_auth_side_rows(
+    conn: &Connection,
+    table: &str,
+    collection_id: &str,
+    record_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM {} WHERE collectionRef = ?1 AND recordRef = ?2",
+            quote_identifier(table)
+        ),
+        params![collection_id, record_id],
+    )?;
+    Ok(())
+}

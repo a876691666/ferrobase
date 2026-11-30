@@ -1,0 +1,686 @@
+{
+  "schema": 1,
+  "description": "Relation cascadeDelete parity: deleting a record removes (or unsets) the records referencing it through relation fields, recursively and inside one transaction. Covers single and multi-value relations, self relations, an A<->B cycle, a required non-cascade relation aborting the whole delete, and the dependency order required for a clean rollback.",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_casc",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_posts",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_casc_self",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_self",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_casc_x",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_x",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_casc_y",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_y",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "create_posts_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_posts",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "posts_collection_id": "id"
+      }
+    },
+    {
+      "name": "create_comments_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_comments",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "post",
+            "type": "relation",
+            "collectionId": "${posts_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_links_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_links",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "refs",
+            "type": "relation",
+            "collectionId": "${posts_collection_id}",
+            "maxSelect": 5,
+            "cascadeDelete": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_keep_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_keep",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relation",
+            "collectionId": "${posts_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": false
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_required_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_required",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relation",
+            "collectionId": "${posts_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": false,
+            "required": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_self_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_self",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "self_collection_id": "id"
+      }
+    },
+    {
+      "name": "add_self_relation",
+      "method": "PATCH",
+      "path": "/api/collections/compat_casc_self",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relation",
+            "collectionId": "${self_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_x_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_x",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "x_collection_id": "id"
+      }
+    },
+    {
+      "name": "create_y_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_casc_y",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "deleteRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "y_collection_id": "id"
+      }
+    },
+    {
+      "name": "add_x_relation",
+      "method": "PATCH",
+      "path": "/api/collections/compat_casc_x",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relation",
+            "collectionId": "${y_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "add_y_relation",
+      "method": "PATCH",
+      "path": "/api/collections/compat_casc_y",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relation",
+            "collectionId": "${x_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": true
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_post_one",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascpost0000001",
+        "title": "post one"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_post_two",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascpost0000002",
+        "title": "post two"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_comment_one",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_comments/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "casccomment0001",
+        "title": "comment one",
+        "post": "cascpost0000001"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_comment_two",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_comments/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "casccomment0002",
+        "title": "comment two",
+        "post": "cascpost0000002"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_link_one",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_links/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "casclink0000001",
+        "title": "link one",
+        "refs": [
+          "cascpost0000001"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_link_two",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_links/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "casclink0000002",
+        "title": "link two",
+        "refs": [
+          "cascpost0000001",
+          "cascpost0000002"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_keep_one",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_keep/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "casckeep0000001",
+        "title": "keep one",
+        "parent": "cascpost0000001"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_required_one",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_required/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascreq00000001",
+        "title": "required one",
+        "parent": "cascpost0000002"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_self_root",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_self/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascself0000001",
+        "title": "self root"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_self_middle",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_self/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascself0000002",
+        "title": "self middle",
+        "parent": "cascself0000001"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_self_leaf",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_self/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascself0000003",
+        "title": "self leaf",
+        "parent": "cascself0000002"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_cycle_x1",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_x/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascxxxx0000001",
+        "title": "x1"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_cycle_x2",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_x/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascxxxx0000002",
+        "title": "x2"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_cycle_y1",
+      "method": "POST",
+      "path": "/api/collections/compat_casc_y/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cascyyyy0000001",
+        "title": "y1",
+        "parent": "cascxxxx0000001"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "make_x1_y1_cycle",
+      "method": "PATCH",
+      "path": "/api/collections/compat_casc_x/records/cascxxxx0000001",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "parent": "cascyyyy0000001"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "point_x2_at_y1",
+      "method": "PATCH",
+      "path": "/api/collections/compat_casc_x/records/cascxxxx0000002",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "parent": "cascyyyy0000001"
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "cascade.required_reference_blocks_delete",
+      "description": "A required non-cascade relation aborts the delete and rolls back the cascade.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_posts/records/cascpost0000002",
+      "expected_status": 400
+    },
+    {
+      "name": "cascade.required_reference_keeps_target",
+      "description": "The blocked delete leaves the target record untouched.",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_posts/records/cascpost0000002",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.remove_required_reference",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_required/records/cascreq00000001",
+      "expected_status": 204
+    },
+    {
+      "name": "cascade.delete_post_two",
+      "description": "Deleting post two removes its comment through the single cascade.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_posts/records/cascpost0000002",
+      "expected_status": 204
+    },
+    {
+      "name": "cascade.multi_reference_kept_with_remaining_id",
+      "description": "A multi-value dependent that still references another record is kept and only the deleted id is unset.",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_links/records/casclink0000002",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.delete_post_one",
+      "description": "Deleting post one cascades the comment and both links (the second link lost its last reference).",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_posts/records/cascpost0000001",
+      "expected_status": 204
+    },
+    {
+      "name": "cascade.comment_one_gone",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_comments/records?perPage=50&filter=post%20%3D%20%22cascpost0000001%22",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.comment_two_gone",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_comments/records?perPage=50&filter=post%20%3D%20%22cascpost0000002%22",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.all_links_gone",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_links/records?perPage=50&sort=id",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.non_cascade_reference_unset",
+      "description": "A non-cascade relation unset the id (empty single relation) instead of deleting the record.",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_keep/records/casckeep0000001",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.self_chain_deleted",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_self/records/cascself0000001",
+      "expected_status": 204
+    },
+    {
+      "name": "cascade.self_chain_empty",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_self/records?perPage=50",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.cycle_delete",
+      "description": "Deleting one side of an A<->B cycle walks the chain once and terminates.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_casc_x/records/cascxxxx0000001",
+      "expected_status": 204
+    },
+    {
+      "name": "cascade.cycle_x_empty",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_x/records?perPage=50",
+      "expected_status": 200
+    },
+    {
+      "name": "cascade.cycle_y_empty",
+      "method": "GET",
+      "path": "/api/collections/compat_casc_y/records?perPage=50",
+      "expected_status": 200
+    }
+  ]
+}

@@ -11,6 +11,7 @@ pub mod auth_api;
 pub mod auth_origins;
 pub mod avatar_download;
 pub mod batch;
+mod cascade;
 pub mod collections;
 pub mod email_api;
 pub mod error;

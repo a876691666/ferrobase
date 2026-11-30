@@ -2176,4 +2176,136 @@ mod tests {
         assert_eq!(events[1].1["action"], "update");
         assert_eq!(events[1].1["record"]["title"], "committed-update");
     }
+
+    /// `DELETE` batch items run the relation cascade in the batch transaction:
+    /// a later failing item restores every row *and* keeps the cascade-deleted
+    /// records' storage files; a committed batch removes both.
+    #[tokio::test]
+    async fn cascade_delete_rolls_back_with_the_batch_and_keeps_files() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+
+        // post <- comment (cascade) with a file on the comment.
+        let mut posts = Collection::new_base("cascade_batch_posts");
+        posts.add_field(Field::text("title").with_required(true));
+        for rule in [
+            "list_rule",
+            "view_rule",
+            "create_rule",
+            "update_rule",
+            "delete_rule",
+        ] {
+            match rule {
+                "list_rule" => posts.list_rule = Some(String::new()),
+                "view_rule" => posts.view_rule = Some(String::new()),
+                "create_rule" => posts.create_rule = Some(String::new()),
+                "update_rule" => posts.update_rule = Some(String::new()),
+                "delete_rule" => posts.delete_rule = Some(String::new()),
+                _ => {}
+            }
+        }
+        server
+            .app
+            .save_collection(&mut posts, None)
+            .await
+            .expect("save posts");
+        let mut comments = Collection::new_base("cascade_batch_comments");
+        comments.add_field(Field::text("title").with_required(true));
+        comments.add_field(
+            Field::relation("parent", &posts.id, 1).with_option("cascadeDelete", json!(true)),
+        );
+        comments.add_field(Field::file("doc", 1024));
+        comments.list_rule = Some(String::new());
+        comments.view_rule = Some(String::new());
+        comments.delete_rule = Some(String::new());
+        server
+            .app
+            .save_collection(&mut comments, None)
+            .await
+            .expect("save comments");
+
+        let post_id = "cascbp000000001".to_owned();
+        let comment_id = "cascbc000000001".to_owned();
+        {
+            let (post, comment, collection_id) =
+                (post_id.clone(), comment_id.clone(), comments.id.clone());
+            server
+                .app
+                .db()
+                .with_write(move |conn| {
+                    conn.execute(
+                        "INSERT INTO `cascade_batch_posts` (`id`, `title`) VALUES (?1, 'post')",
+                        [&post],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO `cascade_batch_comments` (`id`, `title`, `parent`, `doc`)
+                         VALUES (?1, 'comment', ?2, '[\"file.txt\"]')",
+                        rusqlite::params![comment, post],
+                    )
+                })
+                .await
+                .expect("seed cascade rows");
+            let dir = ferrobase_files::storage_root(&server.app.config().data_dir)
+                .join(collection_id)
+                .join(&comment_id);
+            std::fs::create_dir_all(&dir).expect("storage dir");
+            std::fs::write(dir.join("file.txt"), b"batch cascade file").expect("storage file");
+        }
+        let storage = ferrobase_files::storage_root(&server.app.config().data_dir)
+            .join(&comments.id)
+            .join(&comment_id);
+
+        // Rollback: the DELETE item succeeds, the second item fails.
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    {"method": "DELETE", "url": format!("/api/collections/cascade_batch_posts/records/{post_id}")},
+                    {"method": "POST", "url": "/api/collections/does_not_exist/records", "body": {"title": "x"}}
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Batch transaction failed.");
+        assert_eq!(
+            count_records(&server.app, "cascade_batch_posts", None).await,
+            1
+        );
+        assert_eq!(
+            count_records(&server.app, "cascade_batch_comments", None).await,
+            1
+        );
+        assert!(
+            storage.exists(),
+            "a rolled-back batch must keep cascade-deleted storage files"
+        );
+
+        // Commit: both the post and the cascaded comment (and its file) go away.
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    {"method": "DELETE", "url": format!("/api/collections/cascade_batch_posts/records/{post_id}")}
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[0]["status"], 204);
+        assert_eq!(
+            count_records(&server.app, "cascade_batch_posts", None).await,
+            0
+        );
+        assert_eq!(
+            count_records(&server.app, "cascade_batch_comments", None).await,
+            0
+        );
+        assert!(
+            !storage.exists(),
+            "a committed batch must delete cascade-deleted storage files"
+        );
+    }
 }
