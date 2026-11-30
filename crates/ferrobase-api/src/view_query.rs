@@ -7,18 +7,27 @@
 //! possible, otherwise PocketBase's JSON fallback), and finally a 10-record
 //! sample is executed.
 //!
+//! It also owns the view-collection *file* projection used by
+//! `GET /api/files/{collection}/{record}/{filename}`: [`resolve_view_file_field`]
+//! / [`find_view_file_record`] reproduce Go's `FindRecordByViewFile`, which
+//! maps a view record + filename back to the base record that stores the bytes.
+//!
 //! NB! The query is interpolated into SQL. Like PocketBase this method is
 //! vulnerable to SQL injection and must only be called with trusted input
 //! (the dashboard's superuser-only view editor).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrobase_core::App;
 use ferrobase_schema::{Collection, ColumnInfo, Field, FieldType, quote_identifier, table_columns};
 use rusqlite::Connection;
+use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
+
+use crate::records::query_one;
 
 /// Message PocketBase returns when the query has no `id` column.
 pub(crate) const MISSING_ID_COLUMN: &str =
@@ -356,6 +365,164 @@ fn resolve_collections<'a>(
         }
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// View-collection file resolution (Go's `core.App.FindRecordByViewFile`)
+// ---------------------------------------------------------------------------
+
+/// The base collection and file field a view field ultimately projects.
+///
+/// Go's `parseQueryToFields` clones the source field for every view column, so
+/// a view over `select doc as attachment from posts` gets a `FileField` named
+/// `attachment` that still knows it comes from `posts.doc`. Ferrobase's view
+/// field materialization is coarser (see `materialize_view_fields`), so the
+/// source is resolved on demand from the view query instead.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewFileField {
+    /// Collection that physically owns the file.
+    pub collection: Collection,
+    /// File field in `collection` (`field.name` is the *base* field name).
+    pub field: Field,
+}
+
+/// Resolves a view field name to the base file field it projects, following
+/// nested view queries exactly like Go's `findFirstNonViewQueryFileField`
+/// (`core/view.go`).
+///
+/// Returns `None` when the field does not resolve to a collection field (e.g.
+/// a computed/aggregated column), when the referenced collection is missing,
+/// or when the recursion cap is reached. The caller is responsible for
+/// checking that the resolved field is a file field (Go only calls
+/// `FindRecordByViewFile` for materialized file fields).
+pub(crate) fn resolve_view_file_field(
+    view: &Collection,
+    collections: &[Collection],
+    file_field_name: &str,
+) -> Option<ViewFileField> {
+    resolve_view_file_field_at(view, collections, file_field_name, 1)
+}
+
+fn resolve_view_file_field_at(
+    view: &Collection,
+    collections: &[Collection],
+    file_field_name: &str,
+    level: usize,
+) -> Option<ViewFileField> {
+    // Go's arbitrary (but documented) circular-recursion guard.
+    if level > 5 {
+        return None;
+    }
+
+    let query = normalize_select_query(view.view_query()).ok()?;
+    let parsed = parse_identifiers(&query).ok()?;
+    let by_alias = resolve_collections(&parsed, collections);
+    let main_table = parsed.tables.first().map(|table| table.alias.as_str());
+
+    for column in &parsed.columns {
+        if column.alias != file_field_name {
+            continue;
+        }
+        // `parseQueryToFields` special-cases the `id` alias (as well as
+        // aggregates and casts) with a `queryField` that has no source field,
+        // so those columns can never be a view file source.
+        if column.alias == "id" {
+            continue;
+        }
+
+        let parts: Vec<&str> = column.original.split('.').collect();
+        let (field_name, collection) = if parts.len() == 2 {
+            (parts[1], by_alias.get(parts[0]).copied())
+        } else {
+            (
+                parts[0],
+                main_table.and_then(|alias| by_alias.get(alias)).copied(),
+            )
+        };
+        let Some(collection) = collection else {
+            continue;
+        };
+        // Go looks the field up case-insensitively and treats a miss as a
+        // default (non-file) column.
+        let Some(field) = collection
+            .fields
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case(field_name))
+        else {
+            continue;
+        };
+
+        if collection.is_view() {
+            // Nested view: continue with the *source field name* inside the
+            // referenced view's own query.
+            return resolve_view_file_field_at(collection, collections, &field.name, level + 1);
+        }
+
+        return Some(ViewFileField {
+            collection: collection.clone(),
+            field: field.clone(),
+        });
+    }
+
+    None
+}
+
+/// Finds the base record whose file field contains `filename`, mirroring
+/// Go's `FindRecordByViewFile` query (`core/view.go:202-254`).
+///
+/// Single-value file fields are matched with `column = ?`; multi-value fields
+/// join `json_each(column)` like PocketBase's `dbutils.JSONEach` guard. Go
+/// always `LIMIT 1`s and never orders, so an ambiguous filename resolves to
+/// the first row SQLite returns — the same row here because it is the same
+/// table and query shape.
+pub(crate) async fn find_view_file_record(
+    app: &App,
+    source: &ViewFileField,
+    filename: &str,
+) -> Option<String> {
+    let table = quote_identifier(&source.collection.name);
+    let column = quote_identifier(&source.field.name);
+    let multiple = source
+        .field
+        .as_file()
+        .is_ok_and(|options| options.max_select > 1);
+
+    let sql = if multiple {
+        format!(
+            "SELECT {table}.* FROM {table} INNER JOIN {} AS _je_file \
+             ON _je_file.value = ?1 LIMIT 1",
+            json_each_expr(&column)
+        )
+    } else {
+        format!("SELECT * FROM {table} WHERE {column} = ?1 LIMIT 1")
+    };
+
+    let collection = Arc::new(source.collection.clone());
+    let record = app
+        .db()
+        .with_conn(move |conn| {
+            query_one(
+                conn,
+                &sql,
+                &[SqlValue::Text(filename.to_owned())],
+                &collection,
+            )
+        })
+        .await
+        .ok()??;
+
+    record.get("id").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Go's `dbutils.JSONEach(column)` guard.
+///
+/// It coerces a legacy scalar or empty value into an array so the join works
+/// for records written before a field became multi-value.
+fn json_each_expr(column: &str) -> String {
+    format!(
+        "json_each(CASE WHEN iif(json_valid({column}), json_type({column}) = 'array', FALSE) \
+         THEN {column} ELSE json_array({column}) END)"
+    )
 }
 
 /// Wraps the query so a non-text `id` column is returned as text, matching
