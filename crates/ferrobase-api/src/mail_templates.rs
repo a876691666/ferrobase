@@ -146,6 +146,65 @@ pub(crate) fn record_placeholders(
     placeholders
 }
 
+/// Builds `{RECORD:<field>}` placeholders from a persisted auth record.
+///
+/// Mirrors `resolveEmailTemplate` for real (non-test) mails: hidden fields are
+/// skipped, values come from `Record.GetString` and non-scalar field types are
+/// HTML-escaped (dates, bools and numbers are inserted verbatim, like Go's
+/// `nonescapeTypes`).
+pub(crate) fn record_placeholders_from_record(
+    collection: &Collection,
+    record: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<String, String> {
+    let mut placeholders = BTreeMap::new();
+    for field in &collection.fields {
+        if field.hidden {
+            continue;
+        }
+        let value = go_string(record.get(&field.name));
+        let value = if matches!(
+            field.field_type,
+            FieldType::Autodate | FieldType::Date | FieldType::Bool | FieldType::Number
+        ) {
+            value
+        } else {
+            escape_html(&value)
+        };
+        placeholders.insert(format!("{{RECORD:{}}}", field.name), value);
+    }
+    placeholders
+}
+
+/// PocketBase's `Record.GetString` (`spf13/cast.ToString`) for a record value.
+fn go_string(value: Option<&serde_json::Value>) -> String {
+    fn render(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            serde_json::Value::Number(value) => value.to_string(),
+            serde_json::Value::String(value) => value.clone(),
+            // `fmt.Sprintf("%v", slice)` joins the elements with spaces.
+            serde_json::Value::Array(items) => {
+                let inner = items.iter().map(render).collect::<Vec<_>>().join(" ");
+                format!("[{inner}]")
+            }
+            // `fmt` prints maps sorted by key as `map[k:v ...]`.
+            serde_json::Value::Object(map) => {
+                let mut entries = map.iter().collect::<Vec<_>>();
+                entries.sort_by_key(|(key, _)| key.as_str());
+                let inner = entries
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}:{}", render(value)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("map[{inner}]")
+            }
+        }
+    }
+
+    value.map(render).unwrap_or_default()
+}
+
 /// Escapes the five characters Go's `html.EscapeString` handles.
 pub(crate) fn escape_html(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());

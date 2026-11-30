@@ -9,13 +9,25 @@
 //!
 //! # Delivery
 //!
-//! PocketBase emails a stateless JWT link for each of these flows. Ferrobase has
-//! no mailer yet, so the `request-*` handlers validate the payload, generate the
-//! same token the email would embed (discarded after logging its length) and
-//! answer `204` exactly like PocketBase. The `confirm-*` handlers verify those
-//! tokens, mutate the record and answer `204` — v0.42.3 does **not** return an
-//! auth token from these endpoints (see the Go confirmation handlers' final
-//! `e.NoContent(http.StatusNoContent)` and the bundled admin UI API docs).
+//! PocketBase emails a stateless JWT link for each of these flows. Ferrobase
+//! renders the collection's configured template, generates the same token the
+//! email embeds and delivers the message through [`App::mailer`] (SMTP when
+//! enabled, otherwise the `sendmail` fallback, or a test override).
+//!
+//! Delivery is *synchronous* before the response so transport failures are
+//! observable and no state can dangle:
+//!
+//! * `request-email-change` mirrors Go's synchronous `SendRecordChangeEmail`
+//!   and answers `400 Failed to request email change.` when the transport
+//!   fails;
+//! * `request-verification` / `request-password-reset` keep Go's background
+//!   delivery contract (always `204`, failures only logged) because PocketBase
+//!   fires those mails with `routine.FireAndForget`.
+//!
+//! The `confirm-*` handlers verify those tokens, mutate the record and answer
+//! `204` — v0.42.3 does **not** return an auth token from these endpoints (see
+//! the Go confirmation handlers' final `e.NoContent(http.StatusNoContent)` and
+//! the bundled admin UI API docs).
 //!
 //! # Enumeration protection
 //!
@@ -24,18 +36,16 @@
 //!
 //! # Not implemented
 //!
-//! * SMTP delivery / email templates (out of scope for this lane);
-//! * the in-memory 2 minute resend limiter (it only suppresses an outgoing
-//!   email, so without a mailer it has no observable state).
+//! * the in-memory 2 minute resend limiter (PocketBase stores a resend key in
+//!   `app.Store()`; without it a client can request consecutive mails).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_auth::jwt::{self, Claims, TokenType};
+use ferrobase_auth::jwt::{self, TokenType};
 use ferrobase_auth::password::{hash_password_with_cost, verify_password};
 use ferrobase_core::App;
 use ferrobase_schema::{Collection, CollectionType, FieldType, quote_identifier};
@@ -46,6 +56,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::AuthContext;
 use crate::auth_api::{auth_collection, missing_auth_collection};
 use crate::error::ApiError;
+use crate::record_mails;
 use crate::records::now_timestamp;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -63,6 +74,7 @@ const UNAUTHORIZED_RECORD: &str = "The request requires valid record authorizati
 
 const INVALID_VERIFICATION_TOKEN: &str = "Invalid or expired verification token.";
 const INVALID_PASSWORD_RESET_TOKEN: &str = "Invalid or expired password reset token.";
+const FAILED_REQUEST_EMAIL_CHANGE: &str = "Failed to request email change.";
 const FAILED_SET_PASSWORD: &str = "Failed to set new password.";
 const FAILED_EMAIL_CHANGE: &str = "Failed to confirm email change.";
 const FAILED_VERIFICATION_SAVE: &str = "An error occurred while saving the verified state.";
@@ -100,20 +112,15 @@ pub(crate) async fn request_verification(
 
     // Unknown emails and already verified records are silent `204` responses in
     // PocketBase (the email is only queued for unverified records).
-    if let Some((record_id, verified)) = find_by_email(&app, &collection, &email).await
-        && !verified
+    if let Some(record) = load_by_email(&app, &collection, &email).await
+        && record.get("verified").and_then(Value::as_bool) != Some(true)
     {
-        log_token(
-            issue_action_token(
-                &app,
-                &collection,
-                &record_id,
-                jwt::verification_claims(record_id.clone(), collection.id.clone(), email.clone()),
-                TokenType::Verification,
-            )
-            .await,
-            "verification",
-        );
+        // Go fires this mail in the background and always answers 204; keep the
+        // same response contract while delivering synchronously.
+        if let Err(error) = record_mails::send_record_verification(&app, &collection, &record).await
+        {
+            tracing::warn!(%error, "failed to send verification email");
+        }
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -218,18 +225,14 @@ pub(crate) async fn request_password_reset(
         return validation_error(data).into_response();
     }
 
-    if let Some((record_id, _)) = find_by_email(&app, &collection, &email).await {
-        log_token(
-            issue_action_token(
-                &app,
-                &collection,
-                &record_id,
-                jwt::password_reset_claims(record_id.clone(), collection.id.clone(), email.clone()),
-                TokenType::PasswordReset,
-            )
-            .await,
-            "password reset",
-        );
+    if let Some(record) = load_by_email(&app, &collection, &email).await {
+        // Go fires this mail in the background and always answers 204; keep the
+        // same response contract while delivering synchronously.
+        if let Err(error) =
+            record_mails::send_record_password_reset(&app, &collection, &record).await
+        {
+            tracing::warn!(%error, "failed to send password reset email");
+        }
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -356,8 +359,12 @@ pub(crate) async fn request_email_change(
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
 
-    let current_email = record_email(&app, &collection, &auth.record.id)
-        .await
+    let record = load_by_id(&app, &collection, &auth.record.id).await;
+    let current_email = record
+        .as_ref()
+        .and_then(|record| record.get("email"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
         .unwrap_or_default();
 
     let mut data = Map::new();
@@ -382,22 +389,16 @@ pub(crate) async fn request_email_change(
         return validation_error(data).into_response();
     }
 
-    log_token(
-        issue_action_token(
-            &app,
-            &collection,
-            &auth.record.id,
-            jwt::email_change_claims(
-                auth.record.id.clone(),
-                collection.id.clone(),
-                current_email,
-                new_email,
-            ),
-            TokenType::EmailChange,
-        )
-        .await,
-        "email change",
-    );
+    // Go sends this one synchronously and surfaces transport failures.
+    let Some(record) = record else {
+        return ApiError::bad_request(FAILED_REQUEST_EMAIL_CHANGE).into_response();
+    };
+    if let Err(error) =
+        record_mails::send_record_change_email(&app, &collection, &record, &new_email).await
+    {
+        tracing::warn!(%error, "failed to send the email change confirmation");
+        return ApiError::bad_request(FAILED_REQUEST_EMAIL_CHANGE).into_response();
+    }
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -693,70 +694,45 @@ fn token_secret(collection: &Collection, token_type: TokenType) -> Option<&str> 
     Some(config.secret.as_str())
 }
 
-/// Generates the stateless JWT PocketBase would embed in the outgoing email.
-///
-/// The result is only logged (length) because no mailer is configured yet.
-async fn issue_action_token(
-    app: &App,
-    collection: &Collection,
-    record_id: &str,
-    claims: Claims,
-    token_type: TokenType,
-) -> Result<String, String> {
-    let options = collection
-        .options
-        .as_auth()
-        .map_err(|error| error.to_string())?;
-    let (secret, duration) = match token_type {
-        TokenType::Verification => (
-            options.verification_token.secret.as_str(),
-            options.verification_token.duration,
-        ),
-        TokenType::PasswordReset => (
-            options.password_reset_token.secret.as_str(),
-            options.password_reset_token.duration,
-        ),
-        TokenType::EmailChange => (
-            options.email_change_token.secret.as_str(),
-            options.email_change_token.duration,
-        ),
-        TokenType::Auth => (
-            options.auth_token.secret.as_str(),
-            options.auth_token.duration,
-        ),
-        TokenType::File => (
-            options.file_token.secret.as_str(),
-            options.file_token.duration,
-        ),
-    };
-    let token_key = crate::auth::load_token_key(app, collection, record_id).await?;
-    let seconds = u64::try_from(duration.max(0)).unwrap_or(0);
-    jwt::sign_record_token(
-        claims,
-        &token_key,
-        secret,
-        Duration::from_secs(seconds),
-        ferrobase_auth::now_unix(),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn log_token(result: Result<String, String>, flow: &str) {
-    match result {
-        Ok(token) => {
-            tracing::debug!(
-                characters = token.len(),
-                flow,
-                "action token generated; mailer not implemented"
-            );
-        }
-        Err(error) => tracing::warn!(%error, flow, "failed to generate action token"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Record lookup / persistence
 // ---------------------------------------------------------------------------
+
+/// Loads the full auth record (minus `password`/`tokenKey`) by email.
+async fn load_by_email(
+    app: &App,
+    collection: &Collection,
+    email: &str,
+) -> Option<Map<String, Value>> {
+    let sql = format!(
+        "SELECT * FROM {} WHERE email = ?1 LIMIT 1",
+        quote_identifier(&collection.name)
+    );
+    let values = [SqlValue::Text(email.to_owned())];
+    let collection_for_query = Arc::new(collection.clone());
+    app.db()
+        .with_conn(move |conn| {
+            crate::records::query_one(conn, &sql, &values, &collection_for_query)
+        })
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Loads the full auth record (minus `password`/`tokenKey`) by id.
+async fn load_by_id(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Option<Map<String, Value>> {
+    let collection_for_query = Arc::new(collection.clone());
+    let id = record_id.to_owned();
+    app.db()
+        .with_conn(move |conn| crate::records::query_one_by_id(conn, &collection_for_query, &id))
+        .await
+        .ok()
+        .flatten()
+}
 
 async fn find_by_email(app: &App, collection: &Collection, email: &str) -> Option<(String, bool)> {
     let sql = format!(
@@ -777,23 +753,6 @@ async fn find_by_email(app: &App, collection: &Collection, email: &str) -> Optio
         })
         .await
         .ok()?
-}
-
-async fn record_email(app: &App, collection: &Collection, record_id: &str) -> Option<String> {
-    let sql = format!(
-        "SELECT email FROM {} WHERE id = ?1",
-        quote_identifier(&collection.name)
-    );
-    let id = record_id.to_owned();
-    app.db()
-        .with_conn(move |conn| {
-            Ok(conn
-                .query_row(&sql, [id], |row| row.get::<_, String>(0))
-                .ok())
-        })
-        .await
-        .ok()
-        .flatten()
 }
 
 /// `SetVerified(true)` (+ optional `SetRandomPassword` and token-key rotation).
@@ -1101,10 +1060,14 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use ferrobase_auth::jwt::Claims;
     use ferrobase_auth::password::hash_password;
+    use ferrobase_jobs::mailer::{Mailer, MemoryMailer};
+    use ferrobase_schema::EmailTemplate;
     use http_body_util::BodyExt;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     use tower::ServiceExt;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1119,6 +1082,11 @@ mod tests {
     }
 
     async fn test_server() -> TestServer {
+        let (server, _mailer) = test_server_with_mailer().await;
+        server
+    }
+
+    async fn test_server_with_mailer() -> (TestServer, Arc<MemoryMailer>) {
         let id = next_id();
         let dir = std::env::temp_dir().join(format!(
             "ferrobase-email-test-{}-{}-{id}",
@@ -1132,8 +1100,10 @@ mod tests {
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
         let app = Arc::new(app);
+        let mailer = Arc::new(MemoryMailer::new());
+        app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn Mailer>);
         let router = crate::router::router(Arc::clone(&app));
-        TestServer { app, router }
+        (TestServer { app, router }, mailer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1357,6 +1327,19 @@ mod tests {
         assert_eq!(body["data"][field]["code"], code, "body: {body}");
     }
 
+    /// Extracts the token embedded after `prefix` in a rendered email body.
+    fn token_from(html: &str, prefix: &str) -> String {
+        let start = html
+            .find(prefix)
+            .unwrap_or_else(|| panic!("{prefix} missing from {html}"))
+            + prefix.len();
+        let rest = &html[start..];
+        let end = rest
+            .find(|ch: char| ch == '"' || ch == '<' || ch == ' ')
+            .unwrap_or(rest.len());
+        rest[..end].to_owned()
+    }
+
     // ------------------------------------------------------------------
     // request-verification
     // ------------------------------------------------------------------
@@ -1493,6 +1476,253 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["message"], "The requested resource wasn't found.");
+    }
+
+    // ------------------------------------------------------------------
+    // outgoing auth emails
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn request_verification_sends_the_template_and_token() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "verify@example.com", false, "1234567890").await;
+
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verify@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+
+        assert_eq!(mailer.count(), 1);
+        let message = mailer.last().expect("verification email");
+        assert_eq!(message.to.len(), 1);
+        assert_eq!(message.to[0].address, "verify@example.com");
+        assert_eq!(message.from.name, "Support");
+        assert_eq!(message.from.address, "support@example.com");
+        assert_eq!(message.subject, "Verify your Acme email");
+        assert!(message.html.starts_with("<!DOCTYPE html"));
+        assert!(
+            message
+                .html
+                .contains("http://localhost:8090/_/#/auth/confirm-verification/")
+        );
+        assert!(!message.html.contains("{TOKEN}"), "{}", message.html);
+
+        // The embedded token is a valid verification token for the record.
+        let token = token_from(&message.html, "/auth/confirm-verification/");
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(verified(&app, "users", &user_id).await);
+    }
+
+    #[tokio::test]
+    async fn request_password_reset_sends_the_template_and_token() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id =
+            seed_auth_record(&app, "users", "reset@example.com", false, "1234567890").await;
+
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"reset@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+
+        assert_eq!(mailer.count(), 1);
+        let message = mailer.last().expect("password reset email");
+        assert_eq!(message.to[0].address, "reset@example.com");
+        assert_eq!(message.subject, "Reset your Acme password");
+        assert!(
+            message
+                .html
+                .contains("http://localhost:8090/_/#/auth/confirm-password-reset/")
+        );
+        assert!(!message.html.contains("{TOKEN}"), "{}", message.html);
+
+        let token = token_from(&message.html, "/auth/confirm-password-reset/");
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({
+                "token": token,
+                "password": "newpass1234",
+                "passwordConfirm": "newpass1234",
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let hash = db_text(&app, "SELECT password FROM users WHERE id = ?1", &user_id).await;
+        assert!(verify_password("newpass1234", &hash));
+    }
+
+    #[tokio::test]
+    async fn request_email_change_sends_to_the_new_address() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id = seed_auth_record(&app, "users", "old@example.com", false, "1234567890").await;
+        let auth = auth_header(&app, "users", &user_id).await;
+
+        let (status, body, len) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+
+        assert_eq!(mailer.count(), 1);
+        let message = mailer.last().expect("email change email");
+        assert_eq!(message.to[0].address, "new@example.com");
+        assert_eq!(message.subject, "Confirm your Acme new email address");
+        assert!(
+            message
+                .html
+                .contains("http://localhost:8090/_/#/auth/confirm-email-change/")
+        );
+        assert!(!message.html.contains("{TOKEN}"), "{}", message.html);
+
+        let token = token_from(&message.html, "/auth/confirm-email-change/");
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({ "token": token, "password": "1234567890" }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            stored_email(&app, "users", &user_id).await,
+            "new@example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_email_change_send_failure_uses_the_go_envelope() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+        let user_id = seed_auth_record(&app, "users", "old@example.com", false, "1234567890").await;
+        let auth = auth_header(&app, "users", &user_id).await;
+        mailer.fail_with("smtp down");
+
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["status"], 400);
+        assert_eq!(body["message"], "Failed to request email change.");
+        assert_eq!(body["data"], json!({}));
+        assert!(mailer.is_empty());
+        // The change is only applied by confirm-email-change.
+        assert_eq!(
+            stored_email(&app, "users", &user_id).await,
+            "old@example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_emails_skip_unknown_and_already_verified_records() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+
+        // Unknown emails are silent (enumeration protection) and send nothing.
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(mailer.is_empty());
+
+        // Already verified records are not emailed either.
+        seed_auth_record(&app, "users", "verified@example.com", true, "1234567890").await;
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"verified@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(mailer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rendered_templates_use_system_and_record_placeholders() {
+        let (TestServer { app, router }, mailer) = test_server_with_mailer().await;
+
+        let mut collection = (*users(&app)).clone();
+        let old = collection.clone();
+        collection
+            .options
+            .as_auth_mut()
+            .expect("auth options")
+            .verification_template = EmailTemplate {
+            subject: "{APP_NAME} verify {RECORD:name}".to_owned(),
+            body: "<p>{APP_URL} {RECORD:name} {TOKEN}</p>".to_owned(),
+        };
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("save collection");
+
+        let user_id = seed_auth_record(
+            &app,
+            "users",
+            "placeholders@example.com",
+            false,
+            "1234567890",
+        )
+        .await;
+        let id = user_id.clone();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "UPDATE users SET name = ?1 WHERE id = ?2",
+                    ["<Alice & Bob>", id.as_str()],
+                )
+            })
+            .await
+            .expect("set name");
+
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"placeholders@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let message = mailer.last().expect("verification email");
+        // Values are HTML-escaped like Go's `resolveEmailTemplate`.
+        assert_eq!(message.subject, "Acme verify &lt;Alice &amp; Bob&gt;");
+        assert!(message.html.contains("http://localhost:8090"));
+        assert!(message.html.contains("&lt;Alice &amp; Bob&gt;"));
+        assert!(!message.html.contains("{RECORD:name}"));
+        assert!(!message.html.contains("{APP_NAME}"));
     }
 
     // ------------------------------------------------------------------

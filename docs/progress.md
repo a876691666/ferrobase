@@ -459,3 +459,27 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - List/view records honor `?fields=...` using the PocketBase picker port
   (`id,email`, nested `expand.*`, `:excerpt`); invalid fields return Go's
   generic `400 Something went wrong while processing your request.`.
+
+## 2026-11-30 — auth email delivery
+
+- New `ferrobase-api::record_mails` (port of `mails/record.go`): renders the
+  collection templates (`verificationTemplate`, `resetPasswordTemplate`,
+  `confirmEmailChangeTemplate`, `otp.emailTemplate`) with `{APP_NAME}`,
+  `{APP_URL}`, `{TOKEN}`, `{OTP}`, `{OTP_ID}` and escaped `{RECORD:*}` values,
+  wraps the body in PocketBase's layout and sends through `App::mailer()`
+  (SMTP when enabled, sendmail fallback, or the test override).
+- `request-verification`, `request-password-reset`, `request-email-change` and
+  `request-otp` now deliver synchronously. `request-email-change` returns Go's
+  exact `400 Failed to request email change.` transport failure envelope; the
+  other three keep Go's background-send response contract (204 / 200) because
+  Go itself only logs those failures, but state is still cleaned up: OTP rows
+  are deleted on a failed send (Go's `Delete(otp)` path) and `sentTo` is stored
+  after delivery.
+- Unknown emails / already verified records still answer silently without
+  sending. 9 new tests cover the four templates + tokens, the email-change
+  failure envelope, unknown/verified skip paths, placeholder escaping, the
+  emailed OTP code, OTP sentTo and OTP deletion on failure.
+- Verification: `cargo test -p ferrobase-api` (199), `cargo check -p
+  ferrobase-cli`, `cargo fmt --all --check`.
+- Known gaps: the 2 minute resend limiter (`app.Store()` keys) is still not
+  implemented, and the `OnMailer*`/`OnRecord*Request*` hooks are not fired.

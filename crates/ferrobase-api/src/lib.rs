@@ -22,6 +22,7 @@ pub mod otp_api;
 mod pick_fields;
 pub mod rate_limit;
 pub mod realtime;
+mod record_mails;
 pub mod records;
 pub mod request_log;
 pub mod router;

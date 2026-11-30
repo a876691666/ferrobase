@@ -92,7 +92,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | MFA password flow | `401 {mfaId}` + second factor | works | 🟡 |
 | Admin UI E2E | login/collections/create/settings/logs | 7/7 Playwright | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
-| Auth email endpoints | verification/password reset/email change | works | 🟡 |
+| Auth email endpoints | verification/password reset/email change/OTP | works (send + templates; resend limiter pending) | 🟡 |
 | `POST /api/batch` | record actions, tx, limits | works (JSON only) | 🟡 |
 | `POST /api/sql` | superuser SQL result shape | works | 🟡 |
 | SMTP/settings tests | test email/S3, Apple secret | works (S3 probe only) | 🟡 |
@@ -143,7 +143,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
-| Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email) |
+| Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email; auth verification/reset/email-change/OTP mails) |
 | SQL endpoint | `apis/sql.go` | `ferrobase-api` | M4 |
 | S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (`test/s3` validation/disabled path + bounded reachability probe; signed upload/delete pending) |
 | Thumbnails | `tools/filesystem` + imaging | `ferrobase-files` | M5 |
