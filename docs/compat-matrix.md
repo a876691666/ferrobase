@@ -102,20 +102,25 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
 | `GET /_/index.html` | `301` → `/_/` | `301` → `/_/` | ✅ |
 
-Known **expected** differences at M0/M1:
+Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 
-- Only `/api/health` is mounted. `/api/collections` currently returns `404`
-  instead of PocketBase's `401`; M1 mounts the auth middleware and route.
-- Superuser-only health fields (`canBackup`, `realIP`, `possibleProxyHeader`)
-  require auth (M3).
-- Admin UI is mounted and byte-identical for the index/redirect/asset probes.
-  Known gaps: no `Accept-Ranges`/`Range`/`ETag`/`Last-Modified` (the dashboard
-  does not range-request), OS-dependent `.md` MIME in Go vs `text/markdown`,
-  and `/_/../x` returns 404 instead of Go's 307 path normalization.
-- `GET /api/collections` still returns `404` until the collections route lands
-  in M1; `GET /api/settings` likewise (settings model/storage is done).
-- Header order/casing and the `Date` value are transport details and are not
-  compared byte-for-byte.
+- **Rate limiting** and the **cron scheduler** are being wired in separate lanes;
+  `/api/crons` currently returns the four default jobs but does not run them.
+- **SMTP delivery** exists (`settings/test/email`), but auth request endpoints
+  still generate tokens without sending; OTP likewise.
+- **S3** is connectivity-checked only (no signed upload/delete).
+- **OAuth2** user-info mapping is generic (GitHub email fallback only), avatar
+  download into `file` fields is skipped, and provider-specific edge fields are
+  partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
+- **Batch** accepts JSON only (not multipart `@jsonPayload`/file uploads) and
+  does not defer realtime broadcasts until commit.
+- **Import** is sequential rather than a single transaction and imported view
+  fields are not regenerated from the query.
+- **Realtime** subscription `expand` does not enforce the target collection's
+  view rule; filters lack relation joins/`@collection.*`; hidden fields and
+  auth email visibility are not modeled.
+- **Admin UI** assets support `Range`; `ETag`/`Last-Modified` are not emitted
+  for embedded assets (Go's `http.ServeContent` behavior is otherwise matched).
 
 ## 4. Domain ownership
 
