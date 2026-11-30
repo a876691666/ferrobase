@@ -1123,6 +1123,7 @@ dependencies = [
  "ferrobase-realtime",
  "ferrobase-schema",
  "ferrobase-ui",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",

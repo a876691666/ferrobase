@@ -102,6 +102,10 @@
 //!   [`ThumbOptions`].
 //! - Local `.attrs` sidecars are byte-compatible with Go's `fileblob.xattrs`
 //!   (all `user.*` keys, `{}` metadata and the base64 MD5 digest).
+//! - [`ObjectStore::open`] hands out a seekable [`ObjectBody`]: the local
+//!   backend streams a real file handle with constant memory, while the S3
+//!   backend still buffers the object (there is no seekable remote stream yet)
+//!   and is the one remaining O(size) download path.
 //! - View-collection file resolution (`FindRecordByViewFile`) is not part of
 //!   this crate because it needs collection metadata; `ferrobase-api` owns the
 //!   equivalent (`files::serve` + `view_query::resolve_view_file_field` /
@@ -143,8 +147,8 @@ pub use name::{
     validate_filename, validate_key,
 };
 pub use object_store::{
-    LocalObjectStore, META_ORIGINAL_FILENAME, ObjectAttributes, ObjectData, ObjectInfo,
-    ObjectStore, S3Config, S3ObjectStore, TEMP_FILE_PREFIX, WriteOptions,
+    LocalObjectStore, META_ORIGINAL_FILENAME, ObjectAttributes, ObjectBody, ObjectData, ObjectInfo,
+    ObjectReader, ObjectStore, S3Config, S3ObjectStore, TEMP_FILE_PREFIX, WriteOptions,
 };
 pub use s3::{
     DEFAULT_MULTIPART_PART_SIZE, S3_MIN_PART_SIZE, S3Client, S3Error, S3HeadObject, S3ObjectData,
@@ -152,8 +156,8 @@ pub use s3::{
 };
 pub use storage::{
     LocalOptions, MAX_STORED_ORIGINAL_NAME_BYTES, SaveOptions, Storage, StoredFile,
-    StoredFileAttributes, StoredFileData, ThumbFileInfo, Upload, effective_content_type, file_key,
-    record_key, storage_root, thumb_key, thumbs_dir_key,
+    StoredFileAttributes, StoredFileData, StoredFileReader, ThumbFileInfo, Upload,
+    effective_content_type, file_key, record_key, storage_root, thumb_key, thumbs_dir_key,
 };
 pub use thumbs::{
     DEFAULT_JPEG_QUALITY, DEFAULT_MAX_SOURCE_PIXELS, DEFAULT_THUMB_SIZE, ThumbAnchor, ThumbOptions,

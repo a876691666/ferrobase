@@ -356,34 +356,8 @@ pub(crate) async fn backup_item(
             }
 
             let manager = match manager_or_error(&app, StatusCode::INTERNAL_SERVER_ERROR) {
-                Ok(manager) => manager,
+                Ok(manager) => Arc::new(manager),
                 Err(error) => return error.into_response(),
-            };
-
-            let request_key = key.clone();
-            let result =
-                tokio::task::spawn_blocking(move || manager.download_with_info(&request_key)).await;
-            let (info, data) = match result {
-                Ok(Ok(downloaded)) => downloaded,
-                Ok(Err(JobsError::BackupNotFound(_))) => {
-                    // Go's `fsys.Serve` surfaces `fs.ErrNotExist`, which the
-                    // router converts into its default "requested resource
-                    // wasn't found" 404 envelope.
-                    return ApiError::not_found().into_response();
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "download backup failed");
-                    // Go's Serve returns the raw backend error, which the router
-                    // wraps into PocketBase's generic 400 envelope.
-                    return ApiError::bad_request(
-                        "Something went wrong while processing your request.",
-                    )
-                    .into_response();
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "download backup task failed");
-                    return ApiError::internal("Failed to download backup.").into_response();
-                }
             };
 
             // Go's `backupDownload` calls `fsys.Serve`, which delegates to
@@ -391,18 +365,82 @@ pub(crate) async fn backup_item(
             // `Cache-Control`, `Last-Modified`, `Accept-Ranges: bytes` and a
             // CSP, answers `Range` with a 206 (or a multipart body) and
             // `If-Modified-Since` with a 304.
+            //
+            // Metadata is resolved first (a `stat`), so conditional/`HEAD`
+            // requests never read the archive; the body is opened only when
+            // bytes are actually going to be sent, and a local backup is then
+            // streamed from disk instead of being buffered.
+            let request_key = key.clone();
+            let stat_manager = Arc::clone(&manager);
+            let info =
+                match tokio::task::spawn_blocking(move || stat_manager.stat(&request_key)).await {
+                    Ok(Ok(info)) => info,
+                    Ok(Err(JobsError::BackupNotFound(_))) => {
+                        // Go's `fsys.Serve` surfaces `fs.ErrNotExist`, which the
+                        // router converts into its default "requested resource
+                        // wasn't found" 404 envelope.
+                        return ApiError::not_found().into_response();
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "download backup failed");
+                        // Go's Serve returns the raw backend error, which the router
+                        // wraps into PocketBase's generic 400 envelope.
+                        return ApiError::bad_request(
+                            "Something went wrong while processing your request.",
+                        )
+                        .into_response();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "download backup task failed");
+                        return ApiError::internal("Failed to download backup.").into_response();
+                    }
+                };
+
             let name = key.rsplit('/').next().unwrap_or(key.as_str());
-            crate::files::serve_content(
+            let plan = crate::files::plan_content(
                 &request,
                 crate::files::ServedContent {
-                    data,
+                    size: u64::try_from(info.size).unwrap_or(0),
                     content_type: "application/zip".to_owned(),
                     content_disposition: format!("attachment; filename={name:?}"),
                     // `BackupFileInfo::modified` is always populated (Go's
                     // local/S3 blob readers expose the object's mtime).
                     modified: Some(info.modified),
                 },
-            )
+            );
+
+            let source = if plan.needs_body() {
+                let request_key = key.clone();
+                let open_manager = Arc::clone(&manager);
+                match tokio::task::spawn_blocking(move || open_manager.open(&request_key)).await {
+                    Ok(Ok(opened)) => Some(match opened.body {
+                        ferrobase_jobs::backup::BackupBody::File(file) => {
+                            crate::files::ServedBody::File(file)
+                        }
+                        ferrobase_jobs::backup::BackupBody::Bytes(bytes) => {
+                            crate::files::ServedBody::Bytes(axum::body::Bytes::from(bytes))
+                        }
+                    }),
+                    Ok(Err(JobsError::BackupNotFound(_))) => {
+                        return ApiError::not_found().into_response();
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "download backup failed");
+                        return ApiError::bad_request(
+                            "Something went wrong while processing your request.",
+                        )
+                        .into_response();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "download backup task failed");
+                        return ApiError::internal("Failed to download backup.").into_response();
+                    }
+                }
+            } else {
+                None
+            };
+
+            plan.finish(source)
         }
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
@@ -656,6 +694,7 @@ mod tests {
     use chrono::Utc;
     use ferrobase_auth::jwt;
     use ferrobase_jobs::datetime::format_datetime;
+    use http_body::Body as _;
     use http_body_util::BodyExt;
     use rusqlite::params;
     use serde_json::Value;
@@ -1133,9 +1172,16 @@ mod tests {
                                 route_s3_request(&request, &thread_objects, fail_download)
                             };
 
+                            // `HEAD` must advertise the object size (real S3
+                            // sends Content-Length for HEAD); allow the route
+                            // to override the body-derived length.
+                            let declared_length = extra_headers
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, value)| value.clone());
                             let mut response = format!(
                                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                response_body.len()
+                                declared_length.unwrap_or_else(|| response_body.len().to_string())
                             );
                             for (name, value) in &extra_headers {
                                 response.push_str(&format!("{name}: {value}\r\n"));
@@ -1285,11 +1331,16 @@ mod tests {
                         modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
                     ),
                 ];
+                let body_size = object.data.len();
                 let body = if request.method == "HEAD" {
                     Vec::new()
                 } else {
                     object.data
                 };
+                let mut headers = headers;
+                if request.method == "HEAD" {
+                    headers.push(("content-length".to_owned(), body_size.to_string()));
+                }
                 (200, headers, body)
             }
             "DELETE" if !key.is_empty() => {
@@ -2006,7 +2057,9 @@ mod tests {
         let (app, router) = test_app().await;
         let _superuser = superuser_token(&app).await;
         let file_token = superuser_file_token(&app).await;
-        let payload: Vec<u8> = (0..64).collect();
+        // Larger than the 256 KiB inline threshold, so the archive is
+        // streamed from disk instead of being buffered by the handler.
+        let payload: Vec<u8> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
         seed_backup(&app, "manual_probe.zip", &payload);
         let uri = format!("/api/backups/manual_probe.zip?token={file_token}");
 
@@ -2030,6 +2083,10 @@ mod tests {
         assert_eq!(
             response.headers()[header::CONTENT_LENGTH],
             payload.len().to_string()
+        );
+        assert!(
+            response.body().size_hint().exact().is_none(),
+            "a local backup download must stream from disk"
         );
         let last_modified = response.headers()[header::LAST_MODIFIED]
             .to_str()

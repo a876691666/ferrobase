@@ -50,8 +50,9 @@ use percent_encoding::percent_decode_str;
 
 use crate::error::ApiError;
 use crate::files::{
-    EmptyUnboundedBody, Precondition, RangeError, check_preconditions_for_headers, content_range,
-    multipart_body, multipart_boundary, parse_range, range_error, set_header,
+    BodySpec, ContentPlan, EmptyUnboundedBody, Precondition, RangeError, ServedBody,
+    check_preconditions_for_headers, content_range, multipart_boundary, multipart_len, parse_range,
+    range_error, set_header,
 };
 
 /// Go's `net/http.ServeMux` path canonicalization, applied to every request
@@ -355,18 +356,20 @@ fn safe_redirect_path(path: &str) -> String {
 }
 
 /// Serves one file with Go `http.ServeContent`-compatible headers.
+///
+/// The file is streamed from disk: `HEAD`, `304`, `412` and `416` never read
+/// the body, a full `GET` is copied in bounded chunks, and a single `Range`
+/// seeks directly to the requested slice. `http.ServeContent` detects the
+/// content type only after the precondition/range checks, so the 512-byte
+/// sniff happens at the same point and is skipped for conditional responses.
 async fn serve_file(
     path: &Path,
     metadata: &std::fs::Metadata,
     headers: &HeaderMap,
     is_head: bool,
 ) -> Response {
-    let Ok(bytes) = tokio::fs::read(path).await else {
-        return not_found();
-    };
-
     let modified = metadata.modified().ok();
-    let size = bytes.len() as u64;
+    let size = metadata.len();
 
     // Go's `http.ServeContent` runs the RFC 7232 checks before anything else:
     // `If-Match`/`If-Unmodified-Since` yield `412`, then
@@ -410,7 +413,26 @@ async fn serve_file(
         ranges.clear();
     }
 
-    let content_type = content_type_for(path, &bytes[..bytes.len().min(512)]);
+    // Open the file only now: conditional and unsatisfiable requests above do
+    // not touch its bytes. The 512-byte prefix is read for content sniffing,
+    // exactly where `http.ServeContent` does it; the streaming body later
+    // seeks to position 0 (or the range start) itself.
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(_) => return not_found(),
+    };
+    let mut sniff = [0u8; 512];
+    let mut sniff_len = 0;
+    // Go uses `io.ReadFull`, so fill the sniff buffer unless EOF is reached.
+    while sniff_len < sniff.len() {
+        match tokio::io::AsyncReadExt::read(&mut file, &mut sniff[sniff_len..]).await {
+            Ok(0) => break,
+            Ok(read) => sniff_len += read,
+            Err(_) => return not_found(),
+        }
+    }
+    let content_type = content_type_for(path, &sniff[..sniff_len]);
+    let file = file.into_std().await;
 
     let mut response = Response::new(Body::empty());
     {
@@ -425,7 +447,7 @@ async fn serve_file(
         }
     }
 
-    match ranges.len() {
+    let spec = match ranges.len() {
         0 => {
             *response.status_mut() = StatusCode::OK;
             {
@@ -433,14 +455,10 @@ async fn serve_file(
                 set_header(response_headers, header::CONTENT_TYPE, content_type);
                 set_header(response_headers, header::CONTENT_LENGTH, size.to_string());
             }
-            if !is_head {
-                *response.body_mut() = Body::from(bytes);
-            }
+            Some(BodySpec::Full { size })
         }
         1 => {
             let range = ranges[0];
-            let start = range.start as usize;
-            let end = (range.start + range.length) as usize;
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
             {
                 let response_headers = response.headers_mut();
@@ -456,15 +474,13 @@ async fn serve_file(
                     range.length.to_string(),
                 );
             }
-            if !is_head {
-                *response.body_mut() = Body::from(bytes[start..end].to_vec());
-            }
+            Some(BodySpec::Range(range))
         }
         _ => {
             // Go serves `multipart/byteranges` for two or more satisfiable
             // ranges; the boundary is random like `mime/multipart`'s.
             let boundary = multipart_boundary();
-            let body = multipart_body(&ranges, &bytes, size, &content_type, &boundary);
+            let length = multipart_len(&ranges, size, &content_type, &boundary);
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
             {
                 let response_headers = response.headers_mut();
@@ -473,19 +489,19 @@ async fn serve_file(
                     header::CONTENT_TYPE,
                     format!("multipart/byteranges; boundary={boundary}"),
                 );
-                set_header(
-                    response_headers,
-                    header::CONTENT_LENGTH,
-                    body.len().to_string(),
-                );
+                set_header(response_headers, header::CONTENT_LENGTH, length.to_string());
             }
-            if !is_head {
-                *response.body_mut() = Body::from(body);
-            }
+            Some(BodySpec::Multipart {
+                boundary,
+                ranges,
+                size,
+                content_type,
+            })
         }
-    }
+    };
 
-    response
+    let plan = ContentPlan::from_parts(response, if is_head { None } else { spec });
+    plan.finish(Some(ServedBody::File(file)))
 }
 
 /// The bytes used for content sniffing when the extension is unknown.

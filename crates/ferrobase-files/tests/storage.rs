@@ -135,6 +135,68 @@ fn reads_stored_bytes_and_reports_not_found() {
 }
 
 #[test]
+fn open_streams_stored_files_without_buffering() {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let (_dir, storage) = open();
+    let stored = save_text(&storage, "notes.txt", "0123456789");
+
+    let mut reader = storage.open(COLLECTION, RECORD, &stored.name).unwrap();
+    assert!(reader.is_streaming(), "local storage must stream from disk");
+    assert_eq!(reader.name, stored.name);
+    assert_eq!(reader.size, 10);
+    assert_eq!(reader.content_type, "text/plain; charset=utf-8");
+    assert_eq!(reader.original_name.as_deref(), Some("notes.txt"));
+
+    // Range-style access: seek and read only the tail.
+    reader.body.seek(SeekFrom::Start(7)).unwrap();
+    let mut tail = String::new();
+    reader.body.read_to_string(&mut tail).unwrap();
+    assert_eq!(tail, "789");
+
+    let err = storage
+        .open(COLLECTION, RECORD, "missing_aaaaaaaaaa.txt")
+        .unwrap_err();
+    assert!(err.is_not_found());
+}
+
+#[test]
+fn open_thumb_streams_generated_thumbnails() {
+    use std::io::Read as _;
+
+    let (_dir, storage) = open();
+    let bytes = png(8, 8);
+    let stored = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(bytes, "pic.png"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    let size = ThumbSize::parse("4x4").unwrap();
+    storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &size,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .expect("image thumbnail");
+
+    let mut reader = storage
+        .open_thumb(COLLECTION, RECORD, &stored.name, &size)
+        .unwrap();
+    assert!(reader.is_streaming());
+    assert!(!reader.is_empty());
+    let mut bytes = Vec::new();
+    reader.body.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.len() as i64, reader.size);
+}
+
+#[test]
 fn attributes_expose_metadata_without_body() {
     let (_dir, storage) = open();
     let stored = save_text(&storage, "notes.txt", "abc");

@@ -182,16 +182,40 @@ async fn record_files_use_s3_and_settings_toggle_rebuilds_the_store() {
 
     // --- serve the original from S3 --------------------------------------
     let uri = format!("/api/files/s3_files/{record_id}/{filename}");
+    let requests_before = server_a.requests().len();
     let (status, bytes) = send(&test.router, record_request("GET", &uri, None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, PNG_1X1);
-    assert!(
-        server_a
-            .requests()
-            .iter()
-            .any(|request| request.method == "GET" && request.path().ends_with(&key)),
-        "serving must GET the object from S3"
+    let plain_download: Vec<_> = server_a
+        .requests()
+        .into_iter()
+        .skip(requests_before)
+        .collect();
+    assert_eq!(
+        plain_download.len(),
+        1,
+        "a plain download must be a single GET like Go: {plain_download:?}"
     );
+    assert_eq!(plain_download[0].method, "GET");
+    assert!(plain_download[0].path().ends_with(&key));
+
+    // A HEAD download resolves metadata without reading the object: one HEAD,
+    // never a body-carrying GET.
+    let requests_before = server_a.requests().len();
+    let (status, bytes) = send(&test.router, record_request("HEAD", &uri, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.is_empty());
+    let head_requests: Vec<_> = server_a
+        .requests()
+        .into_iter()
+        .skip(requests_before)
+        .collect();
+    assert_eq!(
+        head_requests.len(),
+        1,
+        "HEAD must not fetch the body: {head_requests:?}"
+    );
+    assert_eq!(head_requests[0].method, "HEAD");
 
     // --- thumbnails live in the same object store (Go's filesystem) ------
     let thumb_uri = format!("{uri}?thumb=100x100");

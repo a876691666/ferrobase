@@ -114,8 +114,8 @@ pub use archive::{
     extract_zip, extract_zip_with_limits, is_excluded, safe_entry_path,
 };
 pub use filesystem::{
-    BACKUP_CONTENT_TYPE, BackupFilesystem, LocalBackupFilesystem, S3BackupConfig,
-    S3BackupFilesystem,
+    BACKUP_CONTENT_TYPE, BackupBody, BackupFilesystem, LocalBackupFilesystem, OpenedBackup,
+    S3BackupConfig, S3BackupFilesystem,
 };
 
 /// Name of the main SQLite database inside `pb_data`.
@@ -735,6 +735,15 @@ impl BackupManager {
     /// `Last-Modified` and conditional/range requests.
     pub fn download_with_info(&self, key: &str) -> Result<(BackupFileInfo, Vec<u8>)> {
         self.filesystem.download_with_info(key)
+    }
+
+    /// Opens a backup archive for streaming together with its metadata.
+    ///
+    /// The local backend returns a seekable file handle, so a download can
+    /// stream the archive (and seek for `Range` requests) without buffering
+    /// it; the S3 backend still reads the object into memory.
+    pub fn open(&self, key: &str) -> Result<OpenedBackup> {
+        self.filesystem.open(key)
     }
 
     /// Downloads a backup archive to `destination`.

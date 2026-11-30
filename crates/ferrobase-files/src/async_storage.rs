@@ -11,7 +11,8 @@ use crate::error::{Result, StorageError};
 use crate::object_store::ObjectInfo;
 use crate::storage::ThumbFileInfo;
 use crate::storage::{
-    SaveOptions, Storage, StoredFile, StoredFileAttributes, StoredFileData, Upload,
+    SaveOptions, Storage, StoredFile, StoredFileAttributes, StoredFileData, StoredFileReader,
+    Upload,
 };
 use crate::thumbs::{ThumbOptions, ThumbSize};
 
@@ -42,6 +43,12 @@ impl AsyncStorage {
     /// Returns a cloneable handle to the wrapped blocking storage.
     pub fn shared(&self) -> Arc<Storage> {
         Arc::clone(&self.inner)
+    }
+
+    /// Whether the backing object store is remote (S3). See
+    /// [`Storage::is_remote`].
+    pub fn is_remote(&self) -> bool {
+        self.inner.is_remote()
     }
 
     async fn run<T, F>(&self, task: F) -> Result<T>
@@ -86,6 +93,22 @@ impl AsyncStorage {
         filename: String,
     ) -> Result<StoredFileAttributes> {
         self.run(move |storage| storage.attributes(&collection_id, &record_id, &filename))
+            .await
+    }
+
+    /// Async [`Storage::open`].
+    ///
+    /// Opens a seekable body without buffering it. Local storage opens are
+    /// free (a file handle plus `stat`), so an unconditional request may open
+    /// first; for the buffering remote (S3) backend, metadata-only requests
+    /// (`HEAD`/`304`/`412`) must use [`AsyncStorage::attributes`] instead.
+    pub async fn open(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+    ) -> Result<StoredFileReader> {
+        self.run(move |storage| storage.open(&collection_id, &record_id, &filename))
             .await
     }
 
@@ -188,6 +211,18 @@ impl AsyncStorage {
         size: ThumbSize,
     ) -> Result<StoredFileData> {
         self.run(move |storage| storage.read_thumb(&collection_id, &record_id, &filename, &size))
+            .await
+    }
+
+    /// Async [`Storage::open_thumb`].
+    pub async fn open_thumb(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+        size: ThumbSize,
+    ) -> Result<StoredFileReader> {
+        self.run(move |storage| storage.open_thumb(&collection_id, &record_id, &filename, &size))
             .await
     }
 
