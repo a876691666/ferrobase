@@ -1,0 +1,2230 @@
+//! Record auth email endpoints: verification, password reset and email change.
+//!
+//! Ports `apis/record_auth_verification_request.go`,
+//! `apis/record_auth_verification_confirm.go`,
+//! `apis/record_auth_password_reset_request.go`,
+//! `apis/record_auth_password_reset_confirm.go`,
+//! `apis/record_auth_email_change_request.go` and
+//! `apis/record_auth_email_change_confirm.go`.
+//!
+//! # Delivery
+//!
+//! PocketBase emails a stateless JWT link for each of these flows. Ferrobase has
+//! no mailer yet, so the `request-*` handlers validate the payload, generate the
+//! same token the email would embed (discarded after logging its length) and
+//! answer `204` exactly like PocketBase. The `confirm-*` handlers verify those
+//! tokens, mutate the record and answer `204` — v0.42.3 does **not** return an
+//! auth token from these endpoints (see the Go confirmation handlers' final
+//! `e.NoContent(http.StatusNoContent)` and the bundled admin UI API docs).
+//!
+//! # Enumeration protection
+//!
+//! `request-verification` and `request-password-reset` always answer `204` for
+//! unknown emails, mirroring PocketBase.
+//!
+//! # Not implemented
+//!
+//! * SMTP delivery / email templates (out of scope for this lane);
+//! * the in-memory 2 minute resend limiter (it only suppresses an outgoing
+//!   email, so without a mailer it has no observable state).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::to_bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use ferrobase_auth::jwt::{self, Claims, TokenType};
+use ferrobase_auth::password::{hash_password_with_cost, verify_password};
+use ferrobase_core::App;
+use ferrobase_schema::{Collection, CollectionType, FieldType, quote_identifier};
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
+use serde_json::{Map, Value, json};
+
+use crate::auth::AuthContext;
+use crate::auth_api::{auth_collection, missing_auth_collection};
+use crate::error::ApiError;
+use crate::records::now_timestamp;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+const VALIDATE_ERROR: &str = "An error occurred while validating the submitted data.";
+
+const SUPERUSERS_COLLECTION: &str = "_superusers";
+
+const SUPERUSERS_VERIFIED: &str = "All superusers are verified by default.";
+const SUPERUSERS_EMAIL_CHANGE: &str = "All superusers can change their emails directly.";
+const PASSWORD_AUTH_DISABLED: &str =
+    "The collection is not configured to allow password authentication.";
+const UNAUTHORIZED_RECORD: &str = "The request requires valid record authorization token.";
+
+const INVALID_VERIFICATION_TOKEN: &str = "Invalid or expired verification token.";
+const INVALID_PASSWORD_RESET_TOKEN: &str = "Invalid or expired password reset token.";
+const FAILED_SET_PASSWORD: &str = "Failed to set new password.";
+const FAILED_EMAIL_CHANGE: &str = "Failed to confirm email change.";
+const FAILED_VERIFICATION_SAVE: &str = "An error occurred while saving the verified state.";
+
+/// `POST /api/collections/{collection}/request-verification`
+pub(crate) async fn request_verification(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    if collection.name == SUPERUSERS_COLLECTION {
+        return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
+    }
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(email) = string_field(&body, "email") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let mut data = Map::new();
+    validate_email(&mut data, &email);
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    // Unknown emails and already verified records are silent `204` responses in
+    // PocketBase (the email is only queued for unverified records).
+    if let Some((record_id, verified)) = find_by_email(&app, &collection, &email).await
+        && !verified
+    {
+        log_token(
+            issue_action_token(
+                &app,
+                &collection,
+                &record_id,
+                jwt::verification_claims(record_id.clone(), collection.id.clone(), email.clone()),
+                TokenType::Verification,
+            )
+            .await,
+            "verification",
+        );
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/collections/{collection}/confirm-verification`
+pub(crate) async fn confirm_verification(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    if collection.name == SUPERUSERS_COLLECTION {
+        return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
+    }
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(token) = string_field(&body, "token") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let mut data = Map::new();
+    let mut token_record = None;
+    if token.is_empty() {
+        data.insert("token".to_owned(), required_error());
+    } else {
+        match check_verification_token(&app, &collection, &token).await {
+            Ok(record) => token_record = Some(record),
+            Err(item) => {
+                data.insert("token".to_owned(), item);
+            }
+        }
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    let Some(record) = token_record else {
+        return ApiError::bad_request(INVALID_VERIFICATION_TOKEN).into_response();
+    };
+
+    // Already verified records are left untouched (no `updated` bump).
+    if !record.verified {
+        // Similar to the OTP flow, enforce an extra password reset guard when
+        // password auth may be enabled later (less prone to pre-hijacking).
+        let password_auth_enabled = collection
+            .options
+            .as_auth()
+            .map(|options| options.password_auth.enabled)
+            .unwrap_or(false);
+        if let Err(error) = set_verified(&app, &collection, &record, !password_auth_enabled).await {
+            tracing::warn!(%error, "failed to save the verified state");
+            return ApiError::bad_request(FAILED_VERIFICATION_SAVE).into_response();
+        }
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/collections/{collection}/request-password-reset`
+pub(crate) async fn request_password_reset(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    if !collection
+        .options
+        .as_auth()
+        .map(|options| options.password_auth.enabled)
+        .unwrap_or(false)
+    {
+        return ApiError::bad_request(PASSWORD_AUTH_DISABLED).into_response();
+    }
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(email) = string_field(&body, "email") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let mut data = Map::new();
+    validate_email(&mut data, &email);
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    if let Some((record_id, _)) = find_by_email(&app, &collection, &email).await {
+        log_token(
+            issue_action_token(
+                &app,
+                &collection,
+                &record_id,
+                jwt::password_reset_claims(record_id.clone(), collection.id.clone(), email.clone()),
+                TokenType::PasswordReset,
+            )
+            .await,
+            "password reset",
+        );
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/collections/{collection}/confirm-password-reset`
+pub(crate) async fn confirm_password_reset(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(token) = string_field(&body, "token") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+    let Some(password) = string_field(&body, "password") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+    let Some(password_confirm) = string_field(&body, "passwordConfirm") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let mut data = Map::new();
+    let mut token_record = None;
+    if token.is_empty() {
+        data.insert("token".to_owned(), required_error());
+    } else {
+        match check_password_reset_token(&app, &collection, &token).await {
+            Ok(record) => token_record = Some(record),
+            Err(item) => {
+                data.insert("token".to_owned(), item);
+            }
+        }
+    }
+
+    // The password field minimum comes from the collection field options
+    // (PocketBase falls back to 1 when unset); the upper bound is always 255.
+    let min = password_min(&collection);
+    let length = i64::try_from(password.len()).unwrap_or(i64::MAX);
+    if password.is_empty() {
+        data.insert("password".to_owned(), required_error());
+    } else if length < min || length > 255 {
+        data.insert("password".to_owned(), length_error(min, 255));
+    }
+    if password_confirm.is_empty() {
+        data.insert("passwordConfirm".to_owned(), required_error());
+    } else if password_confirm != password {
+        data.insert(
+            "passwordConfirm".to_owned(),
+            validation_item("validation_values_mismatch", "Values don't match."),
+        );
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    let Some(record) = token_record else {
+        return ApiError::bad_request(INVALID_PASSWORD_RESET_TOKEN).into_response();
+    };
+
+    // The record field validator enforces the remaining constraints (bcrypt max
+    // length, optional pattern). PocketBase surfaces these from `Save`, hence
+    // the different message and a `password`-keyed error item.
+    if let Some(item) = password_field_error(&collection, &password) {
+        let mut data = Map::new();
+        data.insert("password".to_owned(), item);
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            FAILED_SET_PASSWORD,
+            Value::Object(data),
+        )
+        .into_response();
+    }
+
+    if let Err(error) = set_password(&app, &collection, &record, &password).await {
+        tracing::warn!(%error, "failed to reset the password");
+        return ApiError::bad_request(FAILED_SET_PASSWORD).into_response();
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/collections/{collection}/request-email-change`
+pub(crate) async fn request_email_change(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    // PocketBase guards this route with `RequireSameCollectionContextAuth`:
+    // a guest gets 401 and a record from another auth collection gets 403
+    // (with the *authenticated* collection name in the message).
+    let auth = match require_collection_auth(&app, &request, &name) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    if collection.name == SUPERUSERS_COLLECTION {
+        return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();
+    }
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(new_email) = string_field(&body, "newEmail") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let current_email = record_email(&app, &collection, &auth.record.id)
+        .await
+        .unwrap_or_default();
+
+    let mut data = Map::new();
+    if new_email.is_empty() {
+        data.insert("newEmail".to_owned(), required_error());
+    } else if new_email.len() > 255 {
+        data.insert("newEmail".to_owned(), length_error(1, 255));
+    } else if !is_valid_email(&new_email) {
+        data.insert("newEmail".to_owned(), is_email_error());
+    } else if new_email == current_email {
+        data.insert(
+            "newEmail".to_owned(),
+            validation_item("validation_not_in_invalid", "Must not be in list."),
+        );
+    } else if find_by_email(&app, &collection, &new_email).await.is_some() {
+        data.insert(
+            "newEmail".to_owned(),
+            validation_item("validation_invalid_new_email", "Invalid new email address."),
+        );
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    log_token(
+        issue_action_token(
+            &app,
+            &collection,
+            &auth.record.id,
+            jwt::email_change_claims(
+                auth.record.id.clone(),
+                collection.id.clone(),
+                current_email,
+                new_email,
+            ),
+            TokenType::EmailChange,
+        )
+        .await,
+        "email change",
+    );
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/collections/{collection}/confirm-email-change`
+pub(crate) async fn confirm_email_change(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(response) = method_guard(&request) {
+        return response;
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    if collection.name == SUPERUSERS_COLLECTION {
+        return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();
+    }
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let Some(token) = string_field(&body, "token") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+    let Some(password) = string_field(&body, "password") else {
+        return ApiError::bad_request(LOAD_ERROR).into_response();
+    };
+
+    let mut data = Map::new();
+    let mut parsed = None;
+    if token.is_empty() {
+        data.insert("token".to_owned(), required_error());
+    } else {
+        match check_email_change_token(&app, &collection, &token).await {
+            Ok(value) => parsed = Some(value),
+            Err(item) => {
+                data.insert("token".to_owned(), item);
+            }
+        }
+    }
+
+    if password.is_empty() {
+        data.insert("password".to_owned(), required_error());
+    } else if password.len() > 100 {
+        data.insert("password".to_owned(), length_error(1, 100));
+    } else if !parsed
+        .as_ref()
+        .is_some_and(|(record, _)| verify_password(&password, &record.password_hash))
+    {
+        data.insert(
+            "password".to_owned(),
+            validation_item(
+                "validation_invalid_password",
+                "Missing or invalid auth record password.",
+            ),
+        );
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    let Some((record, new_email)) = parsed else {
+        return ApiError::bad_request("Invalid or expired token.").into_response();
+    };
+
+    if let Err(error) = set_email(&app, &collection, &record, &new_email).await {
+        tracing::warn!(%error, "failed to confirm the email change");
+        return ApiError::bad_request(FAILED_EMAIL_CHANGE).into_response();
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Token handling
+// ---------------------------------------------------------------------------
+
+/// An auth record whose action token signature and expiration were verified.
+struct TokenRecord {
+    id: String,
+    /// Current record email.
+    email: String,
+    verified: bool,
+    password_hash: String,
+    collection: Arc<Collection>,
+    /// `email` claim of the token (may be empty).
+    claim_email: String,
+}
+
+/// Unverified JWT payload access, mirroring Go's `security.ParseUnverifiedJWT`.
+///
+/// This deliberately ignores the expiration: PocketBase reads claims first and
+/// only validates the signature/expiration in `FindAuthRecordByToken`.
+fn parse_unverified(token: &str) -> Option<Map<String, Value>> {
+    let parts: Vec<&str> = token.split('.').collect();
+    // golang-jwt's `ParseUnverified` requires exactly three segments and a
+    // JSON object header/payload. It does not look at the signature here.
+    if parts.len() != 3 {
+        return None;
+    }
+    let header = base64url_decode(parts[0])?;
+    if !matches!(
+        serde_json::from_slice::<Value>(&header).ok()?,
+        Value::Object(_)
+    ) {
+        return None;
+    }
+    let payload = base64url_decode(parts[1])?;
+    match serde_json::from_slice::<Value>(&payload).ok()? {
+        Value::Object(claims) => Some(claims),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn claim(claims: &Map<String, Value>, name: &str) -> String {
+    claims
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `FindAuthRecordByToken` (core/record_query.go): validates the claims, loads
+/// the record and verifies the signature/expiration with the token-type secret.
+async fn find_record_by_token(app: &App, token: &str, expected: TokenType) -> Option<TokenRecord> {
+    let claims = parse_unverified(token)?;
+    let id = claim(&claims, "id");
+    let collection_id = claim(&claims, "collectionId");
+    let token_type = claim(&claims, "type");
+    if id.is_empty() || collection_id.is_empty() || token_type.is_empty() {
+        return None;
+    }
+    if token_type != expected.as_str() {
+        return None;
+    }
+
+    let collection = app.collection(&collection_id)?;
+    if collection.collection_type != CollectionType::Auth {
+        return None;
+    }
+    let secret = token_secret(&collection, expected)?;
+
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT email, verified, tokenKey, password FROM {table} WHERE id = ?1");
+    let record_id = id.clone();
+    let collection_for_query = Arc::clone(&collection);
+    let row = app
+        .db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [record_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .await
+        .ok()??;
+
+    // Signature + expiration check with the per-type collection secret.
+    jwt::verify_record_token(token, &row.2, secret, &[expected]).ok()?;
+
+    Some(TokenRecord {
+        id,
+        email: row.0,
+        verified: row.1 != 0,
+        password_hash: row.3,
+        collection: collection_for_query,
+        claim_email: claim(&claims, "email"),
+    })
+}
+
+async fn check_verification_token(
+    app: &App,
+    collection: &Collection,
+    token: &str,
+) -> Result<TokenRecord, Value> {
+    // `ParseUnverifiedJWT` failures (and a valid token without the claim) yield
+    // the missing-claim error before any signature check.
+    let claim_email = parse_unverified(token)
+        .map(|claims| claim(&claims, "email"))
+        .unwrap_or_default();
+    if claim_email.is_empty() {
+        return Err(validation_item(
+            "validation_invalid_token_claims",
+            "Missing email token claim.",
+        ));
+    }
+
+    let Some(record) = find_record_by_token(app, token, TokenType::Verification).await else {
+        return Err(invalid_token_error());
+    };
+    if record.collection.id != collection.id {
+        return Err(collection_mismatch_error());
+    }
+    if record.email != claim_email {
+        return Err(validation_item(
+            "validation_token_email_mismatch",
+            "The record email doesn't match with the requested token claims.",
+        ));
+    }
+    Ok(record)
+}
+
+async fn check_password_reset_token(
+    app: &App,
+    collection: &Collection,
+    token: &str,
+) -> Result<TokenRecord, Value> {
+    let Some(record) = find_record_by_token(app, token, TokenType::PasswordReset).await else {
+        return Err(invalid_token_error());
+    };
+    if record.collection.id != collection.id {
+        return Err(collection_mismatch_error());
+    }
+    Ok(record)
+}
+
+async fn check_email_change_token(
+    app: &App,
+    collection: &Collection,
+    token: &str,
+) -> Result<(TokenRecord, String), Value> {
+    let new_email = parse_unverified(token)
+        .map(|claims| claim(&claims, "newEmail"))
+        .unwrap_or_default();
+    if new_email.is_empty() {
+        return Err(validation_item(
+            "validation_invalid_token_payload",
+            "Invalid token payload - newEmail must be set.",
+        ));
+    }
+
+    let Some(record) = find_record_by_token(app, token, TokenType::EmailChange).await else {
+        return Err(invalid_token_error());
+    };
+    if record.collection.id != collection.id {
+        return Err(collection_mismatch_error());
+    }
+    if find_by_email(app, collection, &new_email).await.is_some() {
+        return Err(validation_item(
+            "validation_invalid_token_email",
+            "The new email address is invalid.",
+        ));
+    }
+    Ok((record, new_email))
+}
+
+fn token_secret(collection: &Collection, token_type: TokenType) -> Option<&str> {
+    let options = collection.options.as_auth().ok()?;
+    let config = match token_type {
+        TokenType::Auth => &options.auth_token,
+        TokenType::File => &options.file_token,
+        TokenType::Verification => &options.verification_token,
+        TokenType::PasswordReset => &options.password_reset_token,
+        TokenType::EmailChange => &options.email_change_token,
+    };
+    Some(config.secret.as_str())
+}
+
+/// Generates the stateless JWT PocketBase would embed in the outgoing email.
+///
+/// The result is only logged (length) because no mailer is configured yet.
+async fn issue_action_token(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    claims: Claims,
+    token_type: TokenType,
+) -> Result<String, String> {
+    let options = collection
+        .options
+        .as_auth()
+        .map_err(|error| error.to_string())?;
+    let (secret, duration) = match token_type {
+        TokenType::Verification => (
+            options.verification_token.secret.as_str(),
+            options.verification_token.duration,
+        ),
+        TokenType::PasswordReset => (
+            options.password_reset_token.secret.as_str(),
+            options.password_reset_token.duration,
+        ),
+        TokenType::EmailChange => (
+            options.email_change_token.secret.as_str(),
+            options.email_change_token.duration,
+        ),
+        TokenType::Auth => (
+            options.auth_token.secret.as_str(),
+            options.auth_token.duration,
+        ),
+        TokenType::File => (
+            options.file_token.secret.as_str(),
+            options.file_token.duration,
+        ),
+    };
+    let token_key = crate::auth::load_token_key(app, collection, record_id).await?;
+    let seconds = u64::try_from(duration.max(0)).unwrap_or(0);
+    jwt::sign_record_token(
+        claims,
+        &token_key,
+        secret,
+        Duration::from_secs(seconds),
+        ferrobase_auth::now_unix(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn log_token(result: Result<String, String>, flow: &str) {
+    match result {
+        Ok(token) => {
+            tracing::debug!(
+                characters = token.len(),
+                flow,
+                "action token generated; mailer not implemented"
+            );
+        }
+        Err(error) => tracing::warn!(%error, flow, "failed to generate action token"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Record lookup / persistence
+// ---------------------------------------------------------------------------
+
+async fn find_by_email(app: &App, collection: &Collection, email: &str) -> Option<(String, bool)> {
+    let sql = format!(
+        "SELECT id, verified FROM {} WHERE email = ?1 LIMIT 1",
+        quote_identifier(&collection.name)
+    );
+    let email = email.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [email], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .await
+        .ok()?
+}
+
+async fn record_email(app: &App, collection: &Collection, record_id: &str) -> Option<String> {
+    let sql = format!(
+        "SELECT email FROM {} WHERE id = ?1",
+        quote_identifier(&collection.name)
+    );
+    let id = record_id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            Ok(conn
+                .query_row(&sql, [id], |row| row.get::<_, String>(0))
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten()
+}
+
+/// `SetVerified(true)` (+ optional `SetRandomPassword` and token-key rotation).
+async fn set_verified(
+    app: &App,
+    collection: &Collection,
+    record: &TokenRecord,
+    reset_password: bool,
+) -> Result<(), String> {
+    let table = quote_identifier(&collection.name);
+    let now = now_timestamp();
+    let id = record.id.clone();
+
+    if reset_password {
+        let password = ferrobase_auth::random::random_string(30);
+        let hash = hash_password_with_cost(&password, password_cost(collection))
+            .map_err(|error| error.to_string())?;
+        let token_key = ferrobase_auth::random::random_string(50);
+        let sql = format!(
+            "UPDATE {table} SET `verified` = 1, `password` = ?1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
+        );
+        let values = [
+            SqlValue::Text(hash),
+            SqlValue::Text(token_key),
+            SqlValue::Text(now),
+            SqlValue::Text(id),
+        ];
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        let sql = format!("UPDATE {table} SET `verified` = 1, `updated` = ?1 WHERE `id` = ?2");
+        let values = [SqlValue::Text(now), SqlValue::Text(id)];
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// `SetPassword` + Save: rotates `tokenKey`, and marks the record verified when
+/// the token was issued for the record's current email.
+async fn set_password(
+    app: &App,
+    collection: &Collection,
+    record: &TokenRecord,
+    password: &str,
+) -> Result<(), String> {
+    let hash = hash_password_with_cost(password, password_cost(collection))
+        .map_err(|error| error.to_string())?;
+    let token_key = ferrobase_auth::random::random_string(50);
+    let verified = record.verified || record.claim_email == record.email;
+    let now = now_timestamp();
+    let table = quote_identifier(&collection.name);
+    let id = record.id.clone();
+    let sql = format!(
+        "UPDATE {table} SET `password` = ?1, `tokenKey` = ?2, `verified` = ?3, `updated` = ?4 WHERE `id` = ?5"
+    );
+    let values = [
+        SqlValue::Text(hash),
+        SqlValue::Text(token_key),
+        SqlValue::Integer(i64::from(verified)),
+        SqlValue::Text(now),
+        SqlValue::Text(id),
+    ];
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// `SetEmail` + `SetVerified(true)` + Save (rotates `tokenKey` on email change).
+async fn set_email(
+    app: &App,
+    collection: &Collection,
+    record: &TokenRecord,
+    new_email: &str,
+) -> Result<(), String> {
+    let token_key = ferrobase_auth::random::random_string(50);
+    let now = now_timestamp();
+    let table = quote_identifier(&collection.name);
+    let id = record.id.clone();
+    let sql = format!(
+        "UPDATE {table} SET `email` = ?1, `verified` = 1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
+    );
+    let values = [
+        SqlValue::Text(new_email.to_owned()),
+        SqlValue::Text(token_key),
+        SqlValue::Text(now),
+        SqlValue::Text(id),
+    ];
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+fn method_guard(request: &Request) -> Option<Response> {
+    if request.method() == Method::OPTIONS {
+        return Some(StatusCode::NO_CONTENT.into_response());
+    }
+    if request.method() != Method::POST {
+        // PocketBase only registers POST: GET/HEAD fall through to the static
+        // file catch-all (`File not found.`) while the other methods resolve
+        // through the API router's catch-all.
+        return Some(if matches!(*request.method(), Method::GET | Method::HEAD) {
+            ApiError::file_not_found().into_response()
+        } else {
+            ApiError::not_found().into_response()
+        });
+    }
+    None
+}
+
+async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Map::new());
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(ApiError::bad_request(LOAD_ERROR)),
+    }
+}
+
+/// Reads a string field; `None` signals PocketBase's JSON bind failure
+/// (`An error occurred while loading the submitted data.`).
+fn string_field(body: &Map<String, Value>, key: &str) -> Option<String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => None,
+    }
+}
+
+/// `RequireSameCollectionContextAuth` for `request-email-change`.
+fn require_collection_auth(
+    app: &App,
+    request: &Request,
+    collection_name: &str,
+) -> Result<AuthContext, ApiError> {
+    let Some(auth) = request.extensions().get::<AuthContext>().cloned() else {
+        return Err(ApiError::unauthorized(UNAUTHORIZED_RECORD));
+    };
+    match app.collection(collection_name) {
+        Some(collection) if collection.id == auth.record.collection_id => Ok(auth),
+        _ => Err(ApiError::forbidden(format!(
+            "The request requires auth record from {} collection.",
+            auth.record.collection_name
+        ))),
+    }
+}
+
+fn validate_email(data: &mut Map<String, Value>, email: &str) {
+    if email.is_empty() {
+        data.insert("email".to_owned(), required_error());
+    } else if email.len() > 255 {
+        data.insert("email".to_owned(), length_error(1, 255));
+    } else if !is_valid_email(email) {
+        data.insert("email".to_owned(), is_email_error());
+    }
+}
+
+fn password_min(collection: &Collection) -> i64 {
+    collection
+        .field("password")
+        .and_then(|field| field.as_password().ok())
+        .map(|options| options.min)
+        .filter(|min| *min > 0)
+        .unwrap_or(1)
+}
+
+/// Runs the plain-text checks of the collection `password` field validator
+/// (min/max rune length and optional pattern). PocketBase surfaces these from
+/// `Save`, i.e. after form validation and with the "Failed to set new password."
+/// message.
+fn password_field_error(collection: &Collection, password: &str) -> Option<Value> {
+    let field = collection.field("password")?;
+    if field.field_type != FieldType::Password {
+        return None;
+    }
+    let options = field.as_password().ok()?;
+    let length = i64::try_from(password.chars().count()).unwrap_or(i64::MAX);
+    if options.min > 0 && length < options.min {
+        return Some(validation_item(
+            "validation_min_text_constraint",
+            &format!("Must be at least {} character(s).", options.min),
+        ));
+    }
+    let max = if options.max > 0 {
+        options.max
+    } else {
+        ferrobase_schema::DEFAULT_PASSWORD_FIELD_MAX
+    };
+    if length > max {
+        return Some(validation_item(
+            "validation_max_text_constraint",
+            &format!("Must be less than {max} character(s)."),
+        ));
+    }
+    if !options.pattern.is_empty()
+        && let Ok(pattern) = regex::Regex::new(&options.pattern)
+        && !pattern.is_match(password)
+    {
+        return Some(validation_item(
+            "validation_invalid_format",
+            "Invalid value format.",
+        ));
+    }
+    None
+}
+
+/// Bcrypt cost configured on the collection `password` field (0 = Go default).
+fn password_cost(collection: &Collection) -> u32 {
+    collection
+        .field("password")
+        .and_then(|field| field.as_password().ok())
+        .map(|options| options.cost)
+        .filter(|cost| *cost > 0)
+        .and_then(|cost| u32::try_from(cost).ok())
+        .unwrap_or(ferrobase_auth::password::DEFAULT_COST)
+}
+
+fn validation_item(code: &str, message: &str) -> Value {
+    json!({ "code": code, "message": message })
+}
+
+fn required_error() -> Value {
+    validation_item("validation_required", "Cannot be blank.")
+}
+
+/// ozzo's `validation.Length` error, including its resolved `params` (the wire
+/// format exposes `{"min":..,"max":..}` alongside code/message).
+fn length_error(min: i64, max: i64) -> Value {
+    json!({
+        "code": "validation_length_out_of_range",
+        "message": format!("The length must be between {min} and {max}."),
+        "params": { "min": min, "max": max },
+    })
+}
+
+fn is_email_error() -> Value {
+    validation_item("validation_is_email", "Must be a valid email address.")
+}
+
+fn invalid_token_error() -> Value {
+    validation_item("validation_invalid_token", "Invalid or expired token.")
+}
+
+fn collection_mismatch_error() -> Value {
+    validation_item(
+        "validation_token_collection_mismatch",
+        "The provided token is for different auth collection.",
+    )
+}
+
+fn validation_error(data: Map<String, Value>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, VALIDATE_ERROR, Value::Object(data))
+}
+
+/// Loose port of ozzo-validation's `is.EmailFormat` (govalidator `IsEmail`),
+/// identical to the one used by `request-otp`.
+fn is_valid_email(value: &str) -> bool {
+    if value.len() > 254 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = value.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if local.is_empty() || local.len() > 64 || local.starts_with('.') || local.ends_with('.') {
+        return false;
+    }
+    if local.contains("..") {
+        return false;
+    }
+    let local_ok = local
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.".contains(ch));
+    if !local_ok {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use ferrobase_auth::password::hash_password;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tower::ServiceExt;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn next_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    struct TestServer {
+        app: Arc<App>,
+        router: axum::Router,
+    }
+
+    async fn test_server() -> TestServer {
+        let id = next_id();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-email-test-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+        let app = Arc::new(app);
+        let router = crate::router::router(Arc::clone(&app));
+        TestServer { app, router }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Value, usize) {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("authorization", token);
+        }
+        let request = builder.body(Body::from(body.to_owned())).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, bytes.len())
+    }
+
+    async fn post(router: &axum::Router, uri: &str, body: &str) -> (StatusCode, Value, usize) {
+        send(router, Method::POST, uri, body, None).await
+    }
+
+    async fn post_auth(
+        router: &axum::Router,
+        uri: &str,
+        body: &str,
+        token: &str,
+    ) -> (StatusCode, Value, usize) {
+        send(router, Method::POST, uri, body, Some(token)).await
+    }
+
+    /// Seeds an auth record through SQL (bypassing the record create rules).
+    async fn seed_auth_record(
+        app: &App,
+        collection_name: &str,
+        email: &str,
+        verified: bool,
+        password: &str,
+    ) -> String {
+        let id = format!("u{:014}", next_id());
+        let hash = hash_password(password).expect("hash");
+        let token_key = ferrobase_auth::random::random_string(50);
+        let now = now_timestamp();
+        let sql = format!(
+            "INSERT INTO {} (`id`, `password`, `tokenKey`, `email`, `emailVisibility`, `verified`, `created`, `updated`)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?6)",
+            quote_identifier(collection_name)
+        );
+        let values = [
+            SqlValue::Text(id.clone()),
+            SqlValue::Text(hash),
+            SqlValue::Text(token_key),
+            SqlValue::Text(email.to_owned()),
+            SqlValue::Integer(i64::from(verified)),
+            SqlValue::Text(now),
+        ];
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed auth record");
+        id
+    }
+
+    async fn db_i64(app: &App, sql: &str, id: &str) -> i64 {
+        let sql = sql.to_owned();
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| conn.query_row(&sql, [id], |row| row.get::<_, i64>(0)))
+            .await
+            .expect("query i64")
+    }
+
+    async fn db_text(app: &App, sql: &str, id: &str) -> String {
+        let sql = sql.to_owned();
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| conn.query_row(&sql, [id], |row| row.get::<_, String>(0)))
+            .await
+            .expect("query text")
+    }
+
+    async fn verified(app: &App, collection_name: &str, id: &str) -> bool {
+        db_i64(
+            app,
+            &format!(
+                "SELECT `verified` FROM {} WHERE id = ?1",
+                quote_identifier(collection_name)
+            ),
+            id,
+        )
+        .await
+            != 0
+    }
+
+    async fn stored_email(app: &App, collection_name: &str, id: &str) -> String {
+        db_text(
+            app,
+            &format!(
+                "SELECT `email` FROM {} WHERE id = ?1",
+                quote_identifier(collection_name)
+            ),
+            id,
+        )
+        .await
+    }
+
+    async fn token_key(app: &App, collection_name: &str, id: &str) -> String {
+        let collection = app.collection(collection_name).expect("collection");
+        crate::auth::load_token_key(app, &collection, id)
+            .await
+            .expect("token key")
+    }
+
+    fn secret_for(collection: &Collection, kind: TokenType) -> String {
+        let options = collection.options.as_auth().expect("auth options");
+        let config = match kind {
+            TokenType::Verification => &options.verification_token,
+            TokenType::PasswordReset => &options.password_reset_token,
+            TokenType::EmailChange => &options.email_change_token,
+            TokenType::Auth => &options.auth_token,
+            TokenType::File => &options.file_token,
+        };
+        config.secret.clone()
+    }
+
+    async fn sign_claims(
+        app: &App,
+        collection_name: &str,
+        record_id: &str,
+        claims: Claims,
+        kind: TokenType,
+    ) -> String {
+        let collection = app.collection(collection_name).expect("collection");
+        let token_key = crate::auth::load_token_key(app, &collection, record_id)
+            .await
+            .expect("token key");
+        jwt::sign_record_token(
+            claims,
+            &token_key,
+            &secret_for(&collection, kind),
+            Duration::from_secs(3_600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign token")
+    }
+
+    async fn sign_expired(
+        app: &App,
+        collection_name: &str,
+        record_id: &str,
+        mut claims: Claims,
+        kind: TokenType,
+    ) -> String {
+        let collection = app.collection(collection_name).expect("collection");
+        let token_key = crate::auth::load_token_key(app, &collection, record_id)
+            .await
+            .expect("token key");
+        claims.exp = ferrobase_auth::now_unix() - 60;
+        jwt::sign(
+            &claims,
+            &format!("{token_key}{}", secret_for(&collection, kind)),
+        )
+        .expect("sign expired token")
+    }
+
+    async fn auth_header(app: &App, collection_name: &str, record_id: &str) -> String {
+        let collection = app.collection(collection_name).expect("collection");
+        let token_key = crate::auth::load_token_key(app, &collection, record_id)
+            .await
+            .expect("token key");
+        jwt::sign_record_token(
+            jwt::auth_claims(record_id.to_owned(), collection.id.clone()),
+            &token_key,
+            &secret_for(&collection, TokenType::Auth),
+            Duration::from_secs(3_600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign auth token")
+    }
+
+    fn users(app: &App) -> Arc<Collection> {
+        app.collection("users").expect("users")
+    }
+
+    fn users_id(app: &App) -> String {
+        users(app).id.clone()
+    }
+
+    async fn set_password_auth(app: &App, enabled: bool) {
+        let mut collection = (*users(app)).clone();
+        let old = collection.clone();
+        collection
+            .options
+            .as_auth_mut()
+            .expect("auth options")
+            .password_auth
+            .enabled = enabled;
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("save collection");
+    }
+
+    fn assert_validation(status: StatusCode, body: &Value, message: &str) {
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["status"], 400);
+        assert_eq!(body["message"], message);
+    }
+
+    fn assert_item(body: &Value, field: &str, code: &str) {
+        assert_eq!(body["data"][field]["code"], code, "body: {body}");
+    }
+
+    // ------------------------------------------------------------------
+    // request-verification
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn request_verification_contract() {
+        let TestServer { app, router } = test_server().await;
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/_otps/request-verification",
+            r#"{"email":"a@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["message"],
+            "Missing or invalid auth collection context."
+        );
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/_superusers/request-verification",
+            r#"{"email":"a@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "All superusers are verified by default.");
+
+        let (status, body, _) =
+            post(&router, "/api/collections/users/request-verification", "").await;
+        assert_validation(
+            status,
+            &body,
+            "An error occurred while validating the submitted data.",
+        );
+        assert_item(&body, "email", "validation_required");
+        assert_eq!(body["data"]["email"]["message"], "Cannot be blank.");
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"not-an-email"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "email", "validation_is_email");
+
+        let long_email = format!("{}@example.com", "a".repeat(250));
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            &json!({ "email": long_email }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "email", "validation_length_out_of_range");
+        assert_eq!(
+            body["data"]["email"]["message"],
+            "The length must be between 1 and 255."
+        );
+        assert_eq!(
+            body["data"]["email"]["params"],
+            json!({"min": 1, "max": 255})
+        );
+
+        // Non-string JSON values fail the bind step, like Go's BindBody.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":123}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], LOAD_ERROR);
+        assert_eq!(body["data"], json!({}));
+
+        // Unknown emails are a silent 204 (enumeration protection).
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+        let (status, _, len) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(len, 0);
+
+        // Already verified records are also 204.
+        app.db()
+            .with_write(move |conn| {
+                conn.execute("UPDATE users SET verified = 1 WHERE id = ?1", [user_id])
+            })
+            .await
+            .unwrap();
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, body, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/request-verification",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "File not found.");
+
+        // Non-GET methods hit the API router catch-all instead.
+        let (status, body, _) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/users/request-verification",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "The requested resource wasn't found.");
+    }
+
+    // ------------------------------------------------------------------
+    // confirm-verification
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn confirm_verification_contract() {
+        let TestServer { app, router } = test_server().await;
+        let collection_id = users_id(&app);
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+
+        let (status, body, _) =
+            post(&router, "/api/collections/users/confirm-verification", "{}").await;
+        assert_validation(
+            status,
+            &body,
+            "An error occurred while validating the submitted data.",
+        );
+        assert_item(&body, "token", "validation_required");
+
+        // Malformed tokens and tokens without the `email` claim share the
+        // missing-claim error (PocketBase parses claims before the signature).
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            r#"{"token":"abc"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token_claims");
+
+        let no_email = jwt::Claims::new(TokenType::Verification, user_id.clone())
+            .with_collection_id(collection_id.clone());
+        let no_email_token =
+            sign_claims(&app, "users", &user_id, no_email, TokenType::Verification).await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": no_email_token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token_claims");
+
+        // Expired token.
+        let expired = sign_expired(
+            &app,
+            "users",
+            &user_id,
+            jwt::verification_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": expired }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+
+        // Token of another type.
+        let wrong_type = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::password_reset_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::PasswordReset,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": wrong_type }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+
+        // Record email doesn't match the token claim.
+        let wrong_email = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::verification_claims(user_id.clone(), collection_id.clone(), "other@example.com"),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": wrong_email }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_token_email_mismatch");
+
+        // Happy path -> 204 with no body; the record becomes verified.
+        let token = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::verification_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert!(verified(&app, "users", &user_id).await);
+
+        // Reusing the token is still 204 because verification doesn't rotate
+        // the token key when password auth is enabled.
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Already verified record.
+        let other_id =
+            seed_auth_record(&app, "users", "verified@example.com", true, "1234567890").await;
+        let token = sign_claims(
+            &app,
+            "users",
+            &other_id,
+            jwt::verification_claims(
+                other_id.clone(),
+                collection_id.clone(),
+                "verified@example.com",
+            ),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(verified(&app, "users", &other_id).await);
+    }
+
+    #[tokio::test]
+    async fn confirm_verification_without_password_auth_rotates_the_token_key() {
+        let TestServer { app, router } = test_server().await;
+        set_password_auth(&app, false).await;
+        let collection = users(&app);
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+        let before = token_key(&app, "users", &user_id).await;
+
+        let token = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::verification_claims(user_id.clone(), collection.id.clone(), "test@example.com"),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(verified(&app, "users", &user_id).await);
+        let after = token_key(&app, "users", &user_id).await;
+        assert_ne!(before, after, "random password must rotate tokenKey");
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-verification",
+            &json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+    }
+
+    // ------------------------------------------------------------------
+    // request-password-reset
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn request_password_reset_contract() {
+        let TestServer { app, router } = test_server().await;
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/_otps/request-password-reset",
+            r#"{"email":"a@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["message"],
+            "Missing or invalid auth collection context."
+        );
+
+        let (status, body, _) =
+            post(&router, "/api/collections/users/request-password-reset", "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "email", "validation_required");
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"bad"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "email", "validation_is_email");
+
+        let (status, _, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(len, 0);
+
+        seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+        let (status, _, len) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(len, 0);
+
+        set_password_auth(&app, false).await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-password-reset",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "The collection is not configured to allow password authentication."
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // confirm-password-reset
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn confirm_password_reset_contract() {
+        let TestServer { app, router } = test_server().await;
+        let collection_id = users_id(&app);
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_required");
+        assert_item(&body, "password", "validation_required");
+        assert_item(&body, "passwordConfirm", "validation_required");
+
+        let token = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::password_reset_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::PasswordReset,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": "123", "passwordConfirm": "123"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "password", "validation_length_out_of_range");
+        assert_eq!(
+            body["data"]["password"]["message"],
+            "The length must be between 8 and 255."
+        );
+        assert_eq!(
+            body["data"]["password"]["params"],
+            json!({"min": 8, "max": 255})
+        );
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": "1234567890", "passwordConfirm": "1234567891"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "passwordConfirm", "validation_values_mismatch");
+
+        // Longer than the bcrypt limit fails during the record save.
+        let too_long = "a".repeat(72);
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": too_long, "passwordConfirm": too_long}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Failed to set new password.");
+        assert_item(&body, "password", "validation_max_text_constraint");
+        assert_eq!(
+            body["data"]["password"]["message"],
+            "Must be less than 71 character(s)."
+        );
+
+        // Expired token.
+        let expired = sign_expired(
+            &app,
+            "users",
+            &user_id,
+            jwt::password_reset_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::PasswordReset,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": expired, "password": "1234567890", "passwordConfirm": "1234567890"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+
+        // Token from another auth collection.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/_superusers/confirm-password-reset",
+            &json!({"token": token, "password": "1234567890", "passwordConfirm": "1234567890"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_token_collection_mismatch");
+
+        // Happy path.
+        let before = token_key(&app, "users", &user_id).await;
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": "newpass1234", "passwordConfirm": "newpass1234"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert!(verified(&app, "users", &user_id).await);
+        let after = token_key(&app, "users", &user_id).await;
+        assert_ne!(before, after, "password change must rotate tokenKey");
+
+        let hash = db_text(&app, "SELECT `password` FROM users WHERE id = ?1", &user_id).await;
+        assert!(verify_password("newpass1234", &hash));
+
+        // Reused token: the rotated token key invalidates it.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": "newpass1234", "passwordConfirm": "newpass1234"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+    }
+
+    #[tokio::test]
+    async fn confirm_password_reset_does_not_verify_a_foreign_email_token() {
+        let TestServer { app, router } = test_server().await;
+        let collection_id = users_id(&app);
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+
+        let token = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::password_reset_claims(user_id.clone(), collection_id, "other@example.com"),
+            TokenType::PasswordReset,
+        )
+        .await;
+        let (status, _, _) = post(
+            &router,
+            "/api/collections/users/confirm-password-reset",
+            &json!({"token": token, "password": "newpass1234", "passwordConfirm": "newpass1234"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!verified(&app, "users", &user_id).await);
+    }
+
+    // ------------------------------------------------------------------
+    // request-email-change
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn request_email_change_contract() {
+        let TestServer { app, router } = test_server().await;
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+        let auth = auth_header(&app, "users", &user_id).await;
+
+        // Guest -> 401 from the same-collection auth guard.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body["message"],
+            "The request requires valid record authorization token."
+        );
+
+        // Record from another auth collection -> 403.
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/_superusers/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["message"],
+            "The request requires auth record from users collection."
+        );
+
+        // Superuser token against the users collection -> 403.
+        let super_id =
+            seed_auth_record(&app, "_superusers", "root@example.com", true, "1234567890").await;
+        let super_auth = auth_header(&app, "_superusers", &super_id).await;
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &super_auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["message"],
+            "The request requires auth record from _superusers collection."
+        );
+
+        // Superuser collection with a superuser token -> 400.
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/_superusers/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &super_auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "All superusers can change their emails directly."
+        );
+
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            "{}",
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "newEmail", "validation_required");
+
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"bad"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "newEmail", "validation_is_email");
+
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"test@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "newEmail", "validation_not_in_invalid");
+        assert_eq!(body["data"]["newEmail"]["message"], "Must not be in list.");
+
+        seed_auth_record(&app, "users", "other@example.com", false, "1234567890").await;
+        let (status, body, _) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"other@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "newEmail", "validation_invalid_new_email");
+        assert_eq!(
+            body["data"]["newEmail"]["message"],
+            "Invalid new email address."
+        );
+
+        let (status, body, len) = post_auth(
+            &router,
+            "/api/collections/users/request-email-change",
+            r#"{"newEmail":"new@example.com"}"#,
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // confirm-email-change
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn confirm_email_change_contract() {
+        let TestServer { app, router } = test_server().await;
+        let collection_id = users_id(&app);
+        let user_id =
+            seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
+        seed_auth_record(&app, "users", "taken@example.com", false, "1234567890").await;
+        let token = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::email_change_claims(
+                user_id.clone(),
+                collection_id.clone(),
+                "test@example.com",
+                "new@example.com",
+            ),
+            TokenType::EmailChange,
+        )
+        .await;
+
+        let (status, body, _) =
+            post(&router, "/api/collections/users/confirm-email-change", "{}").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_required");
+        assert_item(&body, "password", "validation_required");
+
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": token, "password": "wrong-password"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "password", "validation_invalid_password");
+        assert_eq!(
+            body["data"]["password"]["message"],
+            "Missing or invalid auth record password."
+        );
+
+        let long_password = "a".repeat(101);
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": token, "password": long_password}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "password", "validation_length_out_of_range");
+        assert_eq!(
+            body["data"]["password"]["message"],
+            "The length must be between 1 and 100."
+        );
+        assert_eq!(
+            body["data"]["password"]["params"],
+            json!({"min": 1, "max": 100})
+        );
+
+        // A verification token has no `newEmail` claim.
+        let verification = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::verification_claims(user_id.clone(), collection_id.clone(), "test@example.com"),
+            TokenType::Verification,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": verification, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token_payload");
+        assert_item(&body, "password", "validation_invalid_password");
+
+        // Duplicate target email.
+        let duplicate = sign_claims(
+            &app,
+            "users",
+            &user_id,
+            jwt::email_change_claims(
+                user_id.clone(),
+                collection_id.clone(),
+                "test@example.com",
+                "taken@example.com",
+            ),
+            TokenType::EmailChange,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": duplicate, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token_email");
+
+        // Token from another auth collection is rejected by the handler guard.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/_superusers/confirm-email-change",
+            &json!({"token": token, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "All superusers can change their emails directly."
+        );
+
+        // Expired token.
+        let expired = sign_expired(
+            &app,
+            "users",
+            &user_id,
+            jwt::email_change_claims(
+                user_id.clone(),
+                collection_id.clone(),
+                "test@example.com",
+                "new@example.com",
+            ),
+            TokenType::EmailChange,
+        )
+        .await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": expired, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+
+        // Happy path.
+        let before = token_key(&app, "users", &user_id).await;
+        let (status, body, len) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": token, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(len, 0);
+        assert_eq!(
+            stored_email(&app, "users", &user_id).await,
+            "new@example.com"
+        );
+        assert!(verified(&app, "users", &user_id).await);
+        let after = token_key(&app, "users", &user_id).await;
+        assert_ne!(before, after, "email change must rotate tokenKey");
+
+        // Reused token: invalidated by the token-key rotation.
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/confirm-email-change",
+            &json!({"token": token, "password": "1234567890"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_item(&body, "token", "validation_invalid_token");
+    }
+
+    #[test]
+    fn email_change_claims_are_signed_with_the_email_change_secret() {
+        let collection = Collection::new(CollectionType::Auth, "users");
+        let options = collection.options.as_auth().expect("auth options");
+        assert_eq!(
+            secret_for(&collection, TokenType::EmailChange),
+            options.email_change_token.secret
+        );
+        assert_eq!(
+            secret_for(&collection, TokenType::PasswordReset),
+            options.password_reset_token.secret
+        );
+        assert_eq!(
+            secret_for(&collection, TokenType::Verification),
+            options.verification_token.secret
+        );
+    }
+}

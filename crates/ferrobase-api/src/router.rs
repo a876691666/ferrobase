@@ -106,6 +106,30 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::auth_api::refresh),
         )
         .route(
+            "/api/collections/{collection}/request-verification",
+            any(crate::email_api::request_verification),
+        )
+        .route(
+            "/api/collections/{collection}/confirm-verification",
+            any(crate::email_api::confirm_verification),
+        )
+        .route(
+            "/api/collections/{collection}/request-password-reset",
+            any(crate::email_api::request_password_reset),
+        )
+        .route(
+            "/api/collections/{collection}/confirm-password-reset",
+            any(crate::email_api::confirm_password_reset),
+        )
+        .route(
+            "/api/collections/{collection}/request-email-change",
+            any(crate::email_api::request_email_change),
+        )
+        .route(
+            "/api/collections/{collection}/confirm-email-change",
+            any(crate::email_api::confirm_email_change),
+        )
+        .route(
             "/api/collections/{collection}/records",
             any(crate::records::root),
         )
