@@ -99,6 +99,24 @@ pub enum BackupFilesystem {
     S3(S3BackupFilesystem),
 }
 
+/// A backup archive opened for streaming instead of being read into memory.
+#[derive(Debug)]
+pub enum BackupBody {
+    /// A local archive, seekable and streamed on demand.
+    File(fs::File),
+    /// An in-memory archive (S3, which the object store buffers).
+    Bytes(Vec<u8>),
+}
+
+/// A backup archive plus its metadata, opened by [`BackupFilesystem::open`].
+#[derive(Debug)]
+pub struct OpenedBackup {
+    /// Metadata of the opened archive.
+    pub info: BackupFileInfo,
+    /// Seekable/streamable archive body.
+    pub body: BackupBody,
+}
+
 impl BackupFilesystem {
     /// Creates the local filesystem rooted at `root`.
     pub fn local(root: impl Into<PathBuf>) -> Self {
@@ -212,6 +230,20 @@ impl BackupFilesystem {
         match self {
             Self::Local(local) => local.download_with_info(key),
             Self::S3(s3) => s3.download_with_info(key),
+        }
+    }
+
+    /// Opens a backup archive for streaming without reading it into memory.
+    ///
+    /// The local backend returns a seekable file handle, so the download
+    /// endpoint can stream an arbitrarily large archive (and seek for `Range`
+    /// requests) with constant memory. The S3 backend still buffers through
+    /// [`ferrobase_files::ObjectStore`].
+    pub fn open(&self, key: &str) -> Result<OpenedBackup> {
+        validate_backup_key(key)?;
+        match self {
+            Self::Local(local) => local.open(key),
+            Self::S3(s3) => s3.open(key),
         }
     }
 
@@ -355,6 +387,19 @@ impl LocalBackupFilesystem {
         }
         let info = self.stat(key)?;
         Ok((info, fs::read(path)?))
+    }
+
+    fn open(&self, key: &str) -> Result<OpenedBackup> {
+        let path = self.root.join(key);
+        if !path.is_file() {
+            return Err(JobsError::BackupNotFound(key.to_owned()));
+        }
+        let info = self.stat(key)?;
+        let file = fs::File::open(path)?;
+        Ok(OpenedBackup {
+            info,
+            body: BackupBody::File(file),
+        })
     }
 
     fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
@@ -562,6 +607,14 @@ impl S3BackupFilesystem {
             Err(error) if is_not_found(&error) => Err(JobsError::BackupNotFound(key.to_owned())),
             Err(error) => Err(JobsError::storage(error)),
         }
+    }
+
+    fn open(&self, key: &str) -> Result<OpenedBackup> {
+        let (info, data) = self.download_with_info(key)?;
+        Ok(OpenedBackup {
+            info,
+            body: BackupBody::Bytes(data),
+        })
     }
 
     fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {

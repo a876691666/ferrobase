@@ -1338,3 +1338,47 @@ oracle.
   it knows it wrote; same final bucket/record state), Go uploads
   multipart parts concurrently while Ferrobase is sequential (same
   request set), and thumbnail S3 read counts/bytes remain out of scope.
+
+## 2026-11-30 — streaming file downloads
+
+- **O(size) reads removed**: `ferrobase_files::ObjectStore` gained
+  `open(key)`, returning a seekable `ObjectBody` (a real local `File`, or a
+  buffered cursor for S3) plus `ObjectAttributes`, and `Storage`/`AsyncStorage`
+  expose `open`/`open_thumb` returning `StoredFileReader`. The local backend
+  never reads the object to open it, so a 50 MiB download no longer allocates
+  50 MiB.
+- **Serve rewrite**: `apis/file`'s `serve_content` is now a two-phase
+  `plan_content` + `ContentPlan::finish`. Preconditions, range parsing and all
+  headers/status codes are negotiated without touching the bytes; only a
+  response that actually carries a body opens the file. `HEAD`/`304`/`412`/`416`
+  read nothing. A full `GET` streams the file in 64 KiB chunks from a blocking
+  task (bounded channel; client disconnect stops it), a single `Range` seeks
+  and streams just the slice, and `multipart/byteranges` streams the framing
+  and each range from the same handle (no full-file buffer, no double read).
+  Bodies at or below 256 KiB are read inline to avoid a thread hop for
+  thumbnails/static assets.
+- **Applied to every file surface**: `/api/files` originals and `?thumb=`,
+  static `--publicDir` files (`serve_file` now opens and streams; content-type
+  sniffing reads only the 512-byte prefix after preconditions), and backup
+  downloads (`BackupFilesystem::open`/`BackupManager::open`, local file handle
+  or S3 bytes).
+- **S3**: remote metadata is resolved with a `HEAD` before the body, so
+  `HEAD`/`304`/`412` never buffer the object; an unconditional plain download
+  still opens first and is a single `GET` like Go. The S3 body itself is the
+  remaining buffer (see below).
+- Tests: 50 MiB full GET + HEAD + 304 + single/multi range under a counting
+  global allocator (live-byte ceiling), 20 parallel 10 MiB downloads, static
+  4 MiB stream/range, backup stream, `open` seek/stream unit tests, and an
+  exact `multipart_len` vs buffered-body assertion.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-files -p
+  ferrobase-jobs` green (421 API + 1 stream + 92 files + 23 jobs), `cargo check
+  --workspace`, `cargo fmt --all --check`, full differential **257/257**.
+- Before/after (release, same machine, fresh data dirs, 50 MiB file):
+  full GET 3,910 -> 4,961 MB/s; 10 concurrent 50 MiB GET peak RSS 518.4 ->
+  34.1 MiB (15x); idle-after-download RSS 67.4 -> 19.0 MiB; 10-byte `Range`
+  p50 3.14 -> 0.36 ms; `HEAD` p50 3.13 -> 0.30 ms; `304` p50 3.29 -> 0.31 ms;
+  4 KiB GET p50 0.33 -> 0.32 ms (no small-file regression). Bench:
+  `/tmp/fb-bench-download.py` (+ `/tmp/fb-bench-{baseline,after}-final*.json`).
+- Residual: S3 downloads still buffer the object in
+  `S3ObjectStore::open` (the blocking `ObjectStore` API has no seekable remote
+  stream); local storage is the default and fully streams.

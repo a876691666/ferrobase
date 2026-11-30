@@ -228,60 +228,128 @@ pub(crate) async fn serve(
     if let Some(size) = &thumb_size
         && let Some(original) = &original
         && mime::is_image_content_type(&original.content_type)
-        && matches!(
-            storage
-                .ensure_thumb(
-                    files_collection_id.clone(),
-                    files_record_id.clone(),
-                    filename.clone(),
-                    *size,
-                    Default::default(),
-                )
-                .await,
-            Ok(Some(_))
-        )
-        && let Ok(file) = storage
-            .read_thumb(
+        && let Ok(Some(info)) = storage
+            .ensure_thumb(
                 files_collection_id.clone(),
                 files_record_id.clone(),
                 filename.clone(),
                 *size,
+                Default::default(),
             )
             .await
     {
-        thumb_file = Some(file);
+        thumb_file = Some(info);
     }
-    let file = match thumb_file {
-        Some(file) => file,
-        None => match storage
-            .read(
+
+    // Resolve the representation metadata before negotiating the response.
+    //
+    // Opening a *local* file is free (a handle, no read) and yields the
+    // metadata at the same time, so local requests open first. A remote body
+    // (S3) is buffered by `open`, so it is only opened when the request can
+    // never be answered without bytes: a plain unconditional `GET` keeps Go's
+    // single-`GET` wire behavior, while `HEAD`/conditionals/`Range` resolve a
+    // metadata-only lookup first (no body read for `HEAD`/`304`/`412`).
+    let force_download = download_requested(&request);
+    let open_first = !storage.is_remote() || outright_plain_get(&request);
+    let mut preopened = None;
+    let mut served = if let Some(info) = thumb_file {
+        ServedMeta::from_thumb(info)
+    } else if open_first {
+        match storage
+            .open(
                 files_collection_id.clone(),
                 files_record_id.clone(),
                 filename.clone(),
             )
             .await
         {
-            Ok(file) => file,
+            Ok(reader) => {
+                let meta = ServedMeta::from_reader(&reader);
+                preopened = Some(reader);
+                meta
+            }
             Err(_) => return ApiError::not_found().into_response(),
-        },
+        }
+    } else {
+        match storage
+            .attributes(
+                files_collection_id.clone(),
+                files_record_id.clone(),
+                filename.clone(),
+            )
+            .await
+        {
+            Ok(attributes) => ServedMeta::from_attributes(attributes),
+            Err(_) => return ApiError::not_found().into_response(),
+        }
     };
 
-    // `Serve` sets these before `http.ServeContent`, so they survive a `304`
-    // (except `Content-Type`, which `writeNotModified` deletes).
-    let content_type = mime::serve_content_type(&file.name, &file.content_type);
-    let disposition =
-        mime::content_disposition(&file.name, download_requested(&request), &content_type);
-    let modified: Option<DateTime<Utc>> = file.modified.map(Into::into);
+    let mut plan = plan_content(&request, served.content(force_download));
 
-    let mut response = serve_content(
-        &request,
-        ServedContent {
-            data: file.data,
-            content_type,
-            content_disposition: disposition,
-            modified,
-        },
-    );
+    // `http.ServeContent` only touches the content after the conditional and
+    // range checks passed, so only now is the body opened. A pre-opened local
+    // handle is reused as-is: a full GET streams it and a `Range` seeks
+    // straight to the slice. `HEAD`/`304`/`412`/`416` never get here.
+    let source = if plan.needs_body() {
+        if let Some(reader) = preopened.take() {
+            Some(ServedBody::from(reader.body))
+        } else {
+            let thumb_reader = if served.thumb {
+                storage
+                    .open_thumb(
+                        files_collection_id.clone(),
+                        files_record_id.clone(),
+                        filename.clone(),
+                        thumb_size.expect("a thumb representation implies a thumb size"),
+                    )
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let reader = match thumb_reader {
+                Some(reader) => reader,
+                None => {
+                    if served.thumb {
+                        // The thumbnail disappeared between `ensure_thumb` and
+                        // the open; fall back to the original file like the
+                        // previous read-based path did, rebuilding the plan
+                        // from the original's own metadata so the headers stay
+                        // truthful.
+                        let attributes = match storage
+                            .attributes(
+                                files_collection_id.clone(),
+                                files_record_id.clone(),
+                                filename.clone(),
+                            )
+                            .await
+                        {
+                            Ok(attributes) => attributes,
+                            Err(_) => return ApiError::not_found().into_response(),
+                        };
+                        served = ServedMeta::from_attributes(attributes);
+                        plan = plan_content(&request, served.content(force_download));
+                    }
+                    match storage
+                        .open(
+                            files_collection_id.clone(),
+                            files_record_id.clone(),
+                            filename.clone(),
+                        )
+                        .await
+                    {
+                        Ok(reader) => reader,
+                        Err(_) => return ApiError::not_found().into_response(),
+                    }
+                }
+            };
+            Some(ServedBody::from(reader.body))
+        }
+    } else {
+        None
+    };
+
+    let mut response = plan.finish(source);
     response
         .extensions_mut()
         .insert(crate::router::ServedFileHeaders);
@@ -292,12 +360,85 @@ pub(crate) async fn serve(
     response
 }
 
+/// Whether a request is an unconditional `GET` without `Range` headers: the
+/// only shape that can never be answered from metadata alone.
+fn outright_plain_get(request: &Request) -> bool {
+    request.method() == Method::GET
+        && ![
+            header::RANGE,
+            header::IF_RANGE,
+            header::IF_MATCH,
+            header::IF_NONE_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::IF_UNMODIFIED_SINCE,
+        ]
+        .iter()
+        .any(|name| request.headers().contains_key(name))
+}
+
+/// The representation chosen for a download (original file or thumbnail).
+struct ServedMeta {
+    name: String,
+    stored_content_type: String,
+    size: i64,
+    modified: Option<SystemTime>,
+    thumb: bool,
+}
+
+impl ServedMeta {
+    fn from_thumb(info: ferrobase_files::ThumbFileInfo) -> Self {
+        ServedMeta {
+            name: info.name,
+            stored_content_type: info.content_type,
+            size: info.size,
+            modified: info.modified,
+            thumb: true,
+        }
+    }
+
+    fn from_attributes(attributes: ferrobase_files::StoredFileAttributes) -> Self {
+        ServedMeta {
+            name: attributes.name,
+            stored_content_type: attributes.content_type,
+            size: attributes.size,
+            modified: attributes.modified,
+            thumb: false,
+        }
+    }
+
+    fn from_reader(reader: &ferrobase_files::StoredFileReader) -> Self {
+        ServedMeta {
+            name: reader.name.clone(),
+            stored_content_type: reader.content_type.clone(),
+            size: reader.size,
+            modified: reader.modified,
+            thumb: false,
+        }
+    }
+
+    /// Representation metadata for `http.ServeContent`-style negotiation.
+    fn content(&self, force_download: bool) -> ServedContent {
+        // `Serve` sets these before `http.ServeContent`, so they survive a
+        // `304` (except `Content-Type`, which `writeNotModified` deletes).
+        let content_type = mime::serve_content_type(&self.name, &self.stored_content_type);
+        ServedContent {
+            size: u64::try_from(self.size).unwrap_or(0),
+            content_disposition: mime::content_disposition(
+                &self.name,
+                force_download,
+                &content_type,
+            ),
+            content_type,
+            modified: self.modified.map(Into::into),
+        }
+    }
+}
+
 /// The representation metadata for a response served through Go's
 /// `http.ServeContent`.
 pub(crate) struct ServedContent {
-    /// The exact bytes to serve (or, for `HEAD`, the bytes whose size is
-    /// advertised).
-    pub data: Vec<u8>,
+    /// Size of the representation in bytes.
+    pub size: u64,
     /// `Content-Type` set before `http.ServeContent` runs.
     pub content_type: String,
     /// `Content-Disposition` set before `http.ServeContent` runs.
@@ -306,8 +447,276 @@ pub(crate) struct ServedContent {
     pub modified: Option<DateTime<Utc>>,
 }
 
-/// Serves `content` like Go's `http.ServeContent` for a resource without an
-/// `ETag`.
+/// The body of a served representation.
+///
+/// `File` is the streaming path used by local storage: the response body is
+/// pumped from disk in bounded chunks, so a 50 MiB download never allocates
+/// 50 MiB. `Bytes` is the fallback for in-memory sources (the S3 object store
+/// and the static/backup handlers that already have bytes).
+pub(crate) enum ServedBody {
+    /// A seekable local file streamed in 64 KiB chunks.
+    File(std::fs::File),
+    /// An in-memory body.
+    Bytes(Bytes),
+}
+
+impl From<ferrobase_files::ObjectBody> for ServedBody {
+    fn from(body: ferrobase_files::ObjectBody) -> Self {
+        match body {
+            ferrobase_files::ObjectBody::File(file) => ServedBody::File(file),
+            ferrobase_files::ObjectBody::Buffered(cursor) => {
+                ServedBody::Bytes(Bytes::from(cursor.into_inner()))
+            }
+        }
+    }
+}
+
+/// One chunk/segment of a streamed file body.
+enum FileSegment {
+    Bytes(Bytes),
+    /// `length` bytes starting at `start`, read from the file.
+    File {
+        start: u64,
+        length: u64,
+    },
+}
+
+/// Size of the chunk the streaming reader copies out of the file per read.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streams `segments` from `file` as an axum body.
+///
+/// The reads happen on a dedicated blocking task, so the async runtime is never
+/// blocked and the handler's future stays small. At most
+/// [`STREAM_CHUNK_BYTES`] plus the channel capacity is resident per response,
+/// independent of the file size. Dropping the response (client disconnect)
+/// closes the channel, which makes the blocking task exit at its next send.
+fn file_segments_body(file: std::fs::File, segments: Vec<FileSegment>) -> Body {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
+    tokio::task::spawn_blocking(move || {
+        let mut file = file;
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        for segment in segments {
+            match segment {
+                FileSegment::Bytes(bytes) => {
+                    if sender.blocking_send(Ok(bytes)).is_err() {
+                        return;
+                    }
+                }
+                FileSegment::File { start, length } => {
+                    if let Err(error) = seek_to(&mut file, start) {
+                        let _ = sender.blocking_send(Err(error));
+                        return;
+                    }
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let want = remaining.min(buffer.len() as u64) as usize;
+                        match std::io::Read::read(&mut file, &mut buffer[..want]) {
+                            Ok(0) => {
+                                let _ = sender.blocking_send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "stored file ended before the promised range",
+                                )));
+                                return;
+                            }
+                            Ok(read) => {
+                                remaining -= read as u64;
+                                if sender
+                                    .blocking_send(Ok(Bytes::copy_from_slice(&buffer[..read])))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = sender.blocking_send(Err(error));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    });
+    Body::from_stream(stream)
+}
+
+fn seek_to(file: &mut std::fs::File, offset: u64) -> std::io::Result<()> {
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(offset)).map(|_| ())
+}
+
+/// How the (already negotiated) response body must be produced.
+pub(crate) enum BodySpec {
+    /// The whole representation.
+    Full { size: u64 },
+    /// Exactly one byte range.
+    Range(ByteRange),
+    /// `multipart/byteranges` over two or more ranges.
+    Multipart {
+        boundary: String,
+        ranges: Vec<ByteRange>,
+        size: u64,
+        content_type: String,
+    },
+}
+
+/// A negotiated response: headers/status plus the body it still needs.
+pub(crate) struct ContentPlan {
+    response: Response,
+    body: Option<BodySpec>,
+}
+
+impl ContentPlan {
+    /// A plan whose headers were negotiated by the caller.
+    ///
+    /// The static-file handler uses this to share the streaming body machinery
+    /// while keeping its own header set (no `Cache-Control`/CSP there).
+    pub(crate) fn from_parts(response: Response, body: Option<BodySpec>) -> Self {
+        ContentPlan { response, body }
+    }
+    /// Whether bytes must actually be sent (false for `HEAD`, `304`, `412` and
+    /// `416`).
+    pub(crate) fn needs_body(&self) -> bool {
+        self.body.is_some()
+    }
+
+    /// Attaches the negotiated body. `source` must be `None` exactly when
+    /// [`ContentPlan::needs_body`] is false.
+    pub(crate) fn finish(self, source: Option<ServedBody>) -> Response {
+        let ContentPlan { mut response, body } = self;
+        let Some(spec) = body else {
+            return response;
+        };
+        let source = source.expect("a body-carrying plan needs a source");
+        *response.body_mut() = match (source, spec) {
+            (ServedBody::Bytes(bytes), BodySpec::Full { .. }) => Body::from(bytes),
+            (ServedBody::Bytes(bytes), BodySpec::Range(range)) => {
+                // A remote object could have been replaced between the
+                // metadata lookup and the body read; clamp instead of
+                // panicking on a stale size.
+                let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+                let end = usize::try_from(range.start.saturating_add(range.length))
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                Body::from(bytes.slice(start.min(end)..end))
+            }
+            (
+                ServedBody::Bytes(bytes),
+                BodySpec::Multipart {
+                    boundary,
+                    ranges,
+                    size,
+                    content_type,
+                },
+            ) => Body::from(multipart_body(
+                &ranges,
+                &bytes,
+                size,
+                &content_type,
+                &boundary,
+            )),
+            (ServedBody::File(file), BodySpec::Full { size }) => file_body(
+                file,
+                vec![FileSegment::File {
+                    start: 0,
+                    length: size,
+                }],
+            ),
+            (ServedBody::File(file), BodySpec::Range(range)) => file_body(
+                file,
+                vec![FileSegment::File {
+                    start: range.start,
+                    length: range.length,
+                }],
+            ),
+            (
+                ServedBody::File(file),
+                BodySpec::Multipart {
+                    boundary,
+                    ranges,
+                    size,
+                    content_type,
+                },
+            ) => {
+                let mut segments = Vec::with_capacity(ranges.len() * 2 + 1);
+                for (index, range) in ranges.iter().enumerate() {
+                    segments.push(FileSegment::Bytes(Bytes::from(multipart_part_framing(
+                        &boundary,
+                        index,
+                        *range,
+                        size,
+                        &content_type,
+                    ))));
+                    segments.push(FileSegment::File {
+                        start: range.start,
+                        length: range.length,
+                    });
+                }
+                segments.push(FileSegment::Bytes(Bytes::from(multipart_trailer(
+                    &boundary,
+                ))));
+                file_body(file, segments)
+            }
+        };
+        response
+    }
+}
+
+/// Body size above which a file response is streamed from a blocking task.
+///
+/// Small files (thumbnails, avatars, static assets) are read inline: a few
+/// page-cached kilobytes cost less than a `spawn_blocking` round-trip and a
+/// channel, and the memory used is bounded by this constant. Anything larger
+/// streams with a constant 64 KiB working set.
+const INLINE_BODY_LIMIT: u64 = 256 * 1024;
+
+/// Builds the body for a local file, reading small representations inline and
+/// streaming large ones.
+fn file_body(mut file: std::fs::File, segments: Vec<FileSegment>) -> Body {
+    if let Some(bytes) = inline_file_body(&mut file, &segments) {
+        return Body::from(bytes);
+    }
+    file_segments_body(file, segments)
+}
+
+/// Reads all `segments` into memory when their combined size is at most
+/// [`INLINE_BODY_LIMIT`]; `None` means the body must be streamed.
+fn inline_file_body(file: &mut std::fs::File, segments: &[FileSegment]) -> Option<Bytes> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut total = 0u64;
+    for segment in segments {
+        total = total.saturating_add(match segment {
+            FileSegment::Bytes(bytes) => bytes.len() as u64,
+            FileSegment::File { length, .. } => *length,
+        });
+        if total > INLINE_BODY_LIMIT {
+            return None;
+        }
+    }
+
+    let mut body = Vec::with_capacity(total as usize);
+    for segment in segments {
+        match segment {
+            FileSegment::Bytes(bytes) => body.extend_from_slice(bytes),
+            FileSegment::File { start, length } => {
+                file.seek(std::io::SeekFrom::Start(*start)).ok()?;
+                let offset = body.len();
+                body.resize(offset + *length as usize, 0);
+                file.read_exact(&mut body[offset..]).ok()?;
+            }
+        }
+    }
+    Some(Bytes::from(body))
+}
+
+/// Negotiates a response like Go's `http.ServeContent` for a resource without
+/// an `ETag`.
 ///
 /// Shared by the `/api/files` download handler and the backup download
 /// handler: both call PocketBase's filesystem `Serve` (which delegates to
@@ -317,10 +726,11 @@ pub(crate) struct ServedContent {
 /// The response sets `Cache-Control`, `Content-Security-Policy`,
 /// `Last-Modified` and the caller supplied representation headers;
 /// `Content-Type` is dropped from a `304` (`writeNotModified`) and `Range`
-/// errors use Go's plain-text `416` shape.
-pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Response {
+/// errors use Go's plain-text `416` shape. No representation byte is read:
+/// the caller opens the body only when [`ContentPlan::needs_body`] is true.
+pub(crate) fn plan_content(request: &Request, content: ServedContent) -> ContentPlan {
     let ServedContent {
-        data,
+        size,
         content_type,
         content_disposition,
         modified,
@@ -341,6 +751,10 @@ pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Respon
             set_header(headers, header::LAST_MODIFIED, format_http_date(modified));
         }
     }
+    let complete = |response: Response| ContentPlan {
+        response,
+        body: None,
+    };
 
     let range = match check_preconditions(request, modified) {
         Precondition::NotModified => {
@@ -357,19 +771,18 @@ pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Respon
             // `writeNotModified` sends no Content-Length for a 304. Use an
             // empty body with an unknown size hint instead.
             *response.body_mut() = Body::new(EmptyUnboundedBody);
-            return response;
+            return complete(response);
         }
         Precondition::Failed => {
             *response.status_mut() = StatusCode::PRECONDITION_FAILED;
             response
                 .headers_mut()
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-            return response;
+            return complete(response);
         }
         Precondition::Proceed(range) => range,
     };
 
-    let size = data.len() as u64;
     let mut ranges = match parse_range(range.as_deref(), size) {
         Ok(ranges) => ranges,
         // Go 1.22+: an empty file ignores the Range header and returns 200.
@@ -379,14 +792,18 @@ pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Respon
                 header::CONTENT_RANGE,
                 HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
             );
-            return range_error(
+            return complete(range_error(
                 response,
                 request.method() == Method::HEAD,
                 "invalid range: failed to overlap",
-            );
+            ));
         }
         Err(RangeError::Invalid) => {
-            return range_error(response, request.method() == Method::HEAD, "invalid range");
+            return complete(range_error(
+                response,
+                request.method() == Method::HEAD,
+                "invalid range",
+            ));
         }
     };
     // Go ignores ranges whose combined size exceeds the file (range flood
@@ -399,30 +816,29 @@ pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Respon
         ranges.clear();
     }
 
+    let is_head = request.method() == Method::HEAD;
     let status;
-    let body_bytes;
+    let body;
     match ranges.len() {
         0 => {
             let headers = response.headers_mut();
             set_header(headers, header::ACCEPT_RANGES, "bytes");
             set_header(headers, header::CONTENT_LENGTH, size.to_string());
             status = StatusCode::OK;
-            body_bytes = data;
+            body = Some(BodySpec::Full { size });
         }
         1 => {
             let range = ranges[0];
-            let start = range.start as usize;
-            let end = (range.start + range.length) as usize;
             let headers = response.headers_mut();
             set_header(headers, header::CONTENT_RANGE, content_range(range, size));
             set_header(headers, header::ACCEPT_RANGES, "bytes");
             set_header(headers, header::CONTENT_LENGTH, range.length.to_string());
             status = StatusCode::PARTIAL_CONTENT;
-            body_bytes = data[start..end].to_vec();
+            body = Some(BodySpec::Range(range));
         }
         _ => {
             let boundary = multipart_boundary();
-            let body = multipart_body(&ranges, &data, size, &content_type, &boundary);
+            let length = multipart_len(&ranges, size, &content_type, &boundary);
             let headers = response.headers_mut();
             set_header(
                 headers,
@@ -430,17 +846,24 @@ pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Respon
                 format!("multipart/byteranges; boundary={boundary}"),
             );
             set_header(headers, header::ACCEPT_RANGES, "bytes");
-            set_header(headers, header::CONTENT_LENGTH, body.len().to_string());
+            set_header(headers, header::CONTENT_LENGTH, length.to_string());
             status = StatusCode::PARTIAL_CONTENT;
-            body_bytes = body;
+            body = Some(BodySpec::Multipart {
+                boundary,
+                ranges,
+                size,
+                content_type: content_type.clone(),
+            });
         }
     }
 
     *response.status_mut() = status;
-    if request.method() != Method::HEAD {
-        *response.body_mut() = Body::from(body_bytes);
+    // `HEAD` advertises the same metadata but sends no representation bytes,
+    // so the body is never opened for it.
+    ContentPlan {
+        response,
+        body: if is_head { None } else { body },
     }
-    response
 }
 
 /// Authorization for a file field marked `protected` (`apis/file.go:download`).
@@ -758,23 +1181,66 @@ pub(crate) fn multipart_body(
     content_type: &str,
     boundary: &str,
 ) -> Vec<u8> {
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(multipart_len(ranges, size, content_type, boundary) as usize);
     for (index, range) in ranges.iter().enumerate() {
-        if index > 0 {
-            body.extend_from_slice(b"\r\n");
-        }
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(
-            format!("Content-Range: {}\r\n", content_range(*range, size)).as_bytes(),
-        );
-        body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
-        body.extend_from_slice(b"\r\n");
-        let start = range.start as usize;
-        let end = (range.start + range.length) as usize;
-        body.extend_from_slice(&data[start..end]);
+        body.extend_from_slice(&multipart_part_framing(
+            boundary,
+            index,
+            *range,
+            size,
+            content_type,
+        ));
+        let start = usize::try_from(range.start)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let end = usize::try_from(range.start.saturating_add(range.length))
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        body.extend_from_slice(&data[start..end.max(start)]);
     }
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body.extend_from_slice(&multipart_trailer(boundary));
     body
+}
+
+/// Exactly the bytes `multipart_len` + [`multipart_body`] consume for the
+/// per-range framing (everything except the range payloads).
+fn multipart_part_framing(
+    boundary: &str,
+    index: usize,
+    range: ByteRange,
+    size: u64,
+    content_type: &str,
+) -> Vec<u8> {
+    let mut framing = Vec::new();
+    if index > 0 {
+        framing.extend_from_slice(b"\r\n");
+    }
+    framing.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    framing
+        .extend_from_slice(format!("Content-Range: {}\r\n", content_range(range, size)).as_bytes());
+    framing.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+    framing.extend_from_slice(b"\r\n");
+    framing
+}
+
+fn multipart_trailer(boundary: &str) -> Vec<u8> {
+    format!("\r\n--{boundary}--\r\n").into_bytes()
+}
+
+/// Size of the `multipart/byteranges` body without building it, so a `HEAD`
+/// (or the `Content-Length` header) never buffers the payloads.
+pub(crate) fn multipart_len(
+    ranges: &[ByteRange],
+    size: u64,
+    content_type: &str,
+    boundary: &str,
+) -> u64 {
+    let mut length = multipart_trailer(boundary).len() as u64;
+    for (index, range) in ranges.iter().enumerate() {
+        length += multipart_part_framing(boundary, index, *range, size, content_type).len() as u64;
+        length += range.length;
+    }
+    length
 }
 
 /// Random 60-character hex boundary, matching the shape (and therefore the
@@ -2552,6 +3018,37 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::OK, "{record}");
             assert_eq!(read_body(response).await, TEXT_BODY, "{record}");
+        }
+    }
+
+    /// The streaming multipart `Content-Length` is computed from the framing
+    /// without building the body, so it must equal the buffered body length
+    /// for every range shape (including arbitrary order and tiny ranges).
+    #[test]
+    fn multipart_length_matches_the_buffered_body() {
+        let data: Vec<u8> = (0..512).map(|index| (index % 251) as u8).collect();
+        let size = data.len() as u64;
+        let header_sets: &[&[(u64, u64)]] = &[
+            &[(0, 2), (100, 10)],
+            &[(511, 1), (0, 1)],
+            &[(0, 1), (1, 1), (2, 1)],
+            &[(250, 100), (10, 20), (400, 112)],
+        ];
+        for ranges in header_sets {
+            let ranges: Vec<ByteRange> = ranges
+                .iter()
+                .map(|(start, length)| ByteRange {
+                    start: *start,
+                    length: *length,
+                })
+                .collect();
+            let boundary = multipart_boundary();
+            let body = multipart_body(&ranges, &data, size, "text/plain; charset=utf-8", &boundary);
+            assert_eq!(
+                multipart_len(&ranges, size, "text/plain; charset=utf-8", &boundary),
+                body.len() as u64,
+                "ranges {ranges:?}"
+            );
         }
     }
 }

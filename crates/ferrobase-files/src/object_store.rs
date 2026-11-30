@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -107,6 +107,97 @@ impl ObjectData {
     }
 }
 
+/// An object body handed out by [`ObjectStore::open`].
+///
+/// The local backend returns [`ObjectBody::File`]: a seekable handle that
+/// streams the bytes on demand, so serving a 50 MiB file never buffers it.
+/// Backends that cannot seek (currently the S3 store, which downloads through
+/// the buffered [`ObjectStore::read`] path) fall back to
+/// [`ObjectBody::Buffered`]; both variants implement [`Read`] + [`Seek`] so
+/// `http.ServeContent`-style range handling works uniformly.
+#[derive(Debug)]
+pub enum ObjectBody {
+    /// A real file on disk, seekable without reading it into memory.
+    File(fs::File),
+    /// An in-memory body used by backends without a seekable stream.
+    Buffered(Cursor<Vec<u8>>),
+}
+
+impl ObjectBody {
+    /// Returns `true` when the body streams from disk instead of memory.
+    pub fn is_file(&self) -> bool {
+        matches!(self, ObjectBody::File(_))
+    }
+
+    /// Total number of bytes in the body.
+    pub fn len(&self) -> u64 {
+        match self {
+            ObjectBody::File(file) => file.metadata().map(|metadata| metadata.len()).unwrap_or(0),
+            ObjectBody::Buffered(cursor) => cursor.get_ref().len() as u64,
+        }
+    }
+
+    /// Returns `true` when the body is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Consumes the body, returning the underlying file when it is seekable.
+    pub fn into_file(self) -> Option<fs::File> {
+        match self {
+            ObjectBody::File(file) => Some(file),
+            ObjectBody::Buffered(_) => None,
+        }
+    }
+
+    /// Consumes the body, returning the buffered bytes when it is not a file.
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            ObjectBody::File(_) => None,
+            ObjectBody::Buffered(cursor) => Some(cursor.into_inner()),
+        }
+    }
+}
+
+impl Read for ObjectBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ObjectBody::File(file) => file.read(buf),
+            ObjectBody::Buffered(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for ObjectBody {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            ObjectBody::File(file) => file.seek(position),
+            ObjectBody::Buffered(cursor) => cursor.seek(position),
+        }
+    }
+}
+
+/// An object body plus the attributes captured when it was opened.
+#[derive(Debug)]
+pub struct ObjectReader {
+    /// Attributes recorded at open time.
+    pub attributes: ObjectAttributes,
+    /// Seekable/streamable body.
+    pub body: ObjectBody,
+}
+
+impl ObjectReader {
+    /// Size of the body in bytes.
+    pub fn len(&self) -> u64 {
+        self.body.len()
+    }
+
+    /// Returns `true` when the body is empty.
+    pub fn is_empty(&self) -> bool {
+        self.body.is_empty()
+    }
+}
+
 /// Listing entry returned by [`ObjectStore::list`].
 #[derive(Debug, Clone)]
 pub struct ObjectInfo {
@@ -139,6 +230,20 @@ pub trait ObjectStore: Send + Sync {
     /// Reads the object body and attributes.
     fn read(&self, key: &str) -> Result<ObjectData>;
 
+    /// Opens the object for streaming and returns a seekable body plus its
+    /// attributes.
+    ///
+    /// Unlike [`ObjectStore::read`] this must not force the whole object into
+    /// memory when the backend can stream it: [`LocalObjectStore`] returns a
+    /// real file handle, so a download of an arbitrarily large object uses
+    /// constant memory and range requests seek instead of slicing a buffer.
+    ///
+    /// The trait has no async variant; backends that need I/O to start the
+    /// transfer (S3) may return an [`ObjectBody::Buffered`] body, but callers
+    /// should only call `open` when the bytes are actually going to be sent
+    /// (never for `HEAD`, `304` or `412` responses).
+    fn open(&self, key: &str) -> Result<ObjectReader>;
+
     /// Atomically writes `data`, replacing any existing object.
     fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()>;
 
@@ -158,6 +263,15 @@ pub trait ObjectStore: Send + Sync {
     /// Copies `source_key` to `dest_key`, preserving content type and
     /// metadata. Overwrites the destination.
     fn copy(&self, source_key: &str, dest_key: &str) -> Result<()>;
+
+    /// Whether the backend is remote (S3) rather than the local filesystem.
+    ///
+    /// Callers use this to decide between metadata-only lookups and opening
+    /// the body: opening a local file is free (a handle, no read) while
+    /// opening a remote body buffers it until the backend can stream.
+    fn is_remote(&self) -> bool {
+        false
+    }
 
     /// Returns `true` when no objects exist under the `dir` prefix.
     ///
@@ -390,6 +504,26 @@ impl ObjectStore for LocalObjectStore {
         let data = fs::read(&path).map_err(|err| StorageError::from_io(key, err))?;
         let attributes = self.attributes(key)?;
         Ok(ObjectData { data, attributes })
+    }
+
+    fn open(&self, key: &str) -> Result<ObjectReader> {
+        let path = self.path_for_key(key)?;
+        let file = fs::File::open(&path).map_err(|err| StorageError::from_io(key, err))?;
+        let metadata = file.metadata().map_err(StorageError::Io)?;
+        if !metadata.is_file() {
+            return Err(StorageError::NotFound(key.to_string()));
+        }
+        let attrs = Self::read_attrs(&path)?;
+        Ok(ObjectReader {
+            attributes: ObjectAttributes {
+                key: key.to_string(),
+                content_type: Self::content_type_for(key, &attrs),
+                size: metadata.len() as i64,
+                modified: metadata.modified().ok(),
+                metadata: attrs.metadata.unwrap_or_default(),
+            },
+            body: ObjectBody::File(file),
+        })
     }
 
     fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()> {
@@ -739,6 +873,10 @@ fn effective_content_type(content_type: &str) -> String {
 }
 
 impl ObjectStore for S3ObjectStore {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn exists(&self, key: &str) -> Result<bool> {
         name::validate_key(key)?;
         let client = Arc::clone(&self.client);
@@ -787,6 +925,19 @@ impl ObjectStore for S3ObjectStore {
             Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
             Err(error) => Err(backend_error(error)),
         }
+    }
+
+    fn open(&self, key: &str) -> Result<ObjectReader> {
+        // S3 bodies are streamed by the HTTP client, but the blocking
+        // `ObjectStore` abstraction has no way to hand that stream across the
+        // runtime boundary. Buffering here keeps the API contract (seekable
+        // reader) at the cost of O(size) memory for S3-served files; the local
+        // backend, which is the default, never does this.
+        let object = self.read(key)?;
+        Ok(ObjectReader {
+            body: ObjectBody::Buffered(Cursor::new(object.data)),
+            attributes: object.attributes,
+        })
     }
 
     fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()> {
@@ -980,6 +1131,49 @@ mod tests {
             .write("c/r/a.txt", b"two", &WriteOptions::new("text/plain"))
             .unwrap();
         assert_eq!(store.read("c/r/a.txt").unwrap().data, b"two");
+    }
+
+    #[test]
+    fn open_returns_a_seekable_file_body() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let (_dir, store) = store();
+        let data: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+        store
+            .write(
+                "c/r/blob.bin",
+                &data,
+                &WriteOptions::new("application/octet-stream"),
+            )
+            .unwrap();
+
+        let mut reader = store.open("c/r/blob.bin").unwrap();
+        assert!(reader.body.is_file(), "local open must hand out a File");
+        assert_eq!(reader.attributes.size, data.len() as i64);
+        assert_eq!(reader.len(), data.len() as u64);
+
+        // Seeking reads only the requested slice, exactly what the HTTP layer
+        // does for a single Range request.
+        reader.body.seek(SeekFrom::Start(4000)).unwrap();
+        let mut tail = [0u8; 96];
+        reader.body.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &data[4000..]);
+
+        assert!(store.open("c/r/missing.bin").unwrap_err().is_not_found());
+    }
+
+    #[test]
+    fn open_does_not_duplicate_the_body_for_buffered_stores() {
+        // The S3 fallback wraps an in-memory body; `open` must still expose it
+        // through the same seekable interface.
+        let mut body = Cursor::new(vec![1u8, 2, 3, 4]);
+        body.set_position(2);
+        let mut reader = ObjectBody::Buffered(body);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, vec![3, 4]);
+        assert!(!reader.is_file());
+        assert_eq!(reader.len(), 4);
     }
 
     #[test]

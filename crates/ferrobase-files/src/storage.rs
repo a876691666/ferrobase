@@ -32,7 +32,7 @@ use crate::error::{Result, StorageError};
 use crate::mime;
 use crate::name;
 use crate::object_store::{
-    LocalObjectStore, META_ORIGINAL_FILENAME, ObjectInfo, ObjectStore, WriteOptions,
+    LocalObjectStore, META_ORIGINAL_FILENAME, ObjectBody, ObjectInfo, ObjectStore, WriteOptions,
 };
 use crate::thumbs::{self, ThumbOptions, ThumbSize};
 
@@ -171,6 +171,45 @@ pub struct StoredFileData {
     pub original_name: Option<String>,
 }
 
+/// A stored file opened for streaming instead of being read into memory.
+///
+/// Returned by [`Storage::open`] / [`Storage::open_thumb`]. The body is a
+/// seekable [`ObjectBody`]: for local storage it is a real file handle, so the
+/// bytes reach the HTTP response without ever being buffered, and `Range`
+/// requests seek and stream just the requested slice.
+#[derive(Debug)]
+pub struct StoredFileReader {
+    /// Filename (not including the collection/record path).
+    pub name: String,
+    /// Stored content type.
+    pub content_type: String,
+    /// Size in bytes.
+    pub size: i64,
+    /// Last modification time when available.
+    pub modified: Option<SystemTime>,
+    /// Original upload filename from the sidecar, when available.
+    pub original_name: Option<String>,
+    /// Seekable/streamable body.
+    pub body: ObjectBody,
+}
+
+impl StoredFileReader {
+    /// Size of the body in bytes.
+    pub fn len(&self) -> u64 {
+        self.body.len()
+    }
+
+    /// Returns `true` when the body is empty.
+    pub fn is_empty(&self) -> bool {
+        self.body.is_empty()
+    }
+
+    /// Returns `true` when the bytes stream from a local file.
+    pub fn is_streaming(&self) -> bool {
+        self.body.is_file()
+    }
+}
+
 /// Metadata of a stored file (no body).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFileAttributes {
@@ -301,6 +340,15 @@ impl Storage {
         self.store.as_ref()
     }
 
+    /// Whether files live in a remote object store (S3).
+    ///
+    /// A local `open` yields a seekable file handle without reading, whereas a
+    /// remote `open` falls back to buffering; handlers use this to resolve
+    /// metadata without opening a body they may not send.
+    pub fn is_remote(&self) -> bool {
+        self.store.is_remote()
+    }
+
     /// Stores an upload for a record and returns the normalized file info.
     ///
     /// Steps, mirroring PocketBase:
@@ -378,6 +426,41 @@ impl Storage {
                 .metadata
                 .get(META_ORIGINAL_FILENAME)
                 .cloned(),
+        })
+    }
+
+    /// Opens a stored record file for streaming.
+    ///
+    /// Unlike [`Storage::read`] this never buffers the body for local storage:
+    /// the returned [`StoredFileReader`] holds a seekable file handle, so a
+    /// download (and each `Range` slice`) is read straight from disk. Opening
+    /// does not read, so callers may open before negotiating conditional/range
+    /// responses; the body should only be consumed when bytes are actually
+    /// sent (`HEAD`/`304`/`412` stay body-free). Remote (S3) opens buffer, so
+    /// those responses should resolve via [`Storage::attributes`] first.
+    pub fn open(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+    ) -> Result<StoredFileReader> {
+        let key = file_key(collection_id, record_id, filename)?;
+        self.open_key(&key, filename.to_string())
+    }
+
+    fn open_key(&self, key: &str, name: String) -> Result<StoredFileReader> {
+        let reader = self.store.open(key)?;
+        Ok(StoredFileReader {
+            name,
+            content_type: reader.attributes.content_type,
+            size: reader.attributes.size,
+            modified: reader.attributes.modified,
+            original_name: reader
+                .attributes
+                .metadata
+                .get(META_ORIGINAL_FILENAME)
+                .cloned(),
+            body: reader.body,
         })
     }
 
@@ -604,6 +687,22 @@ impl Storage {
                 .get(META_ORIGINAL_FILENAME)
                 .cloned(),
         })
+    }
+
+    /// Opens an already generated thumbnail for streaming.
+    ///
+    /// The streaming counterpart of [`Storage::read_thumb`]; see
+    /// [`Storage::open`].
+    pub fn open_thumb(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        size: &ThumbSize,
+    ) -> Result<StoredFileReader> {
+        let key = thumb_key(collection_id, record_id, filename, size)?;
+        let name = thumbs::thumb_filename(size, filename);
+        self.open_key(&key, name)
     }
 
     /// Copies a stored object, preserving content type and metadata.

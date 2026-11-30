@@ -504,6 +504,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, header};
+    use http_body::Body as _;
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt;
@@ -1645,6 +1646,57 @@ mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             "/api/health"
         );
+    }
+
+    #[tokio::test]
+    async fn static_files_stream_and_range_seek() {
+        let (router, public) = static_router(true).await;
+        // 4 MiB is large enough that a buffered body is an obvious size hint
+        // change; the assertion below is the direct streaming check.
+        let payload: Vec<u8> = (0..4 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(public.join("big.bin"), &payload).expect("write big asset");
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/big.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            payload.len().to_string().as_str()
+        );
+        assert!(
+            response.body().size_hint().exact().is_none(),
+            "static files must stream from disk instead of being read into memory"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/big.bin")
+                    .header(header::RANGE, "bytes=1048570-1048599")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "30"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), &payload[1_048_570..1_048_600]);
     }
 
     #[tokio::test]
