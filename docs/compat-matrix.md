@@ -93,6 +93,9 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Admin UI E2E | login/collections/create/settings/logs | 7/7 Playwright | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
 | Auth email endpoints | verification/password reset/email change | works | 🟡 |
+| `POST /api/batch` | record actions, tx, limits | works (JSON only) | 🟡 |
+| `POST /api/sql` | superuser SQL result shape | works | 🟡 |
+| SMTP/settings tests | test email/S3, Apple secret | works (S3 probe only) | 🟡 |
 | `POST .../meta/dry-run-view` | fields + sample | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |

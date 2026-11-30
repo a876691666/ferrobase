@@ -426,3 +426,17 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   before the commit, so a rollback cannot retract them.
 - Tests: 14 new batch tests, 122 `ferrobase-api` tests and 4 `ferrobase-db`
   tests green.
+
+## 2026-11-30 — batch and SQL endpoints
+
+- Merged `lane/batch`: `POST /api/batch` with Go's record-only action
+  whitelist, per-item rules, `settings.batch` limits, one SQLite transaction
+  (`TransactionScope`) and the `data.requests.<index>.response` failure
+  envelope; 22/22 live Go scenarios matched.
+- Merged `lane/sql`: superuser `POST /api/sql` returning Go's
+  `{execTime, affectedRows, columns, rows}` shape (values stringified, Go float
+  formatting, declared column types, 1000-row cap, write-vs-read execution and
+  SQLite-tokenizer statement splitting); live `SELECT 1 AS n, NULL AS z`
+  matches Go byte-for-byte.
+- `ferrobase-api` now has **190 tests**; workspace and Go differential
+  **16/16** remain green.
