@@ -10,6 +10,8 @@
 //!   part size — Go's `s3.Uploader` switches at its 6 MiB `MinPartSize`
 //!   default and enforces S3's 5 MiB non-final part minimum;
 //! - [`S3Client::get_object`] / [`S3Client::head_object`] — `GET` / `HEAD`;
+//! - [`S3Client::get_object_to_writer`] — `GET` streamed into a writer with a
+//!   byte budget (used by the S3-backed backup restore);
 //! - [`S3Client::delete_object`] — `DELETE Object`;
 //! - [`S3Client::list_objects`] — paginated `ListObjectsV2` (without delimiter,
 //!   i.e. recursive);
@@ -288,6 +290,12 @@ pub enum S3Error {
     /// The background S3 runtime/worker failed.
     #[error("{0}")]
     Internal(String),
+    /// A streamed download exceeded the caller's byte limit.
+    #[error("object exceeds the maximum allowed size of {max} bytes")]
+    TooLarge {
+        /// Maximum number of bytes the caller allowed.
+        max: u64,
+    },
 }
 
 impl S3Error {
@@ -319,6 +327,7 @@ impl S3Error {
     pub fn is_transient(&self) -> bool {
         match self {
             S3Error::Transport(_) => true,
+            S3Error::TooLarge { .. } => false,
             S3Error::Response(error) => {
                 // A successful status with an embedded `<Error>` body (see
                 // `S3Response::embedded_error`) already reached the provider;
@@ -663,6 +672,79 @@ impl S3Client {
         }))
     }
 
+    /// Streams `key` into `writer`, returning the object attributes.
+    ///
+    /// `Ok(None)` means the object does not exist. Unlike
+    /// [`S3Client::get_object`] the body is never buffered: each chunk is
+    /// written as it arrives, so arbitrarily large objects can be downloaded
+    /// into a file with constant memory. The transfer is aborted with
+    /// [`S3Error::TooLarge`] as soon as it would exceed `max_bytes`; the
+    /// writer has then received at most `max_bytes` bytes and the caller is
+    /// responsible for removing the partial output.
+    pub async fn get_object_to_writer<W>(
+        &self,
+        key: &str,
+        mut writer: W,
+        max_bytes: u64,
+    ) -> Result<Option<S3HeadObject>, S3Error>
+    where
+        W: std::io::Write + Send + 'static,
+    {
+        let path = self.object_path(key);
+        let mut response = match self.send_request(Method::GET, &path, &[], &[], &[]).await {
+            Ok(response) => response,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| S3Error::Transport(error.to_string()))?;
+            return Err(S3Error::Response(S3ResponseError::from_body(
+                status,
+                String::from_utf8_lossy(&body).into_owned(),
+            )));
+        }
+
+        let mut attributes = S3HeadObject {
+            content_type: header_string(response.headers(), "content-type"),
+            size: response
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            modified: parse_http_date(&header_string(response.headers(), "last-modified")),
+            etag: response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            metadata: metadata_from_headers(response.headers()),
+        };
+
+        let mut total: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| S3Error::Transport(error.to_string()))?
+        {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                return Err(S3Error::TooLarge { max: max_bytes });
+            }
+            writer.write_all(&chunk).map_err(|error| {
+                S3Error::Transport(format!("failed to write the downloaded object: {error}"))
+            })?;
+        }
+
+        attributes.size = i64::try_from(total).unwrap_or(i64::MAX);
+        Ok(Some(attributes))
+    }
+
     /// Returns `key`'s attributes without the body; `Ok(None)` means missing.
     pub async fn head_object(&self, key: &str) -> Result<Option<S3HeadObject>, S3Error> {
         let path = self.object_path(key);
@@ -888,6 +970,39 @@ impl S3Client {
         extra_headers: &[(String, String)],
         body: &[u8],
     ) -> Result<S3Response, S3Error> {
+        let response = self
+            .send_request(method, decoded_path, query, extra_headers, body)
+            .await?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| S3Error::Transport(error.to_string()))?
+            .to_vec();
+
+        if status.is_client_error() || status.is_server_error() {
+            let raw = String::from_utf8_lossy(&body).into_owned();
+            return Err(S3Error::Response(S3ResponseError::from_body(status, raw)));
+        }
+
+        Ok(S3Response {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Signs and sends one request without consuming the response body.
+    async fn send_request(
+        &self,
+        method: Method,
+        decoded_path: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<reqwest::Response, S3Error> {
         let mut ordered_query = query.to_vec();
         ordered_query.sort_by(|a, b| a.0.cmp(&b.0));
         let encoded_query = ordered_query
@@ -955,24 +1070,7 @@ impl S3Client {
             .await
             .map_err(|error| S3Error::Transport(error.to_string()))?;
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| S3Error::Transport(error.to_string()))?
-            .to_vec();
-
-        if status.is_client_error() || status.is_server_error() {
-            let raw = String::from_utf8_lossy(&body).into_owned();
-            return Err(S3Error::Response(S3ResponseError::from_body(status, raw)));
-        }
-
-        Ok(S3Response {
-            status,
-            headers,
-            body,
-        })
+        Ok(response)
     }
 }
 
@@ -2185,6 +2283,44 @@ mod tests {
         );
         assert!(object.attributes.modified.is_some());
         assert_eq!(object.attributes.etag.as_deref(), Some("\"abc\""));
+    }
+
+    #[tokio::test]
+    async fn get_object_to_writer_streams_into_a_file_and_enforces_the_budget() {
+        let server = spawn_mock(Arc::new(|_request| MockResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_owned(), "application/zip".to_owned()),
+                (
+                    "last-modified".to_owned(),
+                    "Wed, 21 Oct 2015 07:28:00 GMT".to_owned(),
+                ),
+            ],
+            body: b"hello world".to_vec(),
+        }))
+        .await;
+        let client = S3Client::new(test_config(server.endpoint.clone(), true)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.zip");
+
+        let attributes = client
+            .get_object_to_writer("a.zip", std::fs::File::create(&path).unwrap(), 1024)
+            .await
+            .unwrap()
+            .expect("object exists");
+        assert_eq!(attributes.content_type, "application/zip");
+        assert_eq!(attributes.size, 11);
+        assert!(attributes.modified.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+
+        // The byte budget aborts the transfer; only a partial file may be left
+        // behind and the caller is responsible for removing it.
+        let error = client
+            .get_object_to_writer("a.zip", std::fs::File::create(&path).unwrap(), 5)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, S3Error::TooLarge { max: 5 }), "{error:?}");
+        assert!(std::fs::read(&path).unwrap().len() <= 5);
     }
 
     #[tokio::test]

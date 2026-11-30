@@ -83,7 +83,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `/api/crons` | default task list | equal | ✅ |
 | `/api/backups` | create/list/download/delete/upload | works (local + S3) | 🟡 |
 
-| `/api/backups` | create/list/download/delete/restore | works; restore quiesces pools + re-execs, Windows 400; create still answers `200` JSON instead of Go's `204` | 🟡 |
+| `/api/backups` | create/list/download/delete/restore | works; restore streams S3 archives to a temp file then quiesces pools + re-execs, Windows 400; create still answers `200` JSON instead of Go's `204` | 🟡 |
 | `GET /api/collections/meta/oauth2-providers` | 32 providers + logos | deep equal | ✅ |
 | View collection create/query/delete | materialized fields + SQLite view | works | 🟡 |
 | Superuser impersonate | static non-refreshable token | works | ✅ |

@@ -190,12 +190,19 @@ restore) but coordinates it with Ferrobase's owned SQLite handles:
 
 1. the handler atomically reserves the process-wide backup slot before
    answering, so a second restore/create gets the Go `400` instead of racing;
+   the backups manager is rebuilt from the current settings, so
+   `backups.s3.enabled` decides where the key is looked up (`HEAD Object` for
+   S3, a file in `pb_data/backups` otherwise);
 2. after a one-second grace period (Go's `routine.FireAndForget` sleep), the
    task stops the cron ticker and closes both SQLite pools
    (`App::quiesce_for_restore`);
-3. `ferrobase-jobs` extracts the archive into `.pb_temp_to_delete`, moves the
+3. for an S3 backups filesystem the archive is streamed (`GET Object`, bounded
+   by `RestoreOptions::max_download_bytes`) into a temporary file inside
+   `.pb_temp_to_delete`; a download failure stops here, leaving `pb_data`
+   untouched, and the temporary archive is removed on every path;
+4. `ferrobase-jobs` extracts the archive into `.pb_temp_to_delete`, moves the
    current data aside and moves the extracted content in (reverting on error);
-4. the server re-execs itself (`core/backup_restore.go`'s `App.Restart`). The
+5. the server re-execs itself (`core/backup_restore.go`'s `App.Restart`). The
    new process bootstraps from the restored directory and removes
    `.pb_temp_to_delete/old_pb_data_*` like Go does.
 

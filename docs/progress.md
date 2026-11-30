@@ -993,3 +993,34 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   fixed exponential backoff without jitter or `Retry-After` support; only
   error paths abort an upload, so a process crash mid-upload relies on bucket
   lifecycle rules to purge the orphaned parts.
+
+## 2026-11-30 — M5 S3 backup restore
+
+- `POST /api/backups/{key}/restore` now works with `backups.s3.enabled`,
+  porting `core/backup_restore.go`'s download-then-restore flow: the archive is
+  streamed from `GET Object` into a temporary file under
+  `pb_data/.pb_temp_to_delete/`, then the existing two-phase local swap and
+  restart run unchanged. Local restores keep their in-place extraction.
+- Restore keys use the backups filesystem's stat semantics (`HEAD Object` for
+  S3, never a local path) and are validated with the same `validate_backup_key`
+  rules as list/delete; path traversal still answers Go's
+  `400 Missing or invalid backup file.` and the busy slot still wins before the
+  existence check. The restore manager is rebuilt from the current settings and
+  shares the app's process-wide `BackupActivity`.
+- The download is streamed and bounded
+  (`RestoreOptions::max_download_bytes`, default 20 GiB, `0` = unlimited)
+  through the new `S3Client::get_object_to_writer` /
+  `S3ObjectStore::read_to_writer`; the temporary archive is removed on success,
+  download failure and extraction/swap failure. A download failure happens
+  before anything is moved, so the live `pb_data` (and its old database) is
+  kept; the API logs `RestoreOutcome::Failed` and restarts with the old data.
+- The blocking download/extract runs on `tokio::task::spawn_blocking` so a slow
+  S3 transfer cannot stall the async workers.
+- Tests: `ferrobase-jobs` mock-S3 suite (download→swap round trip, missing key,
+  bounded download, download failure keeps data + temp cleanup, shared busy
+  slot) and `ferrobase-api` suite (S3 restore end-to-end with an injected restart
+  handler, missing key including a local-directory decoy, background download
+  failure, busy slot). No real AWS.
+- Verification: `cargo test -p ferrobase-jobs -p ferrobase-api`,
+  `cargo check -p ferrobase-cli`, `cargo fmt --all --check`, clippy on the
+  touched crates.

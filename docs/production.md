@@ -100,13 +100,20 @@ all).
 {"backups": {"cron": "0 3 * * *", "cronMaxKeep": 7}}
 ```
 
-**Off-host copies.** Download archives (`GET /api/backups/{key}`) or sync the
-`backups/` directory with restic/rclone/rsync. The `backups.s3` settings block
-is round-tripped through the settings API but the backup runner does not upload
-to it yet — use an external job. Include the data directory in host-level
-snapshots only if they are crash-consistent; the zip path is the supported one.
+**Off-host copies.** Set `backups.s3.enabled` (plus bucket/region/endpoint and
+credentials) and the backup runner uploads every archive — manual, uploaded and
+`__pbAutoBackup__` — to the bucket root, keeping `cronMaxKeep` retention over
+the objects' `LastModified`. Without S3, download archives
+(`GET /api/backups/{key}`) or sync the `backups/` directory with
+restic/rclone/rsync. Include the data directory in host-level snapshots only if
+they are crash-consistent; the zip path is the supported one.
 
-**Restore.** There is no HTTP restore endpoint yet. Stop the service, then:
+**Restore.** `POST /api/backups/{key}/restore` (superuser token) restores either
+a local or an S3 archive and restarts the process; it answers `204` first, then
+downloads, quiesces the database pools, swaps `pb_data` and re-execs. On any
+failure the previous data directory is kept and the process restarts with it.
+Keep a second copy of the archive anyway. For a stopped service (or to roll
+back an older instance) the manual steps still work:
 
 ```bash
 systemctl stop ferrobase

@@ -60,10 +60,15 @@
 //!
 //! # Restore strategy
 //!
-//! Restore is **local only**: PocketBase downloads an S3 backup to a temp file
-//! first, but Ferrobase currently returns [`JobsError::BackupStorage`] for
-//! S3-backed managers. Download the archive into `pb_data/backups` and restore
-//! it with a local manager in the meantime.
+//! Restore works for both storage backends and follows PocketBase's
+//! `core/backup_restore.go`:
+//!
+//! - **Local** backups are extracted straight from `pb_data/backups/<key>`.
+//! - **S3** backups are first downloaded with `GET Object` into a temporary
+//!   file inside `pb_data/.pb_temp_to_delete/` (streamed, never buffered in
+//!   memory, bounded by [`RestoreOptions::max_download_bytes`]) and then
+//!   restored from that local copy. The temporary archive is removed on every
+//!   path — successful restore, download failure and extraction/swap failure.
 //!
 //! 1. Extract into `pb_data/.pb_temp_to_delete/pb_restore_<id>/` with entry
 //!    validation (zip slip, symlinks) and require `data.db`.
@@ -80,6 +85,11 @@
 //! between the two temp folders but never half-written files. The old
 //! directory is reported so the caller can delete it (PocketBase deletes it on
 //! the next bootstrap; [`BackupManager::cleanup_temp`] does the same).
+//!
+//! A download failure happens before anything is moved, so the live `pb_data`
+//! is left untouched; the API answers `204` first and reports the failure in
+//! the background (logging it and restarting with the old data), exactly like
+//! PocketBase's fire-and-forget `backupRestore`.
 
 pub mod archive;
 pub mod filesystem;
@@ -135,6 +145,15 @@ pub const BACKUP_NAME_PREFIX: &str = "pb_backup_";
 /// Prefix used by the automatic backup cron (`@auto_pb_backup_<app>_<ts>.zip`).
 pub const AUTO_BACKUP_NAME_PREFIX: &str = "@auto_pb_backup_";
 
+/// Default upper bound for downloading a remote (S3) backup archive during a
+/// restore (20 GiB, the same allowance as [`ExtractLimits::UPLOAD`]).
+///
+/// The download is streamed, so the bound protects the `pb_data` volume rather
+/// than memory. Raise it per call through
+/// [`RestoreOptions::max_download_bytes`] for larger archives; `0` disables
+/// the limit.
+pub const MAX_BACKUP_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
 /// Default root entries excluded from a generated archive
 /// (`core/backup_create.go`).
 pub const CREATE_EXCLUDES: &[&str] = &[
@@ -179,6 +198,12 @@ pub struct RestoreOptions {
     /// Extraction limits (default unlimited; use [`ExtractLimits::UPLOAD`] for
     /// user supplied archives).
     pub limits: ExtractLimits,
+    /// Maximum number of bytes a remote (S3) archive may occupy when it is
+    /// downloaded for the restore.
+    ///
+    /// Local restores read the archive in place and ignore this. `0` disables
+    /// the limit. The default is [`MAX_BACKUP_DOWNLOAD_BYTES`].
+    pub max_download_bytes: u64,
 }
 
 impl Default for RestoreOptions {
@@ -190,6 +215,7 @@ impl Default for RestoreOptions {
                 .collect(),
             require_data_db: true,
             limits: ExtractLimits::default(),
+            max_download_bytes: MAX_BACKUP_DOWNLOAD_BYTES,
         }
     }
 }
@@ -717,39 +743,33 @@ impl BackupManager {
         self.filesystem.delete(key)
     }
 
-    /// Restores the local backup `key`.
+    /// Restores the backup `key`.
     pub fn restore(&self, key: &str) -> Result<RestoreReport> {
         self.restore_with(key, &RestoreOptions::default())
     }
 
-    /// Restores the local backup `key` with explicit options.
+    /// Restores the backup `key` with explicit options.
     ///
-    /// # S3 gap
+    /// Local archives are extracted in place; S3 archives are downloaded to a
+    /// temporary file inside `pb_data/.pb_temp_to_delete/` first (streamed and
+    /// bounded by [`RestoreOptions::max_download_bytes`]), like PocketBase's
+    /// `RestoreBackup`. The temporary download is removed on every path.
     ///
-    /// PocketBase downloads an S3 backup to a temp file before restoring it.
-    /// Ferrobase currently only restores local backups: S3-backed managers
-    /// return [`JobsError::BackupStorage`]. Download the archive (for example
-    /// through `GET /api/backups/{key}`) into `pb_data/backups` first, then
-    /// restore it with a local [`BackupManager`].
+    /// The operation slot is acquired for the whole restore; use
+    /// [`BackupManager::restore_reserved_with`] when the caller already holds
+    /// it.
     pub fn restore_with(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
-        if self.filesystem.is_remote() {
-            return Err(JobsError::BackupStorage(format!(
-                "restoring S3 backup {key:?} is not supported yet; download it to the local backups directory first"
-            )));
-        }
-        let path = self.path(key)?;
-        if !path.is_file() {
-            return Err(JobsError::BackupNotFound(key.to_string()));
-        }
-        self.restore_archive(&path, options)
+        validate_backup_key(key)?;
+        let _active = self.begin_operation(key)?;
+        self.restore_validated(key, options)
     }
 
-    /// Restores the local backup `key` assuming the caller already reserved the
+    /// Restores the backup `key` assuming the caller already reserved the
     /// operation slot with [`BackupManager::begin_operation`].
     ///
     /// This is what the API uses for its fire-and-forget restore: the request
     /// handler reserves the slot before answering `204`, and the background
-    /// task performs the swap without contending for it again.
+    /// task performs the download and swap without contending for it again.
     pub fn restore_reserved(&self, key: &str) -> Result<RestoreReport> {
         self.restore_reserved_with(key, &RestoreOptions::default())
     }
@@ -760,11 +780,81 @@ impl BackupManager {
         key: &str,
         options: &RestoreOptions,
     ) -> Result<RestoreReport> {
+        validate_backup_key(key)?;
+        self.restore_validated(key, options)
+    }
+
+    /// Restore body shared by both public entry points; the caller owns the
+    /// operation slot.
+    fn restore_validated(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
+        if self.filesystem.is_remote() {
+            return self.restore_remote(key, options);
+        }
+
         let path = self.path(key)?;
         if !path.is_file() {
             return Err(JobsError::BackupNotFound(key.to_string()));
         }
-        self.restore_archive_locked(&path, options)
+        self.restore_archive_locked(&path, key, options)
+    }
+
+    /// Downloads an S3 archive to a temporary local file and restores it.
+    ///
+    /// The key is validated up front (same rules as list/delete) and existence
+    /// is decided with the backups filesystem's `stat` (S3 `HEAD Object`), not
+    /// by resolving a local path. Nothing in `pb_data` is moved until the
+    /// complete archive has been downloaded and extracted, so a download
+    /// failure leaves the live data directory untouched.
+    fn restore_remote(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
+        if !self.data_dir.is_dir() {
+            return Err(JobsError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("data directory {} does not exist", self.data_dir.display()),
+            )));
+        }
+
+        // S3 stat semantics: a missing or unreadable key is reported before any
+        // download and maps to PocketBase's "missing or invalid backup file".
+        let stat = self.filesystem.stat(key)?;
+        let limit = if options.max_download_bytes == 0 {
+            u64::MAX
+        } else {
+            options.max_download_bytes
+        };
+        if u64::try_from(stat.size).unwrap_or(u64::MAX) > limit {
+            return Err(JobsError::BackupStorage(format!(
+                "backup {key:?} is {} bytes, which exceeds the {limit} bytes restore download limit",
+                stat.size
+            )));
+        }
+
+        let temp_root = self.temp_dir();
+        fs::create_dir_all(&temp_root)?;
+        let temp_zip = temp_root.join(format!("pb_restore_zip_{}.zip", unique_suffix()));
+
+        let outcome =
+            match self
+                .filesystem
+                .download_to_bounded(key, &temp_zip, options.max_download_bytes)
+            {
+                Ok(_) => self.restore_archive_locked(&temp_zip, key, options),
+                Err(error) => Err(error),
+            };
+
+        // Remove the temporary archive on success, download failure and
+        // extraction/swap failure. A process restart also removes the whole
+        // `.pb_temp_to_delete` directory on bootstrap.
+        match fs::remove_file(&temp_zip) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %temp_zip.display(),
+                %error,
+                "failed to remove the temporary backup restore archive"
+            ),
+        }
+
+        outcome
     }
 
     /// Restores an arbitrary zip archive (e.g. an uploaded backup).
@@ -790,14 +880,18 @@ impl BackupManager {
 
         let _active = self.begin_operation(&backup_name)?;
 
-        self.restore_archive_locked(zip_path, options)
+        self.restore_archive_locked(zip_path, &backup_name, options)
     }
 
     /// Restore body shared by the slot-acquiring and slot-reserving entry
     /// points.
+    ///
+    /// `backup_name` is the user-facing archive name reported in the result
+    /// (the S3 key for remote backups, the file name for local ones).
     fn restore_archive_locked(
         &self,
         zip_path: &Path,
+        backup_name: &str,
         options: &RestoreOptions,
     ) -> Result<RestoreReport> {
         let display = zip_path.display().to_string();
@@ -807,11 +901,6 @@ impl BackupManager {
                 format!("data directory {} does not exist", self.data_dir.display()),
             )));
         }
-
-        let backup_name = zip_path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| display.clone());
 
         let temp_root = self.temp_dir();
         fs::create_dir_all(&temp_root)?;
@@ -855,7 +944,7 @@ impl BackupManager {
         let _ = fs::remove_dir_all(&staged);
 
         Ok(RestoreReport {
-            backup: backup_name,
+            backup: backup_name.to_owned(),
             files_restored: extraction.files,
             directories_restored: extraction.directories,
             old_data_dir: Some(old_data),
