@@ -11,7 +11,7 @@ use ferrobase_core::App;
 use ferrobase_filter::{FilterError, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{
-    Collection, Field, FieldType, find_single_column_unique_index, quote_identifier,
+    Collection, Field, FieldType, GeoPoint, find_single_column_unique_index, quote_identifier,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
@@ -577,6 +577,7 @@ async fn create(
     // record on create (`field-` therefore removes nothing / is a no-op).
     let empty = Map::new();
     let mut data = resolve_modifiers(&collection, &empty, raw.clone());
+    normalize_geo_point_values(&collection, &mut data);
     // Go's model loader maps a JSON `null` to the field's zero value (empty
     // string, 0, false, []); storing SQL NULL instead both breaks the NOT NULL
     // columns and returns `null` where PocketBase returns the zero value.
@@ -837,6 +838,7 @@ async fn update(
     // Go resolves the `field+`/`+field`/`field-` form modifiers against the
     // already loaded record before the patch is applied.
     let mut patch = resolve_modifiers(&collection, &existing, raw.clone());
+    normalize_geo_point_values(&collection, &mut patch);
     // `forms.RecordUpsert` reads the special auth password fields from the
     // submitted data (not from the merged record).
     let auth_form = take_auth_password_form(&collection, &mut patch);
@@ -1042,6 +1044,7 @@ pub(crate) async fn create_record_internal(
     // the same map the record is loaded from).
     let body = data.clone();
     sanitize_input(&mut data);
+    normalize_geo_point_values(collection, &mut data);
     let auth_form = take_auth_password_form(collection, &mut data);
     prepare_auth_values(collection, &mut data, true);
     let submitted_id = data
@@ -1318,6 +1321,7 @@ pub(crate) async fn update_record_internal(
     }
 
     let mut patch = patch;
+    normalize_geo_point_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
     let submitted_passwords = submitted_password_fields(collection, &patch);
     let mut merged = existing;
@@ -1654,7 +1658,7 @@ fn create_rule_dummy_row(
             data.get(&field.name).cloned().unwrap_or(Value::Null)
         };
         columns.push(format!("? AS {}", quote_identifier(&field.name)));
-        values.push(json_to_sql(value));
+        values.push(field_to_sql(field, value));
     }
     (format!("SELECT {}", columns.join(", ")), values)
 }
@@ -2134,13 +2138,15 @@ pub(crate) fn row_to_record(
         {
             continue;
         }
+        let field = collection.field(&name);
+        let is_geo_point = field.is_some_and(|field| field.field_type == FieldType::GeoPoint);
         let value = match row.get_ref(index)? {
+            // Go's record loader calls `Field.PrepareValue(nil)` for NULL
+            // columns, which yields the zero point (not JSON null).
+            ValueRef::Null if is_geo_point => GeoPoint::ZERO.to_json(),
             ValueRef::Null => Value::Null,
             ValueRef::Integer(value) => {
-                if collection
-                    .field(&name)
-                    .is_some_and(|f| f.field_type == FieldType::Bool)
-                {
+                if field.is_some_and(|f| f.field_type == FieldType::Bool) {
                     Value::Bool(value != 0)
                 } else {
                     json!(value)
@@ -2149,24 +2155,55 @@ pub(crate) fn row_to_record(
             ValueRef::Real(value) => json!(value),
             ValueRef::Text(bytes) => {
                 let text = String::from_utf8_lossy(bytes).into_owned();
-                let parse_json = collection.field(&name).is_some_and(|f| {
-                    f.field_type == FieldType::Json
-                        || matches!(
-                            f.field_type,
-                            FieldType::Select | FieldType::Relation | FieldType::File
-                        ) && is_multi_field(f)
-                });
-                if parse_json {
-                    serde_json::from_str(&text).unwrap_or(Value::String(text))
+                if is_geo_point {
+                    // Go's `types.GeoPoint.Scan` parses the column text and a
+                    // record load propagates a malformed value as an error.
+                    GeoPoint::from_json_text(&text)
+                        .ok_or_else(|| invalid_geo_point_error(index, &text))?
+                        .to_json()
                 } else {
-                    Value::String(text)
+                    let parse_json = field.is_some_and(|f| {
+                        f.field_type == FieldType::Json
+                            || matches!(
+                                f.field_type,
+                                FieldType::Select | FieldType::Relation | FieldType::File
+                            ) && is_multi_field(f)
+                    });
+                    if parse_json {
+                        serde_json::from_str(&text).unwrap_or(Value::String(text))
+                    } else {
+                        Value::String(text)
+                    }
                 }
+            }
+            // A BLOB geoPoint value is still scanned as JSON text by Go's
+            // `types.GeoPoint.Scan([]byte)` branch.
+            ValueRef::Blob(bytes) if is_geo_point => {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                GeoPoint::from_json_text(&text)
+                    .ok_or_else(|| invalid_geo_point_error(index, &text))?
+                    .to_json()
             }
             ValueRef::Blob(_) => Value::Null,
         };
         record.insert(name, value);
     }
     Ok(record)
+}
+
+/// Builds the SQL conversion error a malformed stored `geoPoint` produces.
+///
+/// Go's `newRecordFromNullStringMap` returns the `types.GeoPoint.Scan` error,
+/// which surfaces as an internal server error instead of a validation error.
+fn invalid_geo_point_error(index: usize, text: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid stored geoPoint value {text:?}"),
+        )),
+    )
 }
 
 fn is_multi_field(field: &Field) -> bool {
@@ -2223,7 +2260,8 @@ fn update_sql(
             quote_identifier(&field.name),
             values.len() + 1
         ));
-        values.push(json_to_sql(
+        values.push(field_to_sql(
+            field,
             data.get(&field.name).cloned().unwrap_or(Value::Null),
         ));
     }
@@ -2249,8 +2287,23 @@ fn update_sql(
 fn sql_values(collection: &Collection, data: &Map<String, Value>) -> Vec<SqlValue> {
     insert_fields(collection, data)
         .iter()
-        .map(|field| json_to_sql(data.get(&field.name).cloned().unwrap_or(Value::Null)))
+        .map(|field| field_to_sql(field, data.get(&field.name).cloned().unwrap_or(Value::Null)))
         .collect()
+}
+
+/// Converts a field value into the exact SQLite representation Go writes.
+///
+/// GeoPoints are always re-serialized through [`GeoPoint::storage_text`], so
+/// the column text is byte-identical to Go (`{"lon":..,"lat":..}`, Go float
+/// formatting) even when the request used a JSON string or old Rust rows used
+/// the reversed member order. Invalid request values collapse to the zero
+/// point exactly like Go's `Record.SetIfFieldExists`.
+fn field_to_sql(field: &Field, value: Value) -> SqlValue {
+    if field.field_type == FieldType::GeoPoint {
+        SqlValue::Text(GeoPoint::from_input(&value).storage_text())
+    } else {
+        json_to_sql(value)
+    }
 }
 
 fn json_to_sql(value: Value) -> SqlValue {
@@ -2292,6 +2345,14 @@ async fn validate_storage_constraints(
     }
 
     let table = quote_identifier(&collection.name);
+    // A unique index on a `geoPoint` column compares the canonical JSON text,
+    // so the probe value must use the same representation as the stored rows.
+    let geo_fields: std::collections::HashSet<String> = collection
+        .fields
+        .iter()
+        .filter(|field| field.field_type == FieldType::GeoPoint)
+        .map(|field| field.name.clone())
+        .collect();
     let data = data.clone();
     let exclude_id = exclude_id.map(str::to_owned);
     app.db()
@@ -2309,7 +2370,11 @@ async fn validate_storage_constraints(
                     "SELECT COUNT(*) FROM {table} WHERE {} = ?1",
                     quote_identifier(&field)
                 );
-                let mut values = vec![json_to_sql(value.clone())];
+                let mut values = vec![if geo_fields.contains(&field) {
+                    SqlValue::Text(GeoPoint::from_input(value).storage_text())
+                } else {
+                    json_to_sql(value.clone())
+                }];
                 if let Some(id) = &exclude_id {
                     sql.push_str(" AND id != ?2");
                     values.push(SqlValue::Text(id.clone()));
@@ -2762,8 +2827,32 @@ fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
                     json!("")
                 }
             }
+            // Go's `PrepareValue(nil)` for a geoPoint is the zero point, not
+            // `null` (and the column is NOT NULL).
+            FieldType::GeoPoint => GeoPoint::ZERO.to_json(),
             _ => continue,
         };
+    }
+}
+
+/// Normalizes every submitted `geoPoint` value the way Go's
+/// `Record.SetIfFieldExists` does.
+///
+/// Go calls `Field.PrepareValue` for a schema field key and ignores its error,
+/// so objects, JSON strings, `null`, arrays and scalars all become a
+/// `types.GeoPoint` (the zero point for unsupported input). Running this
+/// before validation and storage means a PATCH that submits a JSON string is
+/// accepted, a PATCH that omits the field keeps the loaded object, and the
+/// resulting row uses Go's canonical serialization.
+fn normalize_geo_point_values(collection: &Collection, data: &mut Map<String, Value>) {
+    for field in &collection.fields {
+        if field.field_type != FieldType::GeoPoint {
+            continue;
+        }
+        let Some(value) = data.get(&field.name).cloned() else {
+            continue;
+        };
+        data.insert(field.name.clone(), GeoPoint::from_input(&value).to_json());
     }
 }
 
@@ -4266,6 +4355,11 @@ fn resolve_modifiers(
         let name = field.name.clone();
 
         if modifier == FieldModifier::Set {
+            let value = if field.field_type == FieldType::GeoPoint {
+                GeoPoint::from_input(&value).to_json()
+            } else {
+                value
+            };
             current.insert(name, value);
             continue;
         }
@@ -10474,6 +10568,427 @@ mod realtime_tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// Reads the raw stored text of a `geoPoint` column (the representation a
+    /// Go PocketBase build writes).
+    async fn raw_geo_column(app: &App, collection: &str, id: &str) -> String {
+        let table = quote_identifier(collection);
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    &format!("SELECT location FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("read geoPoint column")
+    }
+
+    async fn insert_go_geo_row(
+        app: &App,
+        collection: &Collection,
+        id: &str,
+        title: &str,
+        location: &str,
+    ) {
+        let table = quote_identifier(&collection.name);
+        let id = id.to_owned();
+        let title = title.to_owned();
+        let location = location.to_owned();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    &format!("INSERT INTO {table} (id, title, location) VALUES (?1, ?2, ?3)"),
+                    rusqlite::params![id, title, location],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("insert Go-written geoPoint row");
+    }
+
+    fn geo_collection(name: &str, required: bool) -> Collection {
+        let mut collection = base_collection(
+            name,
+            vec![
+                Field::text("title"),
+                Field::geo_point("location").with_required(required),
+            ],
+        );
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        collection.create_rule = Some(String::new());
+        collection.update_rule = Some(String::new());
+        collection
+    }
+
+    /// Regression for finding F1: a Go-written `geoPoint` column must read back
+    /// as an object, and a PATCH that omits the field must not fail with
+    /// `validation_unsupported_value_type`.
+    #[tokio::test]
+    async fn geopoint_go_written_rows_read_as_objects_and_patch_without_field() {
+        let app = Arc::new(test_app().await);
+        let collection = save_collection(&app, geo_collection("geo_go_rows", false)).await;
+        // Exact text a PocketBase v0.42.3 build stores for `{"lat":-89,"lon":-179}`.
+        insert_go_geo_row(
+            &app,
+            &collection,
+            "gorow0000000001",
+            "go row",
+            r#"{"lon":-179,"lat":-89}"#,
+        )
+        .await;
+        let router = crate::router(Arc::clone(&app));
+        let uri = "/api/collections/geo_go_rows/records/gorow0000000001";
+
+        let (status, body) = send(&router, get_request(uri.to_owned(), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["location"], json!({"lon": -179, "lat": -89}));
+        assert!(body["location"].is_object(), "{body:?}");
+
+        // The historical failure: PATCH of any existing Go-written record.
+        let (status, body) = send(
+            &router,
+            json_request("PATCH", uri, json!({"title": "patched"}), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], "patched");
+        assert_eq!(body["location"], json!({"lon": -179, "lat": -89}));
+        assert_eq!(
+            raw_geo_column(&app, "geo_go_rows", "gorow0000000001").await,
+            r#"{"lon":-179,"lat":-89}"#,
+            "an omitted geoPoint must stay byte-identical"
+        );
+    }
+
+    /// Creation/update must accept every raw type Go's `PrepareValue` accepts
+    /// and always persist Go's canonical `{"lon":..,"lat":..}` text.
+    #[tokio::test]
+    async fn geopoint_accepts_go_input_shapes_and_stores_go_text() {
+        let app = Arc::new(test_app().await);
+        save_collection(&app, geo_collection("geo_inputs", false)).await;
+        let router = crate::router(Arc::clone(&app));
+        let base = "/api/collections/geo_inputs/records";
+
+        // JSON object (including floats that Go prints without `.0`).
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                base,
+                json!({"title": "object", "location": {"lon": 5.0, "lat": 1e-7}}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let object_id = created["id"].as_str().expect("id").to_owned();
+        assert_eq!(created["location"]["lon"], json!(5));
+        assert_eq!(created["location"]["lat"], json!(1e-7));
+        assert_eq!(
+            raw_geo_column(&app, "geo_inputs", &object_id).await,
+            r#"{"lon":5,"lat":1e-7}"#
+        );
+
+        // JSON string containing the serialized object (Go accepts it too).
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                base,
+                json!({"title": "string", "location": "{\"lon\":2.5,\"lat\":1.25}"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let string_id = created["id"].as_str().expect("id").to_owned();
+        assert_eq!(created["location"], json!({"lon": 2.5, "lat": 1.25}));
+        assert_eq!(
+            raw_geo_column(&app, "geo_inputs", &string_id).await,
+            r#"{"lon":2.5,"lat":1.25}"#
+        );
+
+        // Multipart value: a plain form string decoded as JSON (the audit's
+        // 400 case).
+        let (status, created) = send(
+            &router,
+            multipart_request(
+                "POST",
+                base,
+                &[
+                    ("title", "multipart"),
+                    ("location", "{\"lon\":-3.25,\"lat\":12.5}"),
+                ],
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let multipart_id = created["id"].as_str().expect("id").to_owned();
+        assert_eq!(created["location"], json!({"lon": -3.25, "lat": 12.5}));
+        assert_eq!(
+            raw_geo_column(&app, "geo_inputs", &multipart_id).await,
+            r#"{"lon":-3.25,"lat":12.5}"#
+        );
+
+        // PATCH with a JSON string and with `null`; Go never rejects these.
+        let uri = format!("{base}/{multipart_id}");
+        let (status, updated) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &uri,
+                json!({"location": "{\"lon\":3.5,\"lat\":4.5}"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["location"], json!({"lon": 3.5, "lat": 4.5}));
+        assert_eq!(
+            raw_geo_column(&app, "geo_inputs", &multipart_id).await,
+            r#"{"lon":3.5,"lat":4.5}"#
+        );
+
+        let (status, updated) = send(
+            &router,
+            json_request("PATCH", &uri, json!({"location": null}), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["location"], json!({"lon": 0, "lat": 0}));
+        assert_eq!(
+            raw_geo_column(&app, "geo_inputs", &multipart_id).await,
+            r#"{"lon":0,"lat":0}"#
+        );
+
+        // Unsupported raw types collapse to the zero point like Go's ignored
+        // `PrepareValue` error (previously a 400 with this exact defect).
+        for unsupported in [json!([1, 2]), json!(7), json!("garbage")] {
+            let (status, updated) = send(
+                &router,
+                json_request("PATCH", &uri, json!({"location": unsupported}), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{unsupported}: {updated:?}");
+            assert_eq!(updated["location"], json!({"lon": 0, "lat": 0}));
+        }
+    }
+
+    /// Required/null/zero/bounds validation codes and messages must match Go.
+    #[tokio::test]
+    async fn geopoint_validation_matches_go_errors() {
+        let app = Arc::new(test_app().await);
+        save_collection(&app, geo_collection("geo_required", true)).await;
+        let router = crate::router(Arc::clone(&app));
+        let base = "/api/collections/geo_required/records";
+
+        let required = json!({
+            "status": 400,
+            "message": "Failed to create record.",
+            "data": {"location": {"code": "validation_required", "message": "Cannot be blank."}},
+        });
+        for body in [
+            json!({}),
+            json!({"location": null}),
+            json!({"location": {"lon": 0, "lat": 0}}),
+            json!({"location": "not json"}),
+        ] {
+            let (status, error) =
+                send(&router, json_request("POST", base, body.clone(), None)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error:?}");
+            assert_eq!(error, required, "{body}");
+        }
+
+        let (status, error) = send(
+            &router,
+            json_request(
+                "POST",
+                base,
+                json!({"location": {"lon": 2, "lat": 91}}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+        assert_eq!(
+            error["data"]["location"]["code"],
+            "validation_invalid_latitude"
+        );
+        assert_eq!(
+            error["data"]["location"]["message"],
+            "Latitude must be between -90 and 90 degrees."
+        );
+
+        let (status, error) = send(
+            &router,
+            json_request(
+                "POST",
+                base,
+                json!({"location": {"lon": 181, "lat": 2}}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+        assert_eq!(
+            error["data"]["location"]["code"],
+            "validation_invalid_longitude"
+        );
+        assert_eq!(
+            error["data"]["location"]["message"],
+            "Longitude must be between -180 and 180 degrees."
+        );
+
+        // A PATCH that omits the required field does not re-validate it.
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                base,
+                json!({"title": "ok", "location": {"lon": 2, "lat": 1}}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let id = created["id"].as_str().expect("id");
+        let (status, patched) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("{base}/{id}"),
+                json!({"title": "renamed"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched:?}");
+        assert_eq!(patched["location"], json!({"lon": 2, "lat": 1}));
+    }
+
+    /// `filter`, `sort`, `fields` and `expand` all see the parsed geoPoint.
+    #[tokio::test]
+    async fn geopoint_filter_sort_fields_and_expand() {
+        let app = Arc::new(test_app().await);
+        save_collection(&app, geo_collection("geo_query", false)).await;
+        insert_go_geo_row(
+            &app,
+            &app.collection("geo_query").unwrap(),
+            "georow000000001",
+            "low",
+            r#"{"lon":-179,"lat":-89}"#,
+        )
+        .await;
+        insert_go_geo_row(
+            &app,
+            &app.collection("geo_query").unwrap(),
+            "georow000000002",
+            "mid",
+            r#"{"lon":2.5,"lat":1.25}"#,
+        )
+        .await;
+        insert_go_geo_row(
+            &app,
+            &app.collection("geo_query").unwrap(),
+            "georow000000003",
+            "high",
+            r#"{"lon":-1,"lat":89}"#,
+        )
+        .await;
+        let router = crate::router(Arc::clone(&app));
+        let base = "/api/collections/geo_query/records";
+
+        let uri = format!(
+            "{base}?perPage=10&filter={}&sort=location.lat",
+            encode_query("location.lat > 0")
+        );
+        assert_eq!(
+            list_ids(&router, &uri, None).await,
+            vec!["georow000000002".to_owned(), "georow000000003".to_owned()]
+        );
+
+        // Top-level geoPoint sort uses the raw JSON text column, like Go:
+        // `{"lon":-1,...}` < `{"lon":-179,...}` < `{"lon":2.5,...}`.
+        let uri = format!("{base}?perPage=10&sort=location");
+        assert_eq!(
+            list_ids(&router, &uri, None).await,
+            vec![
+                "georow000000003".to_owned(),
+                "georow000000001".to_owned(),
+                "georow000000002".to_owned(),
+            ]
+        );
+
+        let (status, body) = send(
+            &router,
+            get_request(format!("{base}?perPage=1&fields=title,location"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let item = &body["items"][0];
+        assert_eq!(item["title"], "low");
+        assert_eq!(item["location"], json!({"lon": -179, "lat": -89}));
+        assert!(item.get("collectionName").is_none(), "{item:?}");
+
+        // Expansion loads the related record through the same row decoder.
+        let mut authors = base_collection(
+            "geo_expand_authors",
+            vec![Field::text("title"), Field::geo_point("location")],
+        );
+        authors.list_rule = Some(String::new());
+        authors.view_rule = Some(String::new());
+        let authors = save_collection(&app, authors).await;
+        insert_go_geo_row(
+            &app,
+            &authors,
+            "geoauthor000001",
+            "author",
+            r#"{"lon":8.25,"lat":7.5}"#,
+        )
+        .await;
+        let mut posts = base_collection(
+            "geo_expand_posts",
+            vec![
+                Field::text("title"),
+                Field::relation("author", &authors.id, 1),
+            ],
+        );
+        posts.list_rule = Some(String::new());
+        posts.view_rule = Some(String::new());
+        posts.create_rule = Some(String::new());
+        save_collection(&app, posts).await;
+        let (status, created) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/geo_expand_posts/records",
+                json!({"title": "post", "author": "geoauthor000001"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created:?}");
+        let post_id = created["id"].as_str().expect("id");
+        let (status, body) = send(
+            &router,
+            get_request(
+                format!("/api/collections/geo_expand_posts/records/{post_id}?expand=author"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["expand"]["author"]["location"],
+            json!({"lon": 8.25, "lat": 7.5})
+        );
     }
 }
 

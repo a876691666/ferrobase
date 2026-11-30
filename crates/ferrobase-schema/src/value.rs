@@ -774,23 +774,36 @@ fn validate_editor(field: &Field, value: &Value, path: &str) -> Result<(), Valid
 }
 
 fn validate_geo_point(field: &Field, value: &Value, path: &str) -> Result<(), ValidationError> {
-    let Value::Object(map) = value else {
-        if value.is_null() {
-            return if is_required(field) {
-                Err(required_error(field, path))
-            } else {
-                Ok(())
-            };
+    // Requests are normalized to a `{"lon":...,"lat":...}` object before
+    // validation (Go's `PrepareValue` always yields a `types.GeoPoint`).
+    // A direct `null`/missing member is the zero point, like Go's struct scan;
+    // any other non-object is only reachable when the schema helper is called
+    // outside the API and keeps the historic "unsupported" error.
+    let (lat, lon) = match value {
+        Value::Null => (0.0, 0.0),
+        Value::Object(map) => (
+            map.get("lat").and_then(Value::as_f64).unwrap_or(0.0),
+            map.get("lon").and_then(Value::as_f64).unwrap_or(0.0),
+        ),
+        _ => {
+            return Err(ValidationError::new(
+                ERR_UNSUPPORTED_VALUE_TYPE,
+                "Unsupported value type.",
+            )
+            .at(path.to_owned()));
         }
-        return Err(
-            ValidationError::new(ERR_UNSUPPORTED_VALUE_TYPE, "Unsupported value type.")
-                .at(path.to_owned()),
-        );
     };
 
-    let lat = map.get("lat").and_then(Value::as_f64).unwrap_or(0.0);
-    let lon = map.get("lon").and_then(Value::as_f64).unwrap_or(0.0);
-
+    // Go's `GeoPointField.ValidateValue` checks the zero value before the
+    // ranges, so `{"lon":0,"lat":0}` on a required field reports
+    // `validation_required`, not a range error.
+    if lat == 0.0 && lon == 0.0 {
+        return if is_required(field) {
+            Err(required_error(field, path))
+        } else {
+            Ok(())
+        };
+    }
     if !(-90.0..=90.0).contains(&lat) {
         return Err(ValidationError::new(
             "validation_invalid_latitude",
@@ -804,9 +817,6 @@ fn validate_geo_point(field: &Field, value: &Value, path: &str) -> Result<(), Va
             "Longitude must be between -180 and 180 degrees.",
         )
         .at(path.to_owned()));
-    }
-    if is_required(field) && lat == 0.0 && lon == 0.0 {
-        return Err(required_error(field, path));
     }
     Ok(())
 }

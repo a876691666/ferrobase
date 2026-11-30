@@ -875,7 +875,10 @@ impl<'a> RecordFilterResolver<'a> {
             quote_identifier(&state.alias),
             quote_identifier(&field.name)
         );
-        let mut resolved = if matches!(field.field_type, FieldType::Json | FieldType::GeoPoint) {
+        // Go only wraps `json` fields in `json_extract` here; a top-level
+        // `geoPoint` comparison/sort uses the raw JSON-text column (its
+        // sub-paths such as `location.lat` still go through `finish_json`).
+        let mut resolved = if field.field_type == FieldType::Json {
             ResolvedField::expression(json_extract_expr(&leaf, ""))
                 .with_null_fallback(NullFallback::Disabled)
         } else {
