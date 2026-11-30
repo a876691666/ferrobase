@@ -538,3 +538,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   response (Go sets it from the background goroutine after sending, which lets
   two concurrent requests both send); `OnMailer*`/`OnRecord*Request*` hooks are
   still not fired and the OTP resend limiter remains unimplemented.
+
+## 2026-11-30 — superuser IP whitelist enforced
+
+- `settings.superuserIPs` is now enforced by the auth middleware for every
+  authenticated superuser request (empty list = unrestricted; exact IP/CIDR
+  match otherwise), mirroring Go's `superuserIPsWhitelist`. Password login for
+  `_superusers` is also rejected on a non-whitelisted IP.
+- Live verification: superuser `GET /api/collections` 200 before setting
+  `superuserIPs=["10.0.0.0"]`, `403 {"data":{},"message":"","status":403}`
+  afterwards.

@@ -499,7 +499,7 @@ fn route(
 }
 
 /// Go's `isIPInList`: individual IPs or CIDR subnets.
-fn is_ip_in_list(ips_or_subnets: &[String], ip: &str) -> bool {
+pub(crate) fn is_ip_in_list(ips_or_subnets: &[String], ip: &str) -> bool {
     if ips_or_subnets.is_empty() {
         return false;
     }

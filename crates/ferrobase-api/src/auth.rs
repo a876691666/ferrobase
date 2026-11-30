@@ -69,6 +69,9 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
 
     match load_record(&app, &token).await {
         Ok(Some(context)) => {
+            if context.record.is_superuser() && !superuser_ip_allowed(&app, &request) {
+                return ApiError::forbidden("").into_response();
+            }
             request.extensions_mut().insert(context);
             next.run(request).await
         }
@@ -158,6 +161,21 @@ pub(crate) async fn load_token_key(
         })
         .await
         .map_err(|err| err.to_string())
+}
+
+/// Checks `settings.superuserIPs` against the request's real IP.
+///
+/// An empty whitelist allows every IP; a non-empty list requires an exact IP or
+/// CIDR match. Mirrors Go's `superuserIPsWhitelist` middleware and the check in
+/// `recordAuthResponse`.
+#[must_use]
+pub fn superuser_ip_allowed(app: &App, request: &Request) -> bool {
+    let allowed = &app.settings().superuser_ips;
+    if allowed.is_empty() {
+        return true;
+    }
+    crate::request_log::client_ip(app, request)
+        .is_some_and(|ip| crate::rate_limit::is_ip_in_list(allowed, &ip))
 }
 
 /// Requires the request to carry a superuser token.

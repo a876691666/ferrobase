@@ -97,6 +97,8 @@ pub(crate) async fn with_password(
     }
 
     let expand_spec = query_param(&request, "expand");
+    let superuser_ip_ok = crate::auth::superuser_ip_allowed(&app, &request);
+
     // PocketBase's `checkMFA` reads the id from the query string first and
     // falls back to the body (which is parsed below).
     let query_mfa_id = query_param(&request, "mfaId");
@@ -193,6 +195,10 @@ pub(crate) async fn with_password(
     };
     if !verify_password(password, &hash) {
         return ApiError::bad_request("Failed to authenticate.").into_response();
+    }
+
+    if collection.name == "_superusers" && !superuser_ip_ok {
+        return ApiError::forbidden("").into_response();
     }
 
     let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, body) {
