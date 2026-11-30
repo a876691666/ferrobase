@@ -49,3 +49,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   subscribe-form validation, optional axum SSE adapter.
 - Verification: 72 unit + 6 integration + 3 doctests pass; clippy clean.
 - Commit `$(git rev-parse --short HEAD)`.
+
+## 2026-11-30 — Lane 2 (schema) + Lane 5 (files) + Lane 1 (filter)
+
+- Schema: all 14 field types, Go-exact DDL sync/add/drop/rename/index,
+  flattened API vs DB JSON, validation helpers. 71 tests; commit `e2ad2e1`.
+- Files: Go-compatible names/MIME/thumbs/atomic local storage/.attrs sidecars,
+  file-token traits, async wrapper. 64 tests + Go bidirectional interop;
+  commit `0cb10c9`.
+- Filter: fexpr lexer/parser/AST/macros and `Resolver`-driven SQL compiler
+  with params/joins. 29 tests; commit `$(git rev-parse --short HEAD)`.
