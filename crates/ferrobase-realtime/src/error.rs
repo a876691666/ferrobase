@@ -168,14 +168,44 @@ impl ValidationError {
         }
     }
 
-    /// PocketBase validation error code (`validation_required`,
-    /// `validation_length_out_of_range`).
+    /// PocketBase validation error code.
+    ///
+    /// Mirrors the codes produced by `ozzo-validation`'s `Length` rule:
+    /// a `0..=max` range reports `validation_length_too_long`, a positive
+    /// `min..=max` range reports `validation_length_out_of_range`.
     pub fn code(&self) -> &'static str {
         match self {
             Self::ClientIdRequired => "validation_required",
-            Self::ClientIdTooLong { .. }
-            | Self::TooManySubscriptions { .. }
-            | Self::SubscriptionTooLong { .. } => "validation_length_out_of_range",
+            Self::ClientIdTooLong { .. } => "validation_length_out_of_range",
+            Self::TooManySubscriptions { .. } | Self::SubscriptionTooLong { .. } => {
+                "validation_length_too_long"
+            }
+        }
+    }
+
+    /// PocketBase validation error message (sentenized by the API envelope).
+    pub fn message(&self) -> String {
+        match self {
+            Self::ClientIdRequired => "Cannot be blank.".to_owned(),
+            Self::ClientIdTooLong { .. } => {
+                format!("The length must be between 1 and {MAX_CLIENT_ID_LENGTH}.")
+            }
+            Self::TooManySubscriptions { .. } => {
+                format!("The length must be no more than {MAX_SUBSCRIPTIONS}.")
+            }
+            Self::SubscriptionTooLong { .. } => {
+                format!("The length must be no more than {MAX_SUBSCRIPTION_LENGTH}.")
+            }
+        }
+    }
+
+    /// `params` map of the `validation_length_*` errors (`{min, max}`).
+    pub fn length_bounds(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::ClientIdRequired => None,
+            Self::ClientIdTooLong { .. } => Some((1, MAX_CLIENT_ID_LENGTH)),
+            Self::TooManySubscriptions { .. } => Some((0, MAX_SUBSCRIPTIONS)),
+            Self::SubscriptionTooLong { .. } => Some((0, MAX_SUBSCRIPTION_LENGTH)),
         }
     }
 

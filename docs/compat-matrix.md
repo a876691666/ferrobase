@@ -78,7 +78,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `GET /api/files/...` | bytes + headers + protected | works; Range/304 verified | ✅ |
 | Records `?expand=rel` | view-rule enforced, nested paths (max depth 6) | works | 🟡 |
 | `GET /api/collections/meta/scaffolds` | base/auth/view templates | equal except random index suffixes | ✅ |
-| Create/update auth record | tokenKey + bcrypt password | works; login verified | ✅ |
+| Create/update auth record | tokenKey + bcrypt password | tokenKey rotates on password/email change (old JWTs 401) | ✅ |
 | Duplicate unique value | `400 validation_not_unique` | identical | ✅ |
 | Missing relation id | `400 validation_invalid_relation` | works | 🟡 |
 | Multipart record upload | file saved + field updated | works | ✅ |
@@ -123,14 +123,20 @@ Known deviations (none block normal BaaS/dashboard use):
   remain partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
 - **Batch** accepts JSON and multipart (`@jsonPayload` plus uploads). Rules run
   under `@request.context = "batch"` with the internal item method/payload;
-  urlencoded batch forms and deferring realtime broadcasts until commit remain
-  pending. Go permits duplicate unique values inside one batch (uncommitted
-  rows are invisible to its app-level check); Rust rejects and rolls back.
+  urlencoded batch forms remain pending. Realtime after-success broadcasts (and
+  client-auth updates) are deferred until commit like Go's `txInfo.OnComplete`,
+  so a rolled-back batch emits no create/update/delete event. Go permits
+  duplicate unique values inside one batch (uncommitted rows are invisible to
+  its app-level check); Rust rejects and rolls back.
 - **Backup restore** does not expose a cap setting for S3 downloads (20 GiB
   library default).
 - **Import** is transactional; imported view fields are regenerated.
-- **Realtime** subscription `expand` does not enforce the target collection's
-  view rule. Subscription `?filter=` is compiled with `allowHiddenFields=false`
+- **Realtime** subscription `expand` enforces the target collection's view rule
+  and always serializes an (possibly empty) `expand` object like Go. Auth
+  revocation matches Go: a password/email change or token-key rotation rotates
+  the record `tokenKey`, a deleted auth record detaches its live clients, and a
+  rotated collection `authToken.secret` persists and clears the collection's
+  clients. Subscription `?filter=` is compiled with `allowHiddenFields=false`
   like Go's `realtimeCanAccessRecord`, so hidden-field references and joins to
   a collection with a `nil` `listRule` deny the event for guests and superusers
   alike; collection rules still allow hidden fields.
@@ -185,7 +191,7 @@ Known deviations (none block normal BaaS/dashboard use):
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction, `batch` rule context; hooks and urlencoded bodies pending) |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
 | Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
-| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options done; `?filter=` uses Go's `allowHiddenFields=false` gate; expand rule checks pending) |
+| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟢 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options, token-key/secret revocation, auth lifecycle and commit-deferred batch broadcasts; `?filter=` uses Go's `allowHiddenFields=false` gate) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |

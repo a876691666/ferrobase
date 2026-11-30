@@ -231,45 +231,24 @@ fn bad_request() -> ApiError {
 }
 
 fn validation_error(error: ValidationError) -> ApiError {
-    let (message, field_message) = match &error {
-        ValidationError::ClientIdRequired => ("Cannot be blank.", None),
-        ValidationError::ClientIdTooLong { .. } => (
-            "Must be between 1 and 255 in length.",
-            Some(("clientId", None)),
-        ),
-        ValidationError::TooManySubscriptions { .. } => (
-            "Must be between 0 and 1000 in length.",
-            Some(("subscriptions", None)),
-        ),
-        ValidationError::SubscriptionTooLong { index, .. } => (
-            "Must be between 0 and 2500 in length.",
-            Some(("subscriptions", Some(*index))),
-        ),
-    };
-
     let field = error.field();
-    let code = error.code();
-    let mut data = serde_json::Map::new();
-
-    match field_message {
-        Some((_, Some(index))) => {
-            data.insert(
-                field.to_owned(),
-                json!({ index.to_string(): { "code": code, "message": message } }),
-            );
-        }
-        _ => {
-            data.insert(
-                field.to_owned(),
-                json!({ "code": code, "message": message }),
-            );
-        }
+    let mut item = serde_json::Map::new();
+    item.insert("code".to_owned(), json!(error.code()));
+    item.insert("message".to_owned(), json!(error.message()));
+    if let Some((min, max)) = error.length_bounds() {
+        item.insert("params".to_owned(), json!({ "max": max, "min": min }));
     }
+    let item = serde_json::Value::Object(item);
+
+    let data = match error.index() {
+        Some(index) => json!({ field: { index.to_string(): item } }),
+        None => json!({ field: item }),
+    };
 
     ApiError::new(
         StatusCode::BAD_REQUEST,
         "Something went wrong while processing your request.",
-        serde_json::Value::Object(data),
+        data,
     )
 }
 
@@ -514,8 +493,16 @@ mod tests {
         // `clientId` is validated before `subscriptions`, like Go's
         // `ValidateStruct` field order.
         assert_eq!(
+            value["data"]["clientId"]["code"],
+            "validation_length_out_of_range"
+        );
+        assert_eq!(
             value["data"]["clientId"]["message"],
-            "Must be between 1 and 255 in length."
+            "The length must be between 1 and 255."
+        );
+        assert_eq!(
+            value["data"]["clientId"]["params"],
+            json!({"max": 255, "min": 1})
         );
     }
 }

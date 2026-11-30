@@ -237,7 +237,8 @@ mod tests {
         assert_eq!(error.code(), "validation_required");
         assert_eq!(error.index(), None);
         assert_eq!(error.status(), 400);
-        assert_eq!(error.to_string(), "clientId cannot be blank.");
+        assert_eq!(error.message(), "Cannot be blank.");
+        assert_eq!(error.length_bounds(), None);
     }
 
     #[test]
@@ -253,10 +254,8 @@ mod tests {
             }
         );
         assert_eq!(error.code(), "validation_length_out_of_range");
-        assert_eq!(
-            error.to_string(),
-            "clientId must be between 1 and 255 in length."
-        );
+        assert_eq!(error.length_bounds(), Some((1, MAX_CLIENT_ID_LENGTH)));
+        assert_eq!(error.message(), "The length must be between 1 and 255.");
     }
 
     #[test]
@@ -266,10 +265,9 @@ mod tests {
 
         assert_eq!(error.field(), "subscriptions");
         assert_eq!(error.index(), None);
-        assert_eq!(
-            error.to_string(),
-            "subscriptions must be between 0 and 1000 in length."
-        );
+        assert_eq!(error.code(), "validation_length_too_long");
+        assert_eq!(error.length_bounds(), Some((0, MAX_SUBSCRIPTIONS)));
+        assert_eq!(error.message(), "The length must be no more than 1000.");
     }
 
     #[test]
@@ -289,10 +287,9 @@ mod tests {
         );
         assert_eq!(error.field(), "subscriptions");
         assert_eq!(error.index(), Some(1));
-        assert_eq!(
-            error.to_string(),
-            "subscriptions[1] must be between 0 and 2500 in length."
-        );
+        assert_eq!(error.code(), "validation_length_too_long");
+        assert_eq!(error.length_bounds(), Some((0, MAX_SUBSCRIPTION_LENGTH)));
+        assert_eq!(error.message(), "The length must be no more than 2500.");
     }
 
     #[test]

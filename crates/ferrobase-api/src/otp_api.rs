@@ -560,11 +560,17 @@ async fn mark_verified(
             SqlValue::Text(now),
             SqlValue::Text(id),
         ];
-        app.db()
+        let result = app
+            .db()
             .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map(|_| ());
+        if result.is_ok() {
+            // Go's save hook detaches the live realtime clients of a record
+            // whose token key changed.
+            crate::records::unset_clients_auth_for_record(app, collection, record_id);
+        }
+        result.map_err(|error| error.to_string())
     } else {
         let sql = format!("UPDATE {table} SET `verified` = 1, `updated` = ?1 WHERE `id` = ?2");
         let values = [SqlValue::Text(now), SqlValue::Text(id)];

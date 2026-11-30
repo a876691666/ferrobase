@@ -727,8 +727,11 @@ async fn update(
     // the loaded model values through the partial-update validation pass.
     // Restore them so an update without a password does not fail the required
     // check; `prepare_auth_values` keeps an existing hash untouched.
-    restore_raw_auth_columns(&app, &collection, &id, &mut merged).await;
+    let raw_auth = restore_raw_auth_columns(&app, &collection, &id, &mut merged).await;
     prepare_auth_values(&collection, &mut merged, false);
+    if let Some(raw) = &raw_auth {
+        refresh_token_key_on_auth_change(&collection, raw, &mut merged);
+    }
     merged.insert("id".to_owned(), json!(id));
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
@@ -766,6 +769,18 @@ async fn update(
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             cleanup_replaced_files(&app, &collection, &id, &existing_files, &record).await;
+            // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
+            // broadcast hook: a rotated token key detaches the record's live
+            // clients, so they no longer receive auth-gated events.
+            if raw_auth.as_ref().is_some_and(|raw| {
+                merged
+                    .get("tokenKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    != raw.token_key
+            }) {
+                unset_clients_auth_for_record(&app, &collection, &id);
+            }
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(
                     &app,
@@ -911,19 +926,33 @@ pub(crate) async fn create_record_internal(
     }
 }
 
-/// Reads the hidden `password`/`tokenKey` columns of an auth record.
+/// Hidden auth columns needed to mirror Go's save hook
+/// (`onRecordSaveExecute`): the stored password hash, token key and email are
+/// compared with the values about to be written to decide whether `tokenKey`
+/// must be rotated.
+struct RawAuthColumns {
+    password: String,
+    token_key: String,
+    email: String,
+}
+
+/// Reads the hidden auth columns of a record.
 async fn load_raw_auth_columns(
     app: &App,
     collection: &Collection,
     id: &str,
-) -> Result<Option<(String, String)>, ApiError> {
+) -> Result<Option<RawAuthColumns>, ApiError> {
     let table = quote_identifier(&collection.name);
-    let sql = format!("SELECT password, tokenKey FROM {table} WHERE id = ?1");
+    let sql = format!("SELECT password, tokenKey, email FROM {table} WHERE id = ?1");
     let id = id.to_owned();
     app.db()
         .with_conn(move |conn| {
             conn.query_row(&sql, [id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok(RawAuthColumns {
+                    password: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    token_key: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    email: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                })
             })
             .map(Some)
             .or_else(|error| match error {
@@ -939,7 +968,8 @@ async fn load_raw_auth_columns(
 }
 
 /// Restores the hidden auth `password`/`tokenKey` values into a partial-update
-/// map so validation sees the stored record (Go loads the full model).
+/// map so validation sees the stored record (Go loads the full model), and
+/// returns the stored columns for the token-key rotation check.
 ///
 /// Existing keys (e.g. a submitted plaintext password) are never overwritten.
 async fn restore_raw_auth_columns(
@@ -947,18 +977,55 @@ async fn restore_raw_auth_columns(
     collection: &Collection,
     id: &str,
     data: &mut Map<String, Value>,
+) -> Option<RawAuthColumns> {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return None;
+    }
+    let raw = load_raw_auth_columns(app, collection, id).await.ok()??;
+    data.entry("password".to_owned())
+        .or_insert_with(|| json!(raw.password));
+    data.entry("tokenKey".to_owned())
+        .or_insert_with(|| json!(raw.token_key));
+    Some(raw)
+}
+
+/// Mirrors Go's `onRecordSaveExecute` token-key refresh.
+///
+/// When the stored `tokenKey` is unchanged and the password hash or email
+/// differs from the persisted record, Go calls `RefreshTokenKey()`, which
+/// invalidates every previously issued JWT for that record. An explicitly
+/// submitted `tokenKey` is never overridden (Go compares the keys first).
+fn refresh_token_key_on_auth_change(
+    collection: &Collection,
+    raw: &RawAuthColumns,
+    data: &mut Map<String, Value>,
 ) {
     if collection.collection_type != ferrobase_schema::CollectionType::Auth {
         return;
     }
-    if data.contains_key("password") && data.contains_key("tokenKey") {
+
+    let current_key = data
+        .get("tokenKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if current_key != raw.token_key {
+        // The caller already changed the token key explicitly.
         return;
     }
-    if let Ok(Some((password, token_key))) = load_raw_auth_columns(app, collection, id).await {
-        data.entry("password".to_owned())
-            .or_insert_with(|| json!(password));
-        data.entry("tokenKey".to_owned())
-            .or_insert_with(|| json!(token_key));
+
+    let password_changed = data
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        != raw.password;
+    let email_changed = data
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        != raw.email;
+
+    if password_changed || email_changed {
+        data.insert("tokenKey".to_owned(), json!(random_auth_token()));
     }
 }
 
@@ -998,15 +1065,21 @@ pub(crate) async fn update_record_internal(
     // collections. Restore them for the validation pass so that a partial
     // update does not fail the required-password check (the existing values are
     // kept as-is unless the patch replaces them).
-    if collection.collection_type == ferrobase_schema::CollectionType::Auth
-        && let Ok(Some(raw)) = load_raw_auth_columns(app, collection, id).await
-    {
+    let raw_auth = if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+        load_raw_auth_columns(app, collection, id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if let Some(raw) = &raw_auth {
         existing
             .entry("password".to_owned())
-            .or_insert_with(|| json!(raw.0));
+            .or_insert_with(|| json!(raw.password));
         existing
             .entry("tokenKey".to_owned())
-            .or_insert_with(|| json!(raw.1));
+            .or_insert_with(|| json!(raw.token_key));
     }
 
     let mut merged = existing;
@@ -1016,6 +1089,9 @@ pub(crate) async fn update_record_internal(
     sanitize_input(&mut merged);
     coerce_null_values(collection, &mut merged);
     prepare_auth_values(collection, &mut merged, false);
+    if let Some(raw) = &raw_auth {
+        refresh_token_key_on_auth_change(collection, raw, &mut merged);
+    }
     merged.insert("id".to_owned(), json!(id));
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
@@ -1047,6 +1123,15 @@ pub(crate) async fn update_record_internal(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
+            if raw_auth.as_ref().is_some_and(|raw| {
+                merged
+                    .get("tokenKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    != raw.token_key
+            }) {
+                unset_clients_auth_for_record(app, collection, id);
+            }
             broadcast_record(
                 app,
                 collection,
@@ -1169,7 +1254,10 @@ async fn delete(
         Ok(0) => ApiError::not_found().into_response(),
         Ok(_) => {
             cleanup_record_files(&app, &collection, &id).await;
-            send_record_events(pending);
+            // Go unsets the deleted record's realtime auth in
+            // `OnModelAfterDeleteSuccess` before the broadcast hook runs.
+            unset_clients_auth_for_record(&app, &collection, &id);
+            dispatch_realtime_effect(&app, RealtimeEffect::Send(pending));
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => {
@@ -2240,6 +2328,182 @@ struct PendingRecordEvent {
     message: ferrobase_realtime::Message,
 }
 
+tokio::task_local! {
+    /// Realtime side effects buffered while a database transaction is open.
+    ///
+    /// PocketBase runs its `OnModelAfter*Success` hooks through
+    /// `txInfo.OnComplete`, i.e. only after the surrounding transaction
+    /// committed. A rolled-back `POST /api/batch` therefore emits no realtime
+    /// events and leaves the live client auth untouched. The batch endpoint
+    /// installs this queue around its transaction and either flushes it after
+    /// a successful commit or drops it on rollback.
+    static REALTIME_EFFECTS: Arc<RealtimeEffectQueue>;
+}
+
+/// A record broadcast deferred to transaction commit.
+///
+/// Rules and payloads are evaluated at flush time so the committed database
+/// state and the post-commit client auth are observed (like Go's deferred
+/// after-success hooks).
+struct DeferredRecord {
+    collection: Collection,
+    record: Map<String, Value>,
+    action: ferrobase_realtime::RecordAction,
+}
+
+/// A realtime side effect that must happen after the enclosing transaction.
+enum RealtimeEffect {
+    /// A record broadcast deferred until the transaction commits.
+    Record(Box<DeferredRecord>),
+    /// An already prepared broadcast (the delete handler must prepare before
+    /// `DELETE`, while the row still exists, then send only on success).
+    Send(Vec<PendingRecordEvent>),
+    /// Clears the auth of the clients bound to one auth record.
+    UnsetAuthRecord { collection_id: String, id: String },
+    /// Clears the auth of every client bound to a collection's auth records.
+    UnsetAuthCollection { collection_id: String },
+}
+
+/// Buffers [`RealtimeEffect`]s for one transaction scope.
+#[derive(Default)]
+pub(crate) struct RealtimeEffectQueue {
+    effects: std::sync::Mutex<Vec<RealtimeEffect>>,
+}
+
+impl RealtimeEffectQueue {
+    /// Creates an empty queue.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Runs `future` with every realtime side effect routed into this queue.
+    pub(crate) async fn scope<F>(self: &Arc<Self>, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        REALTIME_EFFECTS.scope(Arc::clone(self), future).await
+    }
+
+    /// Applies the buffered effects in insertion order (transaction committed).
+    pub(crate) async fn flush(&self, app: &App) {
+        for effect in self.take() {
+            apply_realtime_effect(app, effect).await;
+        }
+    }
+
+    /// Drops the buffered effects (transaction rolled back).
+    pub(crate) fn discard(&self) {
+        self.take();
+    }
+
+    fn push(&self, effect: RealtimeEffect) {
+        self.effects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(effect);
+    }
+
+    fn take(&self) -> Vec<RealtimeEffect> {
+        std::mem::take(
+            &mut *self
+                .effects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+/// Reports whether a [`RealtimeEffectQueue`] is installed in the current task.
+fn realtime_effects_active() -> bool {
+    REALTIME_EFFECTS.try_with(|_| ()).is_ok()
+}
+
+/// Applies a side effect immediately or buffers it for the open transaction.
+fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
+    let mut pending = Some(effect);
+    let deferred = REALTIME_EFFECTS
+        .try_with(|queue| {
+            queue.push(pending.take().expect("realtime effect"));
+        })
+        .is_ok();
+
+    if !deferred && let Some(effect) = pending {
+        // Outside a transaction the effect is applied synchronously; record
+        // broadcasts still need the async preparation step, so they are run on
+        // a small local executor-free future in `broadcast_record` instead.
+        apply_realtime_effect_now(app, effect);
+    }
+}
+
+/// Synchronous part of [`apply_realtime_effect`] for non-transactional paths.
+fn apply_realtime_effect_now(app: &App, effect: RealtimeEffect) {
+    match effect {
+        RealtimeEffect::Send(pending) => send_record_events(pending),
+        RealtimeEffect::UnsetAuthRecord { collection_id, id } => {
+            app.realtime_broker()
+                .unset_auth_by_record(&collection_id, &id);
+        }
+        RealtimeEffect::UnsetAuthCollection { collection_id } => {
+            app.realtime_broker()
+                .unset_auth_by_collection(&collection_id);
+        }
+        // Record broadcasts are never dispatched synchronously; `broadcast_record`
+        // prepares them before calling this helper.
+        RealtimeEffect::Record(_) => {}
+    }
+}
+
+/// Async application used by [`RealtimeEffectQueue::flush`].
+async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
+    match effect {
+        RealtimeEffect::Record(deferred) => {
+            let pending = prepare_record_broadcast(
+                app,
+                &deferred.collection,
+                &deferred.record,
+                deferred.action,
+            )
+            .await;
+            send_record_events(pending);
+        }
+        other => apply_realtime_effect_now(app, other),
+    }
+}
+
+/// Clears the realtime auth of the clients bound to an auth record.
+///
+/// Mirrors Go's `realtimeUpdateClientsAuth` / `realtimeUnsetClientsAuthByRecordModelOrProxy`
+/// (token key rotation and auth record deletion). Non-auth collections are
+/// ignored.
+pub(crate) fn unset_clients_auth_for_record(app: &App, collection: &Collection, id: &str) {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return;
+    }
+    dispatch_realtime_effect(
+        app,
+        RealtimeEffect::UnsetAuthRecord {
+            collection_id: collection.id.clone(),
+            id: id.to_owned(),
+        },
+    );
+}
+
+/// Clears the realtime auth of every client authenticated against a collection.
+///
+/// Mirrors Go's `realtimeUnsetClientsAuthByCollection` (auth secret rotation or
+/// auth collection deletion).
+pub(crate) fn unset_clients_auth_for_collection(app: &App, collection: &Collection) {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return;
+    }
+    dispatch_realtime_effect(
+        app,
+        RealtimeEffect::UnsetAuthCollection {
+            collection_id: collection.id.clone(),
+        },
+    );
+}
+
 /// Broadcasts a record event to every eligible subscription.
 async fn broadcast_record(
     app: &App,
@@ -2247,6 +2511,20 @@ async fn broadcast_record(
     record: &Map<String, Value>,
     action: ferrobase_realtime::RecordAction,
 ) {
+    // Inside a transaction the whole broadcast is deferred: preparation reads
+    // the committed database and the post-commit client auth.
+    if realtime_effects_active() {
+        dispatch_realtime_effect(
+            app,
+            RealtimeEffect::Record(Box::new(DeferredRecord {
+                collection: collection.clone(),
+                record: record.clone(),
+                action,
+            })),
+        );
+        return;
+    }
+
     let pending = prepare_record_broadcast(app, collection, record, action).await;
     send_record_events(pending);
 }
@@ -2671,6 +2949,13 @@ async fn expand_path(
         }
     }
     if children.is_empty() {
+        // Go initializes the record's expand store even when nothing was
+        // resolved (denied by the target `viewRule`, empty relation), so the
+        // serialized record contains `"expand":{}` rather than omitting it
+        // (`core/record_query_expand.go`, "init expand if not already").
+        record
+            .entry("expand".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
         return Ok(());
     }
 
@@ -3630,6 +3915,65 @@ mod realtime_tests {
         (status, json_response(response).await)
     }
 
+    async fn request_status(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> StatusCode {
+        use tower::ServiceExt;
+        router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("request")
+            .status()
+    }
+
+    /// Opens an SSE connection and returns its client id plus the live body
+    /// (which must stay alive for the connection to remain registered).
+    async fn connect_realtime(router: &axum::Router, token: &str) -> (String, axum::body::Body) {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let response = router
+            .clone()
+            .oneshot(get_request("/api/realtime".to_owned(), Some(token)))
+            .await
+            .expect("connect request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("PB_CONNECT frame timeout")
+            .expect("frame")
+            .expect("frame data");
+        let frame = String::from_utf8_lossy(&frame.into_data().expect("frame bytes")).into_owned();
+        let client_id = frame
+            .split("{\"clientId\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("client id")
+            .to_owned();
+        (client_id, body)
+    }
+
+    /// `POST /api/realtime`, returning the raw status (204 has no JSON body).
+    async fn subscribe_status(
+        router: &axum::Router,
+        token: &str,
+        client_id: &str,
+        subscriptions: &[&str],
+    ) -> StatusCode {
+        request_status(
+            router,
+            json_request(
+                "POST",
+                "/api/realtime",
+                json!({"clientId": client_id, "subscriptions": subscriptions}),
+                Some(token),
+            ),
+        )
+        .await
+    }
+
     async fn assert_storage_file(
         app: &App,
         collection_id: &str,
@@ -3971,6 +4315,247 @@ mod realtime_tests {
         authenticate_superuser(&superuser_client.client);
         broadcast_record(&app, &feed, &record, RecordAction::Create).await;
         assert_eq!(superuser_client.drain().len(), 1);
+    }
+
+    /// B1: changing an auth record's password rotates `tokenKey` (Go's
+    /// `onRecordSaveExecute`), which invalidates every previously issued JWT on
+    /// REST, on a new SSE connection and on `POST /api/realtime`, and detaches
+    /// the live subscriber.
+    #[tokio::test]
+    async fn password_change_rotates_token_key_and_revokes_old_token() {
+        let app = test_app().await;
+        let superuser_token = superuser_token(&app, "su_revoke_01").await;
+
+        let mut members = Collection::new_auth("revoke_members");
+        members.list_rule = Some(String::new());
+        members.view_rule = Some(String::new());
+        let members = save_collection(&app, members).await;
+        let user_id = "revokeuser00001";
+        let old_token =
+            seed_auth_record(&app, &members, user_id, "revoke@example.com", false).await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        assert_eq!(
+            request_status(
+                &router,
+                get_request(
+                    "/api/collections/revoke_members/records".to_owned(),
+                    Some(&old_token)
+                )
+            )
+            .await,
+            StatusCode::OK
+        );
+
+        let (client_id, live_body) = connect_realtime(&router, &old_token).await;
+        assert_eq!(
+            subscribe_status(&router, &old_token, &client_id, &["revoke_members/*"]).await,
+            StatusCode::NO_CONTENT
+        );
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/revoke_members/records/{user_id}"),
+                json!({"password": "NewPass123!!", "passwordConfirm": "NewPass123!!"}),
+                Some(&superuser_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let stored_key: String = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT tokenKey FROM `revoke_members` WHERE id = ?1",
+                    [user_id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("stored token key");
+        assert_ne!(
+            stored_key,
+            format!("tokenkey_{user_id}"),
+            "a password change must rotate the record token key"
+        );
+
+        // REST rejects the revoked JWT.
+        assert_eq!(
+            request_status(
+                &router,
+                get_request(
+                    "/api/collections/revoke_members/records".to_owned(),
+                    Some(&old_token)
+                )
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        // A new SSE connection is rejected too.
+        assert_eq!(
+            request_status(
+                &router,
+                get_request("/api/realtime".to_owned(), Some(&old_token))
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        // So is re-subscribing the still-open connection.
+        assert_eq!(
+            subscribe_status(&router, &old_token, &client_id, &["revoke_members/*"]).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // The live connection itself lost its auth identity.
+        let live_client = app
+            .realtime_broker()
+            .client_by_id(&client_id)
+            .expect("live client");
+        assert!(
+            live_client.auth_identity().is_none(),
+            "a rotated token key must detach the live realtime client"
+        );
+        drop(live_body);
+    }
+
+    #[test]
+    fn token_key_rotation_matches_go_save_hook() {
+        let collection = Collection::new_auth("rotation_members");
+        let raw = RawAuthColumns {
+            password: "$2b$12$storedhash".to_owned(),
+            token_key: "stored_token_key".to_owned(),
+            email: "member@example.com".to_owned(),
+        };
+
+        // Password change -> rotation.
+        let mut data = json!({
+            "password": "$2b$12$newhash",
+            "tokenKey": "stored_token_key",
+            "email": "member@example.com",
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
+        assert_ne!(data["tokenKey"], "stored_token_key");
+
+        // Email change -> rotation.
+        let mut data = json!({
+            "password": "$2b$12$storedhash",
+            "tokenKey": "stored_token_key",
+            "email": "changed@example.com",
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
+        assert_ne!(data["tokenKey"], "stored_token_key");
+
+        // No password/email change -> the token key is kept.
+        let mut data = json!({
+            "password": "$2b$12$storedhash",
+            "tokenKey": "stored_token_key",
+            "email": "member@example.com",
+            "verified": true,
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
+        assert_eq!(data["tokenKey"], "stored_token_key");
+
+        // An explicitly submitted token key is not overridden (Go compares the
+        // keys before refreshing).
+        let mut data = json!({
+            "password": "$2b$12$newhash",
+            "tokenKey": "explicit_new_key",
+            "email": "member@example.com",
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
+        assert_eq!(data["tokenKey"], "explicit_new_key");
+    }
+
+    /// M1: deleting an auth record clears the realtime auth of its live
+    /// connection, so later auth-gated events are not delivered (Go's
+    /// `OnModelAfterDeleteSuccess` + `realtimeUnsetClientsAuthByRecordModelOrProxy`).
+    #[tokio::test]
+    async fn deleting_an_auth_record_detaches_realtime_auth() {
+        use axum::body::Body;
+
+        let app = test_app().await;
+        let superuser_token = superuser_token(&app, "su_m1_delete").await;
+
+        let mut members = Collection::new_auth("m1_members");
+        members.list_rule = Some(String::new());
+        members.view_rule = Some(String::new());
+        let members = save_collection(&app, members).await;
+        let user_id = "m1user000000001";
+        seed_auth_record(&app, &members, user_id, "m1@example.com", false).await;
+
+        let inbox = save_collection(&app, {
+            let mut collection = base_collection("m1_inbox", vec![Field::text("title")]);
+            collection.list_rule = Some("@request.auth.id != ''".to_owned());
+            collection.view_rule = Some("@request.auth.id != ''".to_owned());
+            collection
+        })
+        .await;
+
+        let mut client = register_client(&app, &["m1_inbox/*".to_owned()]);
+        authenticate(&client.client, &members.id, user_id);
+
+        // Sanity: while authenticated the gated event is delivered.
+        let before = insert_record(
+            &app,
+            &inbox,
+            json!({"id": "m1_inbox_rec_01", "title": "before"}),
+        )
+        .await;
+        broadcast_record(&app, &inbox, &before, RecordAction::Create).await;
+        assert_eq!(client.drain().len(), 1);
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let status = request_status(
+            &router,
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/collections/m1_members/records/{user_id}"))
+                .header(axum::http::header::AUTHORIZATION, superuser_token)
+                .body(Body::empty())
+                .expect("delete request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let live_client = app
+            .realtime_broker()
+            .client_by_id(client.client.id())
+            .expect("live client");
+        assert!(
+            live_client.auth_identity().is_none(),
+            "deleting the auth record must clear the live client auth"
+        );
+
+        // A subsequent gated event must not reach the deprovisioned client.
+        let after = insert_record(
+            &app,
+            &inbox,
+            json!({"id": "m1_inbox_rec_02", "title": "after"}),
+        )
+        .await;
+        broadcast_record(&app, &inbox, &after, RecordAction::Create).await;
+        assert!(
+            client.drain().is_empty(),
+            "auth-gated events must not reach a client whose auth record was deleted"
+        );
     }
 
     #[tokio::test]
@@ -4880,6 +5465,24 @@ mod realtime_tests {
             messages[0].1["record"]["expand"].get("author").is_none(),
             "realtime expansion must omit records rejected by the view rule"
         );
+        assert_eq!(
+            messages[0].1["record"]["expand"],
+            json!({}),
+            "Go initializes the expand store even when nothing can be expanded"
+        );
+
+        // An empty relation also yields an empty expand object (not a missing
+        // key) in Go.
+        let empty_relation = insert_record(
+            &app,
+            &articles,
+            json!({"id": "rt_article_empty", "title": "no author", "author": ""}),
+        )
+        .await;
+        broadcast_record(&app, &articles, &empty_relation, RecordAction::Create).await;
+        let messages = guest.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["record"]["expand"], json!({}));
 
         // Guest: the target collection has a nil view rule, so only
         // superusers may see it.

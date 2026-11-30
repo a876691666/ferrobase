@@ -230,23 +230,34 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
     };
 
     let processed = transaction.run(process(&app, auth, &base_headers, &requests));
+    // PocketBase defers the `OnModelAfter*Success` hooks (realtime broadcasts
+    // and client-auth updates) to transaction completion, so a rolled-back
+    // batch emits no events and does not detach live clients.
+    let effects = records::RealtimeEffectQueue::new();
+    let processed = effects.scope(processed);
     let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), processed).await;
 
     match outcome {
         Ok(Ok(results)) => match transaction.commit() {
-            Ok(()) => Json(Value::Array(results)).into_response(),
+            Ok(()) => {
+                effects.flush(&app).await;
+                Json(Value::Array(results)).into_response()
+            }
             Err(error) => {
+                effects.discard();
                 tracing::warn!(%error, "failed to commit batch transaction");
                 ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response()
             }
         },
         Ok(Err(failure)) => {
+            effects.discard();
             if let Err(error) = transaction.rollback() {
                 tracing::warn!(%error, "failed to roll back batch transaction");
             }
             failure.into_response()
         }
         Err(_elapsed) => {
+            effects.discard();
             if let Err(error) = transaction.rollback() {
                 tracing::warn!(%error, "failed to roll back timed out batch transaction");
             }
@@ -1991,5 +2002,131 @@ mod tests {
             count_records(&server.app, "batch_public", Some("scalar-two")).await,
             1
         );
+    }
+
+    fn register_realtime_client(
+        app: &App,
+        subscriptions: &[&str],
+    ) -> (
+        Arc<ferrobase_realtime::Client>,
+        tokio::sync::mpsc::Receiver<ferrobase_realtime::Message>,
+    ) {
+        let client = ferrobase_realtime::Client::new().shared();
+        client.subscribe(subscriptions.iter().copied());
+        let receiver = client.take_receiver().expect("client receiver");
+        app.realtime_broker().register(Arc::clone(&client));
+        (client, receiver)
+    }
+
+    fn drain_events(
+        receiver: &mut tokio::sync::mpsc::Receiver<ferrobase_realtime::Message>,
+    ) -> Vec<(String, Value)> {
+        let mut events = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            events.push((
+                message.name.clone(),
+                serde_json::from_slice(&message.data).expect("event payload"),
+            ));
+        }
+        events
+    }
+
+    /// M3: Go defers the realtime after-success hooks to transaction commit, so
+    /// a rolled-back batch emits no create/update/delete event; a committed
+    /// batch still emits them.
+    #[tokio::test]
+    async fn rolled_back_batches_emit_no_realtime_events() {
+        let server = test_server().await;
+        let (_client, mut receiver) = register_realtime_client(&server.app, &["batch_public/*"]);
+
+        // Rolled-back create.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [
+                {"method": "POST", "url": "/api/collections/batch_public/records",
+                 "body": {"title": "rollback-create"}},
+                {"method": "GET", "url": "/api/collections/doesnotexist/records"},
+            ]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            drain_events(&mut receiver).is_empty(),
+            "a rolled-back batch must not broadcast the aborted create"
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("rollback-create")).await,
+            0
+        );
+
+        // Rolled-back update.
+        seed_record(&server.app, "batch_public", "rollbackupd0001", "before").await;
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [
+                {"method": "PATCH", "url": "/api/collections/batch_public/records/rollbackupd0001",
+                 "body": {"title": "after"}},
+                {"method": "GET", "url": "/api/collections/doesnotexist/records"},
+            ]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            drain_events(&mut receiver).is_empty(),
+            "a rolled-back batch must not broadcast the aborted update"
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("before")).await,
+            1,
+            "the update must have been rolled back"
+        );
+
+        // Rolled-back delete.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [
+                {"method": "DELETE", "url": "/api/collections/batch_public/records/rollbackupd0001"},
+                {"method": "GET", "url": "/api/collections/doesnotexist/records"},
+            ]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            drain_events(&mut receiver).is_empty(),
+            "a rolled-back batch must not broadcast the aborted delete"
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("before")).await,
+            1,
+            "the delete must have been rolled back"
+        );
+
+        // The same operations committed do broadcast, in item order.
+        let (status, body) = post_batch(
+            &server,
+            json!({"requests": [
+                {"method": "POST", "url": "/api/collections/batch_public/records",
+                 "body": {"title": "committed-create"}},
+                {"method": "PATCH", "url": "/api/collections/batch_public/records/rollbackupd0001",
+                 "body": {"title": "committed-update"}},
+            ]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let events = drain_events(&mut receiver);
+        assert_eq!(
+            events.len(),
+            2,
+            "a committed batch must broadcast every after-success event: {events:?}"
+        );
+        assert_eq!(events[0].0, "batch_public/*");
+        assert_eq!(events[0].1["action"], "create");
+        assert_eq!(events[0].1["record"]["title"], "committed-create");
+        assert_eq!(events[1].1["action"], "update");
+        assert_eq!(events[1].1["record"]["title"], "committed-update");
     }
 }
