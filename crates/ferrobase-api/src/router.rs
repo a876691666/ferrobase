@@ -79,6 +79,18 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::auth_api::with_password),
         )
         .route(
+            "/api/collections/{collection}/request-otp",
+            any(crate::otp_api::request_otp),
+        )
+        .route(
+            "/api/collections/{collection}/auth-request-otp",
+            any(crate::otp_api::request_otp),
+        )
+        .route(
+            "/api/collections/{collection}/auth-with-otp",
+            any(crate::otp_api::with_otp),
+        )
+        .route(
             "/api/collections/{collection}/auth-refresh",
             any(crate::auth_api::refresh),
         )
