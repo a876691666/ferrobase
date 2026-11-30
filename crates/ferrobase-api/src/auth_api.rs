@@ -248,7 +248,7 @@ pub(crate) async fn refresh(
     }
 }
 
-async fn issue_response(
+pub(crate) async fn issue_response(
     app: &App,
     collection: &Collection,
     record_id: &str,
@@ -312,7 +312,7 @@ async fn record_response(
     .into_response())
 }
 
-fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> {
+pub(crate) fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> {
     let collection = app.collection(name)?;
     if !matches!(
         collection.collection_type,
@@ -323,7 +323,7 @@ fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> {
     Some(collection)
 }
 
-fn missing_auth_collection() -> Response {
+pub(crate) fn missing_auth_collection() -> Response {
     ApiError::not_found_with("Missing or invalid auth collection context.").into_response()
 }
 

@@ -1,0 +1,1116 @@
+//! Record OTP auth endpoints (`apis/record_auth_otp_request.go`,
+//! `apis/record_auth_with_otp.go`).
+//!
+//! Flow:
+//!
+//! 1. `POST /request-otp` (PocketBase's canonical path) — generates a numeric
+//!    code, stores its bcrypt hash in `_otps` and responds `{"otpId":"..."}`.
+//!    Unknown emails receive a dummy id (enumeration protection).
+//! 2. `POST /auth-with-otp` — validates the `_otps` row, the collection ref,
+//!    the expiration and the code, deletes the one-time row and returns the
+//!    regular `{token, record}` auth response.
+//!
+//! `/auth-request-otp` is registered as an alias of `/request-otp` by the
+//! router; the canonical PocketBase route is `/request-otp`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use ferrobase_auth::OTP_LENGTH;
+use ferrobase_auth::otp::{MIN_OTP_LENGTH, generate_otp, hash_otp, otp_has_expired, verify_otp};
+use ferrobase_core::App;
+use ferrobase_schema::{Collection, quote_identifier};
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
+use serde_json::{Map, Value, json};
+
+use crate::auth_api::{auth_collection, issue_response, missing_auth_collection};
+use crate::error::ApiError;
+use crate::records::{generate_id, now_timestamp, query_one, query_one_by_id};
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+const VALIDATE_ERROR: &str = "An error occurred while validating the submitted data.";
+const INVALID_OTP: &str = "Invalid or expired OTP";
+const OTP_DISABLED: &str = "The collection is not configured to allow OTP authentication.";
+
+/// `POST /api/collections/{collection}/request-otp`
+pub(crate) async fn request_otp(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+    if !options.otp.enabled {
+        return ApiError::forbidden(OTP_DISABLED).into_response();
+    }
+    let duration = options.otp.duration;
+    let length = options.otp.length;
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut data = Map::new();
+    if email.is_empty() {
+        data.insert(
+            "email".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    } else if email.len() > 255 {
+        data.insert(
+            "email".to_owned(),
+            validation_item(
+                "validation_length_out_of_range",
+                "The length must be between 1 and 255.",
+            ),
+        );
+    } else if !is_valid_email(&email) {
+        data.insert(
+            "email".to_owned(),
+            validation_item("validation_is_email", "Must be a valid email address."),
+        );
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    let record = match find_auth_record_by_email(&app, &collection, &email).await {
+        Ok(record) => record,
+        Err(error) => return error.into_response(),
+    };
+
+    let Some(record) = record else {
+        // Dummy id for missing records — the same enumeration protection as
+        // PocketBase's `e.JSON(200, {"otpId": GenerateDefaultRandomId()})`.
+        let otp_collection = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS);
+        let dummy = otp_collection
+            .as_deref()
+            .map_or_else(|| generate_id(&collection), generate_id);
+        return Json(json!({ "otpId": dummy })).into_response();
+    };
+
+    match create_otp(&app, &collection, &record, duration, length).await {
+        Ok(otp_id) => Json(json!({ "otpId": otp_id })).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/collections/{collection}/auth-with-otp`
+pub(crate) async fn with_otp(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+    if !options.otp.enabled {
+        return ApiError::forbidden(OTP_DISABLED).into_response();
+    }
+    let duration = options.otp.duration;
+    let mfa_enabled = options.mfa.enabled;
+
+    let body = match read_object(request).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let otp_id = body
+        .get("otpId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut data = Map::new();
+    if otp_id.is_empty() {
+        data.insert(
+            "otpId".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    } else if otp_id.len() > 255 {
+        data.insert(
+            "otpId".to_owned(),
+            validation_item(
+                "validation_length_out_of_range",
+                "The length must be between 1 and 255.",
+            ),
+        );
+    }
+    if password.is_empty() {
+        data.insert(
+            "password".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    } else if password.len() > 71 {
+        data.insert(
+            "password".to_owned(),
+            validation_item(
+                "validation_length_out_of_range",
+                "The length must be between 1 and 71.",
+            ),
+        );
+    }
+    if !data.is_empty() {
+        return validation_error(data).into_response();
+    }
+
+    let Some(otp_collection) = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS) else {
+        return ApiError::internal("Something went wrong while processing your request.")
+            .into_response();
+    };
+
+    let id_for_query = otp_id.clone();
+    let otp_collection_for_query = Arc::clone(&otp_collection);
+    let otp = app
+        .db()
+        .with_conn(move |conn| query_one_by_id(conn, &otp_collection_for_query, &id_for_query))
+        .await;
+    let otp = match otp {
+        Ok(Some(otp)) => otp,
+        Ok(None) => return ApiError::bad_request(INVALID_OTP).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "load otp failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+
+    if otp
+        .get("collectionRef")
+        .and_then(Value::as_str)
+        .is_none_or(|value| value != collection.id)
+    {
+        return ApiError::bad_request(INVALID_OTP).into_response();
+    }
+
+    let Some(created) = otp
+        .get("created")
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp)
+    else {
+        return ApiError::bad_request(INVALID_OTP).into_response();
+    };
+    if otp_has_expired(
+        created,
+        Duration::from_secs(u64::try_from(duration).unwrap_or(0)),
+        ferrobase_auth::now_unix(),
+    ) {
+        return ApiError::bad_request(INVALID_OTP).into_response();
+    }
+
+    let record_ref = otp
+        .get("recordRef")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let collection_for_query = Arc::clone(&collection);
+    let record_ref_for_query = record_ref.clone();
+    let record = app
+        .db()
+        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &record_ref_for_query))
+        .await;
+    let record = match record {
+        Ok(Some(record)) => record,
+        Ok(None) => return ApiError::bad_request(INVALID_OTP).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "load otp record failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+
+    let hash = otp
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !verify_otp(&password, hash) {
+        return ApiError::bad_request(INVALID_OTP).into_response();
+    }
+
+    // Single use: eagerly delete the OTP before anything that could fail.
+    if let Err(error) = delete_otp(&app, &otp_id).await {
+        tracing::warn!(%error, "failed to delete used otp");
+    }
+
+    // If the code was delivered to the record email, mark it verified and
+    // (when MFA is disabled) rotate the password/token key, mirroring
+    // `apis/record_auth_with_otp.go`.
+    if should_verify(
+        &record,
+        otp.get("sentTo")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    ) && let Err(error) = mark_verified(&app, &collection, &record_ref, !mfa_enabled).await
+    {
+        tracing::warn!(%error, "failed to mark otp record as verified");
+    }
+
+    match issue_response(&app, &collection, &record_ref).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn find_auth_record_by_email(
+    app: &App,
+    collection: &Collection,
+    email: &str,
+) -> Result<Option<Map<String, Value>>, ApiError> {
+    let sql = format!(
+        "SELECT * FROM {} WHERE email = ?1 LIMIT 1",
+        quote_identifier(&collection.name)
+    );
+    let collection_for_query = Arc::new(collection.clone());
+    let value = email.to_owned();
+
+    app.db()
+        .with_conn(move |conn| {
+            query_one(conn, &sql, &[SqlValue::Text(value)], &collection_for_query)
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "find auth record by email failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })
+}
+
+/// Creates a new `_otps` row, or reuses the latest issued one once a record has
+/// more than 9 non-expired sessions (PocketBase's per-user creation limit).
+async fn create_otp(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    duration: i64,
+    length: i64,
+) -> Result<String, ApiError> {
+    let Some(otp_collection) = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS) else {
+        return Err(ApiError::internal(
+            "Something went wrong while processing your request.",
+        ));
+    };
+
+    let record_ref = record
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let collection_ref = collection.id.clone();
+    let cutoff = cutoff_timestamp(duration);
+
+    if let Some(existing) =
+        latest_non_expired_otp(app, &collection_ref, &record_ref, &cutoff).await?
+    {
+        return Ok(existing);
+    }
+
+    let length = if length < i64::try_from(MIN_OTP_LENGTH).unwrap_or(4) {
+        OTP_LENGTH
+    } else {
+        usize::try_from(length).unwrap_or(OTP_LENGTH)
+    };
+    let code = generate_otp(length).map_err(|_| ApiError::internal("Failed to generate OTP."))?;
+    let hash = hash_otp(&code).map_err(|_| ApiError::internal("Failed to generate OTP."))?;
+
+    let otp_id = generate_id(&otp_collection);
+    let now = now_timestamp();
+    let sql = format!(
+        "INSERT INTO {} (`id`, `collectionRef`, `recordRef`, `password`, `sentTo`, `created`, `updated`)
+         VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)",
+        quote_identifier(&otp_collection.name)
+    );
+    let values = [
+        SqlValue::Text(otp_id.clone()),
+        SqlValue::Text(collection_ref),
+        SqlValue::Text(record_ref),
+        SqlValue::Text(hash),
+        SqlValue::Text(now),
+    ];
+
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "create otp failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+
+    Ok(otp_id)
+}
+
+/// Returns the newest non-expired OTP id when the record already has more than
+/// 9 of them.
+async fn latest_non_expired_otp(
+    app: &App,
+    collection_ref: &str,
+    record_ref: &str,
+    cutoff: &str,
+) -> Result<Option<String>, ApiError> {
+    let sql = format!(
+        "SELECT id FROM {} WHERE `collectionRef` = ?1 AND `recordRef` = ?2 AND `created` >= ?3 ORDER BY `created` DESC",
+        quote_identifier(ferrobase_auth::COLLECTION_NAME_OTPS)
+    );
+    let values = vec![
+        SqlValue::Text(collection_ref.to_owned()),
+        SqlValue::Text(record_ref.to_owned()),
+        SqlValue::Text(cutoff.to_owned()),
+    ];
+    let values_for_query = values.clone();
+
+    app.db()
+        .with_conn(move |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let ids = stmt.query_map(params_from_iter(values_for_query.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut count = 0usize;
+            let mut newest = None;
+            for id in ids {
+                let id = id?;
+                if newest.is_none() {
+                    newest = Some(id);
+                }
+                count += 1;
+            }
+            Ok((count, newest))
+        })
+        .await
+        .map(|(count, newest)| if count > 9 { newest } else { None })
+        .map_err(|error| {
+            tracing::warn!(%error, "load previous otps failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })
+}
+
+async fn delete_otp(app: &App, otp_id: &str) -> Result<(), String> {
+    let sql = format!(
+        "DELETE FROM {} WHERE `id` = ?1",
+        quote_identifier(ferrobase_auth::COLLECTION_NAME_OTPS)
+    );
+    let id = otp_id.to_owned();
+
+    app.db()
+        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id)]))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn should_verify(record: &Map<String, Value>, sent_to: &str) -> bool {
+    if sent_to.is_empty() {
+        return false;
+    }
+    if record.get("verified").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    record.get("email").and_then(Value::as_str) == Some(sent_to)
+}
+
+/// Mirrors `Record.SetVerified(true)` plus the optional `SetRandomPassword`
+/// pre-hijacking protection.
+async fn mark_verified(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    rotate_password: bool,
+) -> Result<(), String> {
+    let table = quote_identifier(&collection.name);
+    let now = now_timestamp();
+    let id = record_id.to_owned();
+
+    if rotate_password {
+        let password = ferrobase_auth::random::random_string(30);
+        let hash = hash_otp(&password).map_err(|error| error.to_string())?;
+        let token_key = ferrobase_auth::random::random_string(50);
+        let sql = format!(
+            "UPDATE {table} SET `verified` = 1, `password` = ?1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
+        );
+        let values = [
+            SqlValue::Text(hash),
+            SqlValue::Text(token_key),
+            SqlValue::Text(now),
+            SqlValue::Text(id),
+        ];
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        let sql = format!("UPDATE {table} SET `verified` = 1, `updated` = ?1 WHERE `id` = ?2");
+        let values = [SqlValue::Text(now), SqlValue::Text(id)];
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(Map::new());
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(ApiError::bad_request(LOAD_ERROR)),
+    }
+}
+
+fn validation_item(code: &str, message: &str) -> Value {
+    json!({ "code": code, "message": message })
+}
+
+fn validation_error(data: Map<String, Value>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, VALIDATE_ERROR, Value::Object(data))
+}
+
+/// Returns the lexicographically comparable `_otps.created` cutoff timestamp
+/// (records created at or after it are still valid).
+fn cutoff_timestamp(duration: i64) -> String {
+    let now = ferrobase_auth::now_unix();
+    let cutoff = now.saturating_sub(duration.max(0));
+    chrono::DateTime::<chrono::Utc>::from_timestamp(cutoff, 0)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+        .format("%Y-%m-%d %H:%M:%S%.3fZ")
+        .to_string()
+}
+
+fn parse_timestamp(value: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.3fZ")
+        .ok()
+        .or_else(|| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%SZ").ok())
+        .map(|date_time| date_time.and_utc().timestamp())
+}
+
+/// Loose port of ozzo-validation's `is.EmailFormat` (govalidator `IsEmail`).
+fn is_valid_email(value: &str) -> bool {
+    if value.len() > 254 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = value.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if local.is_empty() || local.len() > 64 || local.starts_with('.') || local.ends_with('.') {
+        return false;
+    }
+    if local.contains("..") {
+        return false;
+    }
+    let local_ok = local
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.".contains(ch));
+    if !local_ok {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tower::ServiceExt;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn next_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn test_app(enabled: bool) -> (Arc<App>, axum::Router) {
+        let id = next_id();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-otp-test-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+        let app = Arc::new(app);
+
+        let mut collection = (*app.collection("users").expect("users")).clone();
+        let old = collection.clone();
+        collection
+            .options
+            .as_auth_mut()
+            .expect("auth options")
+            .otp
+            .enabled = enabled;
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("enable otp");
+
+        let router = crate::router::router(Arc::clone(&app));
+        (app, router)
+    }
+
+    async fn send(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let request = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    async fn seed_user(app: &App, email: &str, verified: bool) -> String {
+        let id = format!("u{:014}", next_id());
+        let hash = hash_otp("user-password").unwrap();
+        let token_key = ferrobase_auth::random::random_string(50);
+        let now = now_timestamp();
+        let sql = "INSERT INTO users (`id`, `password`, `tokenKey`, `email`, `emailVisibility`, `verified`, `created`, `updated`)
+                   VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?6)";
+        let verified = i64::from(verified);
+        let values = [
+            SqlValue::Text(id.clone()),
+            SqlValue::Text(hash),
+            SqlValue::Text(token_key),
+            SqlValue::Text(email.to_owned()),
+            SqlValue::Integer(verified),
+            SqlValue::Text(now),
+        ];
+        app.db()
+            .with_write(move |conn| conn.execute(sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed user");
+        id
+    }
+
+    async fn seed_otp(
+        app: &App,
+        collection_ref: &str,
+        record_ref: &str,
+        code: &str,
+        created: &str,
+        sent_to: &str,
+    ) -> String {
+        let id = format!("o{:014}", next_id());
+        let hash = hash_otp(code).unwrap();
+        let sql = "INSERT INTO `_otps` (`id`, `collectionRef`, `recordRef`, `password`, `sentTo`, `created`, `updated`)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)";
+        let values = [
+            SqlValue::Text(id.clone()),
+            SqlValue::Text(collection_ref.to_owned()),
+            SqlValue::Text(record_ref.to_owned()),
+            SqlValue::Text(hash),
+            SqlValue::Text(sent_to.to_owned()),
+            SqlValue::Text(created.to_owned()),
+        ];
+        app.db()
+            .with_write(move |conn| conn.execute(sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed otp");
+        id
+    }
+
+    async fn otp_count(app: &App) -> i64 {
+        app.db()
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM `_otps`", [], |row| row.get(0)))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_otp_requires_an_auth_collection() {
+        let (_app, router) = test_app(true).await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/_otps/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["status"], 404);
+        assert_eq!(
+            body["message"],
+            "Missing or invalid auth collection context."
+        );
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn request_otp_requires_enabled_otp() {
+        let (_app, router) = test_app(false).await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["message"],
+            "The collection is not configured to allow OTP authentication."
+        );
+    }
+
+    #[tokio::test]
+    async fn request_otp_validates_the_email() {
+        let (_app, router) = test_app(true).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "An error occurred while validating the submitted data."
+        );
+        assert_eq!(
+            body["data"]["email"],
+            json!({"code": "validation_required", "message": "Cannot be blank."})
+        );
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"invalid"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["email"],
+            json!({"code": "validation_is_email", "message": "Must be a valid email address."})
+        );
+
+        let long = "a".repeat(256);
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            &format!(r#"{{"email":"{long}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["email"]["code"],
+            "validation_length_out_of_range"
+        );
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "An error occurred while loading the submitted data."
+        );
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn request_otp_returns_a_dummy_id_for_unknown_emails() {
+        let (app, router) = test_app(true).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"missing@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let otp_id = body["otpId"].as_str().expect("otpId");
+        assert_eq!(otp_id.len(), 15);
+        assert_eq!(otp_count(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn request_otp_stores_a_hashed_single_use_code() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let otp_id = body["otpId"].as_str().expect("otpId").to_owned();
+
+        let row = app
+            .db()
+            .with_conn({
+                let id = otp_id.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT collectionRef, recordRef, password, sentTo FROM `_otps` WHERE id = ?1",
+                        [id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("otp row");
+
+        assert_eq!(row.0, collection.id);
+        assert_eq!(row.1, user_id);
+        assert!(row.2.starts_with("$2a$10$"));
+        assert_eq!(row.3, "");
+    }
+
+    #[tokio::test]
+    async fn request_otp_reuses_the_latest_after_ten_recent_codes() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+
+        let mut newest = String::new();
+        let now = ferrobase_auth::now_unix();
+        for index in 0..10 {
+            let created = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 9 + index, 0)
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S%.3fZ")
+                .to_string();
+            newest = seed_otp(&app, &collection.id, &user_id, "12345678", &created, "").await;
+        }
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["otpId"], newest);
+        assert_eq!(otp_count(&app).await, 10);
+    }
+
+    #[tokio::test]
+    async fn auth_request_otp_alias_is_registered() {
+        let (app, router) = test_app(true).await;
+        seed_user(&app, "test@example.com", false).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["otpId"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn with_otp_requires_enabled_otp() {
+        let (_app, router) = test_app(false).await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            r#"{"otpId":"test","password":"123456"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["message"],
+            "The collection is not configured to allow OTP authentication."
+        );
+    }
+
+    #[tokio::test]
+    async fn with_otp_validates_the_payload() {
+        let (_app, router) = test_app(true).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["otpId"],
+            json!({"code": "validation_required", "message": "Cannot be blank."})
+        );
+        assert_eq!(
+            body["data"]["password"],
+            json!({"code": "validation_required", "message": "Cannot be blank."})
+        );
+
+        let long_otp = "a".repeat(256);
+        let long_password = "a".repeat(72);
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{long_otp}","password":"{long_password}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["data"]["otpId"]["code"],
+            "validation_length_out_of_range"
+        );
+        assert_eq!(
+            body["data"]["password"]["code"],
+            "validation_length_out_of_range"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_otp_rejects_unknown_and_wrong_collection_codes() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            r#"{"otpId":"missing","password":"12345678"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid or expired OTP");
+
+        let otp_id = seed_otp(
+            &app,
+            "pbc_other",
+            &user_id,
+            "12345678",
+            &now_timestamp(),
+            "",
+        )
+        .await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{otp_id}","password":"12345678"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(otp_count(&app).await, 1);
+    }
+
+    #[tokio::test]
+    async fn with_otp_rejects_expired_and_wrong_codes_without_consuming() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+
+        let expired = seed_otp(
+            &app,
+            &collection.id,
+            &user_id,
+            "12345678",
+            "2000-01-01 00:00:00.000Z",
+            "",
+        )
+        .await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{expired}","password":"12345678"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid or expired OTP");
+
+        let wrong = seed_otp(
+            &app,
+            &collection.id,
+            &user_id,
+            "12345678",
+            &now_timestamp(),
+            "",
+        )
+        .await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{wrong}","password":"87654321"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid or expired OTP");
+        assert_eq!(otp_count(&app).await, 2);
+    }
+
+    #[tokio::test]
+    async fn with_otp_authenticates_and_consumes_the_code() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+        let otp_id = seed_otp(
+            &app,
+            &collection.id,
+            &user_id,
+            "12345678",
+            &now_timestamp(),
+            "",
+        )
+        .await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{otp_id}","password":"12345678"}}"#),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["record"]["email"], "test@example.com");
+        assert_eq!(body["record"]["collectionName"], "users");
+        assert!(body["record"].get("password").is_none());
+        assert!(body["record"].get("tokenKey").is_none());
+
+        let token = body["token"].as_str().expect("token");
+        let token_key = crate::auth::load_token_key(&app, &collection, &user_id)
+            .await
+            .unwrap();
+        let secret = collection
+            .options
+            .as_auth()
+            .unwrap()
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::verify_record_token_at(
+            token,
+            &token_key,
+            &secret,
+            &[ferrobase_auth::jwt::TokenType::Auth],
+            ferrobase_auth::now_unix(),
+        )
+        .expect("valid auth token");
+        assert_eq!(claims.id, user_id);
+
+        assert_eq!(otp_count(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn with_otp_marks_the_record_verified_when_the_code_was_sent_to_its_email() {
+        let (app, router) = test_app(true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+        let otp_id = seed_otp(
+            &app,
+            &collection.id,
+            &user_id,
+            "12345678",
+            &now_timestamp(),
+            "test@example.com",
+        )
+        .await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-otp",
+            &format!(r#"{{"otpId":"{otp_id}","password":"12345678"}}"#),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["record"]["verified"], true);
+        assert_eq!(otp_count(&app).await, 0);
+    }
+}

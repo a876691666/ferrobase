@@ -1002,7 +1002,7 @@ fn sanitize_input(data: &mut Map<String, Value>) {
     data.remove("expand");
 }
 
-fn generate_id(_collection: &Collection) -> String {
+pub(crate) fn generate_id(_collection: &Collection) -> String {
     use ferrobase_auth::random::random_string_with_alphabet;
     let mut id = random_string_with_alphabet(15, "abcdefghijklmnopqrstuvwxyz0123456789")
         .unwrap_or_else(|_| "abcdefghijklmno".to_owned());
@@ -1013,7 +1013,7 @@ fn generate_id(_collection: &Collection) -> String {
     id
 }
 
-fn now_timestamp() -> String {
+pub(crate) fn now_timestamp() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%d %H:%M:%S%.3fZ")
         .to_string()
