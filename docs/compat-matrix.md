@@ -92,7 +92,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | MFA password flow | `401 {mfaId}` + second factor | works | 🟡 |
 | Admin UI E2E | login/collections/create/settings/logs | 7/7 Playwright | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
-| Auth email endpoints | verification/password reset/email change/OTP | works (send + templates; resend limiter pending) | 🟡 |
+| Auth email endpoints | verification/password reset/email change/OTP | works (send + templates + 2 min resend limiter) | 🟡 |
 | `POST /api/batch` | record actions, tx, limits | works (JSON only) | 🟡 |
 | `POST /api/sql` | superuser SQL result shape | works | 🟡 |
 | SMTP/settings tests | test email/S3, Apple secret | works (S3 probe only) | 🟡 |

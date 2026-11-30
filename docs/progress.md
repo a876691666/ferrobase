@@ -512,3 +512,29 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   which previously broke `Settings::load`; Ferrobase now boots against a copy
   of a Go v0.42.3 `pb_data` (health 200). `ferrobase-api` is at **218 tests**;
   workspace green; differential **16/16**.
+
+## 2026-11-30 — auth email resend limiter
+
+- New `ferrobase-core::store::ExpiringStore`, owned by `App::store()` (the
+  counterpart of Go's `app.Store()`): per-key deadlines, lazy expiry and a
+  sweep on insert so the map cannot grow without bound. 6 unit tests.
+- `request-verification` and `request-password-reset` now implement
+  PocketBase's 2 minute limiter with Go's exact keys
+  (`@limitVerificationEmail_<collectionId><recordId>` and
+  `@limitPasswordResetEmail_<collectionId><recordId>`). A request inside the
+  window still answers the same empty `204` but generates and sends no new
+  token, so the first emailed token remains the valid one.
+- Failure semantics match Go v0.42.3: verification arms the window even when
+  delivery fails (`Store().Set` runs after the logged error); password reset
+  arms it only after a successful send because Go returns early on failure.
+  Unknown emails and already verified records still answer silently and arm
+  nothing.
+- 7 new API tests cover the two minute window, expiry (short test TTL),
+  per-record isolation, Go key names and both failed-send paths.
+- Verification: `cargo test -p ferrobase-api` (225), `cargo test -p
+  ferrobase-core` (27), `cargo check -p ferrobase-cli`, `cargo fmt --all
+  --check`.
+- Known gaps: delivery is synchronous here, so the key is armed before the
+  response (Go sets it from the background goroutine after sending, which lets
+  two concurrent requests both send); `OnMailer*`/`OnRecord*Request*` hooks are
+  still not fired and the OTP resend limiter remains unimplemented.
