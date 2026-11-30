@@ -138,3 +138,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verified with `authors` ← `posts2.author`: view and list both return the
   PocketBase-shaped `expand.author` object while keeping the raw relation id.
 - Known gap: expanded records are not yet filtered by their view rules.
+
+## 2026-11-30 — collections meta scaffolds
+
+- `GET /api/collections/meta/scaffolds` (superuser) returns the base/auth/view
+  default collection templates used by the dashboard's "New collection" flow.
+- Compared to Go: all keys and fields match; auth default indexes differ only
+  by their random suffix (functional parity). Email field defaults now use `[]`
+  for `exceptDomains`/`onlyDomains`, matching PocketBase's scaffolds.

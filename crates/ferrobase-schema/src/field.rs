@@ -1010,7 +1010,7 @@ fn default_options(field_type: FieldType) -> BTreeMap<String, Value> {
         FieldType::Number => json!({ "min": null, "max": null, "onlyInt": false }),
         FieldType::Bool | FieldType::GeoPoint => json!({}),
         FieldType::Email | FieldType::Url => json!({
-            "exceptDomains": null, "onlyDomains": null
+            "exceptDomains": [], "onlyDomains": []
         }),
         FieldType::Date => json!({ "min": "", "max": "" }),
         FieldType::Autodate => json!({ "onCreate": false, "onUpdate": false }),

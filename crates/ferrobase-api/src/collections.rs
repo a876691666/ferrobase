@@ -290,3 +290,32 @@ fn hex(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// `GET /api/collections/meta/scaffolds` — default collection templates used by
+/// the dashboard when creating a new collection.
+pub(crate) async fn scaffolds(State(app): State<Arc<App>>, request: Request) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::GET {
+        return ApiError::not_found().into_response();
+    }
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+
+    let mut base = ferrobase_schema::Collection::new_base("");
+    base.id.clear();
+    let mut auth = ferrobase_schema::Collection::new_auth("");
+    auth.id.clear();
+    let mut view = ferrobase_schema::Collection::new_view("");
+    view.id.clear();
+
+    let _ = app;
+    Json(json!({
+        "base": base.to_api_value(),
+        "auth": auth.to_api_value(),
+        "view": view.to_api_value(),
+    }))
+    .into_response()
+}

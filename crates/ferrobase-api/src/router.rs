@@ -40,6 +40,10 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::collections::truncate),
         )
         .route(
+            "/api/collections/meta/scaffolds",
+            any(crate::collections::scaffolds),
+        )
+        .route(
             "/api/collections/{collection}",
             any(crate::collections::item),
         )
