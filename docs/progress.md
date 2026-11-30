@@ -453,3 +453,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 - `GET .../records?skipTotal=1` now skips the COUNT query and returns Go's
   `totalItems: -1` / `totalPages: -1` while still returning the page items.
+
+## 2026-11-30 — records `fields` projection
+
+- List/view records honor `?fields=...` using the PocketBase picker port
+  (`id,email`, nested `expand.*`, `:excerpt`); invalid fields return Go's
+  generic `400 Something went wrong while processing your request.`.

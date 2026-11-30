@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
+use crate::pick_fields::pick_fields;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_PER_PAGE: usize = 30;
@@ -115,6 +116,7 @@ async fn list(
     };
 
     let expand_spec = param(&params, "expand").cloned();
+    let fields_spec = param(&params, "fields").cloned();
     let skip_total = param(&params, "skipTotal")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let sort = record_sort(&collection, param(&params, "sort").map(String::as_str));
@@ -166,6 +168,19 @@ async fn list(
                     }
                 }
             }
+            if let Some(spec) = fields_spec.as_deref() {
+                for item in &mut items {
+                    match pick_fields(item, spec) {
+                        Ok(picked) => *item = picked,
+                        Err(_) => {
+                            return ApiError::bad_request(
+                                "Something went wrong while processing your request.",
+                            )
+                            .into_response();
+                        }
+                    }
+                }
+            }
             Json(json!({
                 "page": page,
                 "perPage": per_page,
@@ -195,6 +210,7 @@ async fn view(
     }
 
     let expand_spec = query_param(&request, "expand");
+    let fields_spec = query_param(&request, "fields");
     let table = quote_identifier(&collection.name);
     let (where_sql, values) = if is_superuser(auth.as_ref()) {
         ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
@@ -228,6 +244,17 @@ async fn view(
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec).await;
+            }
+            if let Some(spec) = fields_spec.as_deref() {
+                match pick_fields(&Value::Object(record.clone()), spec) {
+                    Ok(Value::Object(picked)) => record = picked,
+                    Ok(_) | Err(_) => {
+                        return ApiError::bad_request(
+                            "Something went wrong while processing your request.",
+                        )
+                        .into_response();
+                    }
+                }
             }
             Json(Value::Object(record)).into_response()
         }
