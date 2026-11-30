@@ -1,0 +1,242 @@
+{
+  "schema": 1,
+  "description": "Request macro parity: the superuser-only @request client-filter restriction, plus listRule evaluation of @request.method/@request.headers/@request.query/@request.auth for guest and authenticated requests.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_macros",
+      "method": "DELETE",
+      "path": "/api/collections/compat_macros",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_macros",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_macros",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_macro_record",
+      "method": "POST",
+      "path": "/api/collections/compat_macros/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "macro"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_macro_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "macro-user@example.com",
+        "password": "macro-pass-123",
+        "passwordConfirm": "macro-pass-123",
+        "name": "Macro User"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "login_macro_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "macro-user@example.com",
+        "password": "macro-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "macro_user_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "macros.client_filter_guest_forbidden",
+      "description": "Guests cannot use @request in a client filter.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records?filter=%40request.method%3D%22GET%22",
+      "expected_status": 403,
+      "compare_body": "json"
+    },
+    {
+      "name": "macros.client_filter_superuser_method",
+      "description": "Superusers can filter with @request.method.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records?filter=%40request.method%3D%22GET%22",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "macros.client_filter_superuser_header",
+      "description": "Superusers can filter with @request.headers.*.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records?filter=%40request.headers.x_compat%3D%22yes%22",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "X-Compat": "yes"
+      }
+    },
+    {
+      "name": "macros.rule_header_set",
+      "description": "A listRule can read @request.headers.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_macros",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "listRule": "@request.headers.x_compat = \"yes\""
+      }
+    },
+    {
+      "name": "macros.rule_header_deny",
+      "description": "Without the header the rule hides the record.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "macros.rule_header_allow",
+      "description": "With the header the rule matches.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "X-Compat": "yes"
+      }
+    },
+    {
+      "name": "macros.rule_query_set",
+      "description": "A listRule can read @request.query.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_macros",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "listRule": "@request.query.q = \"hello\""
+      }
+    },
+    {
+      "name": "macros.rule_query_match",
+      "description": "q=hello satisfies the rule.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records?q=hello",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "macros.rule_query_miss",
+      "description": "A different q value does not satisfy the rule.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records?q=no",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "macros.rule_auth_set",
+      "description": "A listRule can require @request.auth.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_macros",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "listRule": "@request.auth.id != \"\""
+      }
+    },
+    {
+      "name": "macros.rule_auth_guest",
+      "description": "Guests see nothing under the auth rule.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "macros.rule_auth_user",
+      "description": "An authenticated user satisfies @request.auth.id != ''.",
+      "method": "GET",
+      "path": "/api/collections/compat_macros/records",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${macro_user_token}"
+      }
+    },
+    {
+      "name": "macros.rule_restore",
+      "description": "Restore the original empty list rule.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_macros",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "listRule": ""
+      }
+    }
+  ]
+}

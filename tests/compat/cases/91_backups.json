@@ -1,0 +1,287 @@
+{
+  "schema": 1,
+  "description": "Backup management parity: list/create/delete statuses and envelopes, the local-blob missing-file error path, restore validation (never actually restoring), and upload content-type/name validation plus a valid minimal zip round trip.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_test_backup",
+      "method": "DELETE",
+      "path": "/api/backups/compat_test.zip",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400
+      ]
+    },
+    {
+      "name": "cleanup_upload_backup",
+      "method": "DELETE",
+      "path": "/api/backups/compat_upload.zip",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "backups.list_empty",
+      "description": "No backups yet: 200 with an empty array.",
+      "method": "GET",
+      "path": "/api/backups",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "backups.create",
+      "description": "Create a named backup: 204.",
+      "method": "POST",
+      "path": "/api/backups",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "compat_test.zip"
+      }
+    },
+    {
+      "name": "backups.list_single",
+      "description": "The created backup is listed; size and mtime are volatile.",
+      "method": "GET",
+      "path": "/api/backups",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:size"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "backups.create_duplicate",
+      "description": "Creating the same backup name again: validation_backup_name_exists.",
+      "method": "POST",
+      "path": "/api/backups",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "compat_test.zip"
+      }
+    },
+    {
+      "name": "backups.create_invalid_name",
+      "description": "A name without the .zip suffix: validation_match_invalid.",
+      "method": "POST",
+      "path": "/api/backups",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "compat_test"
+      }
+    },
+    {
+      "name": "backups.delete",
+      "description": "Delete the created backup: 204.",
+      "method": "DELETE",
+      "path": "/api/backups/compat_test.zip",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "backups.delete_missing",
+      "description": "Deleting it again: the raw local blob error includes the data dir path.",
+      "method": "DELETE",
+      "path": "/api/backups/compat_test.zip",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_backup_paths"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "backups.restore_missing_key",
+      "description": "Restore without a key: 404 envelope.",
+      "method": "POST",
+      "path": "/api/backups/restore",
+      "expected_status": 404,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {}
+    },
+    {
+      "name": "backups.restore_unknown_key",
+      "description": "Restore an unknown backup key: 404 envelope.",
+      "method": "POST",
+      "path": "/api/backups/restore",
+      "expected_status": 404,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "key": "compat_missing.zip"
+      }
+    },
+    {
+      "name": "backups.upload_invalid_mime",
+      "description": "Upload a non-zip body: the message uses the normalized file name.",
+      "method": "POST",
+      "path": "/api/backups/upload",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_upload_suffix"
+      ],
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "file",
+            "filename": "compat_uploaded.zip",
+            "content": "not a zip",
+            "content_type": "text/plain"
+          }
+        ]
+      }
+    },
+    {
+      "name": "backups.upload_missing_file",
+      "description": "Upload with no file part: validation_required under data.file.",
+      "method": "POST",
+      "path": "/api/backups/upload",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "x": "y"
+        }
+      }
+    },
+    {
+      "name": "backups.upload_zip",
+      "description": "Upload a deterministic minimal zip: 204, stored under the original name.",
+      "method": "POST",
+      "path": "/api/backups/upload",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "file",
+            "filename": "compat_upload.zip",
+            "content": "PK\u0003\u0004\u0014\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0005\u0000\u0000\u0000x.txtPK\u0001\u0002\u0014\u0000\u0014\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0005\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000x.txtPK\u0005\u0006\u0000\u0000\u0000\u0000\u0001\u0000\u0001\u00003\u0000\u0000\u0000#\u0000\u0000\u0000\u0000\u0000",
+            "content_type": "application/zip"
+          }
+        ]
+      }
+    },
+    {
+      "name": "backups.list_uploaded",
+      "description": "The uploaded backup is listed with its original key.",
+      "method": "GET",
+      "path": "/api/backups",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:size"
+      ],
+      "extract": {
+        "uploaded_key": "0.key"
+      }
+    },
+    {
+      "name": "backups.delete_uploaded",
+      "description": "Delete the uploaded backup by its extracted key: 204.",
+      "method": "DELETE",
+      "path": "/api/backups/${uploaded_key}",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "backups.list_after_delete",
+      "description": "Backup list is empty again.",
+      "method": "GET",
+      "path": "/api/backups",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ]
+}

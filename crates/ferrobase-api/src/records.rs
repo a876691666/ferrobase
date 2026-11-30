@@ -519,6 +519,10 @@ async fn create(
     // record on create (`field-` therefore removes nothing / is a no-op).
     let empty = Map::new();
     let mut data = resolve_modifiers(&collection, &empty, raw.clone());
+    // Go's model loader maps a JSON `null` to the field's zero value (empty
+    // string, 0, false, []); storing SQL NULL instead both breaks the NOT NULL
+    // columns and returns `null` where PocketBase returns the zero value.
+    coerce_null_values(&collection, &mut data);
     prepare_auth_values(&collection, &mut data, true);
     // The admin UI always submits `"id": ""` for new records; Go generates
     // an id when the submitted value is missing or blank. The create rule is
@@ -717,6 +721,13 @@ async fn update(
         merged.insert(key, value);
     }
     sanitize_input(&mut merged);
+    // A PATCH with an explicit `null` resets the field to its zero value in Go.
+    coerce_null_values(&collection, &mut merged);
+    // `query_one` hides the auth `password`/`tokenKey` columns, but Go keeps
+    // the loaded model values through the partial-update validation pass.
+    // Restore them so an update without a password does not fail the required
+    // check; `prepare_auth_values` keeps an existing hash untouched.
+    restore_raw_auth_columns(&app, &collection, &id, &mut merged).await;
     prepare_auth_values(&collection, &mut merged, false);
     merged.insert("id".to_owned(), json!(id));
     if collection.field("updated").is_some() {
@@ -927,6 +938,30 @@ async fn load_raw_auth_columns(
         })
 }
 
+/// Restores the hidden auth `password`/`tokenKey` values into a partial-update
+/// map so validation sees the stored record (Go loads the full model).
+///
+/// Existing keys (e.g. a submitted plaintext password) are never overwritten.
+async fn restore_raw_auth_columns(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    data: &mut Map<String, Value>,
+) {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return;
+    }
+    if data.contains_key("password") && data.contains_key("tokenKey") {
+        return;
+    }
+    if let Ok(Some((password, token_key))) = load_raw_auth_columns(app, collection, id).await {
+        data.entry("password".to_owned())
+            .or_insert_with(|| json!(password));
+        data.entry("tokenKey".to_owned())
+            .or_insert_with(|| json!(token_key));
+    }
+}
+
 /// Applies a partial update bypassing the collection CRUD rules and without
 /// file uploads (the OAuth2 flow's record update path).
 pub(crate) async fn update_record_internal(
@@ -979,6 +1014,7 @@ pub(crate) async fn update_record_internal(
         merged.insert(key, value);
     }
     sanitize_input(&mut merged);
+    coerce_null_values(collection, &mut merged);
     prepare_auth_values(collection, &mut merged, false);
     merged.insert("id".to_owned(), json!(id));
     if collection.field("updated").is_some() {
@@ -1996,6 +2032,9 @@ fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, c
         .and_then(Value::as_str)
         .map(str::to_owned);
     match password {
+        // A stored bcrypt hash restored from the existing row must not be
+        // hashed again; only a plaintext password from the patch is encoded.
+        Some(password) if !creating && !password.is_empty() && is_password_hash(&password) => {}
         Some(password) if !password.is_empty() => {
             if let Ok(hash) = ferrobase_auth::password::hash_password(&password) {
                 data.insert("password".to_owned(), Value::String(hash));
@@ -2008,12 +2047,42 @@ fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, c
     }
 }
 
+/// Reports whether `value` is already a stored bcrypt hash (`$2a$`/`$2b$`/`$2y$`).
+fn is_password_hash(value: &str) -> bool {
+    value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$")
+}
+
 fn random_auth_token() -> String {
     ferrobase_auth::random::random_string_with_alphabet(
         50,
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
     )
     .unwrap_or_default()
+}
+
+/// Replaces explicit JSON `null` values with PocketBase's zero value for the
+/// field type, mirroring Go's `Record.Load` (which never stores NULL columns).
+fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
+    for (name, value) in data.iter_mut() {
+        if !value.is_null() {
+            continue;
+        }
+        let Some(field) = collection.field(name) else {
+            continue;
+        };
+        *value = match field.field_type {
+            FieldType::Text
+            | FieldType::Email
+            | FieldType::Url
+            | FieldType::Editor
+            | FieldType::Date
+            | FieldType::Password => json!(""),
+            FieldType::Number => json!(0),
+            FieldType::Bool => json!(false),
+            FieldType::Select | FieldType::File | FieldType::Relation => json!([]),
+            _ => continue,
+        };
+    }
 }
 
 fn sanitize_input(data: &mut Map<String, Value>) {
@@ -3244,6 +3313,35 @@ mod realtime_tests {
             collection.add_field(field);
         }
         collection
+    }
+
+    #[test]
+    fn null_field_values_coerce_to_pocketbase_zero_values() {
+        let collection = base_collection(
+            "compat_null",
+            vec![
+                Field::text("title"),
+                Field::number("count"),
+                Field::bool("flag"),
+                Field::select("tags", ["a", "b"], 2),
+                Field::file("files", 1024),
+            ],
+        );
+        let mut data = Map::new();
+        for name in ["title", "count", "flag", "tags", "files"] {
+            data.insert(name.to_owned(), Value::Null);
+        }
+        data.insert("unknown".to_owned(), Value::Null);
+
+        coerce_null_values(&collection, &mut data);
+
+        assert_eq!(data["title"], json!(""));
+        assert_eq!(data["count"], json!(0));
+        assert_eq!(data["flag"], json!(false));
+        assert_eq!(data["tags"], json!([]));
+        assert_eq!(data["files"], json!([]));
+        // Unknown/virtual keys (e.g. `passwordConfirm`) are left untouched.
+        assert_eq!(data["unknown"], Value::Null);
     }
 
     async fn save_collection(app: &App, mut collection: Collection) -> Collection {

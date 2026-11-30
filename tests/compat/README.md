@@ -13,16 +13,12 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: 20 cases / 20 exact matches / 0 tracked differences. The
-stateful cases (auth, relation expansion, multipart upload, batch multipart)
-seed their own fixtures twice — once per server — and do not depend on
-manually created data.
-
-Current coverage: 29 cases / 29 exact matches (the former
-`Content-Type` charset tracked difference on `GET /api/files/...` is gone).
-The stateful cases (auth, relation expansion/joins, multipart upload) seed
-their own fixtures twice — once per server — and do not depend on manually
-created data.
+Current coverage: **140 cases / 140 exact matches / 0 tracked differences**.
+The stateful cases (auth, relation expansion/joins, multipart upload, batch,
+file serving, backups, hidden fields, request macros, logs) seed their own
+fixtures twice — once per server — and do not depend on manually created data.
+The suite also covers the file-serving/backup/settings/log surfaces added
+after the initial 33 cases (`90_*.json` … `99_*.json`).
 
 ```text
 RESULT  CASE                             ORACLE/RUST FIRST DIFF
@@ -220,6 +216,7 @@ Minimal case:
 | `expected_status` | unset | Status the Go oracle is expected to return; drift fails the run. |
 | `compare_headers` | default set above | Full override of the compared header list (lowercased). |
 | `compare_body` | `"auto"` | `auto`, `json`, `text` or `none`. |
+| `compare_content_length` | `true` | Set to `false` when the body is legitimately normalized by masking (e.g. a different data-dir length) or when Go streams the response chunked (the logs endpoints). |
 | `normalize_keys` | `id`, `created`, `updated`, `token`, `adminToken`, `refreshToken`, `accessToken` | JSON keys replaced with `<volatile>` recursively. Set to `[]` to disable. |
 | `normalizers` | `mask_ids`, `mask_timestamps`, `mask_jwt` | Named string normalizers, applied in order (see below). |
 | `xfail` | `null` | `true` or `{ "reason": "...", "expected_diff_kinds": [...] }`. |
@@ -233,6 +230,12 @@ Minimal case:
   - `mask_ids` — 15-char lowercase alphanumeric PocketBase ids → `<id>`.
   - `mask_timestamps` — `YYYY-MM-DD HH:MM:SS.sssZ`, `...T...Z` → `<timestamp>`.
   - `mask_jwt` — three dot-separated segments → `<jwt>`.
+  - `mask_file_names` — PocketBase-normalized upload names
+    (`<stem>_<10 [a-z0-9]>.<ext>`) → `<file>`.
+  - `mask_upload_suffix` — the random `_<10 [a-z0-9]>` part before `.zip` in
+    backup-upload validation messages → `_<random>`.
+  - `mask_backup_paths` — absolute `.../backups/` prefixes in local blob errors
+    → `<data>/backups/`.
   - `drop_keys:a,b` — removes the listed keys at any depth.
 - Case-level normalizers replace the default list; include the masks
   explicitly if you still want them:
@@ -286,6 +289,14 @@ Fixture fields are the request fields above plus:
 | `name` | **required** | Stable step name shown in failure notes. |
 | `expect_status` | any `2xx` | Accepted status, as an integer or a list. |
 | `extract` | `{}` | Variables captured from the JSON response. |
+| `pause_ms` | `0` | Sleep before the request; with no `method`/`path` it is a sleep-only step (e.g. wait for PocketBase's 3s batched log writer). |
+
+```json
+{
+  "name": "wait_for_log_writer",
+  "pause_ms": 3500
+}
+```
 
 Fixtures are intentionally strict: a wrong status or a missing extraction
 value fails every case in the file with a `fixture '...'` note (the runner
@@ -436,11 +447,27 @@ added), and review the diff before committing.
 | `filters.relation_rule_restore` | PATCH `listRule: ""` | 200 | same | PASS |
 | `users.duplicate_email` | `POST /api/collections/users/records` duplicate email | 400 `validation_not_unique` | same | PASS |
 
+Feature coverage added after the first 33 cases:
+
+| File | Cases | Area |
+|---|---:|---|
+| `90_file_serving.json` | 17 | Full/HEAD/Range (prefix, open, suffix, 416), 304/412 conditionals, generic 404s, protected files via `POST /api/files/token` + viewRule (allowed and denied). |
+| `91_backups.json` | 15 | List/create/delete, duplicate + invalid names, delete-missing raw local-blob error, restore validation, upload mime/name validation and a deterministic zip round trip. |
+| `92_superuser_ip.json` | 7 | `superuserIPs` + `trustedProxy` real-IP resolution, 403 default message, guest health, whitelist reset. |
+| `93_settings_validation.json` | 11 | Invalid cron, both S3 configs (required fields + URL even when disabled), redacted reads, `/api/settings/test/s3` validation and disabled error. |
+| `94_record_modifiers.json` | 10 | `field+`/`field-` for select/number/file, plain replacement, ignored text modifiers, multipart file add/remove. |
+| `95_hidden_fields.json` | 10 | Hidden fields + `emailVisibility` shaping for guest/superuser, hidden filter rejection, owner partial update preserving the password. |
+| `96_request_macros.json` | 13 | `@request` client-filter superuser restriction, `@request.method/headers/query/auth` list rules. |
+| `97_logs.json` | 12 | Batched writer flush, full request log entries (`error`/`details`), full filter DSL with `||`/nesting/`data.*`, level sort, stats, truncate. |
+| `98_batch_rollback.json` | 6 | Transactional rollback of a failing sub-request and atomic commits, verified through reads. |
+| `99_health_cors.json` | 6 | Superuser health fields, CORS preflight echo/simple origin, `/api/version` and `POST /api/health` 404s. |
+
 Remaining known gaps not yet encoded as cases:
 
 - Realtime/SSE (see §5: the runner is not a streaming client).
-- Superuser-only health fields (`canBackup`, `realIP`, `possibleProxyHeader`).
 - `/_/` (admin UI) smoke coverage lives in `tests/playwright/`.
+- Backups restore while an operation is active (`busy`) and actual restore are
+  intentionally not exercised: a restore replaces the live data dir.
 
 ## 10. Troubleshooting
 

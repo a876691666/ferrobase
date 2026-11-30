@@ -1,0 +1,293 @@
+{
+  "schema": 1,
+  "description": "Record update modifiers parity: field+/field- for select, number and file fields, plain replacement, ignored text modifiers, multipart file additions/removals and the resulting guest view.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_mods",
+      "method": "DELETE",
+      "path": "/api/collections/compat_mods",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_mods",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_mods",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "tags",
+            "type": "select",
+            "maxSelect": 2,
+            "values": [
+              "a",
+              "b",
+              "c"
+            ]
+          },
+          {
+            "name": "count",
+            "type": "number"
+          },
+          {
+            "name": "note",
+            "type": "text"
+          },
+          {
+            "name": "files",
+            "type": "file",
+            "maxSelect": 2,
+            "maxSize": 1024,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_mod_record",
+      "method": "POST",
+      "path": "/api/collections/compat_mods/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "title": "T",
+        "tags": [
+          "a"
+        ],
+        "count": 1,
+        "note": "orig"
+      },
+      "expect_status": 200,
+      "extract": {
+        "mod_record_id": "id"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "modifiers.select_plus",
+      "description": "tags+ appends only the new selected values.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "tags+": [
+          "b"
+        ]
+      }
+    },
+    {
+      "name": "modifiers.select_minus",
+      "description": "tags- removes one selected value.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "tags-": [
+          "a"
+        ]
+      }
+    },
+    {
+      "name": "modifiers.remove_then_plain_replace",
+      "description": "A plain field replaces the whole value instead of merging.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "tags": [
+          "c"
+        ]
+      }
+    },
+    {
+      "name": "modifiers.number_plus",
+      "description": "count+ adds to the stored number.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "count+": 4
+      }
+    },
+    {
+      "name": "modifiers.number_minus",
+      "description": "count- subtracts from the stored number.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "count-": 2
+      }
+    },
+    {
+      "name": "modifiers.text_plus_ignored",
+      "description": "A + modifier on a single-value text field leaves it unchanged.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "title+": "!"
+      }
+    },
+    {
+      "name": "modifiers.file_plus",
+      "description": "files+ keeps previously uploaded files and adds the new one.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_file_names"
+      ],
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "files+",
+            "filename": "one.txt",
+            "content": "first\n",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "extract": {
+        "mod_file_1": "files.0"
+      }
+    },
+    {
+      "name": "modifiers.file_plus_second",
+      "description": "A second files+ appends while preserving order.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_file_names"
+      ],
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "files+",
+            "filename": "two.txt",
+            "content": "second\n",
+            "content_type": "text/plain"
+          }
+        ]
+      }
+    },
+    {
+      "name": "modifiers.file_minus",
+      "description": "files- removes the named stored file.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_file_names"
+      ],
+      "multipart": {
+        "fields": {
+          "files-": "${mod_file_1}"
+        }
+      }
+    },
+    {
+      "name": "modifiers.guest_view",
+      "description": "The final record is guest-viewable and keeps all modifier results.",
+      "method": "GET",
+      "path": "/api/collections/compat_mods/records/${mod_record_id}",
+      "expected_status": 200,
+      "compare_body": "json",
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_file_names"
+      ]
+    }
+  ]
+}

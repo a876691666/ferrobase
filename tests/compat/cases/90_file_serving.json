@@ -1,0 +1,411 @@
+{
+  "schema": 1,
+  "description": "File serving parity: full body, HEAD, Range (prefix/open/suffix/416), conditional requests (304/412), missing resources (generic 404), and protected files authorized through POST /api/files/token evaluated against the record viewRule.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_serve",
+      "method": "DELETE",
+      "path": "/api/collections/compat_serve",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_serve",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_serve",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "file",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_serve_priv",
+      "method": "DELETE",
+      "path": "/api/collections/compat_serve_priv",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_serve_priv",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_serve_priv",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "@request.auth.id != \"\"",
+        "fields": [
+          {
+            "name": "file",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "protected": true,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "cleanup_compat_serve_deny",
+      "method": "DELETE",
+      "path": "/api/collections/compat_serve_deny",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_serve_deny",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_serve_deny",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "@request.auth.email = \"nobody@example.com\"",
+        "fields": [
+          {
+            "name": "file",
+            "type": "file",
+            "maxSelect": 1,
+            "maxSize": 1024,
+            "protected": true,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "upload_compat_serve",
+      "method": "POST",
+      "path": "/api/collections/compat_serve/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "file",
+            "filename": "serve.txt",
+            "content": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "public_record_id": "id",
+        "public_file": "file"
+      }
+    },
+    {
+      "name": "upload_compat_serve_priv",
+      "method": "POST",
+      "path": "/api/collections/compat_serve_priv/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "file",
+            "filename": "serve.txt",
+            "content": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "priv_record_id": "id",
+        "priv_file": "file"
+      }
+    },
+    {
+      "name": "upload_compat_serve_deny",
+      "method": "POST",
+      "path": "/api/collections/compat_serve_deny/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {},
+        "files": [
+          {
+            "field": "file",
+            "filename": "serve.txt",
+            "content": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "deny_record_id": "id",
+        "deny_file": "file"
+      }
+    },
+    {
+      "name": "create_serve_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "serve-user@example.com",
+        "password": "serve-pass-123",
+        "passwordConfirm": "serve-pass-123",
+        "name": "Serve User"
+      },
+      "expect_status": 200,
+      "extract": {
+        "serve_user_id": "id"
+      }
+    },
+    {
+      "name": "login_serve_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "body": {
+        "identity": "serve-user@example.com",
+        "password": "serve-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "serve_user_token": "token"
+      }
+    },
+    {
+      "name": "file_token",
+      "method": "POST",
+      "path": "/api/files/token",
+      "headers": {
+        "Authorization": "Bearer ${serve_user_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "file_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "files.get",
+      "description": "Full original file: 200 with the exact deterministic bytes.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "files.head",
+      "description": "HEAD keeps the metadata but sends no body.",
+      "method": "HEAD",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 200,
+      "compare_body": "none"
+    },
+    {
+      "name": "files.range_prefix",
+      "description": "Range bytes=0-9: 206 prefix and Content-Range.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 206,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=0-9"
+      }
+    },
+    {
+      "name": "files.range_open",
+      "description": "Open-ended Range bytes=54-: 206 suffix of the file.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 206,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=54-"
+      }
+    },
+    {
+      "name": "files.range_suffix",
+      "description": "Suffix Range bytes=-8: 206 last 8 bytes.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 206,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=-8"
+      }
+    },
+    {
+      "name": "files.range_unsatisfiable",
+      "description": "Unsatisfiable Range: Go's 416 with Content-Range bytes */64.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 416,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=100-200"
+      }
+    },
+    {
+      "name": "files.not_modified",
+      "description": "If-Modified-Since in the future: bodyless 304.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 304,
+      "compare_body": "none",
+      "headers": {
+        "If-Modified-Since": "Mon, 01 Jan 2035 00:00:00 GMT"
+      },
+      "compare_headers": []
+    },
+    {
+      "name": "files.if_none_match",
+      "description": "If-None-Match: * matches the served representation: 304.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 304,
+      "compare_body": "none",
+      "headers": {
+        "If-None-Match": "*"
+      },
+      "compare_headers": []
+    },
+    {
+      "name": "files.precondition_failed",
+      "description": "If-Match mismatch: Go's 412 envelope.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/${public_file}",
+      "expected_status": 412,
+      "compare_body": "json",
+      "headers": {
+        "If-Match": "\"nope\""
+      }
+    },
+    {
+      "name": "files.missing_filename",
+      "description": "Unknown file name under an existing record: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/${public_record_id}/missing.txt",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.missing_record",
+      "description": "Unknown record id: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_serve/aaaaaaaaaaaaaaa/${public_file}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.missing_collection",
+      "description": "Unknown collection: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_nope/${public_record_id}/${public_file}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.protected_guest",
+      "description": "Protected file without a file token: hidden as generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_serve_priv/${priv_record_id}/${priv_file}",
+      "expected_status": 404,
+      "compare_body": "json"
+    },
+    {
+      "name": "files.protected_token",
+      "description": "Valid file token: 200 with the exact bytes.",
+      "method": "GET",
+      "path": "/api/files/compat_serve_priv/${priv_record_id}/${priv_file}?token=${file_token}",
+      "expected_status": 200,
+      "compare_body": "text"
+    },
+    {
+      "name": "files.protected_token_head",
+      "description": "Valid file token + HEAD: 200 without a body.",
+      "method": "HEAD",
+      "path": "/api/files/compat_serve_priv/${priv_record_id}/${priv_file}?token=${file_token}",
+      "expected_status": 200,
+      "compare_body": "none"
+    },
+    {
+      "name": "files.protected_token_range",
+      "description": "Valid file token + Range: 206.",
+      "method": "GET",
+      "path": "/api/files/compat_serve_priv/${priv_record_id}/${priv_file}?token=${file_token}",
+      "expected_status": 206,
+      "compare_body": "text",
+      "headers": {
+        "Range": "bytes=0-9"
+      }
+    },
+    {
+      "name": "files.protected_rule_denied",
+      "description": "Valid file token whose record fails the viewRule: generic 404.",
+      "method": "GET",
+      "path": "/api/files/compat_serve_deny/${deny_record_id}/${deny_file}?token=${file_token}",
+      "expected_status": 404,
+      "compare_body": "json"
+    }
+  ]
+}

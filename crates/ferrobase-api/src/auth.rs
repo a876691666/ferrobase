@@ -70,7 +70,9 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
     match load_record(&app, &token).await {
         Ok(Some(context)) => {
             if context.record.is_superuser() && !superuser_ip_allowed(&app, &request) {
-                return ApiError::forbidden("").into_response();
+                return ApiError::forbidden("")
+                    .with_raw_data(serde_json::json!("superuser IP is not whitelisted"))
+                    .into_response();
             }
             request.extensions_mut().insert(context);
             next.run(request).await

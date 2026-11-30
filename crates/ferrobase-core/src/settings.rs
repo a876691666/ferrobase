@@ -266,10 +266,8 @@ impl BackupsConfig {
 /// One invalid settings field, in PocketBase's `validation.Errors` shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsValidationError {
-    /// Top-level settings section (`"backups"`).
-    pub section: &'static str,
-    /// Field inside the section (`"cron"`).
-    pub field: &'static str,
+    /// Nested field path, e.g. `["backups", "s3", "bucket"]`.
+    pub path: Vec<&'static str>,
     /// PocketBase validation code (`"validation_invalid_cron"`).
     pub code: &'static str,
     /// Safe message, already sentenized (`"Invalid cron expression ..."`).
@@ -280,8 +278,10 @@ impl std::fmt::Display for SettingsValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "{}.{}: {} ({})",
-            self.section, self.field, self.message, self.code
+            "{}: {} ({})",
+            self.path.join("."),
+            self.message,
+            self.code
         )
     }
 }
@@ -309,24 +309,103 @@ fn sentenize(value: &str) -> String {
     result
 }
 
+/// Validation codes/messages shared with PocketBase's `ozzo-validation` rules.
+const VALIDATION_REQUIRED: &str = "validation_required";
+const VALIDATION_IS_URL: &str = "validation_is_url";
+const MESSAGE_REQUIRED: &str = "Cannot be blank.";
+const MESSAGE_INVALID_URL: &str = "Must be a valid URL.";
+
 impl Settings {
     /// Validates the settings the way PocketBase's `Settings.Validate` does.
     ///
-    /// The only rule implemented so far is `backups.cron`; it is the one that
-    /// a `PATCH /api/settings` can realistically break and the one that would
-    /// otherwise silently disable `__pbAutoBackup__`.
-    pub fn validate(&self) -> std::result::Result<(), SettingsValidationError> {
+    /// Mirrors the rules that a `PATCH /api/settings` can realistically break:
+    /// `backups.cron` and the two S3 configs (`s3` and `backups.s3`). Go
+    /// collects every field error, so the result is a list.
+    pub fn validate(&self) -> std::result::Result<(), Vec<SettingsValidationError>> {
+        let mut errors = Vec::new();
+
         if let Err(error) = self.backups.validate() {
-            return Err(SettingsValidationError {
-                section: "backups",
-                field: "cron",
+            errors.push(SettingsValidationError {
+                path: vec!["backups", "cron"],
                 code: VALIDATION_INVALID_CRON,
                 message: sentenize(&error.message),
             });
         }
 
-        Ok(())
+        self.s3.validate("s3", &mut errors);
+        self.backups.s3.validate("backups.s3", &mut errors);
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
+}
+
+impl S3Config {
+    /// Ports `S3Config.Validate`: a non-empty endpoint must be a URL and, when
+    /// enabled, every connection field is required.
+    fn validate(&self, prefix: &'static str, errors: &mut Vec<SettingsValidationError>) {
+        let mut path = prefix.split('.').collect::<Vec<_>>();
+        if !self.endpoint.is_empty() && !is_absolute_url(&self.endpoint) {
+            let mut field_path = path.clone();
+            field_path.push("endpoint");
+            errors.push(SettingsValidationError {
+                path: field_path,
+                code: VALIDATION_IS_URL,
+                message: MESSAGE_INVALID_URL.to_owned(),
+            });
+        }
+        if !self.enabled {
+            return;
+        }
+        for field in ["endpoint", "bucket", "region", "accessKey"] {
+            let value = match field {
+                "endpoint" => &self.endpoint,
+                "bucket" => &self.bucket,
+                "region" => &self.region,
+                _ => &self.access_key,
+            };
+            if value.is_empty() {
+                let mut field_path = path.clone();
+                field_path.push(field);
+                errors.push(SettingsValidationError {
+                    path: field_path,
+                    code: VALIDATION_REQUIRED,
+                    message: MESSAGE_REQUIRED.to_owned(),
+                });
+            }
+        }
+        if self.secret.is_empty() {
+            path.push("secret");
+            errors.push(SettingsValidationError {
+                path,
+                code: VALIDATION_REQUIRED,
+                message: MESSAGE_REQUIRED.to_owned(),
+            });
+        }
+    }
+}
+
+/// Approximates Go's `is.URL`: an absolute URL with a scheme, a non-empty
+/// authority and no whitespace.
+fn is_absolute_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !value.chars().any(char::is_whitespace)
 }
 
 /// UI/branding metadata.
@@ -910,11 +989,11 @@ mod tests {
 
         settings.backups.cron = "invalid".to_owned();
         let error = settings.validate().expect_err("invalid cron");
-        assert_eq!(error.section, "backups");
-        assert_eq!(error.field, "cron");
-        assert_eq!(error.code, VALIDATION_INVALID_CRON);
+        assert_eq!(error.len(), 1);
+        assert_eq!(error[0].path, vec!["backups", "cron"]);
+        assert_eq!(error[0].code, VALIDATION_INVALID_CRON);
         assert_eq!(
-            error.message,
+            error[0].message,
             "Invalid cron expression - must be a valid macro or to have exactly 5 space separated segments."
         );
 
@@ -922,8 +1001,55 @@ mod tests {
         settings.backups.cron = "99 * * * *".to_owned();
         let error = settings.validate().expect_err("out of range");
         assert_eq!(
-            error.message,
+            error[0].message,
             "Invalid segment value - must be between the min and max of the segment."
+        );
+    }
+
+    #[test]
+    fn s3_validation_matches_go() {
+        let mut settings = Settings::default();
+        assert!(settings.validate().is_ok());
+
+        // Endpoint format is checked even when the config is disabled.
+        settings.s3.endpoint = "not a url".to_owned();
+        let errors = settings.validate().expect_err("invalid endpoint");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, vec!["s3", "endpoint"]);
+        assert_eq!(errors[0].code, VALIDATION_IS_URL);
+        assert_eq!(errors[0].message, "Must be a valid URL.");
+
+        // Enabling requires every connection field.
+        settings.s3.endpoint.clear();
+        settings.s3.enabled = true;
+        let errors = settings.validate().expect_err("missing s3 fields");
+        let mut fields: Vec<_> = errors.iter().map(|error| error.path.join(".")).collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            vec![
+                "s3.accessKey",
+                "s3.bucket",
+                "s3.endpoint",
+                "s3.region",
+                "s3.secret",
+            ]
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.code == VALIDATION_REQUIRED
+                    && error.message == "Cannot be blank.")
+        );
+
+        // The same rules apply to the backups S3 config.
+        settings.s3 = S3Config::default();
+        settings.backups.s3.enabled = true;
+        let errors = settings.validate().expect_err("missing backups s3 fields");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.path.first() == Some(&"backups"))
         );
     }
 

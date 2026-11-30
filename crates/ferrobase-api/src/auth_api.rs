@@ -191,14 +191,20 @@ pub(crate) async fn with_password(
     }
 
     let Some((record_id, hash)) = found else {
-        return ApiError::bad_request("Failed to authenticate.").into_response();
+        return ApiError::bad_request("Failed to authenticate.")
+            .with_raw_data(json!("invalid login credentials"))
+            .into_response();
     };
     if !verify_password(password, &hash) {
-        return ApiError::bad_request("Failed to authenticate.").into_response();
+        return ApiError::bad_request("Failed to authenticate.")
+            .with_raw_data(json!("invalid login credentials"))
+            .into_response();
     }
 
     if collection.name == "_superusers" && !superuser_ip_ok {
-        return ApiError::forbidden("").into_response();
+        return ApiError::forbidden("")
+            .with_raw_data(json!("superuser IP is not whitelisted"))
+            .into_response();
     }
 
     let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, body) {

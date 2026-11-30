@@ -70,20 +70,13 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
-    // PocketBase's `Settings.Validate` runs inside `App.Save`; surface its
-    // nested field errors in `data` (`{"backups":{"cron":{...}}}`).
+    // PocketBase's `Settings.Validate` runs inside `App.Save`; surface every
+    // nested field error in `data` (`{"backups":{"s3":{"bucket":{...}}}}`).
     if let Err(invalid) = settings.validate() {
         return ApiError::new(
             StatusCode::BAD_REQUEST,
             "An error occurred while saving the new settings.",
-            json!({
-                invalid.section: {
-                    invalid.field: {
-                        "code": invalid.code,
-                        "message": invalid.message,
-                    }
-                }
-            }),
+            nested_validation_data(&invalid),
         )
         .into_response();
     }
@@ -94,6 +87,35 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 
     Json(redacted(&app.settings())).into_response()
+}
+
+/// Folds PocketBase's flat validation field paths into its nested `data`
+/// envelope (`["backups", "s3", "bucket"]` →
+/// `{"backups":{"s3":{"bucket":{"code":...,"message":...}}}}`).
+fn nested_validation_data(errors: &[ferrobase_core::SettingsValidationError]) -> Value {
+    let mut root = serde_json::Map::new();
+    for error in errors {
+        let leaf = json!({
+            "code": error.code,
+            "message": error.message,
+        });
+        let mut node = &mut root;
+        let (last, parents) = error
+            .path
+            .split_last()
+            .expect("validation path is never empty");
+        for segment in parents {
+            let entry = node
+                .entry((*segment).to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(serde_json::Map::new());
+            }
+            node = entry.as_object_mut().expect("object was just ensured");
+        }
+        node.insert((*last).to_owned(), leaf);
+    }
+    Value::Object(root)
 }
 
 /// Serializes settings the way PocketBase's `Settings.MarshalJSON` does:

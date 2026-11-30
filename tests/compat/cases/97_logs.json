@@ -1,0 +1,267 @@
+{
+  "schema": 1,
+  "description": "Logs parity: async/batched writer flush, full request-log entries (method/url/status/error/details/auth), the full filter DSL with ||, parentheses and data.* paths, level sorting, hour stats and truncate.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "settle_before_truncate",
+      "pause_ms": 3500
+    },
+    {
+      "name": "truncate_logs",
+      "method": "DELETE",
+      "path": "/api/logs",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 204
+    },
+    {
+      "name": "log_missing",
+      "method": "GET",
+      "path": "/api/nope",
+      "expect_status": 404
+    },
+    {
+      "name": "log_failed_login",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "wrong-password"
+      },
+      "expect_status": 400
+    },
+    {
+      "name": "log_health",
+      "method": "GET",
+      "path": "/api/health",
+      "expect_status": 200
+    },
+    {
+      "name": "log_collections",
+      "method": "GET",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "wait_for_log_writer",
+      "pause_ms": 3500
+    }
+  ],
+  "cases": [
+    {
+      "name": "logs.list_all",
+      "description": "All four seeded request logs, including error/details attributes.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&perPage=50",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.filter_level_errors",
+      "description": "Parenthesized level filter: only the two error entries.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&filter=%28level%3E%3D8%29",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.filter_or",
+      "description": "|| unions the two message filters.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&filter=%28message%7E%22api%2Fnope%22%29%7C%7C%28message%7E%22api%2Fhealth%22%29",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.filter_and_parens",
+      "description": "Nested parentheses plus && narrow to the failed login.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&filter=%28%28level%3E%3D8%29%26%26%28message%7E%22auth-with-password%22%29%29",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.filter_data_status",
+      "description": "data.status is resolved through json_extract.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&filter=data.status%3D404",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.filter_data_auth",
+      "description": "data.auth equality matches the superuser request.",
+      "method": "GET",
+      "path": "/api/logs?sort=created&filter=data.auth%3D%27_superusers%27",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.sort_level_desc",
+      "description": "Explicit -level sort with rowid tie-break.",
+      "method": "GET",
+      "path": "/api/logs?sort=-level&perPage=2&filter=%28level%3E%3D8%29",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.stats",
+      "description": "stats applies the same filter DSL and buckets by hour.",
+      "method": "GET",
+      "path": "/api/logs/stats?filter=%28level%3E%3D8%29",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    },
+    {
+      "name": "logs.invalid_filter_list",
+      "description": "An invalid list filter returns Go's generic 400.",
+      "method": "GET",
+      "path": "/api/logs?filter=level%3E%3D",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.invalid_filter_stats",
+      "description": "stats uses the explicit 'Invalid filter format.' message.",
+      "method": "GET",
+      "path": "/api/logs/stats?filter=level%3E%3D",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.truncate",
+      "description": "Truncate all logs: 204.",
+      "method": "DELETE",
+      "path": "/api/logs",
+      "expected_status": 204,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "logs.list_after_truncate",
+      "description": "The log store is empty after truncate.",
+      "method": "GET",
+      "path": "/api/logs?sort=created",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "drop_keys:execTime"
+      ],
+      "compare_content_length": false
+    }
+  ]
+}

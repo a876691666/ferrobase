@@ -47,6 +47,8 @@ use ferrobase_jobs::logs::{LogEntry, LogLevel, LogStore};
 use rusqlite::Connection;
 use tokio::sync::mpsc;
 
+use crate::error::ErrorLogData;
+
 /// Maximum number of queued entries before new logs are dropped.
 pub const LOG_QUEUE_CAPACITY: usize = 1024;
 
@@ -133,6 +135,12 @@ pub async fn middleware(
     let response = next.run(request).await;
     let status = response.status();
     let elapsed = started.elapsed();
+    // `ApiError::into_response` attaches the envelope message and validation
+    // data; Go logs them as the `error` / `details` attributes.
+    let log_error = response
+        .extensions()
+        .get::<crate::error::ErrorLogData>()
+        .cloned();
 
     let ok_state = is_ok_state(status);
     if ok_state && should_skip_success(&meta) {
@@ -148,7 +156,7 @@ pub async fn middleware(
         return response;
     }
 
-    let entry = meta.into_entry(status, elapsed, level);
+    let entry = meta.into_entry(status, elapsed, level, log_error);
     let queued = PendingLog {
         entry,
         max_data_size: settings.logs.max_data_size,
@@ -297,7 +305,13 @@ impl RequestMeta {
     }
 
     /// Builds the `_logs` row exactly once the response status is known.
-    fn into_entry(self, status: StatusCode, elapsed: Duration, level: LogLevel) -> LogEntry {
+    fn into_entry(
+        self,
+        status: StatusCode,
+        elapsed: Duration,
+        level: LogLevel,
+        log_error: Option<ErrorLogData>,
+    ) -> LogEntry {
         let message = format!(
             "{} {}",
             self.method,
@@ -309,7 +323,13 @@ impl RequestMeta {
             .with_data("url", self.uri)
             .with_data("method", self.method)
             .with_data("referer", self.referer)
-            .with_data("userAgent", self.user_agent)
+            .with_data("userAgent", self.user_agent);
+        if let Some(error) = log_error {
+            entry = entry
+                .with_data("error", error.message)
+                .with_data("details", error.details);
+        }
+        entry = entry
             .with_data("status", status.as_u16())
             .with_data("execTime", elapsed.as_secs_f64() * 1000.0)
             .with_data("auth", self.auth);
@@ -485,7 +505,7 @@ mod tests {
         } else {
             LogLevel::Error
         };
-        meta.into_entry(StatusCode::from_u16(status).unwrap(), elapsed, level)
+        meta.into_entry(StatusCode::from_u16(status).unwrap(), elapsed, level, None)
     }
 
     #[test]
@@ -528,7 +548,12 @@ mod tests {
     fn message_percent_decodes_like_path_unescape() {
         let request = sample_request(Method::GET, "/api/collections/t%C3%A9st/records?q=a%20b");
         let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
-        let entry = meta.into_entry(StatusCode::OK, Duration::from_millis(1), LogLevel::Info);
+        let entry = meta.into_entry(
+            StatusCode::OK,
+            Duration::from_millis(1),
+            LogLevel::Info,
+            None,
+        );
 
         assert_eq!(entry.message, "GET /api/collections/tést/records?q=a b");
         // The stored url keeps the original encoding.
@@ -604,7 +629,12 @@ mod tests {
         // `logIP = false` suppresses both fields but keeps the rest.
         let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), false, false);
         assert_eq!(meta.user_ip, None);
-        let entry = meta.into_entry(StatusCode::OK, Duration::from_millis(1), LogLevel::Info);
+        let entry = meta.into_entry(
+            StatusCode::OK,
+            Duration::from_millis(1),
+            LogLevel::Info,
+            None,
+        );
         assert!(entry.data.get("userIP").is_none());
         assert!(entry.data.get("remoteIP").is_none());
     }

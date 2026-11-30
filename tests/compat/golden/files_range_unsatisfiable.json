@@ -1,0 +1,48 @@
+{
+  "captured_at": "2026-11-30T12:13:01Z",
+  "case": "files.range_unsatisfiable",
+  "description": "Unsatisfiable Range: Go's 416 with Content-Range bytes */64.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {
+      "Range": "bytes=100-200"
+    },
+    "method": "GET",
+    "path": "/api/files/compat_serve/${public_record_id}/${public_file}"
+  },
+  "response": {
+    "body_text": "invalid range: failed to overlap\n",
+    "headers": {
+      "content-disposition": [
+        "attachment; filename=\"serve_z655rjtmca.txt\""
+      ],
+      "content-length": [
+        "33"
+      ],
+      "content-range": [
+        "bytes */64"
+      ],
+      "content-security-policy": [
+        "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 416
+  },
+  "schema": 1
+}

@@ -1,0 +1,206 @@
+{
+  "schema": 1,
+  "description": "Settings validation parity: backups.cron, both S3 configs (required fields and URL format even when disabled), redaction on read, and /api/settings/test/s3 form validation plus the disabled-filesystem raw error.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "settings.invalid_cron",
+      "description": "Invalid backups.cron: nested validation_invalid_cron under data.backups.cron.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "backups": {
+          "cron": "nope"
+        }
+      }
+    },
+    {
+      "name": "settings.invalid_cron_segment",
+      "description": "Out-of-range cron segment: sentenized segment message.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "backups": {
+          "cron": "99 * * * *"
+        }
+      }
+    },
+    {
+      "name": "settings.s3_enabled_blank",
+      "description": "Enabling S3 with blank connection fields: every field is required.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "s3": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "name": "settings.backups_s3_enabled_blank",
+      "description": "Same rules for backups.s3.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "backups": {
+          "s3": {
+            "enabled": true
+          }
+        }
+      }
+    },
+    {
+      "name": "settings.s3_invalid_endpoint",
+      "description": "A malformed endpoint fails validation_is_url even when disabled.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "s3": {
+          "endpoint": "not a url"
+        }
+      }
+    },
+    {
+      "name": "settings.backups_s3_invalid_endpoint",
+      "description": "A malformed backups.s3 endpoint fails validation_is_url.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "backups": {
+          "s3": {
+            "endpoint": "not a url"
+          }
+        }
+      }
+    },
+    {
+      "name": "settings.s3_valid_save",
+      "description": "A complete S3 config saves; the secret is redacted from the response.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "s3": {
+          "enabled": false,
+          "endpoint": "https://s3.example.com",
+          "bucket": "compat",
+          "region": "us-east-1",
+          "accessKey": "compat-key",
+          "secret": "compat-secret"
+        }
+      }
+    },
+    {
+      "name": "settings.get_redacted",
+      "description": "GET /api/settings never returns the S3 secret.",
+      "method": "GET",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "settings.test_s3_missing_filesystem",
+      "description": "test/s3 without filesystem: validation_required.",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {}
+    },
+    {
+      "name": "settings.test_s3_invalid_filesystem",
+      "description": "test/s3 with an unknown filesystem value: validation_in.",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "filesystem": "nope"
+      }
+    },
+    {
+      "name": "settings.test_s3_disabled",
+      "description": "test/s3 on a disabled config: Go's raw 'not enabled' error.",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "expected_status": 400,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "filesystem": "storage"
+      }
+    }
+  ]
+}

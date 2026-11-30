@@ -12,11 +12,11 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use ferrobase_core::App;
 use ferrobase_files::mime;
 use ferrobase_files::{ThumbSize, is_servable_thumb_size};
-use ferrobase_schema::{Collection, FieldType, quote_identifier};
+use ferrobase_schema::{FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
-use crate::auth::{AuthContext, AuthRecord, load_token_key, superuser_ip_allowed};
+use crate::auth::{AuthContext, AuthRecord, load_token_key};
 use crate::error::ApiError;
 use crate::records::{
     REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, record_satisfies_rule,
@@ -106,8 +106,8 @@ pub(crate) async fn serve(
     }
 
     let Some(collection) = app.collection(&collection_name) else {
-        // Go's `collectionPathRateLimit` middleware resolves the collection
-        // before the handler runs and reports this specific 404 message.
+        // The file route runs PocketBase's `collectionPathRateLimit`
+        // middleware, whose lookup failure uses this specific 404 message.
         return ApiError::not_found_with("Missing or invalid collection context.").into_response();
     };
     let table = quote_identifier(&collection.name);
@@ -131,6 +131,8 @@ pub(crate) async fn serve(
     let Some(field) = collection.fields.iter().find(|field| {
         field.field_type == FieldType::File && file_field_contains(field, &record, &filename)
     }) else {
+        // Go's `download` reports a missing record/file-field with
+        // `NotFoundError("", ...)`, i.e. the generic 404 message.
         return ApiError::not_found().into_response();
     };
 
@@ -139,21 +141,29 @@ pub(crate) async fn serve(
         .map(|options| options.protected)
         .unwrap_or(false);
     if protected {
-        // Capture the request data before awaiting: holding `&Request` across
-        // an await would make this handler's future non-`Send`.
-        let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_PROTECTED_FILE);
+        // Mirrors Go's `file.Download`: protected files ignore the request
+        // bearer token entirely and authorize only through the short-lived
+        // `?token=` file JWT, whose *own* record becomes `@request.auth` when
+        // the record's `viewRule` is evaluated.
         let token = query_value(&request, "token");
-        let superuser_ip_ok = superuser_ip_allowed(&app, &request);
-        let allowed = protected_file_allowed(
+        let auth = match token.as_deref() {
+            Some(token) => file_token_auth(&app, token).await,
+            None => None,
+        };
+        // Capture the request-derived data before the rule evaluation await:
+        // `Request` is not `Sync`, so a `&Request` must not live across it.
+        let info = RequestInfo::from_http(&request, REQUEST_CONTEXT_PROTECTED_FILE);
+        let superuser_ip_ok = crate::auth::superuser_ip_allowed(&app, &request);
+        let authorized = protected_file_authorized(
             &app,
             &collection,
             &record_id,
-            token,
-            &request_info,
+            auth.as_ref(),
+            &info,
             superuser_ip_ok,
         )
         .await;
-        if !allowed {
+        if !authorized {
             // PocketBase hides protected files: `CanAccessRecord` failure is
             // reported as the generic 404, not 403.
             return ApiError::not_found().into_response();
@@ -352,97 +362,6 @@ pub(crate) async fn serve(
 /// Authorization for a file field marked `protected` (`apis/file.go:download`).
 ///
 /// Go treats the `?token=` file token as the request identity: it loads the
-/// auth record the token was issued for and evaluates the *target record's*
-/// collection `viewRule` with `requestInfo.Auth` set to that record. The
-/// `Authorization` header is deliberately ignored on this path, so a missing or
-/// invalid token means the rule runs against an anonymous viewer.
-///
-/// A valid token is not bound to the record/collection in the URL (Go never
-/// compares them): it merely authenticates the viewer, so a token issued for an
-/// auth record can open any protected file that record may view, including
-/// files of base collections.
-async fn protected_file_allowed(
-    app: &App,
-    collection: &Collection,
-    record_id: &str,
-    token: Option<String>,
-    request_info: &RequestInfo,
-    superuser_ip_ok: bool,
-) -> bool {
-    let auth = match token {
-        Some(token) => file_token_auth(app, &token, superuser_ip_ok).await,
-        None => None,
-    };
-
-    // Go's `CanAccessRecord`: a superuser file token bypasses the rule.
-    if auth.as_ref().is_some_and(|auth| auth.record.is_superuser()) {
-        return true;
-    }
-
-    let Some(rule) = collection.view_rule.as_deref() else {
-        // A nil rule is "superusers only".
-        return false;
-    };
-    if rule.is_empty() {
-        // The empty rule is public.
-        return true;
-    }
-
-    record_satisfies_rule(
-        app,
-        collection,
-        record_id,
-        rule,
-        auth.as_ref(),
-        Some(request_info),
-    )
-    .await
-    // `CanAccessRecord` always reports false on an invalid rule/query error.
-    .unwrap_or(false)
-}
-
-/// Resolves the auth record a `?token=` file token authenticates.
-///
-/// Mirrors `FindAuthRecordByToken(token, TokenTypeFile)`: the unverified claims
-/// name the auth record/collection, the signature is checked with that record's
-/// `tokenKey` plus *its own* collection's file-token secret, and a superuser
-/// token from a non-whitelisted IP is discarded (Go's extra precaution).
-async fn file_token_auth(app: &App, token: &str, superuser_ip_ok: bool) -> Option<AuthContext> {
-    let now = ferrobase_auth::now_unix();
-    let claims = ferrobase_auth::jwt::verify_unverified(token, now).ok()?;
-    claims.validate_record_claims().ok()?;
-
-    let collection_id = claims.collection_id.clone()?;
-    let collection = app.collection(&collection_id)?;
-    let file_token_secret = collection.options.as_auth().ok()?.file_token.secret.clone();
-    // The token's `tokenKey` is a hidden system field, so it must be read
-    // directly instead of from the redacted record map.
-    let token_key = load_token_key(app, &collection, &claims.id).await.ok()?;
-
-    ferrobase_auth::jwt::verify_record_token_at(
-        token,
-        &token_key,
-        &file_token_secret,
-        &[ferrobase_auth::jwt::TokenType::File],
-        now,
-    )
-    .ok()?;
-
-    let record = AuthRecord {
-        id: claims.id,
-        collection_id: collection.id.clone(),
-        collection_name: collection.name.clone(),
-    };
-    if record.is_superuser() && !superuser_ip_ok {
-        return None;
-    }
-
-    Some(AuthContext {
-        record,
-        token: token.to_owned(),
-    })
-}
-
 /// An always-empty body whose size hint is unknown, so axum does not infer a
 /// `Content-Length` for a `304 Not Modified` response.
 struct EmptyUnboundedBody;
@@ -854,6 +773,76 @@ fn go_parse_bool(value: &str) -> Option<bool> {
         _ => None,
     }
 }
+
+/// Resolves a `?token=` file JWT to the auth record it was minted for.
+///
+/// Mirrors Go's `App.FindAuthRecordByToken(token, core.TokenTypeFile)`: the
+/// claims name the *auth* record (not the file's owning record), and the
+/// signature uses that record's `tokenKey` plus its collection's
+/// `fileToken.secret`.
+async fn file_token_auth(app: &App, token: &str) -> Option<AuthContext> {
+    let now = ferrobase_auth::now_unix();
+    let unverified = ferrobase_auth::jwt::verify_unverified(token, now).ok()?;
+    unverified.validate_record_claims().ok()?;
+
+    let record_id = unverified.id.clone();
+    let collection_id = unverified.collection_id.clone()?;
+    let collection = app.collection(&collection_id)?;
+    if !collection.is_auth() {
+        return None;
+    }
+    let options = collection.options.as_auth().ok()?;
+    // `row_to_record` redacts `tokenKey`, so read the column directly.
+    let token_key = load_token_key(app, &collection, &record_id).await.ok()?;
+    ferrobase_auth::file_token::verify_file_token(
+        token,
+        &token_key,
+        &options.file_token.secret,
+        now,
+    )
+    .ok()?;
+
+    Some(AuthContext {
+        record: AuthRecord {
+            id: record_id,
+            collection_id,
+            collection_name: collection.name.clone(),
+        },
+        token: token.to_owned(),
+    })
+}
+
+/// Reproduces Go's `CanAccessRecord(record, requestInfo, record.ViewRule)` for a
+/// protected file download: superusers always pass, a `null` rule denies, an
+/// empty rule allows everyone and anything else is compiled against the file
+/// record with the file-token auth context.
+async fn protected_file_authorized(
+    app: &App,
+    collection: &ferrobase_schema::Collection,
+    record_id: &str,
+    auth: Option<&AuthContext>,
+    info: &RequestInfo,
+    superuser_ip_ok: bool,
+) -> bool {
+    // Go resets a superuser file-token auth when its IP is not whitelisted.
+    let auth = auth.filter(|context| !context.record.is_superuser() || superuser_ip_ok);
+
+    if auth.is_some_and(|context| context.record.is_superuser()) {
+        return true;
+    }
+
+    let Some(rule) = collection.view_rule.as_deref() else {
+        return false;
+    };
+    if rule.is_empty() {
+        return true;
+    }
+
+    record_satisfies_rule(app, collection, record_id, rule, auth, Some(info))
+        .await
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1497,14 +1486,11 @@ mod tests {
     #[tokio::test]
     async fn protected_files_check_auth_before_validators() {
         let server = test_server("protected").await;
-        // The token path only applies when the view rule does not already grant
-        // anonymous access (a public `viewRule` now serves the file, see
-        // `anonymous_view_rule_grants_protected_file`).
         let (collection, record_id, filename, token_key) = protected_fixture(
             &server,
             "docs_protected",
             true,
-            Some("@request.auth.id != ''"),
+            Some("@request.auth.id != \"\""),
         )
         .await;
         let uri = format!("/api/files/{}/{record_id}/{filename}", collection.name);

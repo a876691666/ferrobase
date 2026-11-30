@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "description": "Superuser IP whitelist parity: the settings trustedProxy/useLeftmostIP resolution, 403 default-message normalization for non-whitelisted superusers, guest endpoints staying public, and clearing the whitelist.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "superuser_ip.patch_whitelist",
+      "description": "Enable a trusted proxy header and whitelist a single superuser IP.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "superuserIPs": [
+          "203.0.113.7"
+        ],
+        "trustedProxy": {
+          "headers": [
+            "x-compat-ip"
+          ],
+          "useLeftmostIP": true
+        }
+      }
+    },
+    {
+      "name": "superuser_ip.denied_without_header",
+      "description": "Superuser request from a non-whitelisted IP: 403 with the default message.",
+      "method": "GET",
+      "path": "/api/settings",
+      "expected_status": 403,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "superuser_ip.denied_wrong_header",
+      "description": "A different X-Compat-IP is still not whitelisted: 403.",
+      "method": "GET",
+      "path": "/api/settings",
+      "expected_status": 403,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "X-Compat-IP": "198.51.100.9"
+      }
+    },
+    {
+      "name": "superuser_ip.allowed_with_header",
+      "description": "The whitelisted X-Compat-IP is accepted by the real-IP resolver.",
+      "method": "GET",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "X-Compat-IP": "203.0.113.7"
+      }
+    },
+    {
+      "name": "superuser_ip.health_guest",
+      "description": "Non-superuser endpoints are unaffected by the whitelist.",
+      "method": "GET",
+      "path": "/api/health",
+      "expected_status": 200,
+      "compare_body": "json"
+    },
+    {
+      "name": "superuser_ip.reset_whitelist",
+      "description": "Clear the whitelist and the trusted proxy headers.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "none",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json",
+        "X-Compat-IP": "203.0.113.7"
+      },
+      "body": {
+        "superuserIPs": [],
+        "trustedProxy": {
+          "headers": [],
+          "useLeftmostIP": false
+        }
+      }
+    },
+    {
+      "name": "superuser_ip.allowed_after_reset",
+      "description": "After the reset the superuser is reachable again without a proxy header.",
+      "method": "GET",
+      "path": "/api/settings",
+      "expected_status": 200,
+      "compare_body": "json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ]
+}

@@ -295,10 +295,14 @@ async fn invalid_s3_configuration_reports_a_server_error() {
         secret: "secret".to_owned(),
         force_path_style: true,
     };
-    test.app
-        .save_settings(settings)
+    // Persist the invalid config directly (an editable settings row can hold a
+    // legacy/broken S3 config; only the API save validates it), then reload it
+    // into the live snapshot exactly like a restart would.
+    settings
+        .save(test.app.db(), &test.app.config().settings_encryption())
         .await
-        .expect("save settings");
+        .expect("persist invalid settings");
+    test.app.reload_settings().await.expect("reload settings");
 
     let body = multipart_body(&[("title", "broken")], &[("file", "pic.png", PNG_1X1)]);
     let (status, raw) = send(
