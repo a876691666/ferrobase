@@ -321,3 +321,18 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   loading so the identity is available.
 - Verified live: `level>=4` returns only error logs, `data.auth!='_superusers'`
   excludes superuser requests, stats totals match the filtered rows.
+
+## 2026-11-30 — OAuth2 + MFA + Admin UI smoke
+
+- Merged `lane/oauth2`: `GET|POST /api/oauth2-redirect` relay with realtime
+  state/subscription/IP checks, `POST /api/collections/{c}/auth-with-oauth2`
+  (PKCE, provider config, external-auth link/upsert, `{meta,record,token}`),
+  and `/auth-methods` provider metadata. 31 OAuth2 tests; live disabled
+  collection returns Go's `403` and redirect falls back to the dashboard.
+- Merged `lane/mfa`: v0.42.3's flow is a `401 {"mfaId"}` first factor plus a
+  second existing auth method; `_mfas` sessions are bound/consumed with Go's
+  error messages.
+- Merged `lane/ui`: Playwright logs into the real dashboard, opens collections,
+  creates a collection, settings and logs; **7/7 pass** against a fresh dir.
+- `ferrobase-api` now has 99 tests; workspace tests and Go differential
+  **16/16** remain green.

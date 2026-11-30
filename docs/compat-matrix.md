@@ -88,6 +88,10 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Superuser rule bypass | list/view/update/delete ignore rules | works | ✅ |
 | Invalid token writes | rejected before handler | no side effects | ✅ |
 | `PUT /api/collections/import` | upsert + deleteMissing | works (204) | 🟡 |
+| OAuth2 redirect + auth | state/PKCE, links, token envelope | works | 🟡 |
+| MFA password flow | `401 {mfaId}` + second factor | works | 🟡 |
+| Admin UI E2E | login/collections/create/settings/logs | 7/7 Playwright | ✅ |
+| Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
 | `POST .../meta/dry-run-view` | fields + sample | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
