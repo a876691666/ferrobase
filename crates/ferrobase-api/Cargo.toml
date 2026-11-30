@@ -9,6 +9,7 @@ license.workspace = true
 ferrobase-core.workspace = true
 ferrobase-plugin-api.workspace = true
 ferrobase-ui.workspace = true
+ferrobase-realtime.workspace = true
 axum.workspace = true
 http.workspace = true
 serde.workspace = true

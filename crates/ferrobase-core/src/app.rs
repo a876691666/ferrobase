@@ -11,11 +11,14 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
+use ferrobase_realtime::Broker;
+use ferrobase_schema::Collection;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
 use crate::settings::{Settings, SharedSettings};
+use crate::system::CollectionsCache;
 
 /// Event fired once after bootstrap completes.
 #[derive(Debug, Clone)]
@@ -62,6 +65,8 @@ pub struct App {
     plugins: Vec<Arc<dyn Plugin>>,
     hooks: AppHooks,
     settings: ArcSwap<Settings>,
+    collections: CollectionsCache,
+    realtime_broker: Arc<Broker>,
     started_at: DateTime<Utc>,
 }
 
@@ -75,6 +80,8 @@ impl App {
             plugins: Vec::new(),
             hooks: AppHooks::default(),
             settings: ArcSwap::from_pointee(Settings::default()),
+            collections: CollectionsCache::new(),
+            realtime_broker: Arc::new(Broker::new()),
             started_at: Utc::now(),
         }
     }
@@ -98,6 +105,10 @@ impl App {
         let db = Database::open(db_path).await?;
         db.ping().await?;
         self.db = Some(db);
+
+        crate::system::bootstrap(self.db()).await?;
+        let collections = crate::system::load(self.db()).await?;
+        self.collections.store(collections);
 
         let settings = Settings::load_or_create(self.db()).await?;
         self.settings.store(Arc::new(settings));
@@ -148,6 +159,31 @@ impl App {
     #[must_use]
     pub fn try_db(&self) -> Option<&Database> {
         self.db.as_ref()
+    }
+
+    /// Returns a snapshot of all collections.
+    #[must_use]
+    pub fn collections(&self) -> Arc<Vec<Collection>> {
+        self.collections.all()
+    }
+
+    /// Finds a collection by name or id.
+    #[must_use]
+    pub fn collection(&self, name_or_id: &str) -> Option<Arc<Collection>> {
+        self.collections.find(name_or_id)
+    }
+
+    /// Reloads the collection cache from `_collections`.
+    pub async fn reload_collections(&self) -> Result<Arc<Vec<Collection>>> {
+        let collections = crate::system::load(self.db()).await?;
+        self.collections.store(collections);
+        Ok(self.collections.all())
+    }
+
+    /// Returns the realtime broker.
+    #[must_use]
+    pub fn realtime_broker(&self) -> Arc<Broker> {
+        Arc::clone(&self.realtime_broker)
     }
 
     /// Returns a snapshot of the current settings.
@@ -237,6 +273,8 @@ mod tests {
         assert!(dir.join("data.db").exists());
         assert!(app.try_db().is_some());
         assert_eq!(app.settings().meta.app_name, "Acme");
+        assert_eq!(app.collections().len(), 6);
+        assert!(app.collection("_superusers").is_some());
 
         app.shutdown();
         assert!(app.try_db().is_none());

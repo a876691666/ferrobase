@@ -32,6 +32,7 @@ pub fn router(app: Arc<App>) -> Router {
 
     Router::new()
         .route("/api/health", any(health_dispatch))
+        .route("/api/realtime", any(crate::realtime::dispatch))
         .fallback(not_found)
         .with_state(app)
         .merge(ui)
