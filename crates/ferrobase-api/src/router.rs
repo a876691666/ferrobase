@@ -39,6 +39,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/realtime", any(crate::realtime::dispatch))
         .route("/api/settings", any(crate::settings_api::dispatch))
         .route("/api/collections", any(crate::collections::root))
+        .route("/api/collections/import", any(crate::collections::import))
+        .route(
+            "/api/collections/meta/dry-run-view",
+            any(crate::collections::dry_run_view),
+        )
         .route(
             "/api/collections/{collection}/truncate",
             any(crate::collections::truncate),

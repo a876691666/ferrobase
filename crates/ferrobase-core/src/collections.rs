@@ -2,8 +2,7 @@
 
 use ferrobase_db::Database;
 use ferrobase_schema::{
-    Collection, CollectionType, delete_table, materialize_view_fields, quote_identifier,
-    sync_table, truncate_table,
+    Collection, CollectionType, delete_table, materialize_view_fields, sync_table, truncate_table,
 };
 use rusqlite::{Connection, params};
 
@@ -26,30 +25,17 @@ pub async fn save(db: &Database, collection: &Collection, old: Option<&Collectio
     .map_err(Error::Db)
 }
 
-/// Deletes a non-view collection table and its `_collections` row.
+/// Deletes a collection table/view and its `_collections` row.
 pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
     if collection.system {
         return Err(Error::Schema(
             "system collections cannot be deleted".to_owned(),
         ));
     }
-    if collection.collection_type == CollectionType::View {
-        let collection = collection.clone();
-        return db
-            .with_write(move |conn| {
-                conn.execute_batch(&format!(
-                    "DROP VIEW IF EXISTS {}",
-                    quote_identifier(&collection.name)
-                ))?;
-                conn.execute("DELETE FROM _collections WHERE id = ?1", [&collection.id])?;
-                Ok(())
-            })
-            .await
-            .map_err(Error::Db);
-    }
 
     let collection = collection.clone();
     db.with_write(move |conn| {
+        // `delete_table` drops a view when the collection is a view.
         delete_table(conn, &collection.name).map_err(schema_to_sqlite)?;
         conn.execute("DELETE FROM _collections WHERE id = ?1", [&collection.id])?;
         Ok(())
