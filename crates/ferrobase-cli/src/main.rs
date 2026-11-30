@@ -67,13 +67,17 @@ struct Cli {
     dev: bool,
 
     /// Default SELECT query timeout in seconds (PocketBase-compatible).
+    ///
+    /// Go's flag is a plain `int`; `0` and negative values are normalized to
+    /// `core.DefaultQueryTimeout` (30s) when the app config is built.
     #[arg(
         long = "queryTimeout",
         global = true,
         default_value_t = 30,
-        value_name = "SECONDS"
+        value_name = "SECONDS",
+        allow_hyphen_values = true
     )]
-    query_timeout: u64,
+    query_timeout: i64,
 
     /// Accepted for PocketBase compatibility. Ferrobase never generates
     /// migrations from collection changes, so this flag has no effect.
@@ -257,7 +261,13 @@ impl Cli {
                 .unwrap_or_else(ferrobase_core::default_data_dir),
             encryption_env: self.encryption_env.clone(),
             dev: self.dev,
-            query_timeout: Duration::from_secs(self.query_timeout),
+            // Go's `BaseAppConfig` replaces `<= 0` with
+            // `core.DefaultQueryTimeout` (30s).
+            query_timeout: if self.query_timeout <= 0 {
+                ferrobase_core::config::DEFAULT_QUERY_TIMEOUT
+            } else {
+                Duration::from_secs(self.query_timeout.unsigned_abs())
+            },
             automigrate: self.automigrate,
             public_dir: self.public_dir.clone(),
             index_fallback: self.index_fallback,
@@ -1349,6 +1359,22 @@ mod tests {
         let (flags, args) = parse_serve(&["ferrobase", "serve", "--queryTimeout", "0"]);
         let config = resolve_serve(&flags, &args).expect("resolve").config;
         assert_eq!(config.query_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn query_timeout_negative_falls_back_to_thirty_seconds() {
+        // Go's `BaseAppConfig` treats every `<= 0` value as the default, and
+        // its `int` flag accepts negative values in both `--flag=-1` and
+        // `--flag -1` forms.
+        for arguments in [
+            vec!["ferrobase", "serve", "--queryTimeout=-1"],
+            vec!["ferrobase", "serve", "--queryTimeout", "-1"],
+        ] {
+            let (flags, args) = parse_serve(&arguments);
+            assert_eq!(flags.query_timeout, Duration::from_secs(30));
+            let config = resolve_serve(&flags, &args).expect("resolve").config;
+            assert_eq!(config.query_timeout, Duration::from_secs(30));
+        }
     }
 
     #[test]

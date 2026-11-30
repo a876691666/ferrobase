@@ -161,7 +161,9 @@ impl CronRuntime {
 
         let created = self
             .db
-            .with_conn(|connection| {
+            // The automatic backup's `VACUUM INTO` is intentionally outside
+            // the `--queryTimeout` budget, like Go's unbounded Execute().
+            .with_conn_unbounded(|connection| {
                 // The logs DB is optional (it only exists once a log was
                 // written); VACUUM INTO it when present like PocketBase does.
                 let aux = aux_path

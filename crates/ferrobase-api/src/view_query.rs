@@ -29,25 +29,24 @@ pub struct DryRunViewResult {
 }
 
 /// Parses and samples `query`, returning the inferred fields and sample records.
+///
+/// Field derivation needs a writable connection (it creates and drops a
+/// temporary probe view), while the 10-record sample is a plain SELECT. Go runs
+/// the sample through `RecordQuery`, i.e. under the `--queryTimeout` budget, so
+/// Ferrobase executes it through the bounded read path instead of the writer.
 pub(crate) async fn dry_run(
     app: &App,
     query: &str,
     sample_size: usize,
 ) -> Result<DryRunViewResult, String> {
     let collections = app.collections();
-    app.db()
-        .with_write(move |conn| Ok(run(conn, &collections, query, sample_size)))
+    let query_owned = query.to_owned();
+    let derived = app
+        .db()
+        .with_write(move |conn| Ok(derive_view_fields(conn, &collections, &query_owned)))
         .await
         .map_err(|error| error.to_string())?
-}
-
-fn run(
-    conn: &Connection,
-    collections: &[Collection],
-    query: &str,
-    sample_size: usize,
-) -> Result<DryRunViewResult, String> {
-    let derived = derive_view_fields(conn, collections, query)?;
+        .map_err(|message| message)?;
     if derived.missing_id {
         return Err(MISSING_ID_COLUMN.to_owned());
     }
@@ -60,11 +59,15 @@ fn run(
         "SELECT * FROM ({}) LIMIT {sample_size}",
         derived.normalized_query
     );
-    let sample = sample_records(conn, &temp_collection, &sql)?;
+    let sample = app
+        .db()
+        .with_conn(move |conn| Ok(sample_records(conn, &temp_collection, &sql)))
+        .await
+        .map_err(|error| error.to_string())?;
 
     Ok(DryRunViewResult {
         fields: derived.fields,
-        sample,
+        sample: sample?,
     })
 }
 

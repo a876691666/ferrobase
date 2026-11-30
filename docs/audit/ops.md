@@ -199,11 +199,10 @@ Missing vs Go: `update` (self-update), `migrate collections`, `migrate history-s
 | m7 | `superuser` stdout wording | `Successfully created new superuser "x"!`, `Successfully saved superuser "x"!`, `Successfully changed superuser "x" password!`, `Successfully deleted superuser "x"!` | `Successfully created/upserted/updated/deleted superuser x` (no quotes/bang) |
 | m8 | `migrate down` | interactive `(y/N)` prompt; non-numeric arg silently becomes 0 | no prompt; strict numeric parse (exit 2) |
 | m9 | `migrate create` | interactive prompt, emits `.js` | no prompt, emits inert `.rs` |
-| m10 | `–queryTimeout -1` | accepted (negative duration) | rejected (exit 2) |
-| m11 | `--dev` | prints SQL statements | only a DEBUG line; no SQL echo |
-| m12 | CLI startup noise | silent on success | `INFO Ferrobase bootstrapped …` on **stderr** for every command |
-| m13 | `.notify/` + `types.d.ts` in data dir | created | absent (expected: no JS hooks; backup archives still contain a `types.d.ts`) |
-| m14 | `--https ""` | no TLS, starts | no TLS, starts (parity, noted for completeness) |
+| m10 | `--dev` | prints SQL statements | only a DEBUG line; no SQL echo |
+| m11 | CLI startup noise | silent on success | `INFO Ferrobase bootstrapped …` on **stderr** for every command |
+| m12 | `.notify/` + `types.d.ts` in data dir | created | absent (expected: no JS hooks; backup archives still contain a `types.d.ts`) |
+| m13 | `--https ""` | no TLS, starts | no TLS, starts (parity, noted for completeness) |
 
 ---
 

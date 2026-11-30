@@ -41,13 +41,17 @@ pub struct Config {
     /// Whether missing static files fall back to the public `index.html`
     /// (`--indexFallback`, default `true`).
     pub index_fallback: bool,
-    /// Budget for a SELECT to wait on a SQLite lock (`--queryTimeout`).
+    /// Per-SELECT deadline and SQLite lock-wait budget (`--queryTimeout`).
     ///
-    /// PocketBase implements this as a retry deadline around SELECT execution
-    /// (`execLockRetry` in `core/db_retry.go`). Ferrobase documents the
-    /// equivalent as the SQLite `busy_timeout` applied to its data.db
-    /// connections, the native mechanism for waiting on a competing writer; it
-    /// does not cancel CPU-bound queries.
+    /// PocketBase wraps every record/model SELECT in a context with this
+    /// deadline (`execLockRetry` in `core/db_retry.go`) and cancels the
+    /// statement when it expires. Ferrobase enforces the same deadline in
+    /// `ferrobase_db::Database::with_conn` via SQLite's progress handler (the
+    /// query is interrupted and reported as a timeout) and additionally uses it
+    /// as the SQLite `busy_timeout` on data.db connections.
+    ///
+    /// Values `<= 0` are normalized to [`DEFAULT_QUERY_TIMEOUT`] at the CLI
+    /// layer, exactly like Go's `BaseAppConfig` handling.
     pub query_timeout: Duration,
 }
 
