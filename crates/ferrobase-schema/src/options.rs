@@ -343,6 +343,15 @@ impl AuthOptions {
         self.file_token.secret = random_secret(50);
     }
 
+    /// Rotates only the auth-token secret.
+    ///
+    /// Go invalidates every previously issued auth token when the collection
+    /// `authRule` changes (`onCollectionSaveExecute`); the JWT signature key is
+    /// derived from this secret.
+    pub fn rotate_auth_token_secret(&mut self) {
+        self.auth_token.secret = random_secret(50);
+    }
+
     /// Returns a copy safe to expose through the collections API: token and
     /// OAuth2 client secrets are cleared and empty providers are normalized to
     /// an empty array.

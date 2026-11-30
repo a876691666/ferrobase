@@ -87,20 +87,12 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
         // explicitly; the superuser-IP 403 above intentionally does not
         // (Go's `loadAuthToken` returns it before `securityHeaders`).
         Ok(None) | Err(_) => {
-            // `POST /auth-refresh` is bound with `RequireSameCollectionContextAuth`
-            // (priority 0): an invalid/expired token on an existing collection
-            // yields the route-specific 401. An unknown collection is rejected
-            // earlier by `collectionPathRateLimit` (404), so it falls through
-            // to the handler.
-            if is_auth_refresh_route(&request)
-                && auth_refresh_collection(&app, request.uri().path()).is_some()
-            {
-                return crate::router::with_security_headers(
-                    ApiError::unauthorized(
-                        "The request requires valid record authorization token.",
-                    )
-                    .into_response(),
-                );
+            // Go's `RequireSameCollectionContextAuth` runs before the global
+            // unknown-token rejection for `auth-refresh`, so an invalid/revoked
+            // token gets the route-specific message. The handler performs no
+            // writes before that check, so it is safe to run.
+            if is_auth_refresh_path(request.uri().path()) {
+                return next.run(request).await;
             }
             // Reject before handlers that may write: running the handler first
             // can persist a record and only then replace the response with 401.
@@ -108,42 +100,34 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
                 *request.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
             ) {
-                return crate::router::with_security_headers(
-                    ApiError::unauthorized("Missing or invalid authentication.").into_response(),
-                );
+                return unauthorized_unknown_token();
             }
             let response = next.run(request).await;
             if response.status() == axum::http::StatusCode::UNAUTHORIZED {
                 response
             } else {
-                crate::router::with_security_headers(
-                    ApiError::unauthorized("Missing or invalid authentication.").into_response(),
-                )
+                unauthorized_unknown_token()
             }
         }
     }
 }
 
-/// Returns `true` for `POST /api/collections/{collection}/auth-refresh`.
-fn is_auth_refresh_route(request: &Request) -> bool {
-    request.method() == axum::http::Method::POST
-        && auth_refresh_collection_name(request.uri().path()).is_some()
+/// Go's `rejectUnknownToken` 401, including the security headers Go attaches
+/// (this middleware runs outside `security_headers`).
+fn unauthorized_unknown_token() -> Response {
+    let mut response = ApiError::unauthorized("Missing or invalid authentication.").into_response();
+    crate::router::apply_default_security_headers(&mut response, true);
+    response
 }
 
-/// Returns the existing collection (auth or not) addressed by an auth-refresh
-/// path, matching Go's middleware order (unknown collection -> 404 first).
-fn auth_refresh_collection(app: &App, path: &str) -> Option<Arc<Collection>> {
-    let name = auth_refresh_collection_name(path)?;
-    app.collection(name)
-}
-
-/// Extracts the collection name from an `/api/collections/{name}/auth-refresh`
-/// path (the percent-decoded form is unnecessary: collection names are
-/// restricted to word characters).
-fn auth_refresh_collection_name(path: &str) -> Option<&str> {
-    path.strip_prefix("/api/collections/")?
-        .strip_suffix("/auth-refresh")
-        .filter(|name| !name.is_empty() && !name.contains('/'))
+/// `/api/collections/{collection}/auth-refresh`.
+fn is_auth_refresh_path(path: &str) -> bool {
+    let mut segments = path.trim_matches('/').split('/');
+    matches!(segments.next(), Some("api"))
+        && matches!(segments.next(), Some("collections"))
+        && segments.next().is_some_and(|name| !name.is_empty())
+        && matches!(segments.next(), Some("auth-refresh"))
+        && segments.next().is_none()
 }
 
 async fn load_record(app: &App, token: &str) -> Result<Option<AuthContext>, String> {

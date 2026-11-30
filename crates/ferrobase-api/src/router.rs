@@ -463,20 +463,17 @@ pub(crate) struct ServedFileHeaders;
 async fn security_headers(request: Request, next: Next) -> Response {
     let is_served_file = request.uri().path().starts_with("/api/files/")
         && request.uri().path() != "/api/files/token";
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     let served_file = is_served_file && response.extensions().get::<ServedFileHeaders>().is_some();
-    apply_security_headers(response, !served_file)
+    apply_default_security_headers(&mut response, !served_file);
+    response
 }
 
-/// Adds Go's four `securityHeaders` values to a response.
+/// Adds PocketBase's default security headers to `response`.
 ///
-/// Used by [`security_headers`] and by middlewares that run *outside* that
-/// layer (the auth 401s) but still must produce the headers.
-pub(crate) fn with_security_headers(response: Response) -> Response {
-    apply_security_headers(response, true)
-}
-
-fn apply_security_headers(mut response: Response, frame_options: bool) -> Response {
+/// `with_frame_options` is `false` for raw served files (Go skips
+/// `X-Frame-Options` for them).
+pub(crate) fn apply_default_security_headers(response: &mut Response, with_frame_options: bool) {
     let headers = response.headers_mut();
     headers.insert(
         "x-xss-protection",
@@ -486,14 +483,13 @@ fn apply_security_headers(mut response: Response, frame_options: bool) -> Respon
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if frame_options {
+    if with_frame_options {
         headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     }
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),
     );
-    response
 }
 
 #[cfg(test)]

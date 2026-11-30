@@ -27,10 +27,12 @@ const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
 /// Go's `search.MaxPerPage`.
 const MAX_PER_PAGE: usize = 1000;
+/// PocketBase's built-in superuser collection name.
+const SUPERUSERS_COLLECTION: &str = "_superusers";
 
 /// Go's `RequestInfoContextDefault`: the `@request.context` value of every
 /// normal API request.
-const REQUEST_CONTEXT_DEFAULT: &str = "default";
+pub(crate) const REQUEST_CONTEXT_DEFAULT: &str = "default";
 /// Go's `RequestInfoContextExpand`: set inside relation expansion.
 const REQUEST_CONTEXT_EXPAND: &str = "expand";
 /// Go's `RequestInfoContextRealtime`: set for realtime subscription checks.
@@ -40,6 +42,10 @@ const REQUEST_CONTEXT_REALTIME: &str = "realtime";
 pub(crate) const REQUEST_CONTEXT_PROTECTED_FILE: &str = "protectedFile";
 /// Go's `RequestInfoContextOAuth2`: set by the internal OAuth2 record create.
 pub(crate) const REQUEST_CONTEXT_OAUTH2: &str = "oauth2";
+/// Go's `RequestInfoContextOTP`: set by `auth-with-otp`.
+pub(crate) const REQUEST_CONTEXT_OTP: &str = "otp";
+/// Go's `RequestInfoContextPasswordAuth`: set by `auth-with-password`.
+pub(crate) const REQUEST_CONTEXT_PASSWORD_AUTH: &str = "password";
 /// Go's `RequestInfoContextBatch`: set for every internal request replayed by
 /// `POST /api/batch`.
 pub(crate) const REQUEST_CONTEXT_BATCH: &str = "batch";
@@ -544,6 +550,13 @@ async fn create(
     // string, 0, false, []); storing SQL NULL instead both breaks the NOT NULL
     // columns and returns `null` where PocketBase returns the zero value.
     coerce_null_values(&collection, &mut data);
+    // Go's `forms.RecordUpsert` reads the special auth password fields before
+    // the record fields; the password stays in `data` (so the field validator
+    // sees the plain text) while the two virtual fields are only form state.
+    let auth_form = take_auth_password_form(&collection, &mut data);
+    // The password stays plain text through the field validation pass (so the
+    // schema reports Go's min/max/bcrypt errors) and is only hashed right
+    // before the write.
     prepare_auth_values(&collection, &mut data, true);
     // The admin UI always submits `"id": ""` for new records; Go generates
     // an id when the submitted value is missing or blank. The create rule is
@@ -562,6 +575,16 @@ async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    // Go's create-rule dummy record export runs before `Submit`: a bcrypt
+    // error in the plain password makes `DBExport` fail, and `recordCreate`
+    // turns that plain error into a 400 with empty `data` for non-superusers
+    // (superusers skip the dummy export and get the field-level detail).
+    if !superuser
+        && let Some(password) = data.get("password").and_then(Value::as_str)
+        && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
+    {
+        return ApiError::bad_request("Failed to create record.").into_response();
+    }
     let outcome =
         match apply_uploads(&app, &collection, &record_id, &raw, &mut data, uploads, &[]).await {
             Ok(outcome) => outcome,
@@ -584,6 +607,20 @@ async fn create(
         cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return error.into_response();
     }
+    // `RecordUpsert.Submit` validates the special password fields before the
+    // record fields (create requires both `password` and `passwordConfirm`).
+    let password_form_errors =
+        auth_password_form_errors(&collection, &auth_form, true, superuser, None, &data, None);
+    if !password_form_errors.is_empty() {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Failed to create record.",
+            Value::Object(password_form_errors),
+        )
+        .into_response();
+    }
+    force_superuser_verified(&collection, &mut data);
     let now = now_timestamp();
     if collection.field("created").is_some() {
         data.insert("created".to_owned(), json!(now));
@@ -606,6 +643,18 @@ async fn create(
     if !constraint_errors.is_empty() {
         cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(constraint_errors, "Failed to create record.").into_response();
+    }
+    // Hash only after validation succeeded; a hash error must abort before the
+    // write so a plain-text password can never be persisted.
+    let password_submitted = auth_form.password.is_some();
+    if let Err(error) = hash_password_before_write(
+        &collection,
+        &mut data,
+        password_submitted,
+        "Failed to create record.",
+    ) {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        return error.into_response();
     }
 
     let sql = insert_sql(&collection, &data);
@@ -742,8 +791,16 @@ async fn update(
     }
     // Go resolves the `field+`/`+field`/`field-` form modifiers against the
     // already loaded record before the patch is applied.
-    let patch = resolve_modifiers(&collection, &existing, raw.clone());
+    let mut patch = resolve_modifiers(&collection, &existing, raw.clone());
+    // `forms.RecordUpsert` reads the special auth password fields from the
+    // submitted data (not from the merged record).
+    let auth_form = take_auth_password_form(&collection, &mut patch);
 
+    let original_record = existing.clone();
+    let existing_email = existing
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let existing_files = record_file_names(&collection, &existing);
     let mut merged = existing;
     for (key, value) in patch {
@@ -765,6 +822,30 @@ async fn update(
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
     }
+
+    // `RecordUpsert.Submit` validates the special password fields before the
+    // record fields. `oldPassword` is only required for a self-service change:
+    // superusers and records satisfying `manageRule` may set it directly.
+    let has_manage_access = superuser
+        || auth_has_manage_access(&app, &collection, &id, auth.as_ref(), Some(&request_info)).await;
+    let password_form_errors = auth_password_form_errors(
+        &collection,
+        &auth_form,
+        false,
+        has_manage_access,
+        raw_auth.as_ref().map(|raw| raw.password.as_str()),
+        &merged,
+        Some(&original_record),
+    );
+    if !password_form_errors.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Failed to update record.",
+            Value::Object(password_form_errors),
+        )
+        .into_response();
+    }
+
     let outcome = match apply_uploads(
         &app,
         &collection,
@@ -796,6 +877,25 @@ async fn update(
     if !constraint_errors.is_empty() {
         cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return validation_errors(constraint_errors, "Failed to update record.").into_response();
+    }
+    // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
+    // the email changes so previously issued JWTs (REST and realtime) die.
+    if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+        let password_changed = !auth_form.password().is_empty();
+        let email_changed =
+            merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
+        if password_changed || email_changed {
+            merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+        }
+    }
+    if let Err(error) = hash_password_before_write(
+        &collection,
+        &mut merged,
+        auth_form.password.is_some(),
+        "Failed to update record.",
+    ) {
+        cleanup_uploads(&app, &collection, &id, &saved_files).await;
+        return error.into_response();
     }
 
     let (sql, values) = update_sql(&collection, &merged, &id);
@@ -885,6 +985,7 @@ pub(crate) async fn create_record_internal(
     // the same map the record is loaded from).
     let body = data.clone();
     sanitize_input(&mut data);
+    let auth_form = take_auth_password_form(collection, &mut data);
     prepare_auth_values(collection, &mut data, true);
     let submitted_id = data
         .get("id")
@@ -916,6 +1017,26 @@ pub(crate) async fn create_record_internal(
         Some(&request_info),
     )
     .await?;
+    // Go's OAuth2 internal create runs the real `recordCreate` handler, so the
+    // create-time password/confirmation rules apply here as well.
+    let password_form_errors =
+        auth_password_form_errors(collection, &auth_form, true, false, None, &data, None);
+    if !password_form_errors.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Failed to create record.",
+            Value::Object(password_form_errors),
+        ));
+    }
+    force_superuser_verified(collection, &mut data);
+    // Same create-rule dummy-export error as the HTTP create path (the OAuth2
+    // internal create runs the real `recordCreate` handler).
+    if !is_superuser(auth)
+        && let Some(password) = data.get("password").and_then(Value::as_str)
+        && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
+    {
+        return Err(ApiError::bad_request("Failed to create record."));
+    }
 
     let now = now_timestamp();
     if collection.field("created").is_some() {
@@ -935,6 +1056,12 @@ pub(crate) async fn create_record_internal(
             "Failed to create record.",
         ));
     }
+    hash_password_before_write(
+        collection,
+        &mut data,
+        auth_form.password.is_some(),
+        "Failed to create record.",
+    )?;
 
     let sql = insert_sql(collection, &data);
     let values = sql_values(collection, &data);
@@ -1106,6 +1233,11 @@ pub(crate) async fn update_record_internal(
         return Err(ApiError::not_found());
     };
 
+    let existing_email = existing
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
     // `query_one` hides the `password` and `tokenKey` columns of auth
     // collections. Restore them for the validation pass so that a partial
     // update does not fail the required-password check (the existing values are
@@ -1127,6 +1259,8 @@ pub(crate) async fn update_record_internal(
             .or_insert_with(|| json!(raw.token_key));
     }
 
+    let mut patch = patch;
+    let auth_form = take_auth_password_form(collection, &mut patch);
     let mut merged = existing;
     for (key, value) in patch {
         merged.insert(key, value);
@@ -1152,6 +1286,22 @@ pub(crate) async fn update_record_internal(
             "Failed to update record.",
         ));
     }
+    // Go's `onRecordSaveExecute` rotation applies to internal saves too (the
+    // OAuth2 flow sets random passwords and links provider emails).
+    if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+        let password_changed = !auth_form.password().is_empty();
+        let email_changed =
+            merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
+        if password_changed || email_changed {
+            merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+        }
+    }
+    hash_password_before_write(
+        collection,
+        &mut merged,
+        auth_form.password.is_some(),
+        "Failed to update record.",
+    )?;
 
     let (sql, values) = update_sql(collection, &merged, id);
     let collection_for_query = Arc::new(collection.clone());
@@ -2190,12 +2340,262 @@ async fn cleanup_replaced_files(
     }
 }
 
+/// The special auth password fields of Go's `forms.RecordUpsert`.
+///
+/// `passwordConfirm` and `oldPassword` are virtual fields: they are validated
+/// and then dropped, they are never part of the record schema.
+#[derive(Debug, Default, Clone)]
+struct AuthPasswordForm {
+    password: Option<String>,
+    password_confirm: Option<String>,
+    old_password: Option<String>,
+}
+
+impl AuthPasswordForm {
+    fn password(&self) -> &str {
+        self.password.as_deref().unwrap_or_default()
+    }
+
+    fn password_confirm(&self) -> &str {
+        self.password_confirm.as_deref().unwrap_or_default()
+    }
+
+    fn old_password(&self) -> &str {
+        self.old_password.as_deref().unwrap_or_default()
+    }
+}
+
+/// Extracts the auth password form values and removes the virtual fields.
+///
+/// Mirrors `RecordUpsert.Load`: only AUTH collections treat the three keys
+/// specially; other collections simply discard `passwordConfirm`.
+fn take_auth_password_form(
+    collection: &Collection,
+    data: &mut Map<String, Value>,
+) -> AuthPasswordForm {
+    let password = data.get("password").map(cast_string);
+    let password_confirm = data.get("passwordConfirm").map(cast_string);
+    let old_password = data.get("oldPassword").map(cast_string);
+    data.remove("passwordConfirm");
+    data.remove("oldPassword");
+
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return AuthPasswordForm::default();
+    }
+
+    AuthPasswordForm {
+        password,
+        password_confirm,
+        old_password,
+    }
+}
+
+/// `spf13/cast.ToString` for the values the form binder hands to Go.
+fn cast_string(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        Value::Number(value) => value.to_string(),
+        Value::Bool(value) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn validation_item(code: &str, message: &str) -> Value {
+    json!({ "code": code, "message": message })
+}
+
+/// `forms.RecordUpsert.validateFormFields` for the auth password fields.
+///
+/// Go requires `passwordConfirm` on every auth create, requires it to equal
+/// `password`, and requires (and verifies) `oldPassword` on a self-service
+/// password change. Superuser/manage-rule writes skip the old-password check.
+fn auth_password_form_errors(
+    collection: &Collection,
+    form: &AuthPasswordForm,
+    creating: bool,
+    has_manage_access: bool,
+    original_hash: Option<&str>,
+    submitted: &Map<String, Value>,
+    original: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut errors = Map::new();
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return errors;
+    }
+
+    let password = form.password();
+    let confirm = form.password_confirm();
+    let old_password = form.old_password();
+
+    if password.is_empty() && (creating || !confirm.is_empty() || !old_password.is_empty()) {
+        errors.insert(
+            "password".to_owned(),
+            validation_item("validation_required", "Cannot be blank."),
+        );
+    }
+
+    if confirm.is_empty() {
+        if creating || !password.is_empty() || !old_password.is_empty() {
+            errors.insert(
+                "passwordConfirm".to_owned(),
+                validation_item("validation_required", "Cannot be blank."),
+            );
+        }
+    } else if confirm != password {
+        errors.insert(
+            "passwordConfirm".to_owned(),
+            validation_item("validation_values_mismatch", "Values don't match."),
+        );
+    }
+
+    // Go's form also rejects direct `email`/`verified` changes without manage
+    // access (`validators.Equal(original.Email/Verified)`); otherwise a record
+    // could self-verify and bypass a `verified = true` authRule.
+    let resolved_email = submitted
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let original_email = original
+        .and_then(|record| record.get("email"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !creating && !has_manage_access && resolved_email != original_email {
+        errors.insert(
+            "email".to_owned(),
+            validation_item("validation_values_mismatch", "Values don't match."),
+        );
+    }
+    let resolved_verified = submitted
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let original_verified = original
+        .and_then(|record| record.get("verified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !has_manage_access && resolved_verified != original_verified {
+        errors.insert(
+            "verified".to_owned(),
+            validation_item("validation_values_mismatch", "Values don't match."),
+        );
+    }
+
+    if !creating && !has_manage_access && (!password.is_empty() || !confirm.is_empty()) {
+        if old_password.is_empty() {
+            errors.insert(
+                "oldPassword".to_owned(),
+                validation_item("validation_required", "Cannot be blank."),
+            );
+        } else if !original_hash
+            .is_some_and(|hash| ferrobase_auth::password::verify_password(old_password, hash))
+        {
+            errors.insert(
+                "oldPassword".to_owned(),
+                validation_item(
+                    "validation_invalid_old_password",
+                    "Missing or invalid old password.",
+                ),
+            );
+        }
+    }
+
+    errors
+}
+
+/// Returns `true` when the request may manage the target auth record
+/// (`hasAuthManageAccess`: a superuser or a record satisfying `manageRule`).
+async fn auth_has_manage_access(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> bool {
+    if is_superuser(auth) {
+        return true;
+    }
+    let Some(rule) = collection
+        .options
+        .as_auth()
+        .ok()
+        .and_then(|options| options.manage_rule.clone())
+        .filter(|rule| !rule.is_empty())
+    else {
+        return false;
+    };
+    if auth.is_none() {
+        return false;
+    }
+    match record_satisfies_rule(app, collection, record_id, &rule, auth, request).await {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            tracing::warn!(%error, "auth manageRule evaluation failed");
+            false
+        }
+    }
+}
+
+/// Superusers are always verified (Go `_superusers` record save hook).
+fn force_superuser_verified(collection: &Collection, data: &mut Map<String, Value>) {
+    if collection.name == SUPERUSERS_COLLECTION {
+        data.insert("verified".to_owned(), json!(true));
+    }
+}
+
+/// Refuses to write a non-empty password that is not a bcrypt hash.
+///
+/// This is the hard invariant behind blocker AUTH-05: a hash error must abort
+/// the request before the DB write instead of persisting plain text.
+fn hash_password_before_write(
+    collection: &Collection,
+    data: &mut Map<String, Value>,
+    submitted: bool,
+    message: &str,
+) -> Result<(), ApiError> {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        return Ok(());
+    }
+    let Some(password) = data.get("password").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if password.is_empty() {
+        return Ok(());
+    }
+    // The value restored from the existing row is already hashed; anything
+    // submitted by the client is plain text (Go hashes the submitted string
+    // even when it looks like a hash).
+    if !submitted && is_password_hash(password) {
+        return Ok(());
+    }
+    match ferrobase_auth::password::hash_password(password) {
+        Ok(hash) => {
+            data.insert("password".to_owned(), Value::String(hash));
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!("refusing to persist an unhashed auth password");
+            Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                message,
+                json!({"password": validation_item("validation_invalid_value", "Invalid value.")}),
+            ))
+        }
+    }
+}
+
+/// Encodes `data["password"]` when it holds a plain-text value.
+///
+/// Returns the bcrypt error without replacing the value (so the record field
+/// validator can report it like Go); callers must never persist the record when
+/// the error is set, and [`ensure_password_hashed`] enforces that.
 fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {
     if collection.collection_type != ferrobase_schema::CollectionType::Auth {
         data.remove("passwordConfirm");
+        data.remove("oldPassword");
         return;
     }
     data.remove("passwordConfirm");
+    data.remove("oldPassword");
 
     if creating
         && data
@@ -2205,25 +2605,6 @@ fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, c
             .unwrap_or(true)
     {
         data.insert("tokenKey".to_owned(), json!(random_auth_token()));
-    }
-
-    let password = data
-        .get("password")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    match password {
-        // A stored bcrypt hash restored from the existing row must not be
-        // hashed again; only a plaintext password from the patch is encoded.
-        Some(password) if !creating && !password.is_empty() && is_password_hash(&password) => {}
-        Some(password) if !password.is_empty() => {
-            if let Ok(hash) = ferrobase_auth::password::hash_password(&password) {
-                data.insert("password".to_owned(), Value::String(hash));
-            }
-        }
-        Some(_) => {
-            data.remove("password");
-        }
-        None => {}
     }
 }
 

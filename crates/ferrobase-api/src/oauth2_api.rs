@@ -616,8 +616,6 @@ impl OAuth2Client for ReqwestOAuth2Client {
             let mut form: Vec<(&str, &str)> = vec![
                 ("grant_type", "authorization_code"),
                 ("code", code),
-                ("client_id", provider.client_id.as_str()),
-                ("client_secret", provider.client_secret.as_str()),
                 ("redirect_uri", provider.redirect_url.as_str()),
             ];
             if provider.pkce
@@ -626,9 +624,16 @@ impl OAuth2Client for ReqwestOAuth2Client {
                 form.push(("code_verifier", verifier));
             }
 
+            // PocketBase uses `oauth2.Config.Exchange`, which authenticates the
+            // client with HTTP Basic (Go's `AuthStyleAutoDetect` probes the
+            // token endpoint and caches the result; both the Google and
+            // non-stdlib paths end up sending Basic for confidential clients).
+            // Sending the credentials in the form body breaks providers that
+            // require Basic-only client authentication.
             let response = Self::http()
                 .post(&provider.token_url)
                 .header(header::ACCEPT, "application/json")
+                .basic_auth(&provider.client_id, Some(&provider.client_secret))
                 .form(&form)
                 .send()
                 .await
@@ -699,7 +704,7 @@ impl OAuth2Client for ReqwestOAuth2Client {
 /// claim names first, then falls back to the `id_token` claims. See the module
 /// docs for the documented provider-specific gaps.
 #[must_use]
-pub(crate) fn map_user_info(_provider: &str, body: &Value, token: &TokenResponse) -> OAuth2User {
+pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse) -> OAuth2User {
     let raw_user = body.as_object().cloned().unwrap_or_default();
     let claims = id_token_claims(token);
 
@@ -771,6 +776,11 @@ pub(crate) fn map_user_info(_provider: &str, body: &Value, token: &TokenResponse
         "picture",
     ]);
     let email = find(&["email", "emailAddress", "account_email", "mail"]);
+    // Provider email trust rules. PocketBase only takes the email from the
+    // provider response when the provider explicitly reports it as verified for
+    // the providers that expose such a flag; accepting it unconditionally is an
+    // account-takeover vector (blocker AUTH-10).
+    let email = trusted_provider_email(provider, &email, &sources, body);
 
     // Facebook and a few other providers return the avatar as
     // `{"picture":{"data":{"url":"..."}}}`.
@@ -803,6 +813,75 @@ fn string_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// Applies PocketBase's per-provider email trust rules to a mapped email.
+///
+/// Go's providers only copy the email into `AuthUser.Email` when the provider
+/// reports it as verified (`email_verified`, Kakao's `is_email_valid` +
+/// `is_email_verified`, GitLab's `confirmed_at`, ...). Trusting an unverified
+/// userinfo email lets an attacker claim someone else's address and take over
+/// the matching local account, so the email is dropped here and the
+/// record-validation step then fails with the regular 400 (exactly like Go).
+fn trusted_provider_email(
+    provider: &str,
+    email: &str,
+    sources: &[&Map<String, Value>],
+    body: &Value,
+) -> String {
+    if email.is_empty() {
+        return String::new();
+    }
+
+    let verified_flag = |key: &str| sources.iter().any(|source| truthy(source.get(key)));
+
+    let trusted = match provider {
+        // `oidc`, `oidc2`, `oidc3`, Google, Apple and LiveChat only set the
+        // email when `email_verified` is truthy.
+        "oidc" | "oidc2" | "oidc3" | "google" | "apple" | "livechat" => {
+            verified_flag("email_verified")
+        }
+        "kakao" => {
+            let account = body.get("kakao_account");
+            account.is_some_and(|account| {
+                truthy(account.get("is_email_valid")) && truthy(account.get("is_email_verified"))
+            })
+        }
+        // Go's GitHub provider ignores the userinfo email and always re-fetches
+        // the verified primary address from `/user/emails`.
+        "github" => false,
+        // GitLab only uses the email when `confirmed_at` is a valid timestamp.
+        "gitlab" => body
+            .get("confirmed_at")
+            .and_then(Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .is_some_and(|value| value.timestamp() != 0),
+        // Patreon nests the flag under `data.attributes`.
+        "patreon" => body
+            .pointer("/data/attributes/is_email_verified")
+            .is_some_and(|value| truthy(Some(value))),
+        _ => true,
+    };
+
+    if trusted {
+        email.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `spf13/cast.ToBool` for JSON values.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::String(value)) => {
+            matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True")
+        }
+        Some(Value::Array(values)) => !values.is_empty(),
+        Some(Value::Object(values)) => !values.is_empty(),
+        _ => false,
+    }
 }
 
 /// Decodes the (unverified) `id_token` payload claims.
@@ -888,10 +967,19 @@ pub(crate) async fn with_oauth2(
         .get::<SafeFileOptions>()
         .cloned()
         .unwrap_or_default();
+    let client_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
+    let user_agent = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
 
     let Some(body_object) = crate::request_body::read_object(request).await else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
+    // Go's `RequestInfo` exposes the OAuth2 request body to rule macros.
+    let request_info = request_info.with_body(body_object.clone());
 
     let provider_name = body_object
         .get("provider")
@@ -1075,6 +1163,33 @@ pub(crate) async fn with_oauth2(
         return error.into_response();
     }
 
+    // Go's `recordAuthResponse` enforces the collection `authRule` for OAuth2
+    // logins as well (before the MFA step).
+    if let Err(error) = crate::auth_api::ensure_auth_rule(
+        &app,
+        &collection,
+        &record_id,
+        internal_auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
+    // Login alert for OAuth2 auth (`authMethod = oauth2` in Go).
+    if let Err(error) = crate::auth_origins::track_auth_alert(
+        &app,
+        &collection,
+        &record_id,
+        &client_ip,
+        &user_agent,
+    )
+    .await
+    {
+        tracing::warn!(%error, "failed to track auth origin");
+    }
+
     let token = match issue_token(&app, &collection, &record_id).await {
         Ok(token) => token,
         Err(error) => return error.into_response(),
@@ -1241,16 +1356,15 @@ async fn create_oauth2_record(
         .clone();
 
     let mut payload = create_data.clone();
-    // PocketBase's internal OAuth2 create request sets a random password when
-    // none is submitted (`RequestInfoContextOAuth2` in `record_crud.go`), which
-    // also satisfies the required `password` field.
+    // PocketBase's internal OAuth2 create request sets a random password (and
+    // its confirmation) when none is submitted (`RequestInfoContextOAuth2` in
+    // `record_crud.go`), which also satisfies the required password fields.
     if collection.collection_type == ferrobase_schema::CollectionType::Auth
         && !payload.contains_key("password")
     {
-        payload.insert(
-            "password".to_owned(),
-            json!(ferrobase_auth::random::random_string(30)),
-        );
+        let password = ferrobase_auth::random::random_string(30);
+        payload.insert("password".to_owned(), json!(password));
+        payload.insert("passwordConfirm".to_owned(), json!(password));
     }
 
     let has_email = payload
@@ -2820,7 +2934,23 @@ mod tests {
 
     #[tokio::test]
     async fn auth_with_oauth2_never_creates_superusers() {
-        let (_app, router) = test_app("_superusers", vec![github_config()]).await;
+        // Go's `pbSuperusersCollectionSaveExec` forces OAuth2 off for the
+        // `_superusers` collection, so the endpoint can never create one.
+        let (app, router) = test_app("_superusers", vec![github_config()]).await;
+        let options = app
+            .collection("_superusers")
+            .expect("superusers collection")
+            .options
+            .as_auth()
+            .expect("auth options")
+            .clone();
+        assert!(
+            !options.oauth2.enabled,
+            "superuser OAuth2 must stay disabled"
+        );
+        assert_eq!(options.oauth2.providers, None);
+        assert!(options.password_auth.enabled);
+
         let state = Arc::new(MockState {
             token: Some(TokenResponse {
                 access_token: "access".to_owned(),
@@ -2838,9 +2968,9 @@ mod tests {
             Some(mock_client(&state)),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let body = body.expect("body");
-        assert_eq!(body["message"], json!(AUTH_ERROR));
+        assert_eq!(body["message"], json!(OAUTH2_DISABLED));
     }
 
     #[tokio::test]
@@ -3118,7 +3248,9 @@ mod tests {
         assert_eq!(user.username, "octocat");
         assert_eq!(user.avatar_url, "https://avatars.example.com/u/42");
         assert_eq!(user.avatar_url_legacy, user.avatar_url);
-        assert_eq!(user.email, "octocat@example.com");
+        // Go ignores the userinfo email and re-fetches the verified primary
+        // address from `/user/emails`; `map_user_info` must therefore drop it.
+        assert_eq!(user.email, "");
         assert_eq!(user.raw_user.get("login").unwrap(), "octocat");
     }
 
@@ -3166,6 +3298,7 @@ mod tests {
             "sub": "1234567890",
             "name": "Apple User",
             "email": "apple@example.com",
+            "email_verified": true,
             "picture": "https://img.example.com/a.png"
         });
         let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
@@ -3237,5 +3370,123 @@ mod tests {
         let mut unknown = github_config();
         unknown.name = "myspace".to_owned();
         assert!(provider_from_config(&unknown).is_err());
+    }
+
+    /// Blocker AUTH-10: an unverified provider email must never be trusted
+    /// (otherwise an attacker can claim an existing local account).
+    #[test]
+    fn oidc_email_is_only_trusted_when_verified() {
+        let email = |provider: &str, body: &Value| {
+            map_user_info(provider, body, &TokenResponse::default()).email
+        };
+
+        assert_eq!(
+            email("oidc", &json!({"sub": "1", "email": "a@example.com"})),
+            ""
+        );
+        assert_eq!(
+            email(
+                "oidc",
+                &json!({"sub": "1", "email": "a@example.com", "email_verified": false})
+            ),
+            ""
+        );
+        assert_eq!(
+            email(
+                "oidc",
+                &json!({"sub": "1", "email": "a@example.com", "email_verified": "0"})
+            ),
+            ""
+        );
+        assert_eq!(
+            email(
+                "oidc",
+                &json!({"sub": "1", "email": "a@example.com", "email_verified": true})
+            ),
+            "a@example.com"
+        );
+        // `spf13/cast.ToBool` also accepts the "true"/"1" strings.
+        assert_eq!(
+            email(
+                "oidc",
+                &json!({"sub": "1", "email": "a@example.com", "email_verified": "true"})
+            ),
+            "a@example.com"
+        );
+        assert_eq!(
+            email("oidc2", &json!({"sub": "1", "email": "a@example.com"})),
+            ""
+        );
+        assert_eq!(
+            email(
+                "oidc3",
+                &json!({"sub": "1", "email": "a@example.com", "email_verified": true})
+            ),
+            "a@example.com"
+        );
+    }
+
+    #[test]
+    fn provider_specific_email_trust_flags() {
+        let email = |provider: &str, body: &Value| {
+            map_user_info(provider, body, &TokenResponse::default()).email
+        };
+
+        // Google/Apple/LiveChat use the same `email_verified` flag.
+        for provider in ["google", "apple", "livechat"] {
+            assert_eq!(
+                email(provider, &json!({"sub": "1", "email": "a@example.com"})),
+                "",
+                "{provider} must not trust an unverified email"
+            );
+            assert_eq!(
+                email(
+                    provider,
+                    &json!({"sub": "1", "email": "a@example.com", "email_verified": true})
+                ),
+                "a@example.com"
+            );
+        }
+
+        // Kakao requires both `is_email_valid` and `is_email_verified`.
+        let kakao = json!({
+            "id": 1,
+            "kakao_account": {"email": "a@example.com", "is_email_valid": true, "is_email_verified": false}
+        });
+        assert_eq!(email("kakao", &kakao), "");
+        let kakao = json!({
+            "id": 1,
+            "kakao_account": {"email": "a@example.com", "is_email_valid": true, "is_email_verified": true}
+        });
+        assert_eq!(email("kakao", &kakao), "a@example.com");
+
+        // GitLab only uses `confirmed_at`.
+        assert_eq!(
+            email("gitlab", &json!({"id": 1, "email": "a@example.com"})),
+            ""
+        );
+        assert_eq!(
+            email(
+                "gitlab",
+                &json!({"id": 1, "email": "a@example.com", "confirmed_at": "2024-01-01T00:00:00Z"})
+            ),
+            "a@example.com"
+        );
+
+        // Patreon nests the flag under `data.attributes`.
+        assert_eq!(
+            email(
+                "patreon",
+                &json!({"data": {"attributes": {"email": "a@example.com", "is_email_verified": false}}})
+            ),
+            ""
+        );
+
+        // GitHub ignores the userinfo email entirely (it re-fetches the
+        // verified primary address from `/user/emails`).
+        assert_eq!(
+            email("github", &json!({"id": 1, "email": "a@example.com"})),
+            ""
+        );
     }
 }

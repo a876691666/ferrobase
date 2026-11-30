@@ -105,6 +105,37 @@ pub(crate) async fn send_record_otp(
     send_message(app, collection, record, &email, &template, placeholders).await
 }
 
+/// Sends `mails.SendRecordAuthAlert` (auth alert template + `{ALERT_INFO}`).
+///
+/// The alert info is HTML escaped like Go's `html.EscapeString`.
+pub(crate) async fn send_record_auth_alert(
+    app: &App,
+    collection: &Collection,
+    record: &Map<String, Value>,
+    info: &str,
+) -> Result<(), String> {
+    let email = required_field(record, "email")?;
+    let template = auth_options(collection)?.auth_alert.email_template.clone();
+    let placeholders = BTreeMap::from([("{ALERT_INFO}".to_owned(), escape_html(info))]);
+    send_message(app, collection, record, &email, &template, placeholders).await
+}
+
+/// Go's `html.EscapeString`.
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 async fn send_message(
     app: &App,
     collection: &Collection,

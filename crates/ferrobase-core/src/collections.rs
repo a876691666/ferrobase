@@ -22,6 +22,7 @@ pub async fn save(
 ) -> Result<()> {
     let mut new = collection.clone();
     let old = old.cloned();
+    apply_pocketbase_collection_save_hooks(&mut new, old.as_ref());
 
     if new.is_view() {
         let collections = collections.to_vec();
@@ -66,6 +67,40 @@ pub async fn save(
 
     *collection = saved;
     Ok(())
+}
+
+/// PocketBase's collection save hooks (`core/record_model_superusers.go` and
+/// `core/collection_model.go`), applied at the persistence boundary so every
+/// save path (REST, batch, import) sees the same stored state.
+fn apply_pocketbase_collection_save_hooks(new: &mut Collection, old: Option<&Collection>) {
+    // `pbSuperusersCollectionSaveExec`: superusers cannot change their name and
+    // are not allowed to use OAuth2 at all (a provider login must never create
+    // a superuser), while password auth stays forced and standalone OTP always
+    // requires MFA.
+    if new.name == "_superusers" {
+        new.name = "_superusers".to_owned();
+        if let Ok(options) = new.options.as_auth_mut() {
+            options.oauth2.enabled = false;
+            options.oauth2.providers = None;
+            options.password_auth.enabled = true;
+            if options.otp.enabled {
+                options.mfa.enabled = true;
+            }
+        }
+    }
+
+    // `onCollectionSaveExecute`: changing `authRule` invalidates every
+    // previously issued token by rotating the auth token secret.
+    let auth_rule_changed = match (
+        old.and_then(|old| old.options.as_auth().ok()),
+        new.options.as_auth().ok(),
+    ) {
+        (Some(old_options), Some(new_options)) => old_options.auth_rule != new_options.auth_rule,
+        _ => false,
+    };
+    if auth_rule_changed && let Ok(options) = new.options.as_auth_mut() {
+        options.rotate_auth_token_secret();
+    }
 }
 
 /// Deletes a collection table/view and its `_collections` row.

@@ -1588,9 +1588,10 @@ impl AuthOptions {
             if self.otp.length < 4 {
                 errors.push(
                     ValidationError::new(
-                        "validation_min_number_constraint",
-                        "Must be greater or equal than 4.",
+                        "validation_min_greater_equal_than_required",
+                        "Must be no less than 4.",
                     )
+                    .with_params([("threshold", json!(4))])
                     .at("options.otp.length"),
                 );
             }

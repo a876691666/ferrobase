@@ -95,6 +95,19 @@ pub(crate) async fn with_password(
 
     let expand_spec = query_param(&request, "expand");
     let superuser_ip_ok = crate::auth::superuser_ip_allowed(&app, &request);
+    // Go binds the password-auth request context before loading the record and
+    // passes the request info (query/headers/body) to the `authRule` check.
+    let request_info = crate::records::RequestInfo::from_http(
+        &request,
+        crate::records::REQUEST_CONTEXT_PASSWORD_AUTH,
+    );
+    let client_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
+    let user_agent = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
 
     // PocketBase's `checkMFA` reads the id from the query string first and
     // falls back to the body (which is parsed below).
@@ -104,6 +117,7 @@ pub(crate) async fn with_password(
         return ApiError::bad_request("An error occurred while loading the submitted data.")
             .into_response();
     };
+    let request_info = request_info.with_body(body.clone());
 
     let identity = body
         .get("identity")
@@ -142,9 +156,40 @@ pub(crate) async fn with_password(
 
     let mut identity_fields = options.password_auth.identity_fields.clone();
     if !identity_field.is_empty() {
+        if identity_field.len() > 255 {
+            let mut data = serde_json::Map::new();
+            data.insert(
+                "identityField".to_owned(),
+                json!({
+                    "code": "validation_length_out_of_range",
+                    "message": "The length must be between 1 and 255.",
+                    "params": {"min": 1, "max": 255},
+                }),
+            );
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "An error occurred while validating the submitted data.",
+                Value::Object(data),
+            )
+            .into_response();
+        }
         if !identity_fields.iter().any(|field| field == identity_field) {
-            return ApiError::bad_request("An error occurred while validating the submitted data.")
-                .into_response();
+            // Go's `validation.In`: `validation_in_invalid` /
+            // "Must be a valid value.".
+            let mut data = serde_json::Map::new();
+            data.insert(
+                "identityField".to_owned(),
+                json!({
+                    "code": "validation_in_invalid",
+                    "message": "Must be a valid value.",
+                }),
+            );
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "An error occurred while validating the submitted data.",
+                Value::Object(data),
+            )
+            .into_response();
         }
         identity_fields = vec![identity_field.to_owned()];
     } else if identity_fields.len() > 1
@@ -200,6 +245,21 @@ pub(crate) async fn with_password(
             .into_response();
     }
 
+    // Go's `recordAuthResponse` enforces `authRule` before MFA/login alerts.
+    if let Err(error) = ensure_auth_rule(
+        &app,
+        &collection,
+        &record_id,
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
+    // MFA: the OTP is the second factor when a matching `mfaId` is supplied;
+    // otherwise PocketBase starts a new MFA session and answers `401 {mfaId}`.
     let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
         Ok(mfa_id) => mfa_id,
         Err(error) => return error.into_response(),
@@ -221,6 +281,20 @@ pub(crate) async fn with_password(
         }
         Ok(None) => {}
         Err(error) => return error.into_response(),
+    }
+
+    // Go's `recordAuthResponse` tracks the origin and sends the new-location
+    // alert after the MFA step and before writing the response.
+    if let Err(error) = crate::auth_origins::track_auth_alert(
+        &app,
+        &collection,
+        &record_id,
+        &client_ip,
+        &user_agent,
+    )
+    .await
+    {
+        tracing::warn!(%error, "failed to track auth origin");
     }
 
     match issue_response(&app, &collection, &record_id, expand_spec.as_deref()).await {
@@ -269,6 +343,23 @@ pub(crate) async fn refresh(
     }
 
     let expand_spec = query_param(&request, "expand");
+    // Go's `recordAuthRefresh` re-runs `recordAuthResponse`, which enforces the
+    // collection `authRule` (a valid token is not enough after the record stops
+    // satisfying it, e.g. an unverified user).
+    let request_info =
+        crate::records::RequestInfo::from_http(&request, crate::records::REQUEST_CONTEXT_DEFAULT);
+    if let Err(error) = ensure_auth_rule(
+        &app,
+        &collection,
+        &auth.record.id,
+        Some(&auth),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
+
     let token = auth.token.clone();
     let refreshable = jwt::verify_unverified(&token, ferrobase_auth::now_unix())
         .ok()
@@ -455,6 +546,50 @@ pub(crate) fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> 
         return None;
     }
     Some(collection)
+}
+
+/// Enforces the auth collection `authRule` like Go's `recordAuthResponse`.
+///
+/// `CanAccessRecord` semantics: superusers bypass, a `nil` rule denies every
+/// non-superuser, an empty rule allows everyone, and any other rule must match
+/// the authenticated record under the request's macros.
+pub(crate) async fn ensure_auth_rule(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&crate::records::RequestInfo>,
+) -> Result<(), ApiError> {
+    if auth.is_some_and(|auth| auth.record.is_superuser()) {
+        return Ok(());
+    }
+
+    let rule = collection
+        .options
+        .as_auth()
+        .ok()
+        .and_then(|options| options.auth_rule.clone());
+
+    let allowed = match rule {
+        None => false,
+        Some(rule) if rule.is_empty() => true,
+        Some(rule) => {
+            crate::records::record_satisfies_rule(app, collection, record_id, &rule, auth, request)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "authRule evaluation failed");
+                    false
+                })
+        }
+    };
+
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "The request doesn't satisfy the collection requirements to authenticate.",
+        ))
+    }
 }
 
 pub(crate) fn missing_auth_collection() -> Response {

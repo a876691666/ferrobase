@@ -813,44 +813,21 @@ async fn set_verified(
     record: &TokenRecord,
     reset_password: bool,
 ) -> Result<(), String> {
-    let table = quote_identifier(&collection.name);
-    let now = now_timestamp();
-    let id = record.id.clone();
+    let mut assignments: Vec<(&str, SqlValue)> = vec![("verified", SqlValue::Integer(1))];
 
     if reset_password {
         let password = ferrobase_auth::random::random_string(30);
         let hash = hash_password_with_cost(&password, password_cost(collection))
             .map_err(|error| error.to_string())?;
         let token_key = ferrobase_auth::random::random_string(50);
-        let sql = format!(
-            "UPDATE {table} SET `verified` = 1, `password` = ?1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
-        );
-        let values = [
-            SqlValue::Text(hash),
-            SqlValue::Text(token_key),
-            SqlValue::Text(now),
-            SqlValue::Text(id),
-        ];
-        let result = app
-            .db()
-            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-            .await
-            .map(|_| ());
-        if result.is_ok() {
-            // Go's save hook detaches the live realtime clients of a record
-            // whose token key changed.
-            crate::records::unset_clients_auth_for_record(app, collection, &record.id);
-        }
-        result.map_err(|error| error.to_string())
-    } else {
-        let sql = format!("UPDATE {table} SET `verified` = 1, `updated` = ?1 WHERE `id` = ?2");
-        let values = [SqlValue::Text(now), SqlValue::Text(id)];
-        app.db()
-            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        assignments.push(("password", SqlValue::Text(hash)));
+        assignments.push(("tokenKey", SqlValue::Text(token_key)));
     }
+    if collection.field("updated").is_some() {
+        assignments.push(("updated", SqlValue::Text(now_timestamp())));
+    }
+
+    update_auth_record(app, collection, &record.id, assignments).await
 }
 
 /// `SetPassword` + Save: rotates `tokenKey`, and marks the record verified when
@@ -865,28 +842,15 @@ async fn set_password(
         .map_err(|error| error.to_string())?;
     let token_key = ferrobase_auth::random::random_string(50);
     let verified = record.verified || record.claim_email == record.email;
-    let now = now_timestamp();
-    let table = quote_identifier(&collection.name);
-    let id = record.id.clone();
-    let sql = format!(
-        "UPDATE {table} SET `password` = ?1, `tokenKey` = ?2, `verified` = ?3, `updated` = ?4 WHERE `id` = ?5"
-    );
-    let values = [
-        SqlValue::Text(hash),
-        SqlValue::Text(token_key),
-        SqlValue::Integer(i64::from(verified)),
-        SqlValue::Text(now),
-        SqlValue::Text(id),
+    let mut assignments: Vec<(&str, SqlValue)> = vec![
+        ("password", SqlValue::Text(hash)),
+        ("tokenKey", SqlValue::Text(token_key)),
+        ("verified", SqlValue::Integer(i64::from(verified))),
     ];
-    let result = app
-        .db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-        .await
-        .map(|_| ());
-    if result.is_ok() {
-        crate::records::unset_clients_auth_for_record(app, collection, &record.id);
+    if collection.field("updated").is_some() {
+        assignments.push(("updated", SqlValue::Text(now_timestamp())));
     }
-    result.map_err(|error| error.to_string())
+    update_auth_record(app, collection, &record.id, assignments).await
 }
 
 /// `SetEmail` + `SetVerified(true)` + Save (rotates `tokenKey` on email change).
@@ -897,25 +861,45 @@ async fn set_email(
     new_email: &str,
 ) -> Result<(), String> {
     let token_key = ferrobase_auth::random::random_string(50);
-    let now = now_timestamp();
-    let table = quote_identifier(&collection.name);
-    let id = record.id.clone();
-    let sql = format!(
-        "UPDATE {table} SET `email` = ?1, `verified` = 1, `tokenKey` = ?2, `updated` = ?3 WHERE `id` = ?4"
-    );
-    let values = [
-        SqlValue::Text(new_email.to_owned()),
-        SqlValue::Text(token_key),
-        SqlValue::Text(now),
-        SqlValue::Text(id),
+    let mut assignments: Vec<(&str, SqlValue)> = vec![
+        ("email", SqlValue::Text(new_email.to_owned())),
+        ("verified", SqlValue::Integer(1)),
+        ("tokenKey", SqlValue::Text(token_key)),
     ];
+    if collection.field("updated").is_some() {
+        assignments.push(("updated", SqlValue::Text(now_timestamp())));
+    }
+    update_auth_record(app, collection, &record.id, assignments).await
+}
+
+/// Applies a partial auth-record UPDATE, including `updated` only when the
+/// collection declares the autodate field.
+///
+/// Go resolves `updated` through the collection fields; auth collections
+/// without `created`/`updated` autodate columns are legal and must keep working
+/// (hard-coding `updated` used to break verification/reset/email change).
+async fn update_auth_record(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    assignments: Vec<(&str, SqlValue)>,
+) -> Result<(), String> {
+    let table = quote_identifier(&collection.name);
+    let sets = assignments
+        .iter()
+        .map(|(column, _)| format!("`{column}` = ?"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("UPDATE {table} SET {sets} WHERE `id` = ?");
+    let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
+    values.push(SqlValue::Text(record_id.to_owned()));
     let result = app
         .db()
         .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map(|_| ());
     if result.is_ok() {
-        crate::records::unset_clients_auth_for_record(app, collection, &record.id);
+        crate::records::unset_clients_auth_for_record(app, collection, record_id);
     }
     result.map_err(|error| error.to_string())
 }
@@ -1021,6 +1005,15 @@ fn password_field_error(collection: &Collection, password: &str) -> Option<Value
         return None;
     }
     let options = field.as_password().ok()?;
+    // Go's password field keeps the bcrypt error for >72-byte plain values and
+    // `ValidateValue` surfaces it before the rune length check (the API renders
+    // a plain error as `validation_invalid_value` / "Invalid value.").
+    if password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES {
+        return Some(validation_item(
+            "validation_invalid_value",
+            "Invalid value.",
+        ));
+    }
     let length = i64::try_from(password.chars().count()).unwrap_or(i64::MAX);
     if options.min > 0 && length < options.min {
         return Some(validation_item(
