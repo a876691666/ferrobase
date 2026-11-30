@@ -669,3 +669,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   such expansions are omitted (fail-closed); indirect `_via_` expands and
   Go's `autoResolveRecordsFlags` (hidden fields/email visibility for
   superusers) are still unimplemented.
+
+## 2026-11-30 — missing collection response parity
+
+- `/api/collections/{unknown}/records` now returns Go's
+  `404 {"data":{},"message":"Missing collection context.","status":404}` instead
+  of the generic "requested resource wasn't found" envelope.

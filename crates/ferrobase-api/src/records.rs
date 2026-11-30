@@ -24,6 +24,15 @@ const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
 const MAX_PER_PAGE: usize = 500;
 
+fn missing_collection_context() -> Response {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "Missing collection context.",
+        json!({}),
+    )
+    .into_response()
+}
+
 /// `/api/collections/{collection}/records`
 pub(crate) async fn root(
     State(app): State<Arc<App>>,
@@ -31,7 +40,7 @@ pub(crate) async fn root(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return ApiError::not_found().into_response();
+        return missing_collection_context();
     };
 
     match *request.method() {
@@ -49,7 +58,7 @@ pub(crate) async fn item(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return ApiError::not_found().into_response();
+        return missing_collection_context();
     };
 
     match *request.method() {
