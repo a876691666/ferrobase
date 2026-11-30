@@ -59,9 +59,10 @@ pub(crate) async fn visible_record(
     collection: &Collection,
     record: &Map<String, Value>,
     auth: Option<&AuthContext>,
+    request: Option<&crate::records::RequestInfo>,
 ) -> Map<String, Value> {
     let records = std::slice::from_ref(record);
-    visible_records(app, collection, records, auth)
+    visible_records(app, collection, records, auth, request)
         .await
         .pop()
         .unwrap_or_default()
@@ -76,11 +77,12 @@ pub(crate) async fn visible_records(
     collection: &Collection,
     records: &[Map<String, Value>],
     auth: Option<&AuthContext>,
+    request: Option<&crate::records::RequestInfo>,
 ) -> Vec<Map<String, Value>> {
     let is_superuser = is_superuser(auth);
 
     if !is_superuser && is_auth_collection(collection) {
-        let managed = managed_ids(app, collection, records, auth).await;
+        let managed = managed_ids(app, collection, records, auth, request).await;
         return records
             .iter()
             .map(|record| {
@@ -218,6 +220,7 @@ async fn managed_ids(
     collection: &Collection,
     records: &[Map<String, Value>],
     auth: Option<&AuthContext>,
+    request: Option<&crate::records::RequestInfo>,
 ) -> HashSet<String> {
     let Some(auth) = auth else {
         return HashSet::new();
@@ -242,7 +245,7 @@ async fn managed_ids(
         return HashSet::new();
     }
 
-    match crate::records::managed_record_ids(app, collection, &ids, Some(auth)).await {
+    match crate::records::managed_record_ids(app, collection, &ids, Some(auth), request).await {
         Ok(managed) => managed,
         Err(error) => {
             tracing::warn!(%error, "failed to evaluate the auth collection manage rule");

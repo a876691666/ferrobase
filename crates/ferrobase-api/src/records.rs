@@ -8,6 +8,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_filter::FilterError;
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -23,6 +24,104 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
 const MAX_PER_PAGE: usize = 500;
+
+/// Go's `RequestInfoContextDefault`: the `@request.context` value of every
+/// normal API request.
+const REQUEST_CONTEXT_DEFAULT: &str = "default";
+/// Go's `RequestInfoContextExpand`: set inside relation expansion.
+const REQUEST_CONTEXT_EXPAND: &str = "expand";
+/// Go's `RequestInfoContextRealtime`: set for realtime subscription checks.
+const REQUEST_CONTEXT_REALTIME: &str = "realtime";
+
+/// Go's default client-filter error message.
+///
+/// `searchProvider.Parse` errors are wrapped with `e.BadRequestError("", err)`,
+/// whose empty message is normalized to this generic string (the detail is
+/// never exposed, including for hidden/non-filterable fields).
+const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your request.";
+
+/// The HTTP request data available to `@request.*` rule macros.
+///
+/// Mirrors PocketBase's `core.RequestInfo` for the fields the filter resolver
+/// consumes: method, context, headers (snake_case normalized), the first value
+/// of every query param and the submitted body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestInfo {
+    pub(crate) method: Option<String>,
+    pub(crate) context: String,
+    pub(crate) headers: std::collections::BTreeMap<String, String>,
+    pub(crate) query: std::collections::BTreeMap<String, String>,
+    pub(crate) body: Option<Map<String, Value>>,
+}
+
+impl RequestInfo {
+    /// Captures the method, headers and query of a real HTTP request.
+    pub(crate) fn from_http(request: &Request, context: &str) -> Self {
+        let mut headers = std::collections::BTreeMap::new();
+        for (name, value) in request.headers() {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            headers
+                .entry(normalize_header_name(name.as_str()))
+                .or_insert_with(|| value.to_owned());
+        }
+        let mut query = std::collections::BTreeMap::new();
+        if let Some(raw) = request.uri().query() {
+            for (key, value) in query_pairs(raw) {
+                query.entry(key).or_insert(value);
+            }
+        }
+        Self {
+            method: Some(request.method().as_str().to_owned()),
+            context: context.to_owned(),
+            headers,
+            query,
+            body: None,
+        }
+    }
+
+    /// Captures the mock `GET` request Go builds for subscription access
+    /// checks (`realtimeCanAccessRecord`).
+    pub(crate) fn from_subscription(options: &ferrobase_realtime::SubscriptionOptions) -> Self {
+        Self {
+            method: Some("GET".to_owned()),
+            context: REQUEST_CONTEXT_REALTIME.to_owned(),
+            headers: options.headers.clone(),
+            query: options.query.clone(),
+            body: None,
+        }
+    }
+
+    /// Binds the submitted request body (`@request.body.*`).
+    #[must_use]
+    pub(crate) fn with_body(mut self, body: Map<String, Value>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Returns a copy evaluated in another request context.
+    #[must_use]
+    pub(crate) fn in_context(&self, context: &str) -> Self {
+        let mut clone = self.clone();
+        clone.context = context.to_owned();
+        clone
+    }
+}
+
+/// Go's header normalization (`inflector.Snakecase`): `X-Token` becomes
+/// `x_token`.
+fn normalize_header_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch == '-' {
+                '_'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
 
 fn missing_collection_context() -> Response {
     ApiError::new(
@@ -82,6 +181,7 @@ async fn list(
 
     let query = request.uri().query().unwrap_or_default();
     let params = query_pairs(query);
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let page: usize = param(&params, "page")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
@@ -94,10 +194,12 @@ async fn list(
     // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
     // not reference the superuser-only request macros.
     if !is_superuser(auth.as_ref()) {
-        for field in ["@collection.", "@request."] {
-            if param(&params, "filter").is_some_and(|value| value.contains(field)) {
-                return ApiError::forbidden(format!("Only superusers can filter by {field}"))
-                    .into_response();
+        for rule_param in ["filter", "sort"] {
+            for field in ["@collection.", "@request."] {
+                if param(&params, rule_param).is_some_and(|value| value.contains(field)) {
+                    return ApiError::forbidden(format!("Only superusers can filter by {field}"))
+                        .into_response();
+                }
             }
         }
     }
@@ -112,7 +214,13 @@ async fn list(
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match compile_rule(&collection, collections.as_slice(), rule, auth.as_ref()) {
+        match compile_rule(
+            &collection,
+            collections.as_slice(),
+            rule,
+            auth.as_ref(),
+            Some(&request_info),
+        ) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
@@ -122,12 +230,21 @@ async fn list(
     }
 
     if let Some(filter) = param(&params, "filter").filter(|value| !value.is_empty()) {
-        match compile_expression(&collection, collections.as_slice(), filter, auth.as_ref()) {
+        // Client filters/sorts may not reference hidden fields unless the
+        // caller is a superuser (Go's `SetAllowHiddenFields(false)`).
+        match compile_client_filter(
+            &collection,
+            collections.as_slice(),
+            filter,
+            auth.as_ref(),
+            &request_info,
+            is_superuser(auth.as_ref()),
+        ) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
             }
-            Err(error) => return ApiError::bad_request(error).into_response(),
+            Err(error) => return error.into_response(),
         }
     }
 
@@ -142,7 +259,11 @@ async fn list(
     let fields_spec = param(&params, "fields").cloned();
     let skip_total = param(&params, "skipTotal")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let sort = record_sort(&collection, param(&params, "sort").map(String::as_str));
+    let sort_param = param(&params, "sort").map(String::as_str);
+    if let Err(error) = check_client_sort(&collection, sort_param, auth.as_ref()) {
+        return error.into_response();
+    }
+    let sort = record_sort(&collection, sort_param);
     let offset = (page - 1).saturating_mul(per_page);
     let select_sql = format!(
         "SELECT * FROM {table}{where_sql} ORDER BY {sort} LIMIT {per_page} OFFSET {offset}"
@@ -187,15 +308,28 @@ async fn list(
             }
             if let Some(spec) = expand_spec.as_deref() {
                 for item in &mut items {
-                    expand_record(&app, &collection, item, spec, auth.as_ref()).await;
+                    expand_record(
+                        &app,
+                        &collection,
+                        item,
+                        spec,
+                        auth.as_ref(),
+                        Some(&request_info),
+                    )
+                    .await;
                 }
             }
             // Apply the hidden-field/emailVisibility rules before `fields`
             // picking so a hidden field can never be requested back into the
             // response.
-            let mut items =
-                crate::record_visibility::visible_records(&app, &collection, &items, auth.as_ref())
-                    .await;
+            let mut items = crate::record_visibility::visible_records(
+                &app,
+                &collection,
+                &items,
+                auth.as_ref(),
+                Some(&request_info),
+            )
+            .await;
             if let Some(spec) = fields_spec.as_deref() {
                 for item in &mut items {
                     match pick_fields(&Value::Object(item.clone()), spec) {
@@ -237,6 +371,7 @@ async fn view(
         return only_superusers().into_response();
     }
 
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let expand_spec = query_param(&request, "expand");
     let fields_spec = query_param(&request, "fields");
     let table = quote_identifier(&collection.name);
@@ -249,6 +384,7 @@ async fn view(
             collections.as_slice(),
             collection.view_rule.as_deref(),
             auth.as_ref(),
+            Some(&request_info),
         ) {
             Ok((sql, params)) => {
                 if sql.is_empty() {
@@ -277,11 +413,24 @@ async fn view(
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
+                expand_record(
+                    &app,
+                    &collection,
+                    &mut record,
+                    spec,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await;
             }
-            record =
-                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
-                    .await;
+            record = crate::record_visibility::visible_record(
+                &app,
+                &collection,
+                &record,
+                auth.as_ref(),
+                Some(&request_info),
+            )
+            .await;
             if let Some(spec) = fields_spec.as_deref() {
                 match pick_fields(&Value::Object(record.clone()), spec) {
                     Ok(Value::Object(picked)) => record = picked,
@@ -324,10 +473,14 @@ async fn create(
 
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    // Go's `recordCreate` binds the submitted data to `RequestInfo.Body`
+    // before evaluating the create rule.
+    let request_info = request_info.with_body(raw.clone());
 
     let raw = prepare_input(&collection, raw, superuser);
     if !superuser {
@@ -395,7 +548,15 @@ async fn create(
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
+                expand_record(
+                    &app,
+                    &collection,
+                    &mut record,
+                    spec,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await;
             }
             broadcast_record(
                 &app,
@@ -404,9 +565,14 @@ async fn create(
                 ferrobase_realtime::RecordAction::Create,
             )
             .await;
-            let record =
-                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
-                    .await;
+            let record = crate::record_visibility::visible_record(
+                &app,
+                &collection,
+                &record,
+                auth.as_ref(),
+                Some(&request_info),
+            )
+            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::internal("Something went wrong while processing your request.")
@@ -432,10 +598,14 @@ async fn update(
 
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    // Go's `recordUpdate` binds the submitted patch to `RequestInfo.Body`
+    // before evaluating the update rule.
+    let request_info = request_info.with_body(raw.clone());
 
     let table = quote_identifier(&collection.name);
     let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
@@ -469,7 +639,16 @@ async fn update(
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
+        match record_satisfies_rule(
+            &app,
+            &collection,
+            &id,
+            rule,
+            auth.as_ref(),
+            Some(&request_info),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return ApiError::not_found().into_response(),
             Err(error) => return ApiError::bad_request(error).into_response(),
@@ -529,7 +708,15 @@ async fn update(
             record.insert("collectionName".to_owned(), json!(collection.name));
             cleanup_replaced_files(&app, &collection, &id, &existing_files, &record).await;
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
+                expand_record(
+                    &app,
+                    &collection,
+                    &mut record,
+                    spec,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await;
             }
             broadcast_record(
                 &app,
@@ -538,9 +725,14 @@ async fn update(
                 ferrobase_realtime::RecordAction::Update,
             )
             .await;
-            let record =
-                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
-                    .await;
+            let record = crate::record_visibility::visible_record(
+                &app,
+                &collection,
+                &record,
+                auth.as_ref(),
+                Some(&request_info),
+            )
+            .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -793,13 +985,24 @@ async fn delete(
         return only_superusers().into_response();
     }
 
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+
     if !is_superuser(auth.as_ref())
         && let Some(rule) = collection
             .delete_rule
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
+        match record_satisfies_rule(
+            &app,
+            &collection,
+            &id,
+            rule,
+            auth.as_ref(),
+            Some(&request_info),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return ApiError::not_found().into_response(),
             Err(error) => return ApiError::bad_request(error).into_response(),
@@ -889,9 +1092,11 @@ pub(crate) async fn record_satisfies_rule(
     id: &str,
     rule: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<bool, String> {
     let collections = app.collections();
-    let (rule_sql, values) = compile_expression(collection, collections.as_slice(), rule, auth)?;
+    let (rule_sql, values) =
+        compile_expression(collection, collections.as_slice(), rule, auth, request)?;
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
 }
 
@@ -905,6 +1110,7 @@ pub(crate) async fn managed_record_ids(
     collection: &Collection,
     ids: &[String],
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<std::collections::HashSet<String>, String> {
     let rule = collection
         .options
@@ -922,7 +1128,7 @@ pub(crate) async fn managed_record_ids(
 
     let collections = app.collections();
     let (rule_sql, mut values) =
-        compile_expression(collection, collections.as_slice(), &rule, auth)?;
+        compile_expression(collection, collections.as_slice(), &rule, auth, request)?;
     values.extend(ids.iter().cloned().map(SqlValue::Text));
     let placeholders = vec!["?"; ids.len()].join(", ");
     let table = quote_identifier(&collection.name);
@@ -952,17 +1158,13 @@ async fn record_satisfies_rule_with_options(
     options: &ferrobase_realtime::SubscriptionOptions,
 ) -> Result<bool, String> {
     let collections = app.collections();
-    let (rule_sql, values) = compile_expression_with_request(
+    let request_info = RequestInfo::from_subscription(options);
+    let (rule_sql, values) = compile_expression(
         collection,
         collections.as_slice(),
         rule,
         auth,
-        "realtime",
-        Some(RuleRequest {
-            method: Some("GET"),
-            headers: Some(&options.headers),
-            query: Some(&options.query),
-        }),
+        Some(&request_info),
     )?;
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
 }
@@ -982,17 +1184,13 @@ async fn record_satisfies_filter(
     options: &ferrobase_realtime::SubscriptionOptions,
 ) -> Result<bool, String> {
     let collections = app.collections();
-    let (filter_sql, values) = compile_expression_with_request(
+    let request_info = RequestInfo::from_subscription(options);
+    let (filter_sql, values) = compile_expression(
         collection,
         collections.as_slice(),
         filter,
         auth,
-        "realtime",
-        Some(RuleRequest {
-            method: Some("GET"),
-            headers: Some(&options.headers),
-            query: Some(&options.query),
-        }),
+        Some(&request_info),
     )?;
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
@@ -1024,8 +1222,9 @@ fn compile_rule(
     collections: &[Collection],
     rule: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    compile_expression(collection, collections, rule, auth)
+    compile_expression(collection, collections, rule, auth, request)
 }
 
 /// Compiles a rule or `?filter=` expression with the schema-aware resolver.
@@ -1034,79 +1233,123 @@ fn compile_rule(
 /// `@collection.*` joins and `@request.auth.*` relation paths are compiled to
 /// correlated `EXISTS` subqueries, so the surrounding query needs no extra
 /// joins and returns no duplicate rows.
+///
+/// The request's `context` is bound to `@request.context` (`"default"` for
+/// normal API requests, `"expand"` for relation expansion and `"realtime"` for
+/// subscriptions). Collection rules always allow hidden fields.
 fn compile_expression(
     collection: &Collection,
     collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    compile_expression_with_context(collection, collections, expression, auth, "")
+    let context = request.map_or(REQUEST_CONTEXT_DEFAULT, |info| info.context.as_str());
+    compile_with_options(
+        collection,
+        collections,
+        expression,
+        auth,
+        request,
+        context,
+        true,
+    )
+    .map_err(|error| error.to_string())
 }
 
-/// Compiles a filter/rule expression, binding `@request.context` to the
-/// supplied value.
+/// Compiles a client `?filter=` parameter.
 ///
-/// PocketBase evaluates collection rules against a request info whose
-/// `Context` is empty for normal API requests and `"expand"` for relation
-/// expansion (see `expandFetch` in `apis/record_helpers.go`).
-fn compile_expression_with_context(
+/// Go constructs the resolver with `allowHiddenFields=true` for rules and then
+/// calls `SetAllowHiddenFields(requestInfo.HasSuperuserAuth())` right before
+/// parsing `?filter=`/`?sort=`. A hidden field therefore makes the whole
+/// request fail with the generic 400 envelope (the resolver detail is never
+/// exposed).
+fn compile_client_filter(
     collection: &Collection,
     collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
-    request_context: &str,
-) -> Result<(String, Vec<SqlValue>), String> {
-    let auth = auth.map(|auth| FilterAuth {
-        collection_id: auth.record.collection_id.clone(),
-        record_id: auth.record.id.clone(),
-    });
-    let compiled = FilterCompiler::new(collections, collection)
-        .with_auth(auth)
-        .with_context(request_context)
-        .compile(expression)
-        .map_err(|err| err.to_string())?;
-    Ok((
-        compiled.sql,
-        compiled.params.into_iter().map(json_to_sql).collect(),
-    ))
+    request: &RequestInfo,
+    allow_hidden_fields: bool,
+) -> Result<(String, Vec<SqlValue>), ApiError> {
+    compile_with_options(
+        collection,
+        collections,
+        expression,
+        auth,
+        Some(request),
+        REQUEST_CONTEXT_DEFAULT,
+        allow_hidden_fields,
+    )
+    .map_err(client_filter_error)
 }
 
-/// Mock request data available to `@request.*` rule macros.
-#[derive(Debug, Clone, Copy, Default)]
-struct RuleRequest<'a> {
-    /// `@request.method`; `None` leaves the macro unbound.
-    method: Option<&'a str>,
-    /// `@request.headers.<name>`.
-    headers: Option<&'a std::collections::BTreeMap<String, String>>,
-    /// `@request.query.<name>`.
-    query: Option<&'a std::collections::BTreeMap<String, String>>,
+fn client_filter_error(error: FilterError) -> ApiError {
+    match error {
+        // PocketBase wraps the resolver error with an empty `BadRequestError`
+        // message, which is normalized to the generic text.
+        FilterError::NonFilterableField { .. } => ApiError::bad_request(GENERIC_BAD_REQUEST),
+        other => ApiError::bad_request(other.to_string()),
+    }
 }
 
-fn compile_expression_with_request(
+/// Rejects client `?sort=` fields the viewer may not filter by.
+///
+/// Go resolves every sort field with the same resolver instance that parsed the
+/// filter, so hidden fields are rejected for non-superusers exactly like hidden
+/// filter fields.
+fn check_client_sort(
+    collection: &Collection,
+    sort: Option<&str>,
+    auth: Option<&AuthContext>,
+) -> Result<(), ApiError> {
+    if is_superuser(auth) {
+        return Ok(());
+    }
+    let Some(sort) = sort else {
+        return Ok(());
+    };
+    for field in sort.split(',') {
+        let name = field.trim().trim_start_matches(['+', '-']);
+        if name.is_empty() {
+            continue;
+        }
+        if collection.field(name).is_some_and(|field| field.hidden) {
+            return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+        }
+    }
+    Ok(())
+}
+
+/// Shared resolver construction for rules and client filters.
+fn compile_with_options(
     collection: &Collection,
     collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
     request_context: &str,
-    request: Option<RuleRequest<'_>>,
-) -> Result<(String, Vec<SqlValue>), String> {
+    allow_hidden_fields: bool,
+) -> Result<(String, Vec<SqlValue>), FilterError> {
     let auth = auth.map(|auth| FilterAuth {
         collection_id: auth.record.collection_id.clone(),
         record_id: auth.record.id.clone(),
     });
     let mut compiler = FilterCompiler::new(collections, collection)
         .with_auth(auth)
-        .with_context(request_context);
+        .with_context(request_context)
+        .with_allow_hidden_fields(allow_hidden_fields);
     if let Some(request) = request {
         compiler = compiler.with_request(
-            request.method.map(str::to_owned),
-            request.headers.cloned().unwrap_or_default(),
-            request.query.cloned().unwrap_or_default(),
+            request.method.clone(),
+            request.headers.clone(),
+            request.query.clone(),
         );
+        if let Some(body) = request.body.clone() {
+            compiler = compiler.with_body(body);
+        }
     }
-    let compiled = compiler
-        .compile(expression)
-        .map_err(|err| err.to_string())?;
+    let compiled = compiler.compile(expression)?;
     Ok((
         compiled.sql,
         compiled.params.into_iter().map(json_to_sql).collect(),
@@ -1118,11 +1361,12 @@ fn rule_clause(
     collections: &[Collection],
     rule: Option<&str>,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<(String, Vec<SqlValue>), String> {
     match rule {
         None => Ok((String::new(), Vec::new())),
         Some("") => Ok((String::new(), Vec::new())),
-        Some(rule) => compile_expression(collection, collections, rule, auth),
+        Some(rule) => compile_expression(collection, collections, rule, auth, request),
     }
 }
 
@@ -1881,17 +2125,35 @@ async fn subscription_record_data(
 ) -> Value {
     let mut record = record.clone();
     record.remove("expand");
+    // Realtime rules/filters/expansion see the subscription's mock request
+    // (`GET`, headers and query options, `context = "realtime"`).
+    let request_info = RequestInfo::from_subscription(options);
 
     if let Some(expand) = options.query.get("expand").filter(|spec| !spec.is_empty()) {
         // Subscription expansion enforces the target view rule against the
         // subscription client's auth, exactly like HTTP request expansion.
-        expand_record(app, collection, &mut record, expand, auth).await;
+        expand_record(
+            app,
+            collection,
+            &mut record,
+            expand,
+            auth,
+            Some(&request_info),
+        )
+        .await;
     }
 
     // Apply the same hidden-field/emailVisibility rules as the HTTP record
     // endpoints. The subscription's auth decides what this client may see, so
     // a hidden field or another user's email can never leak through SSE.
-    let record = crate::record_visibility::visible_record(app, collection, &record, auth).await;
+    let record = crate::record_visibility::visible_record(
+        app,
+        collection,
+        &record,
+        auth,
+        Some(&request_info),
+    )
+    .await;
     let value = Value::Object(record);
 
     match options.query.get("fields").filter(|spec| !spec.is_empty()) {
@@ -1911,9 +2173,15 @@ pub(crate) async fn expand_record(
     record: &mut Map<String, Value>,
     spec: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) {
+    // Go's `expandFetch` evaluates the target view rules with a shallow clone
+    // of the request info whose context is `"expand"`.
+    let request = request.map(|info| info.in_context(REQUEST_CONTEXT_EXPAND));
     for path in normalize_expands(spec) {
-        if let Err(error) = expand_path(app, collection, record, &path, auth, 1).await {
+        if let Err(error) =
+            expand_path(app, collection, record, &path, auth, request.as_ref(), 1).await
+        {
             // Go records the failed expand and leaves the relation out of the
             // `expand` payload (a failed view-rule check must never leak the
             // target records).
@@ -1954,6 +2222,7 @@ async fn expand_path(
     record: &mut Map<String, Value>,
     path: &str,
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
     recursion_level: usize,
 ) -> Result<(), String> {
     if path.is_empty() || recursion_level > MAX_NESTED_RELS {
@@ -1990,7 +2259,7 @@ async fn expand_path(
     // Go's `expandFetch`: superusers bypass the target view rule; a nil rule
     // denies everyone else; an empty rule is public; otherwise the rule is
     // AND-ed into the target query.
-    let view_rule = expand_view_rule(&target, app.collections().as_slice(), auth)?;
+    let view_rule = expand_view_rule(&target, app.collections().as_slice(), auth, request)?;
 
     let value = record.get(field_name).cloned().unwrap_or(Value::Null);
     let relation_ids: Vec<String> = match value {
@@ -2052,6 +2321,7 @@ async fn expand_path(
                 row,
                 nested,
                 auth,
+                request,
                 recursion_level + 1,
             ))
             .await?;
@@ -2070,7 +2340,7 @@ async fn expand_path(
         };
         row.insert("collectionId".to_owned(), json!(target.id));
         row.insert("collectionName".to_owned(), json!(target.name));
-        let row = crate::record_visibility::visible_record(app, &target, &row, auth).await;
+        let row = crate::record_visibility::visible_record(app, &target, &row, auth, request).await;
         by_id.insert(id, row);
     }
 
@@ -2099,6 +2369,7 @@ fn expand_view_rule(
     target: &Collection,
     collections: &[Collection],
     auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
 ) -> Result<Option<(String, Vec<SqlValue>)>, String> {
     if auth.is_some_and(|auth| auth.record.is_superuser()) {
         return Ok(None);
@@ -2110,7 +2381,15 @@ fn expand_view_rule(
         )),
         Some("") => Ok(None),
         Some(rule) => {
-            compile_expression_with_context(target, collections, rule, auth, "expand").map(Some)
+            // Even without an HTTP request the expansion still runs in the
+            // `"expand"` context (Go clones the request info and overrides the
+            // context).
+            let fallback = RequestInfo {
+                context: REQUEST_CONTEXT_EXPAND.to_owned(),
+                ..RequestInfo::default()
+            };
+            let request = request.unwrap_or(&fallback);
+            compile_expression(target, collections, rule, auth, Some(request)).map(Some)
         }
     }
 }
@@ -3558,14 +3837,14 @@ mod realtime_tests {
         )
         .await;
 
-        expand_record(&app, &articles, &mut allowed, "author", None).await;
+        expand_record(&app, &articles, &mut allowed, "author", None, None).await;
         assert_eq!(allowed["author"], "expand_alice_01", "the raw id is kept");
         let author = expanded_author(&allowed).expect("allowed author expansion");
         assert_eq!(author["id"], "expand_alice_01");
         assert_eq!(author["name"], "Alice");
         assert_eq!(author["collectionName"], "expand_rule_authors");
 
-        expand_record(&app, &articles, &mut denied, "author", None).await;
+        expand_record(&app, &articles, &mut denied, "author", None, None).await;
         assert!(
             expanded_author(&denied).is_none(),
             "a record the target view rule rejects must not be expanded: {denied:?}"
@@ -3610,15 +3889,16 @@ mod realtime_tests {
         )
         .await;
 
-        expand_record(&app, &articles, &mut article, "author", None).await;
+        expand_record(&app, &articles, &mut article, "author", None, None).await;
         assert_eq!(article["expand"]["author"]["name"], "Context");
 
-        // The same rule evaluated outside expansion sees an empty context.
+        // The same rule evaluated outside expansion sees the default context.
         let allowed = record_satisfies_rule(
             &app,
             &authors,
             "expand_ctx_auth1",
             "@request.context = 'expand'",
+            None,
             None,
         )
         .await
@@ -3699,6 +3979,7 @@ mod realtime_tests {
             &mut guest,
             "gated_author,private_author",
             None,
+            None,
         )
         .await;
         assert!(
@@ -3723,6 +4004,7 @@ mod realtime_tests {
             &mut user,
             "gated_author,private_author",
             Some(&member),
+            None,
         )
         .await;
         assert_eq!(user["expand"]["gated_author"]["name"], "Gated");
@@ -3738,6 +4020,7 @@ mod realtime_tests {
             &mut superuser,
             "gated_author,private_author",
             Some(&superuser_auth()),
+            None,
         )
         .await;
         assert_eq!(superuser["expand"]["gated_author"]["name"], "Gated");
@@ -3864,6 +4147,7 @@ mod realtime_tests {
             &mut record,
             "author.profile,comments.user",
             None,
+            None,
         )
         .await;
 
@@ -3884,7 +4168,15 @@ mod realtime_tests {
         // Go's normalizeExpands merges `author` into `author.profile`, so the
         // less specific path must not wipe the nested branch.
         let mut merged = article.clone();
-        expand_record(&app, &articles, &mut merged, "author,author.profile", None).await;
+        expand_record(
+            &app,
+            &articles,
+            &mut merged,
+            "author,author.profile",
+            None,
+            None,
+        )
+        .await;
         assert_eq!(
             merged["expand"]["author"]["expand"]["profile"]["bio"],
             "Rustacean"
@@ -3925,7 +4217,7 @@ mod realtime_tests {
         let mut record = root;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            expand_record(&app, &categories, &mut record, &spec, None),
+            expand_record(&app, &categories, &mut record, &spec, None, None),
         )
         .await
         .expect("a cyclic expand spec must terminate");
@@ -5209,5 +5501,336 @@ mod realtime_tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(stored["secret"], json!(""));
+    }
+
+    /// Builds a request with optional auth, extra headers and a JSON body.
+    fn http_request(
+        method: &str,
+        uri: &str,
+        authorization: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        match body {
+            Some(body) => builder
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request with json body"),
+            None => builder.body(axum::body::Body::empty()).expect("request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_rules_bind_request_headers_query_method_and_context() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let rule = "@request.method = 'GET' && @request.headers.x_token = 'let-me-in' \
+                    && @request.query.token = 'q1' && @request.context = 'default'";
+        let gate = save_collection(&app, {
+            let mut collection = base_collection("http_gate", vec![Field::text("title")]);
+            collection.list_rule = Some(rule.to_owned());
+            collection.view_rule = Some(rule.to_owned());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &gate,
+            json!({"id": "http_gate_001", "title": "guarded"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let list_uri = "/api/collections/http_gate/records?token=q1";
+
+        // Header (normalized from `X-Token` to `x_token`), query and method
+        // macros all bind to the real request.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                list_uri,
+                None,
+                &[("X-Token", "let-me-in")],
+                None,
+            ))
+            .await
+            .expect("allowed list request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert_eq!(body["items"][0]["id"], "http_gate_001");
+
+        // A mismatching header denies the rule (empty page, not a 403).
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                list_uri,
+                None,
+                &[("X-Token", "nope")],
+                None,
+            ))
+            .await
+            .expect("denied header request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_response(response).await["totalItems"], 0);
+
+        // A missing query param denies the rule too.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                "/api/collections/http_gate/records",
+                None,
+                &[("X-Token", "let-me-in")],
+                None,
+            ))
+            .await
+            .expect("denied query request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_response(response).await["totalItems"], 0);
+
+        // The view rule sees the same request macros.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                "/api/collections/http_gate/records/http_gate_001?token=q1",
+                None,
+                &[("X-Token", "let-me-in")],
+                None,
+            ))
+            .await
+            .expect("allowed view request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_response(response).await["title"], "guarded");
+
+        let response = router
+            .oneshot(http_request(
+                "GET",
+                "/api/collections/http_gate/records/http_gate_001?token=q1",
+                None,
+                &[("X-Token", "nope")],
+                None,
+            ))
+            .await
+            .expect("denied view request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn http_rules_bind_request_body_for_update_rule() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let gate = save_collection(&app, {
+            let mut collection = base_collection(
+                "body_gate",
+                vec![Field::text("title"), Field::text("status")],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.update_rule =
+                Some("@request.method = 'PATCH' && @request.body.status = 'approved'".to_owned());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &gate,
+            json!({"id": "bodygate0000001", "title": "doc", "status": "draft"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let uri = "/api/collections/body_gate/records/bodygate0000001";
+
+        // The submitted body is bound to `@request.body.*` while the rule is
+        // evaluated against the existing record row.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "PATCH",
+                uri,
+                None,
+                &[],
+                Some(json!({"status": "approved"})),
+            ))
+            .await
+            .expect("approved update request");
+        let status = response.status();
+        let body = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["status"], "approved");
+
+        // A non-matching body fails the rule (Go returns 404 for update rules).
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "PATCH",
+                uri,
+                None,
+                &[],
+                Some(json!({"status": "draft"})),
+            ))
+            .await
+            .expect("denied update request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // The rejected patch did not change the record.
+        let response = router
+            .oneshot(http_request("GET", uri, None, &[], None))
+            .await
+            .expect("view after denied update");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_response(response).await["status"], "approved");
+    }
+
+    #[tokio::test]
+    async fn client_filters_and_sorts_reject_hidden_fields_but_rules_do_not() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let members = save_collection(&app, {
+            let mut collection = Collection::new_auth("hidden_users");
+            collection.add_field(Field::text("role").with_hidden(true));
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let member_token = seed_auth_record_full(
+            &app,
+            &members,
+            "hidden_member_01",
+            "member@example.com",
+            false,
+            json!({"role": "admin"}),
+        )
+        .await;
+        let notes = save_collection(&app, {
+            let mut collection = base_collection(
+                "hidden_notes",
+                vec![
+                    Field::text("title"),
+                    Field::text("secret").with_hidden(true),
+                ],
+            );
+            // Collection rules may reference hidden fields.
+            collection.list_rule = Some("secret = 'classified'".to_owned());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &notes,
+            json!({"id": "hidden_note_01", "title": "one", "secret": "classified"}),
+        )
+        .await;
+        let superuser_token = superuser_token(&app, "hidden_su_001").await;
+
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/hidden_notes/records";
+        let hidden_filter = format!("{base}?filter=secret%20%3D%20%22classified%22");
+        let hidden_sort = format!("{base}?sort=-secret");
+        let normal_filter = format!("{base}?filter=title%20%3D%20%22one%22");
+
+        // Guests and regular users get the generic 400 envelope for hidden
+        // filter fields (Go's `BadRequestError("", err)`).
+        for authorization in [None, Some(member_token.as_str())] {
+            let response = router
+                .clone()
+                .oneshot(http_request(
+                    "GET",
+                    &hidden_filter,
+                    authorization,
+                    &[],
+                    None,
+                ))
+                .await
+                .expect("hidden filter request");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "authorization {authorization:?}"
+            );
+            assert_eq!(
+                json_response(response).await,
+                json!({
+                    "status": 400,
+                    "message": GENERIC_BAD_REQUEST,
+                    "data": {},
+                })
+            );
+        }
+
+        // Hidden sorts are rejected the same way.
+        let response = router
+            .clone()
+            .oneshot(http_request("GET", &hidden_sort, None, &[], None))
+            .await
+            .expect("hidden sort request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Normal client filters keep working, and the collection rule that
+        // references the hidden field is still enforced.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                &normal_filter,
+                Some(&member_token),
+                &[],
+                None,
+            ))
+            .await
+            .expect("normal filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert!(!has_key(&body["items"][0], "secret"), "{body:?}");
+
+        // Superusers may filter and sort by hidden fields; the field still
+        // stays out of the serialized record.
+        let response = router
+            .clone()
+            .oneshot(http_request(
+                "GET",
+                &hidden_filter,
+                Some(&superuser_token),
+                &[],
+                None,
+            ))
+            .await
+            .expect("superuser hidden filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert_eq!(
+            body["items"][0]["secret"], "classified",
+            "superusers may read hidden fields: {body:?}"
+        );
+
+        let response = router
+            .oneshot(http_request(
+                "GET",
+                &hidden_sort,
+                Some(&superuser_token),
+                &[],
+                None,
+            ))
+            .await
+            .expect("superuser hidden sort request");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

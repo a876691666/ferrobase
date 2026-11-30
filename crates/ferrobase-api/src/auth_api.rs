@@ -418,7 +418,7 @@ pub(crate) async fn record_response(
             },
             token: token.clone(),
         };
-        expand_record(app, collection, &mut record, expand, Some(&auth)).await;
+        expand_record(app, collection, &mut record, expand, Some(&auth), None).await;
     }
 
     // The authenticated record is always serialized as its own owner: the

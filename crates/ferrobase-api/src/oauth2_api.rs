@@ -1080,7 +1080,8 @@ pub(crate) async fn with_oauth2(
             },
             token: token.clone(),
         };
-        crate::records::expand_record(&app, &collection, &mut record, spec, Some(&auth)).await;
+        crate::records::expand_record(&app, &collection, &mut record, spec, Some(&auth), None)
+            .await;
     }
 
     let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));

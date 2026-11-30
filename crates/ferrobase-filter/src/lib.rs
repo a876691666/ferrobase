@@ -282,6 +282,16 @@ pub enum FilterError {
     /// The expression uses a feature this crate does not implement.
     #[error("unsupported filter feature: {0}")]
     Unsupported(&'static str),
+    /// The resolver rejected a reference to a hidden (non-filterable) field.
+    ///
+    /// PocketBase raises this from its `RecordFieldResolver` when
+    /// `allowHiddenFields` is disabled, which is the case for client-side
+    /// `?filter=`/`?sort=` parameters requested by non-superusers.
+    #[error("non-filterable field `{name}`")]
+    NonFilterableField {
+        /// Rejected field name.
+        name: String,
+    },
 }
 
 impl FilterError {
@@ -300,7 +310,9 @@ impl FilterError {
             | Self::InvalidMacro { offset, .. }
             | Self::UnresolvedIdentifier { offset, .. }
             | Self::UnresolvedMacro { offset, .. } => Some(*offset),
-            Self::UnsupportedFunction { .. } | Self::Unsupported(_) => None,
+            Self::UnsupportedFunction { .. }
+            | Self::Unsupported(_)
+            | Self::NonFilterableField { .. } => None,
         }
     }
 
