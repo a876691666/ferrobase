@@ -7,7 +7,7 @@
 //! message because Ferrobase has no JavaScript hooks.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
@@ -27,6 +27,11 @@ struct Cli {
     /// Data directory (PocketBase-compatible, defaults to pb_data).
     #[arg(long, global = true, default_value = "pb_data", value_name = "DIR")]
     dir: PathBuf,
+
+    /// Name of the environment variable whose 32-character value is used as
+    /// the AES-256-GCM key for the stored settings (PocketBase-compatible).
+    #[arg(long = "encryptionEnv", global = true, value_name = "ENV")]
+    encryption_env: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -87,20 +92,30 @@ impl ServeArgs {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let dir = cli.dir;
-    let command = cli
-        .command
-        .unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
+    let Cli {
+        dir,
+        command,
+        encryption_env,
+    } = Cli::parse();
+    let command = command.unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
 
     match command {
-        Command::Serve(args) => serve(args, dir).await,
-        Command::Superuser(args) => superuser(args, dir).await,
+        Command::Serve(args) => serve(args, dir, encryption_env.as_deref()).await,
+        Command::Superuser(args) => superuser(args, dir, encryption_env.as_deref()).await,
         Command::Migrate(args) => migrate::run(dir, args).await,
     }
 }
 
-async fn serve(args: ServeArgs, dir: PathBuf) -> anyhow::Result<()> {
+/// Builds the runtime config shared by commands that bootstrap an [`App`].
+fn build_config(dir: &Path, addr: SocketAddr, dev: bool, encryption_env: Option<&str>) -> Config {
+    let mut config = Config::new(dir, addr, dev);
+    if let Some(env_name) = encryption_env {
+        config = config.with_encryption_env(env_name);
+    }
+    config
+}
+
+async fn serve(args: ServeArgs, dir: PathBuf, encryption_env: Option<&str>) -> anyhow::Result<()> {
     if let Some(dir) = args.hooks_dir {
         anyhow::bail!(
             "--hooksDir={} is not supported: Ferrobase has no JavaScript hooks; \
@@ -112,7 +127,7 @@ async fn serve(args: ServeArgs, dir: PathBuf) -> anyhow::Result<()> {
     init_tracing(args.dev);
 
     let addr: SocketAddr = parse_http_addr(&args.http)?;
-    let config = Config::new(&dir, addr, args.dev);
+    let config = build_config(&dir, addr, args.dev, encryption_env);
 
     let mut app = App::new(config);
     app.bootstrap().await?;
@@ -145,10 +160,14 @@ async fn serve(args: ServeArgs, dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn superuser(args: SuperuserArgs, dir: PathBuf) -> anyhow::Result<()> {
+async fn superuser(
+    args: SuperuserArgs,
+    dir: PathBuf,
+    encryption_env: Option<&str>,
+) -> anyhow::Result<()> {
     init_tracing(false);
     let addr: SocketAddr = parse_http_addr("127.0.0.1:0")?;
-    let mut app = App::new(Config::new(&dir, addr, false));
+    let mut app = App::new(build_config(&dir, addr, false, encryption_env));
     app.bootstrap().await?;
     let db = app.db();
 
@@ -428,5 +447,57 @@ mod tests {
                 action: SuperuserAction::Create { .. }
             }))
         ));
+    }
+
+    #[test]
+    fn parses_encryption_env_global_flag() {
+        // Before the subcommand, like PocketBase's persistent flag.
+        let cli = parse(&[
+            "ferrobase",
+            "--encryptionEnv",
+            "PB_ENC_KEY",
+            "serve",
+            "--http",
+            ":8090",
+        ]);
+        assert_eq!(cli.encryption_env.as_deref(), Some("PB_ENC_KEY"));
+        assert!(matches!(cli.command, Some(Command::Serve(_))));
+
+        // After the subcommand and with `=` syntax.
+        let cli = parse(&["ferrobase", "serve", "--encryptionEnv=PB_ENC_KEY_2"]);
+        assert_eq!(cli.encryption_env.as_deref(), Some("PB_ENC_KEY_2"));
+
+        // Accepted by other subcommands too (global flag).
+        let cli = parse(&[
+            "ferrobase",
+            "migrate",
+            "up",
+            "--encryptionEnv",
+            "PB_ENC_KEY_3",
+        ]);
+        assert_eq!(cli.encryption_env.as_deref(), Some("PB_ENC_KEY_3"));
+    }
+
+    #[test]
+    fn encryption_env_flag_reaches_config() {
+        let cli = parse(&["ferrobase", "serve", "--encryptionEnv", "PB_ENC_KEY"]);
+        let config = build_config(
+            &cli.dir,
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            cli.encryption_env.as_deref(),
+        );
+
+        assert_eq!(config.encryption_env.as_deref(), Some("PB_ENC_KEY"));
+        // The name is stored in Config; the value is resolved at load/save.
+        assert_eq!(config.settings_encryption().key(), None);
+    }
+
+    #[test]
+    fn omitted_encryption_env_keeps_plain_settings() {
+        let cli = parse(&["ferrobase", "serve"]);
+        let config = build_config(&cli.dir, "127.0.0.1:0".parse().unwrap(), false, None);
+        assert_eq!(config.encryption_env, None);
+        assert!(!config.settings_encryption().is_enabled());
     }
 }

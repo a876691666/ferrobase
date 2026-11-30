@@ -859,7 +859,10 @@ mod tests {
         // `reload_settings` performs the same synchronization as a write.
         let mut settings = (*app.settings()).clone();
         settings.backups.cron = "30 4 * * *".to_owned();
-        settings.save(app.db()).await.expect("persist settings");
+        settings
+            .save(app.db(), &crate::SettingsEncryption::default())
+            .await
+            .expect("persist settings");
         app.reload_settings().await.expect("reload settings");
         assert_eq!(
             app.cron().get(AUTO_BACKUP_JOB).unwrap().expression(),

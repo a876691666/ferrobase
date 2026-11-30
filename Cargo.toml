@@ -37,6 +37,7 @@ ferrobase-schema = { path = "crates/ferrobase-schema" }
 ferrobase-realtime = { path = "crates/ferrobase-realtime" }
 ferrobase-ui = { path = "crates/ferrobase-ui" }
 
+aes-gcm = "0.10"
 anyhow = "1"
 arc-swap = "1"
 axum = { version = "0.8", features = ["macros", "multipart"] }

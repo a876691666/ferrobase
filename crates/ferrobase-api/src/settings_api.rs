@@ -240,7 +240,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(app.settings().meta.app_name, "Ferrobase");
 
-        let loaded = Settings::load(app.db()).await.unwrap().unwrap();
+        let loaded = Settings::load(app.db(), &app.config().settings_encryption())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.meta.app_name, "Ferrobase");
     }
 

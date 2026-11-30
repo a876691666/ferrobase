@@ -15,7 +15,7 @@
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ M4 (connect, subscribe options, record fan-out) |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ⏳ M2/M5 |
 | Admin UI assets (`ui/dist`) | Dashboard works unchanged | 🟡 M1 mounted |
-| CLI flags (`serve --http --dir --dev`) | Same ops scripts | 🟡 M0 subset |
+| CLI flags (`serve --http --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 M0/M5 subset |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
 
@@ -153,7 +153,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | Health | `apis/health.go` | `ferrobase-api` | M0 ✅ |
 | Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 🟡 (basic CRUD; import/scaffolds pending) |
 | Physical schema sync | `core/collection_record_table_sync.go` | `ferrobase-core` | M1 |
-| Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core`, `ferrobase-api` | M1/M4 🟢 (GET/PATCH, test/email, test/s3, Apple secret) |
+| Settings | `apis/settings.go`, `core/settings_model.go`, `core/settings_query.go` | `ferrobase-core`, `ferrobase-api` | M1/M4/M5 🟢 (GET/PATCH, test/email, test/s3, Apple secret, AES-256-GCM `--encryptionEnv`) |
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |

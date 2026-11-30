@@ -8,6 +8,7 @@ pub mod app;
 pub mod collections;
 pub mod config;
 pub mod cron;
+pub mod crypto;
 pub mod error;
 pub mod hooks;
 pub mod settings;
@@ -23,7 +24,7 @@ pub use cron::{
 };
 pub use error::{Error, Result};
 pub use hooks::{Handler, Hook};
-pub use settings::{S3Config, Settings, SharedSettings};
+pub use settings::{S3Config, Settings, SettingsEncryption, SharedSettings};
 pub use store::ExpiringStore;
 pub use system::CollectionsCache;
 
