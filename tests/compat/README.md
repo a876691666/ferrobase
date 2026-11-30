@@ -13,10 +13,10 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: 16 cases / 15 exact matches / 1 tracked difference
-(`GET /api/files/...` `Content-Type` charset, see below). The stateful cases
-(auth, relation expansion, multipart upload) seed their own fixtures twice —
-once per server — and do not depend on manually created data.
+Current coverage: 20 cases / 20 exact matches / 0 tracked differences. The
+stateful cases (auth, relation expansion, multipart upload, batch multipart)
+seed their own fixtures twice — once per server — and do not depend on
+manually created data.
 
 ```text
 RESULT  CASE                             ORACLE/RUST FIRST DIFF
@@ -35,7 +35,11 @@ PASS    auth_password.invalid_credentials 400/400     -
 PASS    records.expand_author_list       200/200     -
 PASS    records.expand_author_view       200/200     -
 PASS    records.multipart_upload         200/200     -
-XFAIL   records.multipart_file_get       200/200     header:content-type: oracle=text/plain; charset=utf-8 ferrobase=text/plain
+PASS    records.multipart_file_get       200/200     -
+PASS    batch.multipart_create_with_files 200/200     -
+PASS    batch.multipart_file_get         200/200     -
+PASS    batch.multipart_invalid_payload  400/400     -
+PASS    batch.multipart_max_requests     400/400     -
 PASS    users.duplicate_email            400/400     -
 ```
 

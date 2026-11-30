@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "description": "POST /api/batch as multipart/form-data. Fixtures create a unique base collection with a multi-value file field and enable batch requests with maxRequests=2. The batch regular data travels as serialized json under @jsonPayload while per-record uploads use the requests.N.file / requests[N].file key patterns; the batch response ids and generated file names are volatile and masked, then the uploaded file is fetched through /api/files. Finally malformed payloads and the maxRequests limit must return Go's error envelopes.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_batch_collection",
+      "description": "Idempotent cleanup so the file can be replayed against a reused data dir.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_batch_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_batch",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "files",
+            "type": "file",
+            "maxSelect": 3,
+            "maxSize": 1024,
+            "thumbs": []
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "enable_batch",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "batch": {
+          "enabled": true,
+          "maxRequests": 2,
+          "timeout": 3
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "batch.multipart_create_with_files",
+      "description": "Two record creates submitted as multipart/form-data: the requests array under @jsonPayload and one file per record under requests.0.files / requests[1].files. Both records are created in order and the response contains the file field values.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "@jsonPayload": "{\"requests\":[{\"method\":\"POST\",\"url\":\"/api/collections/compat_batch/records\",\"body\":{\"title\":\"batch1\"}},{\"method\":\"POST\",\"url\":\"/api/collections/compat_batch/records\",\"body\":{\"title\":\"batch2\"}}]}"
+        },
+        "files": [
+          {
+            "field": "requests.0.files",
+            "filename": "first.txt",
+            "content": "first file\n",
+            "content_type": "text/plain"
+          },
+          {
+            "field": "requests[1].files",
+            "filename": "second.txt",
+            "content": "second file\n",
+            "content_type": "text/plain"
+          }
+        ]
+      },
+      "expected_status": 200,
+      "normalize_keys": [
+        "id",
+        "created",
+        "updated",
+        "token",
+        "adminToken",
+        "refreshToken",
+        "accessToken",
+        "files"
+      ],
+      "golden": "batch_multipart_create_with_files.json",
+      "extract": {
+        "batch_record_id": "0.body.id",
+        "batch_file": "0.body.files.0"
+      }
+    },
+    {
+      "name": "batch.multipart_file_get",
+      "description": "GET the first batch-uploaded file through /api/files: 200 with the exact uploaded bytes and the attachment content-disposition.",
+      "method": "GET",
+      "path": "/api/files/compat_batch/${batch_record_id}/${batch_file}",
+      "compare_body": "text",
+      "compare_headers": [
+        "content-disposition"
+      ],
+      "expected_status": 200,
+      "golden": "batch_multipart_file_get.json"
+    },
+    {
+      "name": "batch.multipart_invalid_payload",
+      "description": "Malformed serialized @jsonPayload is rejected before validation with Go's Failed to read the submitted batch data. envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "@jsonPayload": "{\"requests\": [}"
+        }
+      },
+      "expected_status": 400,
+      "golden": "batch_multipart_invalid_payload.json"
+    },
+    {
+      "name": "batch.multipart_max_requests",
+      "description": "A multipart batch with three requests exceeds maxRequests=2 and returns Go's validation_length_too_long error under data.requests.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "multipart": {
+        "fields": {
+          "@jsonPayload": "{\"requests\":[{\"method\":\"POST\",\"url\":\"/api/collections/compat_batch/records\",\"body\":{\"title\":\"a\"}},{\"method\":\"POST\",\"url\":\"/api/collections/compat_batch/records\",\"body\":{\"title\":\"b\"}},{\"method\":\"POST\",\"url\":\"/api/collections/compat_batch/records\",\"body\":{\"title\":\"c\"}}]}"
+        }
+      },
+      "expected_status": 400,
+      "golden": "batch_multipart_max_requests.json"
+    }
+  ]
+}

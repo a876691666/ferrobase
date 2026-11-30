@@ -1,0 +1,52 @@
+{
+  "captured_at": "2026-11-30T10:50:56Z",
+  "case": "batch.multipart_file_get",
+  "description": "GET the first batch-uploaded file through /api/files: 200 with the exact uploaded bytes and the attachment content-disposition.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase v0.42.3-1-g022d53e",
+  "request": {
+    "headers": {},
+    "method": "GET",
+    "path": "/api/files/compat_batch/${batch_record_id}/${batch_file}"
+  },
+  "response": {
+    "body_text": "first file\n",
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "max-age=2592000, stale-while-revalidate=86400"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"first_zaqshz0zio_ial2grqkmb.txt\""
+      ],
+      "content-length": [
+        "11"
+      ],
+      "content-security-policy": [
+        "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "last-modified": [
+        "Mon, 30 Nov 2026 10:50:56 GMT"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}
