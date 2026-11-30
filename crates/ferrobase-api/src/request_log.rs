@@ -124,7 +124,12 @@ pub async fn middleware(
     }
 
     let started = Instant::now();
-    let meta = RequestMeta::capture(&request, &settings.trusted_proxy, settings.logs.log_ip);
+    let meta = RequestMeta::capture(
+        &request,
+        &settings.trusted_proxy,
+        settings.logs.log_ip,
+        settings.logs.log_auth_id,
+    );
     let response = next.run(request).await;
     let status = response.status();
     let elapsed = started.elapsed();
@@ -237,11 +242,18 @@ struct RequestMeta {
     user_agent: String,
     user_ip: Option<String>,
     remote_ip: Option<String>,
+    auth: String,
+    auth_id: Option<String>,
 }
 
 impl RequestMeta {
     /// Captures the fields PocketBase reads in `logRequest`.
-    fn capture(request: &Request, trusted_proxy: &TrustedProxyConfig, log_ip: bool) -> Self {
+    fn capture(
+        request: &Request,
+        trusted_proxy: &TrustedProxyConfig,
+        log_ip: bool,
+        log_auth_id: bool,
+    ) -> Self {
         let (user_ip, remote_ip) = if log_ip {
             let remote_ip = request
                 .extensions()
@@ -253,6 +265,14 @@ impl RequestMeta {
             // PocketBase gates both `userIP` and `remoteIP` behind LogIP.
             (None, None)
         };
+
+        let auth = request.extensions().get::<crate::auth::AuthContext>();
+        let auth_name = auth
+            .map(|context| context.record.collection_name.clone())
+            .unwrap_or_default();
+        let auth_id = auth
+            .filter(|_| log_auth_id)
+            .map(|context| context.record.id.clone());
 
         Self {
             method: cut_str(
@@ -271,6 +291,8 @@ impl RequestMeta {
             ),
             user_ip,
             remote_ip,
+            auth: auth_name,
+            auth_id,
         }
     }
 
@@ -289,13 +311,17 @@ impl RequestMeta {
             .with_data("referer", self.referer)
             .with_data("userAgent", self.user_agent)
             .with_data("status", status.as_u16())
-            .with_data("execTime", elapsed.as_secs_f64() * 1000.0);
+            .with_data("execTime", elapsed.as_secs_f64() * 1000.0)
+            .with_data("auth", self.auth);
 
         if let Some(ip) = self.user_ip {
             entry = entry.with_data("userIP", ip);
         }
         if let Some(ip) = self.remote_ip {
             entry = entry.with_data("remoteIP", ip);
+        }
+        if let Some(auth_id) = self.auth_id {
+            entry = entry.with_data("authId", auth_id);
         }
 
         entry
@@ -441,7 +467,7 @@ mod tests {
 
     fn entry_for(status: u16, elapsed: Duration) -> LogEntry {
         let request = sample_request(Method::GET, "/api/collections/demo/records?page=2");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true);
+        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
         let level = if is_ok_state(StatusCode::from_u16(status).unwrap()) {
             LogLevel::Info
         } else {
@@ -489,7 +515,7 @@ mod tests {
     #[test]
     fn message_percent_decodes_like_path_unescape() {
         let request = sample_request(Method::GET, "/api/collections/t%C3%A9st/records?q=a%20b");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true);
+        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
         let entry = meta.into_entry(StatusCode::OK, Duration::from_millis(1), LogLevel::Info);
 
         assert_eq!(entry.message, "GET /api/collections/tést/records?q=a b");
@@ -508,7 +534,7 @@ mod tests {
     fn success_skip_rules_match_pocketbase() {
         let skip = |method: Method, uri: &str| {
             let request = sample_request(method, uri);
-            let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true);
+            let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
             should_skip_success(&meta)
         };
 
@@ -545,7 +571,7 @@ mod tests {
             headers: vec!["X-Forwarded-For".to_owned()],
             use_leftmost_ip: false,
         };
-        let meta = RequestMeta::capture(&request, &proxy, true);
+        let meta = RequestMeta::capture(&request, &proxy, true, false);
         assert_eq!(meta.user_ip.as_deref(), Some("198.51.100.7"));
         assert_eq!(meta.remote_ip.as_deref(), Some("10.0.0.1"));
 
@@ -553,18 +579,18 @@ mod tests {
             headers: vec!["X-Forwarded-For".to_owned()],
             use_leftmost_ip: true,
         };
-        let meta = RequestMeta::capture(&request, &proxy, true);
+        let meta = RequestMeta::capture(&request, &proxy, true, false);
         assert_eq!(meta.user_ip.as_deref(), Some("203.0.113.9"));
 
         // Nothing trusted configured -> falls back to the socket address.
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true);
+        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
         assert_eq!(meta.user_ip.as_deref(), Some("10.0.0.1"));
         let request = sample_request(Method::GET, "/api/health");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true);
+        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
         assert_eq!(meta.user_ip.as_deref(), Some("127.0.0.1"));
 
         // `logIP = false` suppresses both fields but keeps the rest.
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), false);
+        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), false, false);
         assert_eq!(meta.user_ip, None);
         let entry = meta.into_entry(StatusCode::OK, Duration::from_millis(1), LogLevel::Info);
         assert!(entry.data.get("userIP").is_none());

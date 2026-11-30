@@ -113,11 +113,11 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(ui)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
         .layer(middleware::from_fn_with_state(
             request_log,
             crate::request_log::middleware,
         ))
+        .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
         .layer(middleware::from_fn(cors))
 }
 

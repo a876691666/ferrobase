@@ -53,30 +53,33 @@ pub(crate) async fn item(
 }
 
 async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
-    let query = request.uri().query().unwrap_or_default();
-    let page = param(query, "page")
+    let params = request.uri().query().unwrap_or_default();
+    let page = param(params, "page")
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1)
         .max(1);
-    let per_page = param(query, "perPage")
+    let per_page = param(params, "perPage")
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(30)
         .clamp(1, 500);
-    let order = match param(query, "sort").as_deref() {
+    let order = match param(params, "sort").as_deref() {
         Some("created") => LogOrder::CreatedAsc,
         Some("level") => LogOrder::LevelAsc,
         Some("-level") => LogOrder::LevelDesc,
         _ => LogOrder::CreatedDesc,
     };
 
-    let query = LogQuery {
+    let mut query = LogQuery {
         limit: Some(per_page),
         offset: (page - 1).saturating_mul(per_page),
         order,
         ..LogQuery::default()
     };
+    if let Some(filter) = param(params, "filter") {
+        apply_filter(&mut query, &filter);
+    }
     let (total, items) = match with_store(&app, |store| {
-        Ok((store.count(&LogQuery::default())?, store.list(&query)?))
+        Ok((store.count(&query)?, store.list(&query)?))
     }) {
         Ok(result) => result,
         Err(error) => return error.into_response(),
@@ -92,8 +95,13 @@ async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
     .into_response()
 }
 
-async fn stats(State(app): State<Arc<App>>, _request: Request) -> Response {
-    match with_store(&app, |store| store.stats(&LogQuery::default())) {
+async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
+    let params = request.uri().query().unwrap_or_default();
+    let mut query = LogQuery::default();
+    if let Some(filter) = param(params, "filter") {
+        apply_filter(&mut query, &filter);
+    }
+    match with_store(&app, |store| store.stats(&query)) {
         Ok(stats) => Json(stats).into_response(),
         Err(_) => {
             tracing::warn!("log stats failed");
@@ -111,6 +119,67 @@ async fn truncate(State(app): State<Arc<App>>, _request: Request) -> Response {
             ApiError::internal("Something went wrong while processing your request.")
                 .into_response()
         }
+    }
+}
+
+/// Translates the common admin-dashboard log filters onto [`LogQuery`].
+///
+/// The dashboard sends `level>=N`, `message~"..."`, `created>=...` and
+/// `data.auth!='_superusers'`, combined with `&&`. Unknown clauses are ignored
+/// rather than returning an error, matching PocketBase's tolerant filter API
+/// for the controls we support.
+fn apply_filter(query: &mut LogQuery, filter: &str) {
+    for raw in filter.split("&&") {
+        let clause = raw.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("level>=") {
+            if let Ok(level) = value.trim().parse::<i32>() {
+                query.min_level = Some(level);
+            }
+        } else if let Some(value) = lower.strip_prefix("level>") {
+            if let Ok(level) = value.trim().parse::<i32>() {
+                query.min_level = Some(level.saturating_add(1));
+            }
+        } else if let Some(value) = lower.strip_prefix("level<=") {
+            if let Ok(level) = value.trim().parse::<i32>() {
+                query.max_level = Some(level);
+            }
+        } else if let Some(value) = lower.strip_prefix("level<") {
+            if let Ok(level) = value.trim().parse::<i32>() {
+                query.max_level = Some(level.saturating_sub(1));
+            }
+        } else if let Some(value) = lower.strip_prefix("level=") {
+            if let Ok(level) = value.trim().parse::<i32>() {
+                query.level = Some(level);
+            }
+        } else if let Some(value) = clause.strip_prefix("message~") {
+            query.search = Some(unquote(value.trim()).to_owned());
+        } else if let Some(value) = lower.strip_prefix("created>=") {
+            if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
+                query.created_from = Some(parsed);
+            }
+        } else if let Some(value) = lower.strip_prefix("created<=") {
+            if let Some(parsed) = ferrobase_jobs::datetime::parse_datetime(unquote(value.trim())) {
+                query.created_to = Some(parsed);
+            }
+        } else if let Some(value) = clause.strip_prefix("data.auth!=") {
+            query.auth_not = Some(unquote(value.trim()).to_owned());
+        }
+    }
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
     }
 }
 

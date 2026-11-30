@@ -71,6 +71,8 @@ pub struct LogQuery {
     pub max_level: Option<i32>,
     /// Substring match on `message` (`LIKE %term%`).
     pub search: Option<String>,
+    /// Exclude entries whose `data.auth` equals this value.
+    pub auth_not: Option<String>,
     /// Lower bound on `created` (inclusive).
     pub created_from: Option<DateTime<Utc>>,
     /// Upper bound on `created` (inclusive).
@@ -147,6 +149,10 @@ impl LogQuery {
         if let Some(search) = self.search.as_ref().filter(|term| !term.is_empty()) {
             clauses.push("`message` LIKE ?");
             params.push(SqlValue::Text(format!("%{search}%")));
+        }
+        if let Some(auth) = self.auth_not.as_ref().filter(|value| !value.is_empty()) {
+            clauses.push("json_extract(`data`, '$.auth') IS NOT ?");
+            params.push(SqlValue::Text(auth.clone()));
         }
         if let Some(from) = self.created_from {
             clauses.push("`created` >= ?");

@@ -310,3 +310,14 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   auth-methods flags; all 67 `ferrobase-api` tests pass.
 - Note: v0.42.3 has no `auth-with-mfa`/TOTP endpoint (TOTP is a Ferrobase-only
   primitive); the compatible flow is a second call to an existing auth method.
+
+## 2026-11-30 — log filters + auth identity
+
+- `GET /api/logs` and `/api/logs/stats` now honor the dashboard's common
+  filters: `level`/`level>=`/`level<`/`level<=`, `message~`, `created>=/<=`,
+  and `data.auth!='<collection>'`; stats applies the same filter.
+- Request logs now record `data.auth` (collection name) and, when
+  `logs.logAuthId` is enabled, `data.authId`; the logger layer runs after auth
+  loading so the identity is available.
+- Verified live: `level>=4` returns only error logs, `data.auth!='_superusers'`
+  excludes superuser requests, stats totals match the filtered rows.
