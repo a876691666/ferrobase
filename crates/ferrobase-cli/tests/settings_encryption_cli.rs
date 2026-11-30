@@ -76,12 +76,66 @@ fn create_superuser(data_dir: &str, email: &str, key: Option<&str>) -> Output {
             "superuser",
             "create",
             email,
-            "secret",
+            "secret123",
             "--dir",
             data_dir,
         ],
         key,
     )
+}
+
+#[test]
+fn aes_128_and_192_keys_are_accepted_like_go() {
+    // Go's `security.Encrypt` passes the key straight to `aes.NewCipher`, so
+    // 16- and 24-byte keys are valid AES-128/AES-192 keys. PocketBase
+    // deployments with such keys must keep booting after a binary swap.
+    for key in ["0123456789abcdef", "0123456789abcdef01234567"] {
+        let dir = temp_dir(&format!("aes-{}", key.len()));
+        let data = dir_string(&dir.join("pb_data"));
+
+        let first = create_superuser(&data, "a@b.co", Some(key));
+        assert!(
+            first.status.success(),
+            "key={key} stderr: {}",
+            stderr(&first)
+        );
+
+        let stored = settings_value(Path::new(&data));
+        assert!(
+            !stored.starts_with('{'),
+            "settings must be encrypted with a {}-byte key",
+            key.len()
+        );
+        let plaintext = ferrobase_core::crypto::decrypt(&stored, key).expect("decrypt settings");
+        let json = String::from_utf8(plaintext).unwrap();
+        assert!(json.contains(r#""appName":"Acme""#), "decrypted: {json}");
+
+        // A second invocation must load the Go-compatible encrypted row.
+        let second = create_superuser(&data, "b@b.co", Some(key));
+        assert!(
+            second.status.success(),
+            "key={key} stderr: {}",
+            stderr(&second)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn invalid_key_lengths_report_go_crypto_error() {
+    let dir = temp_dir("bad-key-length");
+    let data = dir_string(&dir.join("pb_data"));
+
+    let output = create_superuser(&data, "a@b.co", Some("0123456789abcde"));
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("crypto/aes: invalid key size 15"),
+        "stderr: {}",
+        stderr(&output)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -91,7 +145,11 @@ fn encrypted_settings_are_written_and_decrypt_with_go_format() {
 
     let first = create_superuser(&data, "a@b.co", Some(KEY));
     assert!(first.status.success(), "stderr: {}", stderr(&first));
-    assert!(stdout(&first).contains("Successfully created superuser"));
+    assert!(
+        stdout(&first).contains(r#"Successfully created new superuser "a@b.co"!"#),
+        "stdout: {}",
+        stdout(&first)
+    );
 
     let stored = settings_value(Path::new(&data));
     assert!(
@@ -132,7 +190,7 @@ fn missing_key_reports_pocketbase_error_message() {
 
     // Without the flag Go reports an empty quoted variable name.
     let third = run(
-        &["superuser", "create", "b@b.co", "secret", "--dir", &data],
+        &["superuser", "create", "b@b.co", "secret123", "--dir", &data],
         None,
     );
     assert!(!third.status.success());
@@ -172,7 +230,7 @@ fn plain_database_still_loads_when_flag_is_added() {
 
     // Create an unencrypted database (no --encryptionEnv, no env var).
     let plain = run(
-        &["superuser", "create", "a@b.co", "secret", "--dir", &data],
+        &["superuser", "create", "a@b.co", "secret123", "--dir", &data],
         None,
     );
     assert!(plain.status.success(), "stderr: {}", stderr(&plain));

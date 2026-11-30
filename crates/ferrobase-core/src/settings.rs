@@ -17,9 +17,10 @@ pub const SETTINGS_KEY: &str = "settings";
 /// Settings encryption configuration resolved from `--encryptionEnv`.
 ///
 /// PocketBase's flag stores the *name* of an environment variable; the actual
-/// 32-character key is read from the environment on every load/save (matching
-/// Go's `os.Getenv` calls in `core/settings_query.go` and
-/// `core/settings_model.go`). An unset or empty variable means plain JSON.
+/// AES key (16, 24 or 32 characters, like Go's `aes.NewCipher`) is read from
+/// the environment on every load/save (matching Go's `os.Getenv` calls in
+/// `core/settings_query.go` and `core/settings_model.go`). An unset or empty
+/// variable means plain JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsEncryption {
     env_name: Option<String>,
@@ -63,7 +64,7 @@ impl SettingsEncryption {
         self.key.as_deref()
     }
 
-    /// Whether save/load should use AES-256-GCM.
+    /// Whether save/load should use AES-GCM (AES-128/192/256, by key length).
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.key.is_some()
@@ -530,8 +531,8 @@ impl Settings {
     /// Persists the settings object into `_params`.
     ///
     /// When [`SettingsEncryption`] carries a non-empty key the JSON is stored
-    /// as a Go-compatible AES-256-GCM base64 string; otherwise it is stored as
-    /// plain JSON.
+    /// as a Go-compatible AES-GCM base64 string (AES-128, AES-192 or AES-256
+    /// according to the key length); otherwise it is stored as plain JSON.
     pub async fn save(&self, db: &Database, encryption: &SettingsEncryption) -> Result<()> {
         let json = serde_json::to_vec(self)
             .map_err(|err| Error::Settings(format!("failed to serialize settings: {err}")))?;

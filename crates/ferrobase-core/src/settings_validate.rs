@@ -19,6 +19,8 @@
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
+use std::collections::BTreeMap;
+
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -112,6 +114,78 @@ impl std::fmt::Display for SettingsValidationError {
 }
 
 impl std::error::Error for SettingsValidationError {}
+
+/// Formats validation errors exactly like Go's `validation.Errors.Error()`.
+///
+/// PocketBase's CLI prints the error returned by `App.Save` verbatim (via
+/// `log.Fatal`), and that error is ozzo-validation's map rendering: keys are
+/// sorted, slice indexes become keys, nested maps are wrapped in parentheses
+/// and every map level appends a trailing dot. For example
+/// `superuser ips 999.999.999.999 notanip` prints:
+///
+/// ```text
+/// superuserIPs: (0: invalid IP or CIDR subnet; 1: invalid IP or CIDR subnet.).
+/// ```
+///
+/// Ferrobase stores the same tree as a flat list of leaf paths, so this helper
+/// rebuilds the map to keep CLI output byte-compatible with Go.
+#[must_use]
+pub fn format_go_validation_errors(errors: &[SettingsValidationError]) -> String {
+    let mut root = BTreeMap::new();
+    for error in errors {
+        let Some((first, rest)) = error.path.split_first() else {
+            continue;
+        };
+        insert_go_error(&mut root, first, rest, &error.raw_message);
+    }
+    render_go_errors(&root)
+}
+
+/// One node of the rebuilt ozzo-validation error tree.
+enum GoErrorNode {
+    Leaf(String),
+    Nested(BTreeMap<String, GoErrorNode>),
+}
+
+fn insert_go_error(
+    tree: &mut BTreeMap<String, GoErrorNode>,
+    key: &str,
+    rest: &[String],
+    raw_message: &str,
+) {
+    if rest.is_empty() {
+        tree.insert(key.to_owned(), GoErrorNode::Leaf(raw_message.to_owned()));
+        return;
+    }
+
+    let node = tree
+        .entry(key.to_owned())
+        .or_insert_with(|| GoErrorNode::Nested(BTreeMap::new()));
+    if let GoErrorNode::Nested(children) = node {
+        insert_go_error(children, &rest[0], &rest[1..], raw_message);
+    }
+}
+
+fn render_go_errors(tree: &BTreeMap<String, GoErrorNode>) -> String {
+    let mut rendered = String::new();
+    for (index, (key, node)) in tree.iter().enumerate() {
+        if index > 0 {
+            rendered.push_str("; ");
+        }
+        rendered.push_str(key);
+        rendered.push_str(": ");
+        match node {
+            GoErrorNode::Leaf(raw_message) => rendered.push_str(raw_message),
+            GoErrorNode::Nested(children) => {
+                rendered.push('(');
+                rendered.push_str(&render_go_errors(children));
+                rendered.push(')');
+            }
+        }
+    }
+    rendered.push('.');
+    rendered
+}
 
 /// Converts `["a", "b"]` into the owned path used by [`SettingsValidationError`].
 fn field_path(parts: &[&str]) -> Vec<String> {
@@ -759,3 +833,61 @@ const URL_PATTERN: &str = r#"^((ftp|tcp|udp|wss?|https?):\/\/)?(\S+(:\S*)?@)?(((
 const DNS_NAME_PATTERN: &str =
     r#"^([a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62}){1}(\.[a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62})*[\._]?$"#;
 const HEX_COLOR_PATTERN: &str = r#"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(path: &[&str], raw: &str) -> SettingsValidationError {
+        SettingsValidationError::new(
+            path.iter().map(|part| (*part).to_owned()).collect(),
+            VALIDATION_INVALID_IP_OR_SUBNET,
+            raw,
+            None,
+        )
+    }
+
+    #[test]
+    fn go_error_format_renders_slice_indexes_like_ozzo() {
+        // Exact output observed from the Go oracle:
+        // `superuser ips 999.999.999.999 notanip`.
+        let errors = [
+            error(&["superuserIPs", "0"], "invalid IP or CIDR subnet"),
+            error(&["superuserIPs", "1"], "invalid IP or CIDR subnet"),
+        ];
+        assert_eq!(
+            format_go_validation_errors(&errors),
+            "superuserIPs: (0: invalid IP or CIDR subnet; 1: invalid IP or CIDR subnet.)."
+        );
+    }
+
+    #[test]
+    fn go_error_format_renders_nested_structs_and_sorts_keys() {
+        let errors = [
+            error(&["backups", "s3", "bucket"], "cannot be blank"),
+            error(&["meta", "appName"], "cannot be blank"),
+        ];
+        // Go sorts map keys and appends a dot at every nested level.
+        assert_eq!(
+            format_go_validation_errors(&errors),
+            "backups: (s3: (bucket: cannot be blank.).); meta: (appName: cannot be blank.)."
+        );
+    }
+
+    #[test]
+    fn go_error_format_matches_the_real_settings_validation() {
+        let settings = Settings {
+            meta: MetaConfig {
+                app_name: "Acme".to_owned(),
+                ..Default::default()
+            },
+            superuser_ips: vec!["999.999.999.999".to_owned(), "notanip".to_owned()],
+            ..Default::default()
+        };
+        let errors = settings.validate().expect_err("invalid IPs");
+        assert_eq!(
+            format_go_validation_errors(&errors),
+            "superuserIPs: (0: invalid IP or CIDR subnet; 1: invalid IP or CIDR subnet.)."
+        );
+    }
+}

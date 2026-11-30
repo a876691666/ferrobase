@@ -1,7 +1,8 @@
 //! Application configuration and CLI-compatible address parsing.
 
+use std::ffi::OsStr;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::settings::SettingsEncryption;
@@ -14,7 +15,8 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Config {
     /// Directory holding `data.db`, storage, backups and logs.
     ///
-    /// Defaults to `pb_data` to remain drop-in compatible with PocketBase.
+    /// Defaults to `<directory of argv[0]>/pb_data`, exactly like
+    /// PocketBase's `DefaultDataDir` (see [`default_data_dir`]).
     pub data_dir: PathBuf,
     /// HTTP listen address.
     pub http_addr: SocketAddr,
@@ -31,7 +33,7 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Directory whose files are served at `/` (`--publicDir`).
     ///
-    /// Defaults to PocketBase's `<executable dir>/pb_public`
+    /// Defaults to PocketBase's `<directory of argv[0]>/pb_public`
     /// (`examples/base/main.go:defaultPublicDir`, which resolves
     /// `filepath.Join(os.Args[0], "../pb_public")`). A missing directory behaves
     /// like an empty one: every lookup 404s (or falls back to `index.html`).
@@ -49,7 +51,55 @@ pub struct Config {
     pub query_timeout: Duration,
 }
 
-/// Resolves PocketBase's default static directory: `<executable dir>/pb_public`.
+/// Base directory PocketBase derives its default paths from.
+///
+/// Go's `pocketbase.NewWithConfig` uses `filepath.Dir(os.Args[0])` (not
+/// `os.Executable()`), so the path is taken **verbatim** from `argv[0]`:
+///
+/// - an absolute or relative path keeps its directory (`/opt/pb` ->
+///   `/opt`, `bin/pb` -> `bin`);
+/// - a bare name resolved through `$PATH` has no directory part, which Go
+///   normalizes to `"."` (`filepath.Dir("pb") == "."`), i.e. the current
+///   working directory;
+/// - a symlink is *not* resolved, so the symlink's directory wins.
+///
+/// This mirrors `inspectRuntime()` in `pocketbase.go`.
+fn executable_base_dir_from(arg0: &OsStr) -> PathBuf {
+    match Path::new(arg0).parent() {
+        Some(parent) => parent.to_path_buf(),
+        // `Path::new("")` has no parent; Go returns `"."` for an empty
+        // `os.Args[0]` as well. An empty base keeps `join()` relative.
+        None => PathBuf::new(),
+    }
+}
+
+/// Directory taken from the current process's `argv[0]`.
+fn executable_base_dir() -> PathBuf {
+    std::env::args_os()
+        .next()
+        .map(|arg0| executable_base_dir_from(&arg0))
+        .unwrap_or_default()
+}
+
+/// Resolves PocketBase's default data directory: `<argv[0] dir>/pb_data`.
+///
+/// Matches `DefaultDataDir` in `pocketbase.go`:
+///
+/// ```go
+/// baseDir, _ := inspectRuntime() // filepath.Dir(os.Args[0]) for a built binary
+/// filepath.Join(baseDir, "pb_data")
+/// ```
+///
+/// A binary at `/opt/ferrobase/ferrobase` therefore uses
+/// `/opt/ferrobase/pb_data` regardless of the current working directory, which
+/// is what PocketBase deployments (systemd units, container images) expect.
+/// An explicit `--dir` always wins.
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    executable_base_dir().join("pb_data")
+}
+
+/// Resolves PocketBase's default static directory: `<argv[0] dir>/pb_public`.
 ///
 /// Mirrors `examples/base/main.go`:
 ///
@@ -57,17 +107,16 @@ pub struct Config {
 /// return filepath.Join(os.Args[0], "../pb_public")
 /// ```
 ///
-/// which normalizes to the directory containing the PocketBase binary. A
-/// deployment that copies `pb_public` next to the executable therefore keeps
-/// serving its static site when swapping PocketBase for Ferrobase.
+/// which normalizes to the directory containing the PocketBase binary (the
+/// symlink when the binary is invoked through one, like Go). A deployment that
+/// copies `pb_public` next to the executable therefore keeps serving its static
+/// site when swapping PocketBase for Ferrobase.
 ///
-/// Returns `None` when the executable path cannot be resolved; callers then
-/// fall back to `<data_dir>/pb_public`.
+/// Returns `None` only when no arguments are available at all (a pathological
+/// process); callers then fall back to `<data_dir>/pb_public`.
 #[must_use]
 pub fn default_public_dir() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let dir = executable.parent()?;
-    Some(dir.join("pb_public"))
+    Some(executable_base_dir().join("pb_public"))
 }
 
 impl Config {
@@ -186,6 +235,7 @@ pub fn parse_http_addr(value: &str) -> Result<SocketAddr, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn parses_full_addr() {
@@ -239,17 +289,61 @@ mod tests {
     fn serve_defaults_match_pocketbase() {
         let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false);
         assert_eq!(config.allowed_origins, vec!["*"]);
-        // PocketBase's default static dir is `<executable dir>/pb_public`
+        // PocketBase's default static dir is `<argv[0] dir>/pb_public`
         // (`examples/base/main.go:defaultPublicDir`), not `<data dir>/pb_public`.
-        let exe_dir = std::env::current_exe()
-            .expect("test executable")
-            .parent()
-            .expect("test executable dir")
-            .to_path_buf();
-        assert_eq!(config.public_dir, exe_dir.join("pb_public"));
         assert_eq!(config.public_dir, default_public_dir().unwrap());
         assert!(config.index_fallback);
         assert_eq!(config.query_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn executable_base_dir_matches_go_filepath_dir() {
+        // Absolute and relative argv[0] keep their directory.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("/opt/pb/ferrobase")),
+            PathBuf::from("/opt/pb")
+        );
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("bin/ferrobase")),
+            PathBuf::from("bin")
+        );
+        // A bare name (PATH lookup) has no directory part, like
+        // `filepath.Dir("ferrobase") == "."`, so the path stays relative.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("ferrobase")),
+            PathBuf::new()
+        );
+        assert_eq!(executable_base_dir_from(OsStr::new("")), PathBuf::new());
+        // The root directory and a single-segment absolute path.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("/ferrobase")),
+            PathBuf::from("/")
+        );
+        // `./ferrobase` keeps the explicit current-directory component.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("./ferrobase")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn default_data_dir_is_next_to_argv0() {
+        let base = executable_base_dir();
+        assert_eq!(default_data_dir(), base.join("pb_data"));
+        assert_eq!(default_public_dir(), Some(base.join("pb_public")));
+
+        // A bare binary name stays relative (`pb_data`), like Go's
+        // `filepath.Join(".", "pb_data")`.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("ferrobase")).join("pb_data"),
+            PathBuf::from("pb_data")
+        );
+        // An absolute invocation anchors next to the binary even when the
+        // current working directory is elsewhere.
+        assert_eq!(
+            executable_base_dir_from(OsStr::new("/srv/ferrobase/ferrobase")).join("pb_data"),
+            PathBuf::from("/srv/ferrobase/pb_data")
+        );
     }
 
     #[test]

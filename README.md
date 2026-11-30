@@ -8,7 +8,7 @@ runtime**.
 - License: MIT
 - Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
-  Differential oracle: 174/174; Playwright admin suite: 15/15. See
+  Differential oracle: 206/206; Playwright admin suite: 15/15. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
 
 ## Why
@@ -36,14 +36,44 @@ CLI flags mirror PocketBase where they still apply:
 ferrobase serve --http=127.0.0.1:8090 --dir=pb_data --dev
 ```
 
+### Default paths
+
+Like PocketBase, the defaults are anchored to the **executable**, not the
+current working directory (Go uses `filepath.Dir(os.Args[0])`):
+
+| Flag | Default |
+|---|---|
+| `--dir` | `<directory of argv[0]>/pb_data` |
+| `--publicDir` | `<directory of argv[0]>/pb_public` |
+| `--migrationsDir` | `<dir>/../pb_migrations` |
+
+Invoking the binary through `$PATH` (no directory component) falls back to the
+working directory, and a symlinked binary uses the symlink's directory, exactly
+like Go. An explicit `--dir`/`--publicDir` always wins. A read-only executable
+directory is not silently replaced by a working-directory data dir: the command
+fails with exit code 1, like PocketBase.
+
+### CLI behavior
+
+- A bare `ferrobase` prints the root help and exits 0 (like PocketBase); use
+  `ferrobase serve` to start the server.
+- `superuser create|update|upsert` reject invalid emails and passwords outside
+  8–71 characters with Go's exact messages, `delete` refuses to remove the last
+  superuser, and `ips` rejects invalid IP/CIDR entries before saving.
+- `ferrobase update` is rejected with a clear error: Ferrobase has no online
+  self-update channel; replace the binary through your package manager/image.
+
 ## Settings encryption
 
 `--encryptionEnv` is a global flag that names an environment variable, exactly
-like PocketBase. When that variable holds a 32-character key, the `_params`
-`settings` row is stored as a Go-compatible AES-256-GCM value
-(`base64(nonce || ciphertext || tag)`); when the variable is unset or empty the
-row stays plain JSON. Plain JSON is always tried first on load, so adding the
-flag to an existing unencrypted data directory keeps working.
+like PocketBase. The variable may hold a **16, 24 or 32 character** key
+(AES-128/192/256 — Go's `security.Encrypt` passes the raw bytes to
+`crypto/aes.NewCipher`). The `_params` `settings` row is then stored as a
+Go-compatible AES-GCM value (`base64(nonce || ciphertext || tag)`); when the
+variable is unset or empty the row stays plain JSON. Plain JSON is always tried
+first on load, so adding the flag to an existing unencrypted data directory
+keeps working. Settings written by PocketBase with any of the three key sizes
+decrypt in Ferrobase, and vice versa.
 
 ```bash
 export FERROBASE_SETTINGS_KEY=0123456789abcdef0123456789abcdef
@@ -68,19 +98,38 @@ migration loader), recorded in `_migrations` with PocketBase's file naming:
 ```text
 ferrobase migrate up                  # apply pending migrations
 ferrobase migrate down [steps]        # revert the last registered migrations (default 1)
-ferrobase migrate history             # list the `_migrations` rows
-ferrobase migrate create add_widgets  # write a Rust stub to pb_migrations/
+ferrobase migrate history             # list the `_migrations` rows (Ferrobase extra)
+ferrobase migrate create add_widgets  # write a Rust stub to <dir>/../pb_migrations
 ```
 
 `--dir` is global, so `ferrobase migrate up --dir pb_data` and
 `ferrobase --dir pb_data migrate up` both work. `ferrobase migrate` without an
 action runs `up`, matching PocketBase.
 
-`migrate create` generates `<unix>_<name>.rs` under `--migrationsDir`
-(default `pb_migrations`), mirroring PocketBase's template. The stub is inert
-until it is registered in `crates/ferrobase-cli/src/migrations.rs` and the
-binary is rebuilt — that is the documented boundary of compile-time Rust
-migrations. Existing files are never overwritten.
+`migrate create` generates `<unix>_<name>.rs` under the global
+`--migrationsDir` (default `<dataDir>/../pb_migrations`, matching Go's
+`filepath.Join(app.DataDir(), "../pb_migrations")`). The stub is inert until it
+is registered in `crates/ferrobase-cli/src/migrations.rs` and the binary is
+rebuilt — that is the documented boundary of compile-time Rust migrations.
+Existing files are never overwritten.
+
+### JavaScript migrations are rejected, not ignored
+
+PocketBase deployments often keep their schema in `pb_migrations/*.js`. There is
+no JavaScript migration loader in Ferrobase, so it refuses to pretend the
+migrations ran:
+
+- any command that would apply migrations (`serve`, every `superuser` command,
+  `migrate up|down|history`) fails with exit code 1 when `--migrationsDir` is
+  non-empty;
+- the same commands fail when the default `<dataDir>/../pb_migrations` contains
+  `.js` or `.ts` files, naming every offending file;
+- `migrate create` is the only command that accepts `--migrationsDir`; it writes
+  a Rust stub there and never a JavaScript file.
+
+This is deliberate: silently booting without the JS migrations would serve a
+schema that was never applied. Port the migrations to compiled Rust migrations
+(or run PocketBase for that migration step) before switching binaries.
 
 Because migration bodies live in the binary, `down` only reverts migrations the
 binary knows about. Go system migrations found in a real PocketBase `pb_data`

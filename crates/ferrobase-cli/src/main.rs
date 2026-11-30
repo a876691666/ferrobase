@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use ferrobase_core::{App, Config, parse_http_addr};
 use tracing_subscriber::EnvFilter;
 
@@ -30,14 +30,27 @@ mod migrations;
     about = "Ferrobase — the iron box for your data (PocketBase-compatible BaaS in Rust)"
 )]
 struct Cli {
-    /// Data directory (PocketBase-compatible, defaults to pb_data).
-    #[arg(long, global = true, default_value = "pb_data", value_name = "DIR")]
-    dir: PathBuf,
+    /// Data directory (PocketBase-compatible).
+    ///
+    /// Defaults to `pb_data` next to the executable (`argv[0]`'s directory),
+    /// exactly like PocketBase. An explicit value is relative to the current
+    /// working directory.
+    #[arg(long, global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
 
-    /// Name of the environment variable whose 32-character value is used as
-    /// the AES-256-GCM key for the stored settings (PocketBase-compatible).
+    /// Name of the environment variable whose 16, 24 or 32 character value is
+    /// used as the AES-GCM key for the stored settings (PocketBase-compatible).
     #[arg(long = "encryptionEnv", global = true, value_name = "ENV")]
     encryption_env: Option<String>,
+
+    /// Directory with user-defined migrations (PocketBase-compatible flag).
+    ///
+    /// Ferrobase has no JavaScript migration loader. A non-empty value is
+    /// rejected by every command except `migrate create` (which writes a Rust
+    /// stub), and JavaScript/TypeScript files in the default `pb_migrations`
+    /// directory are rejected instead of being silently ignored.
+    #[arg(long = "migrationsDir", global = true, value_name = "DIR")]
+    migrations_dir: Option<PathBuf>,
 
     /// Development mode (verbose logs, relaxed UI caching).
     #[arg(
@@ -73,7 +86,8 @@ struct Cli {
     )]
     automigrate: bool,
 
-    /// Directory to serve static files from (defaults to `<dir>/pb_public`).
+    /// Directory to serve static files from (defaults to `pb_public` next to the
+    /// executable, like PocketBase).
     #[arg(long = "publicDir", global = true, value_name = "DIR")]
     public_dir: Option<PathBuf>,
 
@@ -114,18 +128,34 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Starts the HTTP server (default command).
+    /// Starts the HTTP server (default command when a subcommand is given).
     Serve(ServeArgs),
     /// Manage superusers.
     Superuser(SuperuserArgs),
     /// Manage the migration history (`up`, `down`, `history`, `create`).
     Migrate(migrate::MigrateArgs),
+    /// Not supported: Ferrobase has no online self-update channel.
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Accepted for PocketBase compatibility (Ferrobase never updates itself).
+    #[arg(
+        long = "backup",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    _backup: bool,
 }
 
 #[derive(Debug, Args)]
 struct SuperuserArgs {
     #[command(subcommand)]
-    action: SuperuserAction,
+    action: Option<SuperuserAction>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,6 +212,7 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
+    #[cfg(test)]
     fn defaults() -> Self {
         Self {
             http: None,
@@ -205,12 +236,16 @@ struct GlobalOptions {
     hooks_dir: Option<PathBuf>,
     hooks_pool: Option<u32>,
     hooks_watch: Option<bool>,
+    migrations_dir: Option<PathBuf>,
 }
 
 impl Cli {
     fn global_options(&self) -> GlobalOptions {
         GlobalOptions {
-            dir: self.dir.clone(),
+            dir: self
+                .dir
+                .clone()
+                .unwrap_or_else(ferrobase_core::default_data_dir),
             encryption_env: self.encryption_env.clone(),
             dev: self.dev,
             query_timeout: Duration::from_secs(self.query_timeout),
@@ -220,6 +255,7 @@ impl Cli {
             hooks_dir: self.hooks_dir.clone(),
             hooks_pool: self.hooks_pool,
             hooks_watch: self.hooks_watch,
+            migrations_dir: self.migrations_dir.clone(),
         }
     }
 }
@@ -249,21 +285,50 @@ impl GlobalOptions {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let flags = cli.global_options();
-    let command = cli
-        .command
-        .unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
+
+    // PocketBase prints the root help and exits 0 on a bare invocation; it
+    // does not start the server implicitly.
+    let Some(command) = cli.command else {
+        print_help_for(None)?;
+        return Ok(());
+    };
 
     match command {
         Command::Serve(args) => serve(args, flags).await,
         Command::Superuser(args) => superuser(args, &flags).await,
-        Command::Migrate(args) => migrate::run(flags.dir, args).await,
+        Command::Migrate(args) => migrate::run(flags.dir, flags.migrations_dir.clone(), args).await,
+        Command::Update(_) => {
+            anyhow::bail!(
+                "the `update` command is not supported: Ferrobase is distributed as a plain \
+                 binary and has no online self-update channel; download the new release and \
+                 replace the executable (data directories and `--dir` are preserved)"
+            )
+        }
     }
+}
+
+/// Prints the root help, or one subcommand's help when `name` is given.
+fn print_help_for(name: Option<&str>) -> anyhow::Result<()> {
+    let mut command = Cli::command();
+    match name {
+        Some(name) => {
+            if let Some(subcommand) = command.find_subcommand_mut(name) {
+                subcommand.print_help()?;
+            } else {
+                command.print_help()?;
+            }
+        }
+        None => command.print_help()?,
+    }
+    println!();
+    Ok(())
 }
 
 /// Resolves `serve`'s listener/config and rejects unsupported flags.
 ///
 /// This is kept free of I/O so flag behavior is unit-testable.
 fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<(Config, Vec<String>)> {
+    migrate::reject_explicit_migrations_dir(flags.migrations_dir.as_deref())?;
     if let Some(hooks_dir) = &flags.hooks_dir
         && !hooks_dir.as_os_str().is_empty()
     {
@@ -330,6 +395,9 @@ fn normalize_domains(domains: &[String]) -> Vec<String> {
 
 async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     let (config, domains) = resolve_serve(&flags, &args)?;
+    // Refuse to boot when the deployment still relies on PocketBase JS
+    // migrations: booting silently would serve a schema that was never applied.
+    migrate::reject_user_js_migrations(&config.data_dir, flags.migrations_dir.as_deref())?;
     init_tracing(flags.dev);
     warn_ignored_hooks(&flags);
     if !domains.is_empty() {
@@ -394,39 +462,68 @@ fn warn_ignored_hooks(flags: &GlobalOptions) {
 }
 
 async fn superuser(args: SuperuserArgs, flags: &GlobalOptions) -> anyhow::Result<()> {
+    let Some(action) = args.action else {
+        // PocketBase prints the command help and exits 0 when no action is
+        // given; it never silently starts the server or does nothing.
+        print_help_for(Some("superuser"))?;
+        return Ok(());
+    };
+
+    // Refuse to manage accounts in a data directory whose schema depends on
+    // PocketBase JS migrations that Ferrobase cannot apply.
+    migrate::reject_user_js_migrations(&flags.dir, flags.migrations_dir.as_deref())?;
+
     init_tracing(flags.dev);
     let addr: SocketAddr = parse_http_addr("127.0.0.1:0")?;
     let mut app = App::new(flags.base_config(addr));
     app.bootstrap().await?;
     let db = app.db();
 
-    match args.action {
+    match action {
         SuperuserAction::Create { email, password } => {
-            ensure_absent(db, &email).await?;
+            validate_superuser_email(&email)?;
+            validate_superuser_password(&password, "failed to create new superuser account")?;
+            if exists(db, &email).await? {
+                anyhow::bail!(
+                    "failed to create new superuser account: email: Value must be unique."
+                );
+            }
             insert_superuser(db, &email, &password).await?;
-            println!("Successfully created superuser {email}");
+            println!("Successfully created new superuser {email:?}!");
         }
         SuperuserAction::Update { email, password } => {
+            validate_superuser_email(&email)?;
             ensure_present(db, &email).await?;
+            let context = format!("failed to change superuser {email:?} password");
+            validate_superuser_password(&password, &context)?;
             update_password(db, &email, &password).await?;
-            println!("Successfully updated superuser {email}");
+            println!("Successfully changed superuser {email:?} password!");
         }
         SuperuserAction::Upsert { email, password } => {
+            validate_superuser_email(&email)?;
+            validate_superuser_password(&password, "failed to upsert superuser account")?;
             if exists(db, &email).await? {
                 update_password(db, &email, &password).await?;
             } else {
                 insert_superuser(db, &email, &password).await?;
             }
-            println!("Successfully upserted superuser {email}");
+            println!("Successfully saved superuser {email:?}!");
         }
         SuperuserAction::Delete { email } => {
-            ensure_present(db, &email).await?;
-            db.with_write(|conn| {
-                conn.execute("DELETE FROM `_superusers` WHERE email = ?1", [&email])?;
-                Ok(())
-            })
-            .await?;
-            println!("Successfully deleted superuser {email}");
+            validate_superuser_email_message(&email, "invalid or missing email address")?;
+            if !exists(db, &email).await? {
+                // Go logs this in yellow to stdout and still exits 0.
+                println!("superuser {email:?} is missing or already deleted");
+                app.shutdown();
+                return Ok(());
+            }
+            if count_superusers(db).await? == 1 {
+                anyhow::bail!(
+                    "failed to delete superuser {email:?}: You can't delete the only existing superuser."
+                );
+            }
+            delete_superuser(db, &email).await?;
+            println!("Successfully deleted superuser {email:?}!");
         }
         SuperuserAction::Otp { email } => {
             create_superuser_otp(&app, email.as_deref().unwrap_or_default()).await?;
@@ -439,10 +536,53 @@ async fn superuser(args: SuperuserArgs, flags: &GlobalOptions) -> anyhow::Result
     Ok(())
 }
 
+/// PocketBase's `is.EmailFormat` check for `create`/`update`/`upsert`.
+fn validate_superuser_email(email: &str) -> anyhow::Result<()> {
+    validate_superuser_email_message(email, "missing or invalid email address")
+}
+
+/// PocketBase's `is.EmailFormat` check with a command-specific message.
+///
+/// `delete`/`otp` word it "invalid or missing email address" while
+/// `create`/`update`/`upsert` use "missing or invalid email address".
+fn validate_superuser_email_message(email: &str, message: &str) -> anyhow::Result<()> {
+    if email.is_empty() || !ferrobase_core::settings_validate::is_email(email) {
+        anyhow::bail!("{message}");
+    }
+    Ok(())
+}
+
+/// Validates a superuser password like the Go `password` field.
+///
+/// PocketBase counts Unicode code points (not bytes), requires at least 8 and
+/// rejects more than 71 (the bcrypt input limit is 72 bytes). `context` is the
+/// operation prefix used by Go's `App.Save` error wrapper.
+fn validate_superuser_password(password: &str, context: &str) -> anyhow::Result<()> {
+    let length = password.chars().count();
+    if password.is_empty() {
+        anyhow::bail!("{context}: password: cannot be blank.");
+    }
+    if length < 8 {
+        anyhow::bail!("{context}: password: Must be at least 8 character(s).");
+    }
+    if length > 71 {
+        anyhow::bail!("{context}: password: Must be less than 71 character(s).");
+    }
+    Ok(())
+}
+
 /// Updates `settings.superuserIPs` with the exact `ips` arguments (empty clears).
 async fn update_superuser_ips(app: &App, ips: &[String]) -> anyhow::Result<()> {
     let mut settings = (*app.settings()).clone();
     settings.superuser_ips = ips.to_vec();
+    // Format the error like Go's `validation.Errors.Error()`, which is what
+    // `log.Fatal(App.Save(settings))` prints from `superuser ips`.
+    if let Err(errors) = settings.validate() {
+        anyhow::bail!(
+            "{}",
+            ferrobase_core::settings_validate::format_go_validation_errors(&errors)
+        );
+    }
     app.save_settings(settings).await?;
 
     if ips.is_empty() {
@@ -466,9 +606,7 @@ async fn update_superuser_ips(app: &App, ips: &[String]) -> anyhow::Result<()> {
 /// The plain code is printed once; only its bcrypt hash is persisted in
 /// `_otps`, exactly like PocketBase's OTP model.
 async fn create_superuser_otp(app: &App, email: &str) -> anyhow::Result<()> {
-    if email.is_empty() || !ferrobase_api::email_api::is_valid_email(email) {
-        anyhow::bail!("invalid or missing email address");
-    }
+    validate_superuser_email_message(email, "invalid or missing email address")?;
 
     let superuser_id = {
         let email = email.to_owned();
@@ -549,17 +687,27 @@ async fn exists(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<bool
     Ok(count > 0)
 }
 
-async fn ensure_absent(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
-    if exists(db, email).await? {
-        anyhow::bail!("superuser with email {email} already exists");
+async fn ensure_present(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
+    if !exists(db, email).await? {
+        anyhow::bail!("superuser with email {email:?} doesn't exist");
     }
     Ok(())
 }
 
-async fn ensure_present(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
-    if !exists(db, email).await? {
-        anyhow::bail!("superuser with email {email} doesn't exist");
-    }
+/// Counts the superusers, used for PocketBase's delete-last-account guard.
+async fn count_superusers(db: &ferrobase_db::Database) -> anyhow::Result<i64> {
+    db.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM `_superusers`", [], |row| row.get(0)))
+        .await
+        .map_err(Into::into)
+}
+
+async fn delete_superuser(db: &ferrobase_db::Database, email: &str) -> anyhow::Result<()> {
+    let email = email.to_owned();
+    db.with_write(move |conn| {
+        conn.execute("DELETE FROM `_superusers` WHERE email = ?1", [&email])?;
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -706,16 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_no_subcommand_as_default_serve() {
+    fn bare_invocation_has_no_default_subcommand() {
+        // PocketBase prints help on a bare invocation; it does not start the
+        // server implicitly. `--dir` has no static default: it resolves to the
+        // executable-adjacent `pb_data` only when omitted.
         let cli = parse(&["ferrobase"]);
         assert!(cli.command.is_none());
-        assert_eq!(cli.dir, PathBuf::from("pb_data"));
+        assert_eq!(cli.dir, None);
+        assert_eq!(cli.global_options().dir, ferrobase_core::default_data_dir());
     }
 
     #[test]
     fn accepts_global_dir_before_the_subcommand() {
         let cli = parse(&["ferrobase", "--dir", "/tmp/before", "migrate", "up"]);
-        assert_eq!(cli.dir, PathBuf::from("/tmp/before"));
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/before")));
         assert!(matches!(
             cli.command,
             Some(Command::Migrate(migrate::MigrateArgs {
@@ -727,7 +879,7 @@ mod tests {
     #[test]
     fn parses_migrate_actions() {
         let cli = parse(&["ferrobase", "migrate", "up", "--dir", "/tmp/fb"]);
-        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/fb")));
         assert!(matches!(
             cli.command,
             Some(Command::Migrate(migrate::MigrateArgs {
@@ -763,22 +915,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_migrate_create_with_default_and_custom_dir() {
+    fn parses_migrate_create_and_global_migrations_dir() {
         let cli = parse(&["ferrobase", "migrate", "create", "add_widgets"]);
+        assert_eq!(cli.migrations_dir, None);
         match cli.command.unwrap() {
             Command::Migrate(args) => match args.action.unwrap() {
                 migrate::MigrateAction::Create(create) => {
                     assert_eq!(create.name, "add_widgets");
-                    assert_eq!(
-                        create.migrations_dir,
-                        PathBuf::from(migrate::DEFAULT_MIGRATIONS_DIR)
-                    );
                 }
                 other => panic!("expected create, got {other:?}"),
             },
             other => panic!("expected migrate, got {other:?}"),
         }
 
+        // `--migrationsDir` is PocketBase's global persistent flag; Ferrobase
+        // accepts it and `migrate create` writes its Rust stub there.
         let cli = parse(&[
             "ferrobase",
             "migrate",
@@ -787,15 +938,13 @@ mod tests {
             "--migrationsDir",
             "/tmp/migrations",
         ]);
-        match cli.command.unwrap() {
-            Command::Migrate(args) => match args.action.unwrap() {
-                migrate::MigrateAction::Create(create) => {
-                    assert_eq!(create.migrations_dir, PathBuf::from("/tmp/migrations"));
-                }
-                other => panic!("expected create, got {other:?}"),
-            },
-            other => panic!("expected migrate, got {other:?}"),
-        }
+        assert_eq!(cli.migrations_dir, Some(PathBuf::from("/tmp/migrations")));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate(migrate::MigrateArgs {
+                action: Some(migrate::MigrateAction::Create(_))
+            }))
+        ));
     }
 
     #[test]
@@ -809,13 +958,50 @@ mod tests {
             "a@b.co",
             "secret",
         ]);
-        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/fb")));
         assert!(matches!(
             cli.command,
             Some(Command::Superuser(SuperuserArgs {
-                action: SuperuserAction::Create { .. }
+                action: Some(SuperuserAction::Create { .. })
             }))
         ));
+    }
+
+    #[test]
+    fn superuser_without_action_parses_and_prints_help() {
+        let cli = parse(&["ferrobase", "superuser"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Superuser(SuperuserArgs { action: None }))
+        ));
+    }
+
+    #[test]
+    fn parses_update_and_rejects_it_at_runtime() {
+        let cli = parse(&["ferrobase", "update", "--backup=false"]);
+        assert!(matches!(cli.command, Some(Command::Update(_))));
+    }
+
+    #[test]
+    fn migrations_dir_is_global_and_rejected_for_serve() {
+        let cli = parse(&[
+            "ferrobase",
+            "serve",
+            "--migrationsDir",
+            "/srv/pb_migrations",
+        ]);
+        assert_eq!(
+            cli.migrations_dir,
+            Some(PathBuf::from("/srv/pb_migrations"))
+        );
+        let flags = cli.global_options();
+        let args = match cli.command.unwrap() {
+            Command::Serve(args) => args,
+            other => panic!("expected serve, got {other:?}"),
+        };
+        let err = resolve_serve(&flags, &args).expect_err("must reject");
+        assert!(err.to_string().contains("--migrationsDir="));
+        assert!(err.to_string().contains("no JavaScript migration loader"));
     }
 
     #[test]
@@ -1034,7 +1220,7 @@ mod tests {
         let cli = parse(&["ferrobase", "superuser", "ips", "127.0.0.1", "10.0.0.0/24"]);
         match cli.command.unwrap() {
             Command::Superuser(SuperuserArgs {
-                action: SuperuserAction::Ips { ips },
+                action: Some(SuperuserAction::Ips { ips }),
             }) => assert_eq!(ips, vec!["127.0.0.1", "10.0.0.0/24"]),
             other => panic!("expected ips, got {other:?}"),
         }
@@ -1042,7 +1228,7 @@ mod tests {
         let cli = parse(&["ferrobase", "superuser", "ips"]);
         match cli.command.unwrap() {
             Command::Superuser(SuperuserArgs {
-                action: SuperuserAction::Ips { ips },
+                action: Some(SuperuserAction::Ips { ips }),
             }) => assert!(ips.is_empty()),
             other => panic!("expected ips, got {other:?}"),
         }
@@ -1058,10 +1244,10 @@ mod tests {
             "--dir",
             "/tmp/fb",
         ]);
-        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/fb")));
         match cli.command.unwrap() {
             Command::Superuser(SuperuserArgs {
-                action: SuperuserAction::Otp { email },
+                action: Some(SuperuserAction::Otp { email }),
             }) => assert_eq!(email.as_deref(), Some("a@b.co")),
             other => panic!("expected otp, got {other:?}"),
         }
@@ -1069,7 +1255,7 @@ mod tests {
         let cli = parse(&["ferrobase", "superuser", "otp"]);
         match cli.command.unwrap() {
             Command::Superuser(SuperuserArgs {
-                action: SuperuserAction::Otp { email },
+                action: Some(SuperuserAction::Otp { email }),
             }) => assert_eq!(email, None),
             other => panic!("expected otp, got {other:?}"),
         }
