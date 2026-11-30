@@ -42,7 +42,10 @@ These are the honest residuals after the final fixes.
    thumbs codes, import envelope wording), 3 Go-randomised bind strings, 1
    unreproduced transport reset and **4 state hits**: after an import fails
    validation (400 on both), Go leaves the partially saved collection behind
-   while Ferrobase rolls it back. No record/value divergence.
+   while Ferrobase rolls it back. The rollback is **deliberate and safer** (a
+   failed import must not mutate state) and is covered by
+   `import_failure_rolls_back_earlier_saves`; matching Go's partial write would
+   be a bug. No record/value divergence on successful imports.
 4. **Realtime 12 MB subscribe without `Content-Type`.** Go resets the connection
    because it leaves the body unread; Ferrobase drains and returns the same 400.
    With a content type both return byte-identical 400. The 32 MiB body limit now
