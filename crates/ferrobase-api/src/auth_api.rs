@@ -258,6 +258,66 @@ pub(crate) async fn refresh(
     }
 }
 
+/// `POST /api/collections/{collection}/impersonate/{id}` (superuser only).
+pub(crate) async fn impersonate(
+    State(app): State<Arc<App>>,
+    Path((name, id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::POST {
+        return ApiError::not_found().into_response();
+    }
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+    let Some(collection) = auth_collection(&app, &name) else {
+        return missing_auth_collection().into_response();
+    };
+    let Ok(options) = collection.options.as_auth() else {
+        return missing_auth_collection();
+    };
+    let expand_spec = query_param(&request, "expand");
+    let body = read_json(request).await;
+    let requested = body
+        .as_ref()
+        .and_then(|value| value.get("duration"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let duration = if requested > 0 {
+        requested as u64
+    } else if options.auth_token.duration > 0 {
+        options.auth_token.duration as u64
+    } else {
+        432_000
+    };
+
+    let token_key = match load_token_key(&app, &collection, &id).await {
+        Ok(token_key) => token_key,
+        Err(_) => return ApiError::not_found().into_response(),
+    };
+    let mut claims = jwt::auth_claims(id.clone(), collection.id.clone());
+    claims.refreshable = Some(false);
+    let token = match jwt::sign_for(
+        claims,
+        &format!("{token_key}{}", options.auth_token.secret),
+        Duration::from_secs(duration),
+        ferrobase_auth::now_unix(),
+    ) {
+        Ok(token) => token,
+        Err(_) => {
+            return ApiError::internal("Failed to generate static auth token").into_response();
+        }
+    };
+
+    match record_response(&app, &collection, &id, token, expand_spec.as_deref()).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
 async fn issue_response(
     app: &App,
     collection: &Collection,
@@ -296,7 +356,7 @@ async fn issue_token(
     .map_err(|_| ApiError::internal("Failed to create auth token."))
 }
 
-async fn record_response(
+pub(crate) async fn record_response(
     app: &App,
     collection: &Collection,
     record_id: &str,

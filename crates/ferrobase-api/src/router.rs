@@ -64,6 +64,10 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::files::serve),
         )
         .route(
+            "/api/collections/{collection}/impersonate/{id}",
+            any(crate::auth_api::impersonate),
+        )
+        .route(
             "/api/collections/{collection}/auth-methods",
             any(crate::auth_api::methods),
         )

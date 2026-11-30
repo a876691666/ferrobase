@@ -237,3 +237,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   list/read through the view works.
 - Verified: `SELECT id, email FROM users` view returned both users and was
   deleted with `204`.
+
+## 2026-11-30 — superuser impersonation
+
+- `POST /api/collections/{collection}/impersonate/{id}` (superuser) issues a
+  non-refreshable static auth token with optional `duration` (falling back to
+  the collection auth duration) and returns `{token,record}`; `auth-refresh`
+  keeps the static token unchanged.
