@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
+use ferrobase_files::{AsyncStorage, S3ObjectStore, Storage};
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
@@ -20,7 +21,7 @@ use crate::config::Config;
 use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
-use crate::settings::{Settings, SharedSettings};
+use crate::settings::{S3Config, Settings, SharedSettings};
 use crate::store::ExpiringStore;
 use crate::system::CollectionsCache;
 
@@ -62,6 +63,16 @@ pub trait Plugin: Send + Sync {
     }
 }
 
+/// Record-file storage built for one settings snapshot.
+///
+/// Keeping the snapshot `Arc` around makes the cache self-invalidating: a new
+/// `save_settings`/`reload_settings` publishes a different `Arc<Settings>`, so
+/// a stale store is never reused even if invalidation is missed.
+struct CachedStorage {
+    settings: SharedSettings,
+    storage: Arc<Storage>,
+}
+
 /// The Ferrobase application.
 pub struct App {
     config: Config,
@@ -74,6 +85,7 @@ pub struct App {
     realtime_broker: Arc<Broker>,
     store: ExpiringStore,
     mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
+    storage_cache: RwLock<Option<CachedStorage>>,
     started_at: DateTime<Utc>,
 }
 
@@ -92,6 +104,7 @@ impl App {
             realtime_broker: Arc::new(Broker::new()),
             store: ExpiringStore::new(),
             mailer_override: RwLock::new(None),
+            storage_cache: RwLock::new(None),
             started_at: Utc::now(),
         }
     }
@@ -123,6 +136,7 @@ impl App {
         let settings =
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?;
         self.settings.store(Arc::new(settings));
+        self.invalidate_storage();
 
         // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
         // cleanup) and the conditional automatic backup job
@@ -291,6 +305,7 @@ impl App {
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?,
         );
         self.settings.store(Arc::clone(&settings));
+        self.invalidate_storage();
         self.sync_autobackup_job();
         Ok(settings)
     }
@@ -308,8 +323,67 @@ impl App {
             .save(self.db(), &self.config.settings_encryption())
             .await?;
         self.settings.store(Arc::new(settings));
+        self.invalidate_storage();
         self.sync_autobackup_job();
         Ok(())
+    }
+
+    /// Returns the record-file storage for the current settings snapshot.
+    ///
+    /// This is the Rust counterpart of PocketBase's `App.NewFilesystem()`:
+    /// local storage rooted at `<data_dir>/storage` by default, or the S3
+    /// object store when `settings.s3.enabled` is true. Construction is cached
+    /// and replaced when the settings snapshot changes (every
+    /// [`App::save_settings`]/[`App::reload_settings`] publishes a new one), so
+    /// the S3 connection pool is reused between requests.
+    ///
+    /// S3 operations are blocking, so HTTP handlers should await
+    /// [`App::async_storage`] instead of calling the returned storage directly
+    /// on the runtime thread.
+    pub fn storage(&self) -> Result<Arc<Storage>> {
+        let settings = self.settings();
+        if let Some(cached) = self.cached_storage(&settings) {
+            return Ok(cached);
+        }
+
+        let storage = Arc::new(build_storage(&self.config, &settings)?);
+        let mut cache = self
+            .storage_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(CachedStorage {
+            settings: Arc::clone(&settings),
+            storage: Arc::clone(&storage),
+        });
+        Ok(storage)
+    }
+
+    /// Returns an [`AsyncStorage`] facade over [`App::storage`].
+    ///
+    /// Every call is moved to `tokio::task::spawn_blocking`, keeping axum
+    /// workers free while a (possibly slow) S3 request is in flight.
+    pub fn async_storage(&self) -> Result<AsyncStorage> {
+        Ok(AsyncStorage::from_shared(self.storage()?))
+    }
+
+    fn cached_storage(&self, settings: &SharedSettings) -> Option<Arc<Storage>> {
+        let cache = self
+            .storage_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .as_ref()
+            .filter(|cached| Arc::ptr_eq(&cached.settings, settings))
+            .map(|cached| Arc::clone(&cached.storage))
+    }
+
+    /// Drops the cached storage so the next [`App::storage`] call rebuilds it.
+    fn invalidate_storage(&self) {
+        let mut cache = self
+            .storage_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = None;
     }
 
     /// Applies the current `settings.backups.cron` to the scheduler.
@@ -436,6 +510,33 @@ impl App {
     }
 }
 
+/// Builds the storage backend selected by `settings.s3`.
+///
+/// Mirrors PocketBase's `NewFilesystem`: S3 when enabled (validating the S3
+/// configuration eagerly, exactly like `s3blob.New`), local otherwise.
+fn build_storage(config: &Config, settings: &Settings) -> Result<Storage> {
+    if !settings.s3.enabled {
+        return Ok(Storage::local(&config.data_dir)?);
+    }
+    let store = S3ObjectStore::new(files_s3_config(&settings.s3))?;
+    Ok(Storage::with_object_store(Arc::new(store)))
+}
+
+/// Maps the PocketBase settings shape onto the files-crate S3 configuration.
+///
+/// The connection fields are trimmed the same way `settings_test` does before
+/// building an S3 client; the secret is kept verbatim.
+fn files_s3_config(config: &S3Config) -> ferrobase_files::S3Config {
+    ferrobase_files::S3Config {
+        bucket: config.bucket.trim().to_owned(),
+        region: config.region.trim().to_owned(),
+        endpoint: config.endpoint.trim().to_owned(),
+        access_key: config.access_key.trim().to_owned(),
+        secret_key: config.secret.clone(),
+        force_path_style: config.force_path_style,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +593,108 @@ mod tests {
 
         app.shutdown();
         assert!(app.try_db().is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn files_s3_config_maps_the_settings_shape() {
+        let settings = crate::settings::S3Config {
+            enabled: true,
+            bucket: " bucket ".to_owned(),
+            region: " us-east-1 ".to_owned(),
+            endpoint: " http://127.0.0.1:9000 ".to_owned(),
+            access_key: " key ".to_owned(),
+            secret: " secret ".to_owned(),
+            force_path_style: true,
+        };
+
+        let config = files_s3_config(&settings);
+        assert_eq!(config.bucket, "bucket");
+        assert_eq!(config.region, "us-east-1");
+        assert_eq!(config.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(config.access_key, "key");
+        assert_eq!(config.secret_key, " secret ", "the secret is not trimmed");
+        assert!(config.force_path_style);
+    }
+
+    #[tokio::test]
+    async fn storage_follows_settings_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-core-storage-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+
+        // Local storage is the default and is reused within one snapshot.
+        let first = app.storage().expect("local storage");
+        let second = app.storage().expect("cached local storage");
+        assert!(Arc::ptr_eq(&first, &second));
+        let stored = first
+            .save(
+                "c1",
+                "r1",
+                ferrobase_files::Upload::new(b"hello".to_vec(), "a.txt"),
+                &ferrobase_files::SaveOptions::default(),
+            )
+            .expect("save through local storage");
+        assert!(
+            dir.join("storage")
+                .join("c1")
+                .join("r1")
+                .join(&stored.name)
+                .is_file(),
+            "local storage must write below <data_dir>/storage"
+        );
+
+        // Every save publishes a new settings snapshot and replaces the cache.
+        app.save_settings(app.settings().as_ref().clone())
+            .await
+            .expect("save settings");
+        let after_save = app.storage().expect("storage after save");
+        assert!(!Arc::ptr_eq(&second, &after_save));
+
+        // Enabling S3 swaps the backend without any network round trip.
+        let mut settings = app.settings().as_ref().clone();
+        settings.s3 = crate::settings::S3Config {
+            enabled: true,
+            bucket: "bucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            access_key: "key".to_owned(),
+            secret: "secret".to_owned(),
+            force_path_style: true,
+        };
+        app.save_settings(settings).await.expect("enable s3");
+        let s3_storage = app.storage().expect("s3 storage");
+        assert!(!Arc::ptr_eq(&after_save, &s3_storage));
+
+        // Disabling S3 falls back to local storage through the async facade.
+        let mut settings = app.settings().as_ref().clone();
+        settings.s3.enabled = false;
+        app.save_settings(settings).await.expect("disable s3");
+        let async_storage = app.async_storage().expect("async local storage");
+        let stored = async_storage
+            .save(
+                "c2".to_owned(),
+                "r2".to_owned(),
+                ferrobase_files::Upload::new(b"world".to_vec(), "b.txt"),
+                ferrobase_files::SaveOptions::default(),
+            )
+            .await
+            .expect("save through async storage");
+        assert!(
+            dir.join("storage")
+                .join("c2")
+                .join("r2")
+                .join(&stored.name)
+                .is_file(),
+            "disabling S3 must go back to local storage"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -623,8 +623,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verification: `cargo test -p ferrobase-files` (63 unit + 17 integration),
   `cargo test -p ferrobase-api` (221), `cargo check -p ferrobase-cli`,
   `cargo fmt --all --check`.
-- Remaining wiring (exact, not yet done): the API still opens local storage
-  unconditionally at `crates/ferrobase-api/src/records.rs:1232,1249,1901,1960`,
+- Remaining wiring at that point (now done, see the next entry): the API still
+  opened local storage unconditionally at
+  `crates/ferrobase-api/src/records.rs:1232,1249,1901,1960`,
   `crates/ferrobase-api/src/files.rs:141` and
   `crates/ferrobase-api/src/collections.rs:236`. To enable
   `settings.s3.enabled` for record files: build
@@ -711,3 +712,46 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   enforced, `@request.body.*`/time macros other than `@now` are unresolved,
   and `:each` keeps the crate's any-value semantics. Commit `$(git rev-parse --short HEAD)`.
 
+
+  `crates/ferrobase-api/src/collections.rs:236`. The backups S3 target is only
+  exercised by the test endpoint; the backup writer is not wired. Multipart
+  uploads (>5MB in Go switches at ~6MB) are not implemented — every PUT is a
+  single request. CopyObject does not inspect the 200 response body for embedded
+  `<Error>` (rare provider behaviour), and there are no automatic
+  retries/backoff.
+
+## 2026-11-30 — S3 record-file wiring
+
+- `App::storage()` / `App::async_storage()` mirror PocketBase's
+  `App.NewFilesystem()`: local storage at `<data_dir>/storage` unless
+  `settings.s3.enabled`, in which case the core `S3Config` is mapped to
+  `ferrobase_files::S3Config`, `S3ObjectStore::new` is wrapped with
+  `Storage::with_object_store`, and invalid configurations fail the call
+  (surfaced as `500 Failed to save file.` on upload, `404` on download) instead
+  of silently writing locally. The built `Storage` is cached together with the
+  settings snapshot `Arc`: `App::save_settings`/`reload_settings`/`bootstrap`
+  drop the cache, and the `Arc::ptr_eq` check makes a stale store impossible to
+  reuse, so the S3 connection pool survives requests but a settings toggle takes
+  effect immediately.
+- Every record-file handler now goes through the helper and awaits it via
+  `AsyncStorage` (`spawn_blocking`): record create/update/delete and
+  `apply_uploads`/cleanup (`records.rs`), file download and thumbnails
+  (`files.rs`), collection delete (`collections.rs`) and the OAuth2 avatar
+  store/cleanup (`oauth2_api.rs`).
+- Thumbnails match Go's `createThumb`: the lazily generated thumb is written to
+  the *same* filesystem as the original (S3 included) under
+  `thumbs_<filename>/<size>_<filename>`, then served from there; a
+  non-image/unavailable/undecodable original falls back to the original file.
+  New `Storage::read_thumb`/`AsyncStorage::read_thumb` read the stored thumb.
+  This also means local installs now persist thumbs on first request, like
+  PocketBase, instead of regenerating them on every request.
+- Verification: `cargo test -p ferrobase-files` (63 unit + 17 integration),
+  `cargo test -p ferrobase-core` (incl. cache/snapshot tests),
+  `cargo test -p ferrobase-api` (259, including a new end-to-end mock-S3 test:
+  multipart create → PUT, download → GET, `?thumb=100x100` → thumb PUT/GET,
+  record delete → ListObjectsV2 + DELETE, settings endpoint toggle → new
+  backend, disable → local writes), `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`.
+- Remaining gaps: S3 object writes are still single `PUT`s (no multipart
+  >5MB), there is no retry/backoff, and the backups destination remains
+  separate from the record-file filesystem (as in Go).

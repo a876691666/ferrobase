@@ -92,11 +92,11 @@
 //!
 //! # Known gaps
 //!
-//! - S3 record-file storage is implemented at the store level
-//!   ([`S3ObjectStore`], [`S3Client`]) but the API handlers still always open
-//!   local storage; the exact remaining wiring is documented in
-//!   `docs/progress.md`. Multipart uploads for >5MB objects are not implemented
-//!   (single `PUT Object` only).
+//! - S3 record-file storage is wired into the API handlers through
+//!   `ferrobase_core::App::storage`: with `settings.s3.enabled` the same
+//!   [`Storage`] facade stores, serves, thumbnails and deletes objects in the
+//!   bucket, otherwise it stays local. Multipart uploads for >5MB objects are
+//!   not implemented (single `PUT Object` only).
 //! - EXIF auto-orientation is not applied to thumbnails (Go applies it); see
 //!   [`ThumbOptions`].
 //! - Local `.attrs` sidecars omit the MD5 field (Go computes it but never

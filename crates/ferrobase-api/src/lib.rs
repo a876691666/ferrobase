@@ -32,6 +32,11 @@ pub mod settings_test;
 pub mod sql_api;
 pub mod view_query;
 
+#[cfg(test)]
+mod s3_mock;
+#[cfg(test)]
+mod s3_wire_test;
+
 pub use error::ApiError;
 pub use router::router;
 

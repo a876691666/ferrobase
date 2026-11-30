@@ -968,6 +968,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ferrobase-db",
+ "ferrobase-files",
  "ferrobase-jobs",
  "ferrobase-plugin-api",
  "ferrobase-realtime",

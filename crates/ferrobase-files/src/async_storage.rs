@@ -179,6 +179,18 @@ impl AsyncStorage {
         .await
     }
 
+    /// Async [`Storage::read_thumb`].
+    pub async fn read_thumb(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+        size: ThumbSize,
+    ) -> Result<StoredFileData> {
+        self.run(move |storage| storage.read_thumb(&collection_id, &record_id, &filename, &size))
+            .await
+    }
+
     /// Async [`Storage::copy`].
     pub async fn copy(&self, source_key: String, dest_key: String) -> Result<()> {
         self.run(move |storage| storage.copy(&source_key, &dest_key))
