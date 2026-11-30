@@ -1085,6 +1085,9 @@ impl Collection {
         match &self.options {
             CollectionOptions::Base(options) => {
                 for (key, value) in &options.extra {
+                    if is_auth_option_key(key) {
+                        continue;
+                    }
                     map.insert(key.clone(), value.clone());
                 }
             }
@@ -1098,6 +1101,9 @@ impl Collection {
             CollectionOptions::View(options) => {
                 map.insert("viewQuery".to_owned(), json!(options.view_query));
                 for (key, value) in &options.extra {
+                    if is_auth_option_key(key) {
+                        continue;
+                    }
                     map.insert(key.clone(), value.clone());
                 }
             }
@@ -1143,6 +1149,32 @@ impl Collection {
         map
     }
 
+}
+
+/// Auth-only flattened option keys. Go omits them from base/view collection
+/// responses; Ferrobase's permissive parser may keep them in `extra`.
+fn is_auth_option_key(key: &str) -> bool {
+    matches!(
+        key,
+        "authRule"
+            | "manageRule"
+            | "authAlert"
+            | "authToken"
+            | "passwordAuth"
+            | "otp"
+            | "mfa"
+            | "oauth2"
+            | "passwordResetToken"
+            | "verificationToken"
+            | "emailChangeToken"
+            | "fileToken"
+            | "verificationTemplate"
+            | "resetPasswordTemplate"
+            | "confirmEmailChangeTemplate"
+    )
+}
+
+impl Collection {
     /// Parses a collection from its API representation (flattened options).
     pub fn from_api_value(value: Value) -> Result<Self, SchemaError> {
         let Value::Object(map) = value else {

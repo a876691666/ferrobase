@@ -95,7 +95,7 @@ fn select_collections(conn: &Connection) -> rusqlite::Result<Vec<Collection>> {
         "SELECT id, system, type, name, fields, indexes,
                 listRule, viewRule, createRule, updateRule, deleteRule,
                 options, created, updated
-         FROM _collections ORDER BY rowid",
+         FROM _collections ORDER BY name",
     )?;
     let rows = stmt.query_map([], row_to_collection)?;
     let mut collections = Vec::new();
