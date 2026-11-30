@@ -301,7 +301,7 @@ pub(crate) async fn backup_item(
                 Err(error) => return error.into_response(),
             };
 
-            if key != "" && manager.active_operation().as_deref() == Some(key.as_str()) {
+            if !key.is_empty() && manager.active_operation().as_deref() == Some(key.as_str()) {
                 return ApiError::bad_request(
                     "The backup is currently being used and cannot be deleted.",
                 )

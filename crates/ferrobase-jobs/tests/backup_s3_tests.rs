@@ -323,7 +323,7 @@ fn route(request: &Request, objects: &Arc<Mutex<BTreeMap<String, Object>>>) -> R
                 .iter_mut()
                 .filter(|(key, _)| key.starts_with(prefix.as_str()))
                 .collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             for (key, object) in entries {
                 let modified: DateTime<Utc> = object.modified.into();
                 contents.push_str(&format!(
