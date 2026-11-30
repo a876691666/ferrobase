@@ -324,3 +324,20 @@ pub(crate) async fn scaffolds(State(app): State<Arc<App>>, request: Request) -> 
     }))
     .into_response()
 }
+
+/// `GET /api/collections/meta/oauth2-providers` — provider metadata used by the
+/// dashboard's auth settings.
+pub(crate) async fn oauth2_providers(State(_app): State<Arc<App>>, request: Request) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::GET {
+        return ApiError::not_found().into_response();
+    }
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
+    }
+    let providers: Value =
+        serde_json::from_str(include_str!("oauth2_providers.json")).unwrap_or_else(|_| json!([]));
+    Json(providers).into_response()
+}

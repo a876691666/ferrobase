@@ -41,6 +41,10 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::collections::truncate),
         )
         .route(
+            "/api/collections/meta/oauth2-providers",
+            any(crate::collections::oauth2_providers),
+        )
+        .route(
             "/api/collections/meta/scaffolds",
             any(crate::collections::scaffolds),
         )
