@@ -59,20 +59,13 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
 }
 
 async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
-    let auth_id = request
-        .extensions()
-        .get::<AuthContext>()
-        .map(|auth| auth.record.id.clone());
+    let auth = request.extensions().get::<AuthContext>().cloned();
     // Captured before the request body is consumed.
     let client_ip = crate::request_log::client_ip(&app, &request);
-    let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(_) => return bad_request().into_response(),
-    };
 
-    let form = match SubscribeForm::from_json(&body) {
+    let form = match read_subscribe_form(request).await {
         Ok(form) => form,
-        Err(_) => return bad_request().into_response(),
+        Err(()) => return bad_request().into_response(),
     };
 
     let validated = match form.into_validated() {
@@ -96,9 +89,21 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     match app.realtime_broker().update_subscriptions(
         validated.client_id(),
         validated.subscriptions(),
-        auth_id,
+        auth.as_ref().map(|auth| auth.record.id.clone()),
     ) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            // Persist the auth binding for per-subscription rule checks. A
+            // guest connection can authenticate with this POST (the broker
+            // rejects any other auth change), and the broadcast access check
+            // reads these keys.
+            if let Some(auth) = &auth
+                && let Ok(client) = app.realtime_broker().client_by_id(validated.client_id())
+            {
+                client.set_metadata("fbAuthCollection", json!(auth.record.collection_id));
+                client.set_metadata("fbSuperuser", json!(auth.record.is_superuser()));
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(BrokerError::ClientNotFound { .. }) => ApiError::new(
             StatusCode::NOT_FOUND,
             "Missing or invalid client id.",
@@ -115,6 +120,124 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
                 .into_response()
         }
     }
+}
+
+/// Binds `POST /api/realtime`'s body like Go's `e.BindBody(form)`:
+///
+/// - an empty body (`Content-Length: 0`) leaves the zero-value form, so
+///   validation rejects the missing `clientId`;
+/// - `application/json` uses case-insensitive field names;
+/// - `application/x-www-form-urlencoded` and `multipart/form-data` bind the
+///   form tags, with repeated `subscriptions` fields collected in order;
+/// - any other content type is a 400, like Go's `ErrUnsupportedContentType`.
+async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ()> {
+    use axum::http::header;
+
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let empty_body = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        == Some(0);
+
+    if empty_body {
+        return Ok(SubscribeForm::default());
+    }
+
+    if content_type.starts_with("multipart/form-data") {
+        return read_multipart_form(request).await;
+    }
+
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| ())?;
+
+    if content_type.starts_with("application/json") {
+        SubscribeForm::from_json(&body).map_err(|_| ())
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)))
+    } else {
+        Err(())
+    }
+}
+
+async fn read_multipart_form(request: Request) -> Result<SubscribeForm, ()> {
+    use axum::extract::{FromRequest, Multipart};
+
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| ())?;
+    let mut pairs = Vec::new();
+
+    while let Some(field) = multipart.next_field().await.map_err(|_| ())? {
+        let Some(name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+        if field.file_name().is_some() {
+            // The realtime form has no file fields; drain and ignore.
+            let _ = field.bytes().await.map_err(|_| ())?;
+            continue;
+        }
+        let value = field.text().await.map_err(|_| ())?;
+        pairs.push((name, value));
+    }
+
+    Ok(SubscribeForm::from_pairs(&pairs))
+}
+
+/// Minimal `application/x-www-form-urlencoded` decoder (Go's `ParseForm`).
+fn parse_urlencoded(body: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(body);
+
+    text.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(key), percent_decode(value))
+        })
+        .collect()
+}
+
+/// Decodes `%XX` escapes and `+` in a form component.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn bad_request() -> ApiError {
@@ -290,5 +413,123 @@ mod tests {
         );
         assert_eq!(value["data"]["clientId"]["code"], "validation_required");
         assert_eq!(value["data"]["clientId"]["message"], "Cannot be blank.");
+    }
+
+    async fn post_subscribe(
+        content_type: Option<&str>,
+        body: Body,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = HttpRequest::builder().method("POST").uri("/api/realtime");
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = test_router()
+            .await
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn subscribe_empty_body_is_a_validation_error() {
+        // Go's `BindBody` returns nil for `ContentLength == 0`, leaving the
+        // zero-value form, so the request fails `clientId` validation.
+        // `oneshot` bypasses the HTTP client, so set the header a real
+        // empty request carries.
+        let response = test_router()
+            .await
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_LENGTH, "0")
+                    .body(Body::from(""))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["data"]["clientId"]["code"], "validation_required");
+    }
+
+    #[tokio::test]
+    async fn subscribe_accepts_case_insensitive_json_names() {
+        let (status, value) = post_subscribe(
+            Some("application/json; charset=utf-8"),
+            Body::from(r#"{"CLIENTID":"nope","SUBSCRIPTIONS":[]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["message"], "Missing or invalid client id.");
+    }
+
+    #[tokio::test]
+    async fn subscribe_accepts_urlencoded_and_multipart_forms() {
+        let (status, value) = post_subscribe(
+            Some("application/x-www-form-urlencoded"),
+            Body::from("clientId=nope&subscriptions=users%2F1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["message"], "Missing or invalid client id.");
+
+        let boundary = "ferrobase-test-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"clientId\"\r\n\r\nnope\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"subscriptions\"\r\n\r\nusers/1\r\n\
+             --{boundary}--\r\n"
+        );
+        let (status, value) = post_subscribe(
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["message"], "Missing or invalid client id.");
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_unsupported_content_types() {
+        let (status, value) = post_subscribe(
+            Some("text/plain"),
+            Body::from(r#"{"clientId":"nope","subscriptions":[]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["data"], json!({}));
+        assert_eq!(
+            value["message"],
+            "Something went wrong while processing your request."
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_keeps_go_validation_envelopes() {
+        let (status, value) = post_subscribe(
+            Some("application/json"),
+            Body::from(format!(
+                r#"{{"clientId":"{}","subscriptions":["{}"]}}"#,
+                "x".repeat(256),
+                "y".repeat(2501)
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // `clientId` is validated before `subscriptions`, like Go's
+        // `ValidateStruct` field order.
+        assert_eq!(
+            value["data"]["clientId"]["message"],
+            "Must be between 1 and 255 in length."
+        );
     }
 }
