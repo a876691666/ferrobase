@@ -10,7 +10,9 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_filter::{FilterError, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
-use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
+use ferrobase_schema::{
+    Collection, Field, FieldType, find_single_column_unique_index, quote_identifier,
+};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
@@ -2534,6 +2536,76 @@ fn normalize_expands(spec: &str) -> Vec<String> {
     result
 }
 
+/// Returns the `(collection, field)` parts of a back relation field name
+/// (`<collection>_via_<relationField>`, Go's `indirectExpandRegex`).
+///
+/// Collection ids contain underscores, hence the split is anchored on the last
+/// `_via_` (Go's greedy `(\w+)` first group behaves the same way).
+fn parse_back_relation_field(name: &str) -> Option<(&str, &str)> {
+    fn is_word(value: &str) -> bool {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }
+
+    let (collection, field) = name.rsplit_once("_via_")?;
+    (is_word(collection) && is_word(field)).then_some((collection, field))
+}
+
+/// Ensures the record has an `expand` member (Go's `SetExpand(nil)`), so a
+/// requested expansion always serializes as `"expand":{}` when empty.
+fn ensure_expand(record: &mut Map<String, Value>) {
+    record
+        .entry("expand".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+}
+
+/// Extracts the relation id(s) of a stored relation field value, in order.
+fn relation_ids(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(id)) if !id.is_empty() => vec![id.clone()],
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Back relation record ids for one parent record (Go's `expandRecords`
+/// indirect relation preparation query).
+async fn back_relation_ids(
+    app: &App,
+    back_collection: &Collection,
+    back_field: &Field,
+    parent_id: &str,
+) -> Result<Vec<String>, String> {
+    let table = quote_identifier(&back_collection.name);
+    let column = quote_identifier(&back_field.name);
+    // The back field can be a single text column or a JSON array depending on
+    // its `maxSelect`; Go uses `json_each` for multiple relations.
+    let sql = if is_multi_field(back_field) {
+        format!(
+            "SELECT id FROM {table} WHERE EXISTS (SELECT 1 FROM json_each({column}) WHERE value = ?1) LIMIT 1000"
+        )
+    } else {
+        format!("SELECT id FROM {table} WHERE {column} = ?1 LIMIT 1000")
+    };
+    let parent_id = parent_id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let ids = statement
+                .query_map([SqlValue::Text(parent_id)], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Expands one normalized relation path, recursing into the remaining path.
 async fn expand_path(
     app: &App,
@@ -2553,49 +2625,93 @@ async fn expand_path(
         None => (path, None),
     };
 
-    let field = collection.field(field_name).ok_or_else(|| {
-        format!(
-            "couldn't find relation field {field_name:?} in collection {:?}",
-            collection.name
-        )
-    })?;
-    if field.field_type != FieldType::Relation {
-        return Err(format!(
-            "field {field_name:?} in collection {:?} is not a relation",
-            collection.name
-        ));
+    // Go resolves a back relation (`comments_via_post`) when no direct field
+    // matches: the prefix names the related collection (by name or id) and the
+    // suffix its relation field, which must point back to the current
+    // collection.
+    let mut back_relation: Option<String> = None;
+    let target: Arc<Collection>;
+    let multiple: bool;
+
+    if let Some(field) = collection.field(field_name) {
+        if field.field_type != FieldType::Relation {
+            return Err(format!(
+                "field {field_name:?} in collection {:?} is not a relation",
+                collection.name
+            ));
+        }
+        let options = field
+            .as_relation()
+            .map_err(|_| format!("invalid relation field {field_name:?}"))?;
+        target = app.collection(&options.collection_id).ok_or_else(|| {
+            format!(
+                "couldn't find related collection {:?} for field {field_name:?}",
+                options.collection_id
+            )
+        })?;
+        multiple = options.max_select > 1;
+    } else {
+        let (back_collection_name, back_field_name) = parse_back_relation_field(field_name)
+            .ok_or_else(|| {
+                format!(
+                    "couldn't find relation field {field_name:?} in collection {:?}",
+                    collection.name
+                )
+            })?;
+        let back_collection = app.collection(back_collection_name).ok_or_else(|| {
+            format!("couldn't find back-related collection {back_collection_name:?}")
+        })?;
+        let back_field = back_collection.field(back_field_name).ok_or_else(|| {
+            format!(
+                "couldn't find back-relation field {back_field_name:?} in collection {:?}",
+                back_collection.name
+            )
+        })?;
+        if back_field.field_type != FieldType::Relation {
+            return Err(format!(
+                "back relation field {back_field_name:?} in collection {:?} is not a relation",
+                back_collection.name
+            ));
+        }
+        let back_options = back_field
+            .as_relation()
+            .map_err(|_| format!("invalid back relation field {back_field_name:?}"))?;
+        if back_options.collection_id != collection.id {
+            return Err(format!(
+                "invalid collection reference of back relation field {back_field_name:?}"
+            ));
+        }
+        // Go expands back relations as a list unless the back field has a
+        // single-column unique index (then at most one record can match).
+        multiple =
+            find_single_column_unique_index(&back_collection.indexes, back_field_name).is_none();
+        back_relation = Some(back_field.name.clone());
+        target = back_collection;
     }
-    let options = field
-        .as_relation()
-        .map_err(|_| format!("invalid relation field {field_name:?}"))?;
-    let target = app.collection(&options.collection_id).ok_or_else(|| {
-        format!(
-            "couldn't find related collection {:?} for field {field_name:?}",
-            options.collection_id
-        )
-    })?;
 
     // Go's `expandFetch`: superusers bypass the target view rule; a nil rule
     // denies everyone else; an empty rule is public; otherwise the rule is
     // AND-ed into the target query.
     let view_rule = expand_view_rule(&target, app.collections().as_slice(), auth, request)?;
 
-    let value = record.get(field_name).cloned().unwrap_or(Value::Null);
-    let relation_ids: Vec<String> = match value {
-        Value::String(id) if !id.is_empty() => vec![id],
-        Value::Array(values) => values
-            .into_iter()
-            .filter_map(|value| value.as_str().map(str::to_owned))
-            .filter(|id| !id.is_empty())
-            .collect(),
-        _ => Vec::new(),
+    let mut ids = match &back_relation {
+        Some(back_field_name) => {
+            let parent_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+            if parent_id.is_empty() {
+                Vec::new()
+            } else {
+                let back_field = target
+                    .field(back_field_name)
+                    .ok_or_else(|| format!("missing back relation field {back_field_name:?}"))?;
+                back_relation_ids(app, &target, back_field, parent_id).await?
+            }
+        }
+        None => relation_ids(record.get(field_name)),
     };
     // Preserve the relation order while fetching every id once.
     let mut seen = std::collections::HashSet::new();
-    let ids: Vec<String> = relation_ids
-        .into_iter()
-        .filter(|id| seen.insert(id.clone()))
-        .collect();
+    ids.retain(|id| seen.insert(id.clone()));
+    let ids = ids;
 
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     if !ids.is_empty() {
@@ -2663,23 +2779,25 @@ async fn expand_path(
         by_id.insert(id, row);
     }
 
-    let multiple = options.max_select > 1;
     let mut children = Vec::new();
     for id in &ids {
         if let Some(child) = by_id.remove(id) {
             children.push(Value::Object(child));
         }
     }
-    if children.is_empty() {
-        return Ok(());
+    if !children.is_empty() {
+        let incoming = if multiple {
+            Value::Array(children)
+        } else {
+            children.into_iter().next().unwrap_or(Value::Null)
+        };
+        merge_record_expand(record, field_name, incoming);
     }
 
-    let incoming = if multiple {
-        Value::Array(children)
-    } else {
-        children.into_iter().next().unwrap_or(Value::Null)
-    };
-    merge_record_expand(record, field_name, incoming);
+    // Go initializes `expand` for every processed record, even when nothing
+    // was expanded, so the response always carries `"expand":{}` for a
+    // successful expansion path.
+    ensure_expand(record);
     Ok(())
 }
 
@@ -5042,6 +5160,359 @@ mod realtime_tests {
             "guest list must not leak the expanded record: {list:?}"
         );
     }
+    #[tokio::test]
+    async fn http_expand_back_relations_list_single_nested_and_multi_value() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("backrel_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection("backrel_posts", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let _comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "backrel_comments",
+                vec![
+                    Field::relation("post", posts.id.clone(), 1),
+                    Field::text("body"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        // A multi-value relation field still yields a list through its back
+        // relation.
+        let _reactions = save_collection(&app, {
+            let mut collection = base_collection(
+                "backrel_reactions",
+                vec![
+                    Field::relation("posts", posts.id.clone(), 3),
+                    Field::text("kind"),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        // A single-column unique index turns the back relation into one object.
+        let profiles = save_collection(&app, {
+            let mut collection = base_collection(
+                "backrel_profiles",
+                vec![
+                    Field::relation("post_ref", posts.id.clone(), 1),
+                    Field::text("label"),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.indexes = vec![format!(
+                "CREATE UNIQUE INDEX idx_backrel_profiles_post ON {} (post_ref)",
+                collection.name
+            )];
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "backrel_ada_01", "name": "Ada"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "backrel_post_1", "title": "Alpha"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "backrel_post_2", "title": "Beta"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "backrel_post_3", "title": "Gamma"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &_comments,
+            json!({"id": "backrel_comment_1", "post": "backrel_post_1", "body": "first",
+                   "author": "backrel_ada_01"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &_comments,
+            json!({"id": "backrel_comment_2", "post": "backrel_post_1", "body": "second"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &_comments,
+            json!({"id": "backrel_comment_3", "post": "backrel_post_2", "body": "third"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &_reactions,
+            json!({"id": "backrel_reaction_1", "posts": ["backrel_post_1", "backrel_post_2"],
+                   "kind": "like"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &profiles,
+            json!({"id": "backrel_profile_1", "post_ref": "backrel_post_1", "label": "one"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let get = async |uri: String| {
+            router
+                .clone()
+                .oneshot(get_request(uri, None))
+                .await
+                .expect("request")
+        };
+
+        // Single record: the comments are listed in insertion order.
+        let record = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_1?expand=backrel_comments_via_post".to_owned())
+                .await,
+        )
+        .await;
+        let expanded = record["expand"]["backrel_comments_via_post"]
+            .as_array()
+            .expect("back relation array");
+        assert_eq!(expanded.len(), 2, "{record:?}");
+        assert_eq!(expanded[0]["body"], "first");
+        assert_eq!(expanded[1]["body"], "second");
+        assert_eq!(expanded[0]["collectionName"], "backrel_comments");
+        assert_eq!(expanded[0]["post"], "backrel_post_1");
+
+        // Nested path: the existing author is expanded while the empty one
+        // still serializes an empty `expand` object.
+        let nested = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_1?expand=backrel_comments_via_post.author".to_owned())
+                .await,
+        )
+        .await;
+        let expanded = nested["expand"]["backrel_comments_via_post"]
+            .as_array()
+            .expect("nested back relation array");
+        assert_eq!(expanded[0]["expand"]["author"]["name"], "Ada");
+        assert_eq!(expanded[1]["expand"], json!({}), "{nested:?}");
+
+        // List endpoint: every record expands its own back relations and a
+        // record without matches still carries `"expand":{}`.
+        let list = json_response(
+            get("/api/collections/backrel_posts/records?expand=backrel_comments_via_post&sort=title".to_owned())
+                .await,
+        )
+        .await;
+        let items = list["items"].as_array().expect("items");
+        assert_eq!(
+            item_by_id(items, "backrel_post_1")["expand"]["backrel_comments_via_post"]
+                .as_array()
+                .expect("alpha comments")
+                .len(),
+            2
+        );
+        assert_eq!(
+            item_by_id(items, "backrel_post_2")["expand"]["backrel_comments_via_post"]
+                .as_array()
+                .expect("beta comments")
+                .len(),
+            1
+        );
+        assert_eq!(
+            item_by_id(items, "backrel_post_3")["expand"],
+            json!({}),
+            "{list:?}"
+        );
+
+        // Multi-value back relation.
+        let multi = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_1?expand=backrel_reactions_via_posts".to_owned())
+                .await,
+        )
+        .await;
+        let reactions = multi["expand"]["backrel_reactions_via_posts"]
+            .as_array()
+            .expect("multi back relation array");
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0]["kind"], "like");
+
+        // Unique single-column index -> a single object, not a list.
+        let single = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_1?expand=backrel_profiles_via_post_ref".to_owned())
+                .await,
+        )
+        .await;
+        assert_eq!(
+            single["expand"]["backrel_profiles_via_post_ref"]["label"],
+            "one"
+        );
+
+        // No matching back-relation record still emits an empty expand object.
+        let empty = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_2?expand=backrel_profiles_via_post_ref".to_owned())
+                .await,
+        )
+        .await;
+        assert_eq!(empty["expand"], json!({}), "{empty:?}");
+
+        // An unknown back relation must not leak a partial expand member.
+        let unknown = json_response(
+            get("/api/collections/backrel_posts/records/backrel_post_1?expand=backrel_comments_via_nope".to_owned())
+                .await,
+        )
+        .await;
+        assert!(
+            !has_key(&unknown, "expand"),
+            "expand must be omitted: {unknown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_expand_back_relation_enforces_target_view_rule() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let posts = save_collection(&app, {
+            let mut collection = base_collection("backrel_rule_posts", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "backrel_rule_comments",
+                vec![
+                    Field::relation("post", posts.id.clone(), 1),
+                    Field::text("body"),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some("body = 'visible'".to_owned());
+            collection
+        })
+        .await;
+        let private_comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "backrel_private_comments",
+                vec![
+                    Field::relation("post", posts.id.clone(), 1),
+                    Field::text("body"),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            // nil view rule: only superusers may expand it.
+            collection.view_rule = None;
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "backrel_rule_post", "title": "Rules"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &comments,
+            json!({"id": "backrel_rule_visible", "post": "backrel_rule_post", "body": "visible"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &comments,
+            json!({"id": "backrel_rule_hidden", "post": "backrel_rule_post", "body": "hidden"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &private_comments,
+            json!({"id": "backrel_priv_comment", "post": "backrel_rule_post", "body": "secret"}),
+        )
+        .await;
+
+        let superuser = superuser_token(&app, "su_backrel").await;
+        let router = crate::router(Arc::new(app));
+
+        // Partial rule: only the visible comment is expanded.
+        let response = router
+            .clone()
+            .oneshot(get_request(
+                "/api/collections/backrel_rule_posts/records/backrel_rule_post?expand=backrel_rule_comments_via_post"
+                    .to_owned(),
+                None,
+            ))
+            .await
+            .expect("guest request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let guest = json_response(response).await;
+        let expanded = guest["expand"]["backrel_rule_comments_via_post"]
+            .as_array()
+            .expect("visible comments");
+        assert_eq!(expanded.len(), 1, "{guest:?}");
+        assert_eq!(expanded[0]["body"], "visible");
+
+        // Nil rule: the whole back-relation fetch is denied, so Go omits the
+        // expand member instead of returning an empty object.
+        let response = router
+            .clone()
+            .oneshot(get_request(
+                "/api/collections/backrel_rule_posts/records/backrel_rule_post?expand=backrel_private_comments_via_post"
+                    .to_owned(),
+                None,
+            ))
+            .await
+            .expect("guest private request");
+        let guest = json_response(response).await;
+        assert!(
+            !has_key(&guest, "expand"),
+            "denied back relation must omit expand: {guest:?}"
+        );
+
+        // Superusers bypass the target view rule.
+        let response = router
+            .oneshot(get_request(
+                "/api/collections/backrel_rule_posts/records/backrel_rule_post?expand=backrel_private_comments_via_post"
+                    .to_owned(),
+                Some(&superuser),
+            ))
+            .await
+            .expect("superuser request");
+        let superuser_body = json_response(response).await;
+        assert_eq!(
+            superuser_body["expand"]["backrel_private_comments_via_post"][0]["body"],
+            "secret"
+        );
+    }
+
     #[tokio::test]
     async fn hidden_fields_are_omitted_for_guests_and_users_but_visible_to_superusers() {
         use tower::ServiceExt;

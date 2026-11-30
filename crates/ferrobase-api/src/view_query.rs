@@ -1,43 +1,27 @@
 //! View query introspection for `POST /api/collections/meta/dry-run-view`.
 //!
-//! Mirrors PocketBase's `core.DryRunView` / `core.CreateViewFields`
-//! (`core/view.go`): the query is parsed for selected columns and referenced
-//! collections, a temporary SQL view is created to learn the actual result
-//! columns, fields are derived (cloned from the reference collection when
-//! possible, otherwise PocketBase's JSON fallback), and finally a 10-record
-//! sample is executed.
-//!
-//! It also owns the view-collection *file* projection used by
-//! `GET /api/files/{collection}/{record}/{filename}`: [`resolve_view_file_field`]
-//! / [`find_view_file_record`] reproduce Go's `FindRecordByViewFile`, which
-//! maps a view record + filename back to the base record that stores the bytes.
+//! Field derivation is shared with the actual view collection create/update
+//! path (`ferrobase_core::view_fields`), so the dry-run preview and the stored
+//! schema can never diverge. This module only adds the 10-record sample.
 //!
 //! NB! The query is interpolated into SQL. Like PocketBase this method is
 //! vulnerable to SQL injection and must only be called with trusted input
 //! (the dashboard's superuser-only view editor).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrobase_core::App;
-use ferrobase_schema::{Collection, ColumnInfo, Field, FieldType, quote_identifier, table_columns};
+use ferrobase_core::view_fields::{MISSING_ID_COLUMN, derive_view_fields};
+use ferrobase_schema::{Collection, ColumnInfo, Field, FieldType, quote_identifier};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
 use crate::records::query_one;
 
-/// Message PocketBase returns when the query has no `id` column.
-pub(crate) const MISSING_ID_COLUMN: &str =
-    "missing required id column (you can use `(ROW_NUMBER() OVER()) as id` if you don't have one)";
-
-/// Message PocketBase returns for wildcard projections.
-pub(crate) const WILDCARD_COLUMNS: &str = "wildcard columns (*) are not supported - manually type the collection field names you want the view query to have";
-
 /// Result of a successful dry-run.
-pub(crate) struct DryRunViewResult {
+pub struct DryRunViewResult {
     /// Fields derived from the query (same shape as a view collection's fields).
     pub fields: Vec<Field>,
     /// Up to `sample_size` sample records, shaped like PocketBase records.
@@ -50,58 +34,38 @@ pub(crate) async fn dry_run(
     query: &str,
     sample_size: usize,
 ) -> Result<DryRunViewResult, String> {
-    let query = normalize_select_query(query)?;
-    let parsed = parse_identifiers(&query)?;
-
     let collections = app.collections();
     app.db()
-        .with_write(move |conn| Ok(run(conn, &query, &parsed, &collections, sample_size)))
+        .with_write(move |conn| Ok(run(conn, &collections, query, sample_size)))
         .await
         .map_err(|error| error.to_string())?
 }
 
 fn run(
-    conn: &mut Connection,
-    query: &str,
-    parsed: &ParsedQuery,
+    conn: &Connection,
     collections: &[Collection],
+    query: &str,
     sample_size: usize,
 ) -> Result<DryRunViewResult, String> {
-    // Everything happens in a transaction so the temporary view is always
-    // removed, even when the query itself fails.
-    let tx = conn.transaction().map_err(format_sqlite_error)?;
-
-    let probe_name = format!("_fb_dry_run_{}", random_string(8));
-    tx.execute_batch(&format!(
-        "CREATE VIEW {} AS SELECT * FROM ({})",
-        quote_identifier(&probe_name),
-        query
-    ))
-    .map_err(format_sqlite_error)?;
-    let columns = table_columns(&tx, &probe_name).map_err(format_schema_error)?;
-    tx.execute_batch(&format!(
-        "DROP VIEW IF EXISTS {}",
-        quote_identifier(&probe_name)
-    ))
-    .map_err(format_sqlite_error)?;
-
-    let fields = build_view_fields(parsed, &columns, collections)?;
-
-    if !columns.iter().any(|column| column.name == "id") {
+    let derived = derive_view_fields(conn, collections, query)?;
+    if derived.missing_id {
         return Err(MISSING_ID_COLUMN.to_owned());
     }
 
     let mut temp_collection = Collection::new_view(format!("temp_view_{}", random_string(5)));
     temp_collection.assign_generated_id();
-    temp_collection.fields = fields.clone();
+    temp_collection.fields = derived.fields.clone();
 
-    let normalized = normalize_id_cast(query, parsed, &columns);
-    let sql = format!("SELECT * FROM ({normalized}) LIMIT {sample_size}");
-    let sample = sample_records(&tx, &temp_collection, &sql)?;
+    let sql = format!(
+        "SELECT * FROM ({}) LIMIT {sample_size}",
+        derived.normalized_query
+    );
+    let sample = sample_records(conn, &temp_collection, &sql)?;
 
-    tx.commit().map_err(format_sqlite_error)?;
-
-    Ok(DryRunViewResult { fields, sample })
+    Ok(DryRunViewResult {
+        fields: derived.fields,
+        sample,
+    })
 }
 
 fn sample_records(
@@ -109,13 +73,13 @@ fn sample_records(
     collection: &Collection,
     sql: &str,
 ) -> Result<Vec<Value>, String> {
-    let mut statement = conn.prepare(sql).map_err(format_sqlite_error)?;
-    let mut rows = statement.query([]).map_err(format_sqlite_error)?;
+    let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
+    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
 
     let mut sample = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    while let Some(row) = rows.next().map_err(format_sqlite_error)? {
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
         let mut record =
             crate::records::row_to_record(collection, row).map_err(|error| error.to_string())?;
         normalize_number_values(&mut record, &collection.fields);
@@ -146,33 +110,6 @@ fn empty_ids_error() -> String {
     "the query could return records with empty or invalid ids".to_owned()
 }
 
-/// Formats SQLite failures the way the Go driver does
-/// (`SQL logic error: no such table: main.nope (1).`).
-fn format_sqlite_error(error: rusqlite::Error) -> String {
-    let sql_message = match &error {
-        rusqlite::Error::SqliteFailure(inner, Some(message)) => {
-            Some((inner.extended_code, message.as_str()))
-        }
-        rusqlite::Error::SqlInputError {
-            error: inner, msg, ..
-        } => Some((inner.extended_code, msg.as_str())),
-        _ => None,
-    };
-    if let Some((extended_code, message)) = sql_message
-        && extended_code & 0xff == 1
-    {
-        return format!("SQL logic error: {message} (1)");
-    }
-    error.to_string()
-}
-
-fn format_schema_error(error: ferrobase_schema::SchemaError) -> String {
-    match error {
-        ferrobase_schema::SchemaError::Sqlite(error) => format_sqlite_error(error),
-        other => other.to_string(),
-    }
-}
-
 /// Go's `encoding/json` renders `float64(1)` as `1`; serde_json keeps `1.0`.
 /// Whole `number` field values are converted to integers for wire parity.
 fn normalize_number_values(record: &mut Map<String, Value>, fields: &[Field]) {
@@ -195,157 +132,28 @@ fn normalize_number_values(record: &mut Map<String, Value>, fields: &[Field]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Field construction
-// ---------------------------------------------------------------------------
+fn random_string(len: usize) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-fn build_view_fields(
-    parsed: &ParsedQuery,
-    columns: &[ColumnInfo],
-    collections: &[Collection],
-) -> Result<Vec<Field>, String> {
-    let by_alias = resolve_collections(parsed, collections);
-    let main_table = parsed.tables.first().map(|table| table.alias.as_str());
+    static NEXT: AtomicU64 = AtomicU64::new(1);
 
-    let mut suggested: BTreeMap<String, Field> = BTreeMap::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut seed = now ^ NEXT.fetch_add(1, Ordering::Relaxed).rotate_left(17);
 
-    for column in &parsed.columns {
-        if column.alias == "*" {
-            return Err(WILDCARD_COLUMNS.to_owned());
-        }
-
-        if column.alias == "id" {
-            suggested.insert(column.alias.clone(), default_view_id_field());
-            continue;
-        }
-
-        let lower = column.original.to_ascii_lowercase();
-
-        if lower.starts_with("count(") {
-            let mut field = Field::number(&column.alias);
-            field.options.insert("onlyInt".to_owned(), json!(true));
-            suggested.insert(column.alias.clone(), field);
-            continue;
-        }
-        if lower.starts_with("total(") {
-            suggested.insert(column.alias.clone(), Field::number(&column.alias));
-            continue;
-        }
-
-        if let Some(field) = cast_field(&lower, &column.alias) {
-            suggested.insert(column.alias.clone(), field);
-            continue;
-        }
-
-        let parts: Vec<&str> = column.original.split('.').collect();
-        let (field_name, collection) = if parts.len() == 2 {
-            (parts[1], by_alias.get(parts[0]).copied())
-        } else {
-            (
-                parts[0],
-                main_table.and_then(|alias| by_alias.get(alias)).copied(),
-            )
-        };
-
-        let Some(collection) = collection else {
-            suggested.insert(column.alias.clone(), default_view_field(&column.alias));
-            continue;
-        };
-
-        let Some(field) = collection
-            .fields
-            .iter()
-            .find(|field| field.name.eq_ignore_ascii_case(field_name))
-        else {
-            suggested.insert(column.alias.clone(), default_view_field(&column.alias));
-            continue;
-        };
-
-        // An id reference is represented as a single relation to the source
-        // collection.
-        if field_name.eq_ignore_ascii_case("id") {
-            suggested.insert(
-                column.alias.clone(),
-                Field::relation(&column.alias, collection.id.clone(), 1),
-            );
-            continue;
-        }
-
-        let mut clone = field.clone();
-        clone.id = clone_field_id();
-        clone.name = column.alias.clone();
-        suggested.insert(column.alias.clone(), clone);
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut output = String::with_capacity(len);
+    for _ in 0..len {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let value = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33;
+        output.push(ALPHABET[(value % ALPHABET.len() as u64) as usize] as char);
     }
-
-    // Output order follows the actual query columns, as SQLite reports them.
-    let mut builder = Collection::new_view("");
-    for column in columns {
-        let field = suggested
-            .get(&column.name)
-            .cloned()
-            .unwrap_or_else(|| default_view_field(&column.name));
-        builder.add_field(field);
-    }
-
-    Ok(builder.fields)
-}
-
-/// Maps PocketBase's `cast(... as <type>)` heuristics; `None` when the cast
-/// target is not special-cased (the caller then falls back to column
-/// resolution, mirroring Go's switch fall-through).
-fn cast_field(lower_original: &str, name: &str) -> Option<Field> {
-    let target = cast_target(lower_original)?;
-    match target {
-        "real" | "decimal" | "numeric" => Some(Field::number(name)),
-        "int" | "integer" => {
-            let mut field = Field::number(name);
-            field.options.insert("onlyInt".to_owned(), json!(true));
-            Some(field)
-        }
-        "text" => Some(Field::text(name)),
-        "boolean" | "bool" => Some(Field::bool(name)),
-        _ => None,
-    }
-}
-
-fn cast_target(lower_original: &str) -> Option<&str> {
-    let rest = lower_original.strip_prefix("cast")?.trim_start();
-    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-    if inner.len() < 4 {
-        return None;
-    }
-    // Go requires whitespace before the `as` keyword.
-    let (_, type_part) = inner.rsplit_once(" as ")?;
-    let target = type_part.trim();
-    if target.is_empty()
-        || !target
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    Some(target)
-}
-
-fn default_view_field(name: &str) -> Field {
-    if name == "id" {
-        return default_view_id_field();
-    }
-
-    let mut field = Field::json(name);
-    field.options.insert("maxSize".to_owned(), json!(1));
-    field
-}
-
-fn default_view_id_field() -> Field {
-    let mut field = Field::text("id");
-    field.system = true;
-    field.required = Some(true);
-    field.options.insert("primaryKey".to_owned(), json!(true));
-    field
-        .options
-        .insert("pattern".to_owned(), json!("^[a-z0-9]+$"));
-    field
+    output
 }
 
 fn resolve_collections<'a>(
@@ -901,87 +709,3 @@ fn trim_raw_identifier(raw: &str, extra: &str) -> String {
         .join(".")
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
-
-fn clone_field_id() -> String {
-    format!("_clone_{}", random_string(4))
-}
-
-fn random_string(len: usize) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15);
-    let mut seed = now ^ NEXT.fetch_add(1, Ordering::Relaxed).rotate_left(17);
-
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut output = String::with_capacity(len);
-    for _ in 0..len {
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        let value = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33;
-        output.push(ALPHABET[(value % ALPHABET.len() as u64) as usize] as char);
-    }
-    output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_columns_and_tables() {
-        let parsed = parse_identifiers("select id, users.email as mail from users").unwrap();
-        assert_eq!(parsed.columns.len(), 2);
-        assert_eq!(parsed.columns[0].original, "id");
-        assert_eq!(parsed.columns[0].alias, "id");
-        assert_eq!(parsed.columns[1].original, "users.email");
-        assert_eq!(parsed.columns[1].alias, "mail");
-        assert_eq!(parsed.tables.len(), 1);
-        assert_eq!(parsed.tables[0].original, "users");
-        assert_eq!(parsed.tables[0].alias, "users");
-    }
-
-    #[test]
-    fn parses_table_alias_and_join() {
-        let parsed = parse_identifiers(
-            "select id, u.email as mail from users u join posts p on p.id = u.id",
-        )
-        .unwrap();
-        assert_eq!(parsed.tables.len(), 2);
-        assert_eq!(parsed.tables[1].original, "posts");
-        assert_eq!(parsed.tables[1].alias, "p");
-    }
-
-    #[test]
-    fn wildcard_and_multi_statement_are_rejected() {
-        assert_eq!(
-            normalize_select_query("select 1 as id;").unwrap(),
-            "select 1 as id"
-        );
-        assert!(normalize_select_query("select 1 as id; delete from users").is_err());
-
-        let parsed = parse_identifiers("select users.* from users").unwrap();
-        assert_eq!(parsed.columns[0].alias, "*");
-    }
-
-    #[test]
-    fn cast_targets_match_pocketbase() {
-        assert_eq!(cast_target("cast(1 as text)"), Some("text"));
-        assert_eq!(cast_target("cast(1 as integer)"), Some("integer"));
-        assert_eq!(cast_target("cast(1 as blob)"), Some("blob"));
-        assert_eq!(cast_target("cast(1 as text"), None);
-        assert_eq!(cast_target("1"), None);
-    }
-
-    #[test]
-    fn statements_inside_quotes_are_not_split() {
-        assert_eq!(statement_count("select ';' as id"), 1);
-        assert_eq!(statement_count("select 1; select 2"), 2);
-    }
-}

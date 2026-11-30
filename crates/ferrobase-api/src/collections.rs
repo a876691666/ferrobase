@@ -148,11 +148,13 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
     };
 
     collection.prepare_for_save();
+    let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
 
     let mut validation_errors = match collection.validate() {
         Ok(()) => Vec::new(),
         Err(error) => error.validation_errors(),
     };
+    validation_errors.extend(view_field_errors);
     validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to create collection.", validation_errors)
@@ -202,11 +204,13 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     };
     preserve_auth_secrets(&old, &mut collection);
     collection.prepare_for_save();
+    let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
 
     let mut validation_errors = match collection.validate_update(&old) {
         Ok(()) => Vec::new(),
         Err(error) => error.validation_errors(),
     };
+    validation_errors.extend(view_field_errors);
     validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to update collection.", validation_errors)
@@ -286,6 +290,91 @@ fn preserve_auth_secrets(old: &Collection, new: &mut Collection) {
             }
         }
     }
+}
+
+/// Derives and installs a view collection's fields from its `viewQuery`, the
+/// way Go's `collectionValidator.run` does before validating the collection.
+///
+/// Explicitly submitted fields are always replaced (Go does the same). A failed
+/// derivation reports `viewQuery` (and, when nothing could be derived, the
+/// `fields` requirement) instead of persisting a bogus schema.
+async fn derive_view_fields_for_save(
+    app: &App,
+    collection: &mut Collection,
+) -> Vec<ValidationError> {
+    if !collection.is_view() {
+        return Vec::new();
+    }
+
+    let query = collection.view_query().to_owned();
+    if query.trim().is_empty() {
+        // The static validation emits `viewQuery: Cannot be blank.`; views are
+        // exempt from its empty-fields check, so mirror Go's derived-fields
+        // requirement here.
+        collection.fields.clear();
+        return vec![ValidationError::required("fields")];
+    }
+
+    // Go's `collectionValidator` derives the fields first (keeping the
+    // partially derived list on a missing `id`), then runs `DryRunView` for the
+    // 10-record id sample check.
+    let collections = app.collections();
+    let derive_query = query.clone();
+    let derived = app
+        .db()
+        .with_write(move |conn| {
+            Ok(ferrobase_core::view_fields::derive_view_fields(
+                conn,
+                collections.as_slice(),
+                &derive_query,
+            ))
+        })
+        .await;
+
+    let derived = match derived {
+        Ok(Ok(derived)) => derived,
+        Ok(Err(message)) => {
+            collection.fields.clear();
+            return invalid_view_query_errors(&message);
+        }
+        Err(error) => {
+            collection.fields.clear();
+            return invalid_view_query_errors(&error.to_string());
+        }
+    };
+
+    collection.fields = derived.fields;
+    if derived.missing_id {
+        return vec![
+            ValidationError::new(
+                "validation_missing_primary_key",
+                "Missing or invalid \"id\" PK field.",
+            )
+            .at("fields"),
+            invalid_view_query_error(ferrobase_core::view_fields::MISSING_ID_COLUMN),
+        ];
+    }
+
+    // Go's `checkViewQuery` DryRunView validation (empty/duplicated ids).
+    match crate::view_query::dry_run(app, &query, 10).await {
+        Ok(_) => Vec::new(),
+        Err(message) => vec![invalid_view_query_error(&message)],
+    }
+}
+
+fn invalid_view_query_errors(message: &str) -> Vec<ValidationError> {
+    vec![
+        ValidationError::required("fields"),
+        invalid_view_query_error(message),
+    ]
+}
+
+fn invalid_view_query_error(message: &str) -> ValidationError {
+    ValidationError::new(
+        "validation_invalid_view_query",
+        format!("Invalid query - {}", sentenized(message.to_owned())),
+    )
+    .at("viewQuery")
 }
 
 fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) -> ApiError {
@@ -637,6 +726,12 @@ async fn import_collections(
                 if let Err(error) = app.reload_collections().await {
                     tracing::warn!(%error, "failed to reload collections cache after import");
                 }
+                // Like Go's per-save `resaveViewsWithChangedFields`, refresh
+                // views that were not part of the payload after the schema
+                // changes committed.
+                if let Err(error) = app.resync_view_fields(&[]).await {
+                    tracing::warn!(%error, "failed to resync view fields after import");
+                }
                 Ok(())
             }
             Err(error) => {
@@ -665,18 +760,34 @@ async fn import_collections(
 
 /// Applies the planned deletes and saves on the scoped transaction connection.
 async fn apply_import(app: &App, planned: PlannedImport) -> Result<(), Response> {
+    // The view field derivation needs the schema as it exists inside the
+    // transaction; the in-memory cache is still pre-import here.
+    let mut schema = app.collections().as_ref().clone();
+
     for collection in &planned.to_delete {
         if let Err(error) = app.delete_collection_without_cache(collection).await {
             return Err(import_failure(raw_import_error(&error)));
         }
+        schema.retain(|existing| existing.id != collection.id);
     }
 
     for mut planned in planned.to_save {
         if let Err(error) = app
-            .save_collection_without_cache(&mut planned.collection, planned.original.as_ref())
+            .save_collection_with_schema(
+                &mut planned.collection,
+                planned.original.as_ref(),
+                schema.as_slice(),
+            )
             .await
         {
             return Err(import_failure(raw_import_error(&error)));
+        }
+        match schema
+            .iter_mut()
+            .find(|existing| existing.id == planned.collection.id)
+        {
+            Some(existing) => *existing = planned.collection,
+            None => schema.push(planned.collection),
         }
     }
 
@@ -1046,6 +1157,347 @@ mod tests {
             serde_json::from_slice(&bytes).expect("json body")
         };
         (status, value)
+    }
+
+    async fn stored_view_fields(app: &App, id: &str) -> Vec<Value> {
+        let id = id.to_owned();
+        let raw: String = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT fields FROM _collections WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("stored view fields");
+        serde_json::from_str(&raw).expect("stored fields json")
+    }
+
+    fn field_by_name<'a>(fields: &'a [Value], name: &str) -> &'a Value {
+        fields
+            .iter()
+            .find(|field| field["name"] == name)
+            .unwrap_or_else(|| panic!("missing field {name} in {fields:?}"))
+    }
+
+    #[tokio::test]
+    async fn create_view_derives_and_clones_source_fields() {
+        let (router, app, token) = test_router().await;
+
+        let (status, _posts) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "posts",
+                "type": "base",
+                "fields": [
+                    {"name": "title", "type": "text", "required": true, "max": 200, "min": 1},
+                    {"name": "count", "type": "number"},
+                    {"name": "slug", "type": "text", "hidden": true}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The submitted `fields` (and even an invalid one) must be ignored and
+        // replaced by the fields derived from the query, like Go.
+        let (status, view) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "derived_view",
+                "type": "view",
+                "viewQuery": "select id, title, count, slug from posts",
+                "fields": [{"name": "bogus", "type": "text"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+
+        let fields = view["fields"].as_array().expect("fields array");
+        let names: Vec<&str> = fields
+            .iter()
+            .map(|field| field["name"].as_str().expect("field name"))
+            .collect();
+        assert_eq!(names, ["id", "title", "count", "slug"], "{view}");
+
+        let id = field_by_name(fields, "id");
+        assert_eq!(id["id"], "text3208210256");
+        assert_eq!(id["type"], "text");
+        assert_eq!(id["system"], true);
+        assert_eq!(id["required"], true);
+        assert_eq!(id["primaryKey"], true);
+
+        let title = field_by_name(fields, "title");
+        let title_id = title["id"].as_str().expect("title field id");
+        assert!(
+            title_id.starts_with("_clone_"),
+            "cloned fields get a `_clone_` id: {title:?}"
+        );
+        assert_eq!(title["type"], "text");
+        assert_eq!(title["max"], 200);
+        assert_eq!(title["min"], 1);
+        assert_eq!(title["required"], true);
+
+        assert_eq!(field_by_name(fields, "count")["type"], "number");
+        assert_eq!(field_by_name(fields, "slug")["hidden"], true);
+
+        // The API response and the persisted `_collections` row agree.
+        let (status, fetched) = send(
+            &router,
+            Method::GET,
+            "/api/collections/derived_view",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["fields"], view["fields"]);
+
+        let stored = stored_view_fields(&app, view["id"].as_str().expect("view id")).await;
+        assert_eq!(stored.as_slice(), fields);
+    }
+
+    #[tokio::test]
+    async fn base_field_change_resyncs_dependent_view_fields() {
+        let (router, app, token) = test_router().await;
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "resync_posts",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text", "required": true, "max": 200, "min": 1}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, view) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "resync_view",
+                "type": "view",
+                "viewQuery": "select id, title from resync_posts"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let title_id = view["fields"][1]["id"]
+            .as_str()
+            .expect("initial title id")
+            .to_owned();
+        assert_eq!(view["fields"][1]["max"], 200);
+
+        // Changing the base field must resave the dependent view so its cloned
+        // field follows (Go's `resaveViewsWithChangedFields`).
+        let (status, _) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/resync_posts",
+            Some(&token),
+            Some(json!({
+                "fields": [{"name": "title", "type": "text", "required": false, "max": 120, "min": 0}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, updated) = send(
+            &router,
+            Method::GET,
+            "/api/collections/resync_view",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let title = field_by_name(updated["fields"].as_array().expect("fields"), "title");
+        assert_eq!(title["max"], 120, "{updated}");
+        assert_eq!(title["min"], 0, "{updated}");
+        assert_eq!(title["required"], false, "{updated}");
+        // Go regenerates the `_clone_*` id on every view save.
+        assert_ne!(title["id"].as_str().expect("updated title id"), title_id);
+
+        let stored = stored_view_fields(&app, updated["id"].as_str().expect("view id")).await;
+        assert_eq!(
+            field_by_name(&stored, "title")["max"],
+            120,
+            "persisted row must follow the resync: {stored:?}"
+        );
+
+        // The cached collection exposed by the app follows as well.
+        let cached = app.collection("resync_view").expect("cached view");
+        assert_eq!(
+            cached
+                .field("title")
+                .expect("cached title")
+                .as_text()
+                .unwrap()
+                .max,
+            120
+        );
+    }
+
+    #[tokio::test]
+    async fn update_view_rederives_fields_from_the_new_query() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "update_posts",
+                "type": "base",
+                "fields": [
+                    {"name": "title", "type": "text", "required": true, "max": 200},
+                    {"name": "count", "type": "number"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "update_view",
+                "type": "view",
+                "viewQuery": "select id, title from update_posts"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, updated) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/update_view",
+            Some(&token),
+            Some(json!({"viewQuery": "select id, title, count from update_posts"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        let names: Vec<&str> = updated["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|field| field["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["id", "title", "count"]);
+
+        // An explicit fields payload is ignored; the query keeps winning.
+        let (status, ignored) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/update_view",
+            Some(&token),
+            Some(json!({"fields": [{"name": "junk", "type": "text"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ignored}");
+        assert!(
+            !ignored["fields"]
+                .as_array()
+                .expect("fields")
+                .iter()
+                .any(|field| field["name"] == "junk"),
+            "submitted view fields must be ignored: {ignored}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_view_query_is_rejected_with_go_envelope() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "bad_view_posts",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for (query, expected, fields_code) in [
+            (
+                "SELECT title FROM bad_view_posts",
+                "missing required id column",
+                // Go keeps the partially derived fields, so the id PK check
+                // reports the missing primary key rather than an empty list.
+                "validation_missing_primary_key",
+            ),
+            (
+                "SELECT * FROM bad_view_posts",
+                "wildcard columns",
+                "validation_required",
+            ),
+            (
+                "SELECT id FROM bad_view_posts; DELETE FROM bad_view_posts",
+                "multiple statements",
+                "validation_required",
+            ),
+        ] {
+            let (status, body) = send(
+                &router,
+                Method::POST,
+                "/api/collections",
+                Some(&token),
+                Some(json!({"name": "bad_view", "type": "view", "viewQuery": query})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+            assert_eq!(
+                body["data"]["fields"]["code"], fields_code,
+                "{query}: {body}"
+            );
+            assert_eq!(
+                body["data"]["viewQuery"]["code"], "validation_invalid_view_query",
+                "{query}: {body}"
+            );
+            assert!(
+                body["data"]["viewQuery"]["message"]
+                    .as_str()
+                    .expect("viewQuery message")
+                    .contains(expected),
+                "{query}: {body}"
+            );
+        }
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "empty_view", "type": "view", "viewQuery": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["data"]["fields"]["code"], "validation_required");
+        assert_eq!(body["data"]["viewQuery"]["code"], "validation_required");
     }
 
     #[tokio::test]

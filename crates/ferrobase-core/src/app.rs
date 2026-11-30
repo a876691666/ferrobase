@@ -16,7 +16,7 @@ use ferrobase_jobs::backup::BackupManager;
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
-use ferrobase_schema::Collection;
+use ferrobase_schema::{Collection, Field};
 
 use crate::config::Config;
 use crate::cron::{self, CronRuntime};
@@ -26,6 +26,20 @@ use crate::restore::{self, RestartHandler, RestoreOutcome};
 use crate::settings::{S3Config, Settings, SharedSettings};
 use crate::store::ExpiringStore;
 use crate::system::CollectionsCache;
+
+/// Compares two view field lists ignoring the generated field ids, matching
+/// Go's `resaveViewsWithChangedFields` (which clears every field id before
+/// comparing the JSON encodings).
+fn view_fields_match(existing: &[Field], derived: &[Field]) -> bool {
+    existing.len() == derived.len()
+        && existing.iter().zip(derived).all(|(old, new)| {
+            let mut old = old.clone();
+            let mut new = new.clone();
+            old.id.clear();
+            new.id.clear();
+            old == new
+        })
+}
 
 /// Event fired once after bootstrap completes.
 #[derive(Debug, Clone)]
@@ -263,6 +277,15 @@ impl App {
     ) -> Result<()> {
         self.save_collection_without_cache(collection, old).await?;
         self.reload_collections().await?;
+        // Go's `OnModelSaveExecute` re-derives the fields of every view whose
+        // source collection schema changed. Errors are only logged there (a
+        // broken dependent view must not fail the base collection save).
+        if let Err(error) = self
+            .resync_view_fields(std::slice::from_ref(&collection.id))
+            .await
+        {
+            tracing::warn!(%error, "failed to resync dependent view collection fields");
+        }
         Ok(())
     }
 
@@ -276,7 +299,107 @@ impl App {
         collection: &mut Collection,
         old: Option<&Collection>,
     ) -> Result<()> {
-        crate::collections::save(self.db(), collection, old).await
+        let collections = self.collections.all();
+        crate::collections::save(self.db(), collections.as_slice(), collection, old).await
+    }
+
+    /// Persists a collection against an explicit collections schema snapshot.
+    ///
+    /// Used by the transactional collections import: inside the scope the
+    /// in-memory cache still holds the pre-import schema, while a view must be
+    /// derived against the collections saved earlier in the same transaction.
+    pub async fn save_collection_with_schema(
+        &self,
+        collection: &mut Collection,
+        old: Option<&Collection>,
+        collections: &[Collection],
+    ) -> Result<()> {
+        crate::collections::save(self.db(), collections, collection, old).await
+    }
+
+    /// Re-derives the fields of every view collection and saves the views whose
+    /// derived schema changed (Go's `resaveViewsWithChangedFields`).
+    ///
+    /// Field ids are ignored during the comparison because Go regenerates the
+    /// `_clone_*` ids on every view save. Failures are logged and skipped, like
+    /// Go, so a single broken view cannot block unrelated collection saves.
+    /// Returns the number of resaved views.
+    pub async fn resync_view_fields(&self, exclude_ids: &[String]) -> Result<usize> {
+        let mut schema = self.collections.all().as_ref().clone();
+        let view_indexes: Vec<usize> = schema
+            .iter()
+            .enumerate()
+            .filter(|(_, collection)| {
+                collection.is_view()
+                    && !exclude_ids
+                        .iter()
+                        .any(|excluded| excluded == &collection.id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        let mut resaved = 0usize;
+        for index in view_indexes {
+            let view = schema[index].clone();
+            let query = view.view_query().to_owned();
+            let collections = schema.clone();
+            let derived = match self
+                .db()
+                .with_write(move |conn| {
+                    Ok(crate::view_fields::derive_view_fields(
+                        conn,
+                        &collections,
+                        &query,
+                    ))
+                })
+                .await
+            {
+                Ok(Ok(derived)) => derived,
+                Ok(Err(message)) => {
+                    tracing::warn!(
+                        view = %view.name,
+                        %message,
+                        "dependent view collection fields could not be derived"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        view = %view.name,
+                        %error,
+                        "dependent view collection fields could not be derived"
+                    );
+                    continue;
+                }
+            };
+
+            if view_fields_match(&view.fields, &derived.fields) {
+                continue;
+            }
+
+            let mut updated = view.clone();
+            updated.fields = derived.fields;
+            if let Err(error) = self
+                .save_collection_with_schema(&mut updated, Some(&view), schema.as_slice())
+                .await
+            {
+                tracing::warn!(
+                    view = %view.name,
+                    %error,
+                    "failed to resave dependent view collection"
+                );
+                continue;
+            }
+            if updated.is_view() {
+                schema[index] = updated;
+            }
+            resaved += 1;
+        }
+
+        if resaved > 0 {
+            self.reload_collections().await?;
+        }
+        Ok(resaved)
     }
 
     /// Deletes a collection and its table.

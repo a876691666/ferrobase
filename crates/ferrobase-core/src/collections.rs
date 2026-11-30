@@ -1,32 +1,63 @@
 //! Collection persistence: `_collections` rows plus physical table sync.
 
 use ferrobase_db::Database;
-use ferrobase_schema::{
-    Collection, CollectionType, delete_table, materialize_view_fields, sync_table, truncate_table,
-};
+use ferrobase_schema::{Collection, CollectionType, delete_table, sync_table, truncate_table};
 use rusqlite::{Connection, params};
 
 use crate::error::{Error, Result};
 
 /// Inserts or updates a collection and synchronizes its physical table.
 ///
-/// For view collections the fields are regenerated from the query (the same
-/// materialization Go applies in `Collection.OnModelSaveExecute`) and written
-/// back to `collection`, so callers observe the stored schema.
+/// For view collections the fields are derived from the query against the
+/// provided collections schema (the same derivation Go applies in
+/// `Collection.OnModelSaveExecute`) and written back to `collection`, so
+/// callers observe the stored schema. The physical SQLite view is created from
+/// the normalized query (`CAST(id AS TEXT)` when needed), while the stored
+/// `viewQuery` keeps the user-provided text, like Go.
 pub async fn save(
     db: &Database,
+    collections: &[Collection],
     collection: &mut Collection,
     old: Option<&Collection>,
 ) -> Result<()> {
     let mut new = collection.clone();
     let old = old.cloned();
 
+    if new.is_view() {
+        let collections = collections.to_vec();
+        let query = new.view_query().to_owned();
+        let derived = db
+            .with_write(move |conn| {
+                Ok(crate::view_fields::derive_view_fields(
+                    conn,
+                    &collections,
+                    &query,
+                ))
+            })
+            .await
+            .map_err(Error::Db)?
+            .map_err(Error::Schema)?;
+        if derived.missing_id {
+            return Err(Error::Schema(
+                crate::view_fields::MISSING_ID_COLUMN.to_owned(),
+            ));
+        }
+        new.fields = derived.fields;
+        if let Ok(options) = new.view_options_mut() {
+            options.view_query = derived.normalized_query;
+        }
+    }
+
+    let user_query = collection.view_query().to_owned();
+
     let saved = db
         .with_write(move |conn| {
-            if new.is_view() {
-                materialize_view_fields(conn, &mut new).map_err(schema_to_sqlite)?;
-            }
             sync_table(conn, old.as_ref(), &new).map_err(schema_to_sqlite)?;
+            if new.is_view()
+                && let Ok(options) = new.view_options_mut()
+            {
+                options.view_query = user_query;
+            }
             upsert(conn, &new)?;
             Ok(new)
         })
