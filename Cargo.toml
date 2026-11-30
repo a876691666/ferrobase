@@ -41,6 +41,7 @@ aes-gcm = "0.10"
 anyhow = "1"
 arc-swap = "1"
 axum = { version = "0.8", features = ["macros", "multipart"] }
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -48,6 +49,7 @@ deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+futures-util = "0.3"
 jsonwebtoken = { version = "12", default-features = false, features = [
     "rust_crypto",
     "use_pem",
@@ -58,6 +60,9 @@ lettre = { version = "0.11", default-features = false, features = [
     "smtp-transport",
     "tokio1-rustls-tls",
 ] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots", "axum", "tokio"] }
 rusqlite = { version = "0.43", default-features = false, features = [
     "backup",
     "bundled",
@@ -68,6 +73,7 @@ rusqlite = { version = "0.43", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "charset",
@@ -75,6 +81,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = [
