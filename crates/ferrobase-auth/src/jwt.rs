@@ -31,7 +31,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AuthError, Result};
@@ -656,8 +656,10 @@ mod tests {
     #[test]
     fn verify_rejects_wrong_algorithm() {
         let claims = auth_claims("rec", "col").expires_at(2_000_000_000);
-        let key = EncodingKey::from_secret(b"secret").unwrap();
-        let token = encode(&Header::new(Algorithm::HS512), &claims, &key).unwrap();
+        let key = jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap();
+        let token =
+            jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::HS512), &claims, &key)
+                .unwrap();
         assert_eq!(verify(&token, "secret"), Err(AuthError::InvalidAlgorithm));
     }
 
