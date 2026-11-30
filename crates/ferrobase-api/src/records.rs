@@ -113,6 +113,7 @@ async fn list(
         format!(" WHERE {}", clauses.join(" AND "))
     };
 
+    let expand_spec = param(&params, "expand").cloned();
     let sort = record_sort(&collection, param(&params, "sort").map(String::as_str));
     let offset = (page - 1).saturating_mul(per_page);
     let select_sql = format!(
@@ -137,7 +138,7 @@ async fn list(
     match result {
         Ok((total, items)) => {
             let total = usize::try_from(total).unwrap_or(0);
-            let items: Vec<Value> = items
+            let mut items: Vec<Value> = items
                 .into_iter()
                 .map(|mut item| {
                     if let Value::Object(map) = &mut item {
@@ -147,6 +148,13 @@ async fn list(
                     item
                 })
                 .collect();
+            if let Some(spec) = expand_spec.as_deref() {
+                for item in &mut items {
+                    if let Value::Object(map) = item {
+                        expand_record(&app, &collection, map, spec).await;
+                    }
+                }
+            }
             Json(json!({
                 "page": page,
                 "perPage": per_page,
@@ -175,6 +183,7 @@ async fn view(
         return only_superusers().into_response();
     }
 
+    let expand_spec = query_param(&request, "expand");
     let table = quote_identifier(&collection.name);
     let (where_sql, values) =
         match rule_clause(&collection, collection.view_rule.as_deref(), auth.as_ref()) {
@@ -203,6 +212,9 @@ async fn view(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
+            if let Some(spec) = expand_spec.as_deref() {
+                expand_record(&app, &collection, &mut record, spec).await;
+            }
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -232,6 +244,7 @@ async fn create(
         return ApiError::forbidden("Only superusers can perform this action.").into_response();
     }
 
+    let expand_spec = query_param(&request, "expand");
     let Some(body) = read_json(request).await else {
         return ApiError::bad_request(
             "Failed to load the submitted data due to invalid formatting.",
@@ -280,6 +293,9 @@ async fn create(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
+            if let Some(spec) = expand_spec.as_deref() {
+                expand_record(&app, &collection, &mut record, spec).await;
+            }
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::internal("Something went wrong while processing your request.")
@@ -302,6 +318,7 @@ async fn update(
         return only_superusers().into_response();
     }
 
+    let expand_spec = query_param(&request, "expand");
     let Some(body) = read_json(request).await else {
         return ApiError::bad_request(
             "Failed to load the submitted data due to invalid formatting.",
@@ -382,6 +399,9 @@ async fn update(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
+            if let Some(spec) = expand_spec.as_deref() {
+                expand_record(&app, &collection, &mut record, spec).await;
+            }
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -755,6 +775,17 @@ fn now_timestamp() -> String {
         .to_string()
 }
 
+fn query_param(request: &Request, name: &str) -> Option<String> {
+    let query = request.uri().query()?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode(key) == name {
+            return Some(decode(value));
+        }
+    }
+    None
+}
+
 fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
@@ -838,6 +869,104 @@ fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>) -> ApiError
         "Failed to create record.",
         Value::Object(data),
     )
+}
+
+async fn expand_record(
+    app: &App,
+    collection: &Collection,
+    record: &mut Map<String, Value>,
+    spec: &str,
+) {
+    let mut expanded = Map::new();
+    for item in spec.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split('.');
+        let Some(field_name) = parts.next() else {
+            continue;
+        };
+        let Some(field) = collection.field(field_name) else {
+            continue;
+        };
+        if field.field_type != FieldType::Relation {
+            continue;
+        }
+        let Ok(options) = field.as_relation() else {
+            continue;
+        };
+        let Some(target) = app.collection(&options.collection_id) else {
+            continue;
+        };
+        let multiple = options.max_select > 1;
+        let value = record.get(field_name).cloned().unwrap_or(Value::Null);
+        let ids: Vec<String> = match value {
+            Value::String(id) if !id.is_empty() => vec![id],
+            Value::Array(values) => values
+                .into_iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .filter(|id| !id.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if ids.is_empty() {
+            continue;
+        }
+
+        let target_for_query = Arc::clone(&target);
+        let ids_for_query = ids.clone();
+        let rows = app
+            .db()
+            .with_conn(move |conn| -> rusqlite::Result<Vec<Map<String, Value>>> {
+                let placeholders = (1..=ids_for_query.len())
+                    .map(|index| format!("?{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT * FROM {} WHERE id IN ({placeholders})",
+                    quote_identifier(&target_for_query.name)
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(ids_for_query.iter()), |row| {
+                    row_to_record(&target_for_query, row)
+                })?;
+                rows.collect()
+            })
+            .await
+            .unwrap_or_default();
+
+        let mut by_id: std::collections::HashMap<String, Map<String, Value>> = rows
+            .into_iter()
+            .filter_map(|mut row| {
+                let id = row.get("id").and_then(Value::as_str).map(str::to_owned)?;
+                row.insert("collectionId".to_owned(), json!(target.id));
+                row.insert("collectionName".to_owned(), json!(target.name));
+                Some((id, row))
+            })
+            .collect();
+
+        let nested = parts.collect::<Vec<_>>().join(".");
+        let mut children = Vec::new();
+        for id in &ids {
+            if let Some(mut child) = by_id.remove(id) {
+                if !nested.is_empty() {
+                    let target_arc = Arc::clone(&target);
+                    Box::pin(expand_record(app, &target_arc, &mut child, &nested)).await;
+                }
+                children.push(Value::Object(child));
+            }
+        }
+
+        if multiple {
+            expanded.insert(field_name.to_owned(), Value::Array(children));
+        } else if let Some(child) = children.into_iter().next() {
+            expanded.insert(field_name.to_owned(), child);
+        }
+    }
+    if !expanded.is_empty() {
+        record.insert("expand".to_owned(), Value::Object(expanded));
+    }
 }
 
 async fn read_json(request: Request) -> Option<Value> {

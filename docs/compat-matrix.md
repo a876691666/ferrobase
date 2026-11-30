@@ -72,6 +72,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `ferrobase superuser ...` | create/update/upsert/delete | works | ✅ |
 | `POST /api/files/token` | short-lived file JWT | works | ✅ |
 | `GET /api/files/...` | bytes + headers + protected | works (no Range yet) | 🟡 |
+| Records `?expand=rel` | one-level/nested relation expansion | works | 🟡 |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |

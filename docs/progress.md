@@ -129,3 +129,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   effective for collections created through the API.
 - Live test: unprotected text file `200` with correct headers; missing file
   `404 {"message":"File not found."}`; protected field without a token `403`.
+
+## 2026-11-30 — relations: record `expand`
+
+- List/view/create/update accept `?expand=field` (comma separated, one level and
+  nested `rel.sub`): relation ids are replaced by the expanded record(s) under
+  `expand`, with `collectionId`/`collectionName` on each child.
+- Verified with `authors` ← `posts2.author`: view and list both return the
+  PocketBase-shaped `expand.author` object while keeping the raw relation id.
+- Known gap: expanded records are not yet filtered by their view rules.
