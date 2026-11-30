@@ -276,3 +276,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   imported views; sparse field JSON falls back to PocketBase zero values.
 - Verified: 58 `ferrobase-api` tests, workspace tests green, differential
   `./scripts/compat/oracle.sh` **16/16 pass**, live dry-run on the users view.
+
+## 2026-11-30 — superuser health fields
+
+- `GET /api/health` now returns `{canBackup, realIP, possibleProxyHeader}` for
+  superuser tokens (guest data stays `{}`), matching Go's healthCheck; realIP
+  uses trusted-proxy headers then peer address.

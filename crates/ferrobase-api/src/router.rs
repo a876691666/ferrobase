@@ -131,7 +131,7 @@ struct HealthResponse {
 /// PocketBase's 404 instead of Axum's 405 + `Allow` header.
 async fn health_dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
     match *request.method() {
-        Method::GET => health(State(app)).await,
+        Method::GET => health(State(app), request).await,
         Method::HEAD => health_head(),
         Method::OPTIONS => preflight().await.into_response(),
         _ => method_not_found().await,
@@ -143,16 +143,63 @@ async fn health_dispatch(State(app): State<Arc<App>>, request: Request) -> Respo
 /// For guests/superusers without a valid token PocketBase returns
 /// `{"code":200,"message":"API is healthy.","data":{}}`. The superuser-only
 /// `canBackup`/`realIP` fields are implemented with auth in M3.
-async fn health(State(_app): State<Arc<App>>) -> Response {
+async fn health(State(app): State<Arc<App>>, request: Request) -> Response {
+    let mut data = Value::Object(serde_json::Map::new());
+    if request
+        .extensions()
+        .get::<crate::auth::AuthContext>()
+        .is_some_and(|auth| auth.record.is_superuser())
+    {
+        let peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip().to_string())
+            .unwrap_or_default();
+        let settings = app.settings();
+        let trusted = &settings.trusted_proxy.headers;
+        let real_ip = trusted
+            .iter()
+            .find_map(|name| header_string(&request, name))
+            .or_else(|| header_string(&request, "X-Forwarded-For"))
+            .or_else(|| header_string(&request, "X-Real-IP"))
+            .unwrap_or(peer);
+
+        let mut headers = trusted.clone();
+        headers.extend([
+            "CF-Connecting-IP".to_owned(),
+            "Fly-Client-IP".to_owned(),
+            "X-Forwarded-For".to_owned(),
+        ]);
+        let possible_proxy_header = headers
+            .iter()
+            .find(|name| header_string(&request, name).is_some())
+            .cloned()
+            .unwrap_or_default();
+
+        data = json!({
+            "canBackup": true,
+            "realIP": real_ip,
+            "possibleProxyHeader": possible_proxy_header,
+        });
+    }
     (
         StatusCode::OK,
         Json(HealthResponse {
             message: "API is healthy.",
             code: 200,
-            data: json!({}),
+            data,
         }),
     )
         .into_response()
+}
+
+fn header_string(request: &Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// HEAD mirrors GET's status/headers/content-length without a body.
