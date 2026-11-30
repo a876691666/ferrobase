@@ -63,6 +63,20 @@ enum SuperuserAction {
     Upsert { email: String, password: String },
     /// Deletes a superuser by email.
     Delete { email: String },
+    /// Creates a new one-time password (OTP) for a superuser.
+    Otp {
+        /// Superuser email. Missing or invalid input is rejected like PocketBase.
+        email: Option<String>,
+    },
+    /// Updates the superuser IPs whitelist setting.
+    ///
+    /// The IP/subnet arguments must be space separated; leave empty to clear the
+    /// whitelist restriction.
+    Ips {
+        /// IPs or CIDR subnets. Values are stored verbatim, like PocketBase.
+        #[arg(value_name = "IP/CIDR")]
+        ips: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -199,8 +213,110 @@ async fn superuser(
             .await?;
             println!("Successfully deleted superuser {email}");
         }
+        SuperuserAction::Otp { email } => {
+            create_superuser_otp(&app, email.as_deref().unwrap_or_default()).await?;
+        }
+        SuperuserAction::Ips { ips } => {
+            update_superuser_ips(&app, &ips).await?;
+        }
     }
     app.shutdown();
+    Ok(())
+}
+
+/// Updates `settings.superuserIPs` with the exact `ips` arguments (empty clears).
+async fn update_superuser_ips(app: &App, ips: &[String]) -> anyhow::Result<()> {
+    let mut settings = (*app.settings()).clone();
+    settings.superuser_ips = ips.to_vec();
+    app.save_settings(settings).await?;
+
+    if ips.is_empty() {
+        println!("Successfully cleared SuperuserIPs setting!");
+    } else {
+        println!("Successfully updated SuperuserIPs setting:");
+        for (index, ip) in ips.iter().enumerate() {
+            if index + 1 == ips.len() {
+                println!("└─ {ip}");
+            } else {
+                println!("├─ {ip}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Creates an OTP for an existing `_superusers` record, mirroring
+/// `superuserOTPCommand` in `cmd/superuser.go`.
+///
+/// The plain code is printed once; only its bcrypt hash is persisted in
+/// `_otps`, exactly like PocketBase's OTP model.
+async fn create_superuser_otp(app: &App, email: &str) -> anyhow::Result<()> {
+    if email.is_empty() || !ferrobase_api::email_api::is_valid_email(email) {
+        anyhow::bail!("invalid or missing email address");
+    }
+
+    let superuser_id = {
+        let email = email.to_owned();
+        app.db()
+            .with_conn(move |conn| {
+                use rusqlite::OptionalExtension as _;
+                conn.query_row(
+                    "SELECT id FROM `_superusers` WHERE email = ?1",
+                    [&email],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .await?
+    };
+    let Some(superuser_id) = superuser_id else {
+        anyhow::bail!("superuser with email {email:?} doesn't exist");
+    };
+
+    let collection = app
+        .collection("_superusers")
+        .ok_or_else(|| anyhow::anyhow!("failed to fetch \"_superusers\" collection"))?;
+    let otp = collection
+        .auth_options()
+        .map_err(|err| anyhow::anyhow!("failed to fetch \"_superusers\" collection: {err}"))?
+        .otp
+        .clone();
+
+    if !otp.enabled {
+        anyhow::bail!("OTP auth is not enabled for the _superusers collection");
+    }
+
+    let length = usize::try_from(otp.length).unwrap_or(0);
+    let pass = ferrobase_auth::random::random_string_with_alphabet(
+        length,
+        ferrobase_auth::otp::OTP_ALPHABET,
+    )?;
+    let hash = ferrobase_auth::otp::hash_otp(&pass)?;
+
+    let otp_id = random_alnum(15);
+    let collection_id = collection.id.clone();
+    let now = now_timestamp();
+    let insert_id = otp_id.clone();
+    app.db()
+        .with_write(move |conn| {
+            conn.execute(
+                "INSERT INTO `_otps`
+                    (id, collectionRef, recordRef, password, sentTo, created, updated)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)",
+                rusqlite::params![insert_id, collection_id, superuser_id, hash, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to create OTP: {err}"))?;
+
+    // Exact PocketBase output (`cmd/superuser.go`), including the blank line
+    // after the validity duration.
+    println!("Successfully created OTP for superuser {email:?}:");
+    println!("├─ Id:    {otp_id}");
+    println!("├─ Pass:  {pass}");
+    println!("└─ Valid: {}s", otp.duration);
+    println!();
     Ok(())
 }
 
@@ -293,9 +409,12 @@ fn init_tracing(dev: bool) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(format!("ferrobase={default_level},info")));
 
+    // PocketBase writes diagnostics to stderr; keeping stdout clean lets shell
+    // scripts consume command results (OTP id/pass, settings tree) directly.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
@@ -499,5 +618,51 @@ mod tests {
         let config = build_config(&cli.dir, "127.0.0.1:0".parse().unwrap(), false, None);
         assert_eq!(config.encryption_env, None);
         assert!(!config.settings_encryption().is_enabled());
+    }
+
+    #[test]
+    fn parses_superuser_ips() {
+        let cli = parse(&["ferrobase", "superuser", "ips", "127.0.0.1", "10.0.0.0/24"]);
+        match cli.command.unwrap() {
+            Command::Superuser(SuperuserArgs {
+                action: SuperuserAction::Ips { ips },
+            }) => assert_eq!(ips, vec!["127.0.0.1", "10.0.0.0/24"]),
+            other => panic!("expected ips, got {other:?}"),
+        }
+
+        let cli = parse(&["ferrobase", "superuser", "ips"]);
+        match cli.command.unwrap() {
+            Command::Superuser(SuperuserArgs {
+                action: SuperuserAction::Ips { ips },
+            }) => assert!(ips.is_empty()),
+            other => panic!("expected ips, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_superuser_otp_with_and_without_email() {
+        let cli = parse(&[
+            "ferrobase",
+            "superuser",
+            "otp",
+            "a@b.co",
+            "--dir",
+            "/tmp/fb",
+        ]);
+        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        match cli.command.unwrap() {
+            Command::Superuser(SuperuserArgs {
+                action: SuperuserAction::Otp { email },
+            }) => assert_eq!(email.as_deref(), Some("a@b.co")),
+            other => panic!("expected otp, got {other:?}"),
+        }
+
+        let cli = parse(&["ferrobase", "superuser", "otp"]);
+        match cli.command.unwrap() {
+            Command::Superuser(SuperuserArgs {
+                action: SuperuserAction::Otp { email },
+            }) => assert_eq!(email, None),
+            other => panic!("expected otp, got {other:?}"),
+        }
     }
 }
