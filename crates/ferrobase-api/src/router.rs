@@ -33,6 +33,7 @@ pub fn router(app: Arc<App>) -> Router {
     // PocketBase's `activityLogger` runs after CORS (preflights are not
     // counted) and before the auth token loader.
     let request_log = crate::request_log::RequestLogState::start(Arc::clone(&app));
+    let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
 
     Router::new()
         .route("/api/health", any(health_dispatch))
@@ -152,6 +153,10 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app.clone())
         .merge(ui)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            rate_limit,
+            crate::rate_limit::middleware,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
             request_log,
