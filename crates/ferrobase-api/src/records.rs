@@ -163,6 +163,7 @@ fn missing_collection_context() -> Response {
         "Missing collection context.",
         json!({}),
     )
+    .with_raw_data(json!("sql: no rows in result set"))
     .into_response()
 }
 
@@ -170,9 +171,13 @@ fn missing_collection_context() -> Response {
 /// `dynamicCollectionBodyLimit`, which resolves the collection before the
 /// handler and reports `Missing or invalid collection context.`. The other
 /// methods reach the record handler's own `Missing collection context.` error.
+/// Both wrap the failed `FindCachedCollectionByNameOrId` lookup, whose raw
+/// error is `sql: no rows in result set`.
 fn missing_collection_context_for(method: &Method) -> Response {
     if matches!(*method, Method::POST | Method::PATCH) {
-        ApiError::not_found_with("Missing or invalid collection context.").into_response()
+        ApiError::not_found_with("Missing or invalid collection context.")
+            .with_raw_data(json!("sql: no rows in result set"))
+            .into_response()
     } else {
         missing_collection_context()
     }
@@ -505,7 +510,7 @@ async fn view(
             }
             Json(Value::Object(record)).into_response()
         }
-        Ok(None) => ApiError::not_found().into_response(),
+        Ok(None) => ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "view record failed");
             ApiError::internal("Something went wrong while processing your request.")
@@ -764,7 +769,7 @@ async fn update(
 
     let existing = match existing {
         Ok(Some(record)) => record,
-        Ok(None) => return ApiError::not_found().into_response(),
+        Ok(None) => return ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "load record failed");
             return ApiError::internal("Something went wrong while processing your request.")
@@ -1428,7 +1433,17 @@ async fn delete(
         .await
         {
             Ok(true) => {}
-            Ok(false) => return ApiError::not_found().into_response(),
+            // Go loads the record with the rule as a query filter, so the raw
+            // error still distinguishes "row missing" (`sql.ErrNoRows`) from
+            // "row exists but is not deletable" (nil raw data).
+            Ok(false) => {
+                return if record_exists(&app, &collection, &id).await {
+                    ApiError::not_found()
+                } else {
+                    ApiError::not_found_row()
+                }
+                .into_response();
+            }
             Err(error) => return ApiError::bad_request(error).into_response(),
         }
     }
@@ -1450,7 +1465,7 @@ async fn delete(
         .await;
     let existing = match existing {
         Ok(Some(record)) => record,
-        Ok(None) => return ApiError::not_found().into_response(),
+        Ok(None) => return ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "load record for delete failed");
             return ApiError::internal("Something went wrong while processing your request.")
@@ -1791,15 +1806,12 @@ pub(crate) fn validate_rule(
 
 /// Renders a rule parse/resolve error the way Go's `fexpr` parser does.
 ///
-/// Go's parser exposes `ErrEmpty` / `ErrIncomplete` verbatim inside
+/// Go's parser exposes the raw error verbatim inside
 /// `collectionValidator.checkRule`'s `Invalid rule. Raw error: ...` message;
-/// Ferrobase's parser reports the same situations with an extra byte offset.
+/// Ferrobase's parser reports the same situations with an extra byte offset,
+/// which [`FilterError::go_message`] strips.
 fn go_rule_error(error: &FilterError) -> String {
-    match error {
-        FilterError::Empty { .. } => "empty filter expression".to_owned(),
-        FilterError::UnexpectedEnd { .. } => "invalid or incomplete filter expression".to_owned(),
-        other => other.to_string(),
-    }
+    error.go_message()
 }
 
 /// Compiles a rule or `?filter=` expression with the schema-aware resolver.
@@ -1864,10 +1876,10 @@ fn compile_client_filter(
 /// Go wraps every `searchProvider.Parse`/`Exec` error with
 /// `BadRequestError("", err)`; the empty message is normalized to the generic
 /// text and `safeErrorsData` serializes the wrapped error as `{}`, so the
-/// parser detail never reaches the client. That includes syntax errors, unknown
-/// fields, hidden fields, invalid macros and unsupported expressions.
-fn client_filter_error(_error: FilterError) -> ApiError {
-    ApiError::bad_request(GENERIC_BAD_REQUEST)
+/// parser detail never reaches the client. The request log still records
+/// `apiErr.RawData()` — the raw error text — as the `details` attribute.
+fn client_filter_error(error: FilterError) -> ApiError {
+    ApiError::bad_request(GENERIC_BAD_REQUEST).with_raw_data(Value::String(error.go_message()))
 }
 
 /// A compiled client `?sort=` clause.
@@ -1933,16 +1945,20 @@ fn client_sort(
             (false, field.strip_prefix('+').unwrap_or(field))
         };
         if name.is_empty() {
-            return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+            // Go's `SortField.BuildExpr` reports `invalid sort field ""` for
+            // the empty name produced by a bare `-`/`+` field.
+            return Err(ApiError::bad_request(GENERIC_BAD_REQUEST)
+                .with_raw_data(Value::String(format!("invalid sort field {name:?}"))));
         }
         let direction = if descending { "DESC" } else { "ASC" };
         match name {
             "@random" => parts.push("RANDOM()".to_owned()),
             "@rowid" => parts.push(format!("\"_rowid_\" {direction}")),
             _ => {
-                let resolved = compiler
-                    .resolve_sort(name)
-                    .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+                let resolved = compiler.resolve_sort(name).map_err(|_| {
+                    ApiError::bad_request(GENERIC_BAD_REQUEST)
+                        .with_raw_data(Value::String(format!("invalid sort field {name:?}")))
+                })?;
                 for join in resolved.joins {
                     // Go's `registerJoin` replaces same-alias joins; keeping
                     // the first registration preserves the shared path.
@@ -5028,6 +5044,23 @@ mod realtime_tests {
         let response = router.clone().oneshot(request).await.expect("request");
         let status = response.status();
         (status, json_response(response).await)
+    }
+
+    /// Sends a request and returns the status, body and the `details` value the
+    /// request logger would store (Go's `ApiError.RawData()`).
+    async fn send_with_details(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, Value, Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.expect("request");
+        let details = response
+            .extensions()
+            .get::<crate::error::ErrorLogData>()
+            .map(|log| log.details.clone())
+            .unwrap_or(Value::Null);
+        let status = response.status();
+        (status, json_response(response).await, details)
     }
 
     async fn request_status(
@@ -8980,6 +9013,70 @@ mod realtime_tests {
                 .await
                 .expect("valid sort request");
             assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+    }
+
+    /// Raw `details` captured from the Go oracle: client filter/sort failures
+    /// and failed row lookups are logged verbatim even though the response
+    /// envelope stays generic.
+    #[tokio::test]
+    async fn client_filter_sort_and_missing_row_log_go_raw_details() {
+        let app = test_app().await;
+        let superuser = superuser_token(&app, "raw_detail_su_01").await;
+        let router = crate::router(Arc::new(app));
+        let records = "/api/collections/_superusers/records";
+
+        for (method, uri, status, expected) in [
+            (
+                "GET",
+                format!("{records}?filter=nope%3D1"),
+                StatusCode::BAD_REQUEST,
+                json!("invalid left operand \"nope\" - unknown field \"nope\""),
+            ),
+            (
+                "GET",
+                format!("{records}?filter=level%3E%3D"),
+                StatusCode::BAD_REQUEST,
+                json!("invalid or incomplete filter expression"),
+            ),
+            (
+                "GET",
+                format!("{records}?filter=%40nope%3D1"),
+                StatusCode::BAD_REQUEST,
+                json!("invalid left operand \"@nope\" - failed to resolve field \"@nope\""),
+            ),
+            (
+                "GET",
+                format!("{records}?sort=nope"),
+                StatusCode::BAD_REQUEST,
+                json!("invalid sort field \"nope\""),
+            ),
+            (
+                "GET",
+                format!("{records}?sort=%2C"),
+                StatusCode::BAD_REQUEST,
+                json!("invalid sort field \"\""),
+            ),
+            (
+                "GET",
+                format!("{records}/nope123"),
+                StatusCode::NOT_FOUND,
+                json!("sql: no rows in result set"),
+            ),
+            (
+                "GET",
+                "/api/collections/nope/records".to_owned(),
+                StatusCode::NOT_FOUND,
+                json!("sql: no rows in result set"),
+            ),
+        ] {
+            let (actual, body, details) = send_with_details(
+                &router,
+                http_request(method, &uri, Some(&superuser), &[], None),
+            )
+            .await;
+            assert_eq!(actual, status, "{method} {uri}: {body}");
+            assert_eq!(details, expected, "{method} {uri}");
         }
     }
 

@@ -58,9 +58,12 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         None
     } else {
         // Go only accepts a JSON body here; `text/plain` or a missing
-        // `Content-Type` fails with the generic loading error.
+        // `Content-Type` fails with the generic loading error and logs the
+        // binder's `Unsupported Content-Type.` detail.
         if !content_type.starts_with("application/json") {
-            return ApiError::bad_request(LOAD_ERROR).into_response();
+            return ApiError::bad_request(LOAD_ERROR)
+                .with_raw_data(json!("Unsupported Content-Type."))
+                .into_response();
         }
         match serde_json::from_slice::<Value>(&body) {
             // Go's `e.BindBody(&event.NewSettings)` sets the pointer to nil for
@@ -68,8 +71,16 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
             // recovery answers a generic 500. Reproduced for parity.
             Ok(Value::Null) => return ApiError::internal("").into_response(),
             Ok(Value::Object(map)) => Some(Value::Object(map)),
-            // Arrays/scalars cannot be bound to the settings struct.
-            Ok(_) | Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
+            // Arrays/scalars cannot be bound to the settings struct; Go logs
+            // the binder's raw type error.
+            Ok(value) => {
+                return ApiError::bad_request(LOAD_ERROR)
+                    .with_raw_data(json!(settings_bind_error(&value)))
+                    .into_response();
+            }
+            // Malformed JSON uses the Go json/v2 `jsontext` diagnostics; the
+            // response contract is the generic loading error.
+            Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
         }
     };
 
@@ -110,6 +121,20 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 
     Json(redacted(&app.settings())).into_response()
+}
+
+/// Go's `encoding/json` bind error for a JSON value that cannot be stored in
+/// the `core.Settings` struct (`PATCH /api/settings` with an array/string/...).
+fn settings_bind_error(value: &Value) -> String {
+    let kind = match value {
+        Value::Array(_) => "array",
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "bool",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    };
+    format!("json: cannot unmarshal JSON {kind} into Go core.Settings")
 }
 
 /// Folds PocketBase's flat validation field paths into its nested `data`
@@ -921,9 +946,10 @@ mod tests {
             patch_with_details(&router, &token, Some("application/json"), "{}").await;
         assert_eq!(status, StatusCode::OK);
 
-        // Non-JSON content type with a body -> generic loading error.
+        // Non-JSON content type with a body -> generic loading error. Go's binder
+        // logs the raw `Unsupported Content-Type.` detail.
         for content_type in [Some("text/plain"), None] {
-            let (status, body, _) =
+            let (status, body, details) =
                 patch_with_details(&router, &token, content_type, r#"{"meta":{"appName":"X"}}"#)
                     .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -935,18 +961,40 @@ mod tests {
                     "data": {},
                 })
             );
+            assert_eq!(details, serde_json::json!("Unsupported Content-Type."));
         }
 
         // Malformed JSON and non-object documents fail with the same envelope.
-        for body in ["{not json", "[]", "\"text\"", "42"] {
-            let (status, value, _) =
+        // Go logs its JSON binder's raw type error for arrays/scalars.
+        for (body, detail) in [
+            (
+                "[]",
+                "json: cannot unmarshal JSON array into Go core.Settings",
+            ),
+            (
+                "\"text\"",
+                "json: cannot unmarshal JSON string into Go core.Settings",
+            ),
+            (
+                "42",
+                "json: cannot unmarshal JSON number into Go core.Settings",
+            ),
+        ] {
+            let (status, value, details) =
                 patch_with_details(&router, &token, Some("application/json"), body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
             assert_eq!(
                 value["message"],
                 "An error occurred while loading the submitted data."
             );
+            assert_eq!(details, serde_json::json!(detail), "{body}");
         }
+
+        // Malformed JSON keeps the generic envelope (the Go json/v2
+        // `jsontext` diagnostic is not reproduced).
+        let (status, value, _) =
+            patch_with_details(&router, &token, Some("application/json"), "{not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
 
         // A JSON `null` body makes Go panic inside `App.Save(nil)`; the router
         // recovery answers a generic 500. Reproduced for parity.

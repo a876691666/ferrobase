@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::{App, RestoreOutcome};
 use ferrobase_jobs::JobsError;
@@ -359,9 +358,10 @@ pub(crate) async fn backup_item(
             };
 
             let request_key = key.clone();
-            let result = tokio::task::spawn_blocking(move || manager.download(&request_key)).await;
-            let data = match result {
-                Ok(Ok(data)) => data,
+            let result =
+                tokio::task::spawn_blocking(move || manager.download_with_info(&request_key)).await;
+            let (info, data) = match result {
+                Ok(Ok(downloaded)) => downloaded,
                 Ok(Err(JobsError::BackupNotFound(_))) => {
                     // Go's `fsys.Serve` surfaces `fs.ErrNotExist`, which the
                     // router converts into its default "requested resource
@@ -383,25 +383,23 @@ pub(crate) async fn backup_item(
                 }
             };
 
-            let body = if request.method() == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from(data.clone())
-            };
-            let mut response = Response::new(body);
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/zip"),
-            );
-            response.headers_mut().insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!("attachment; filename=\"{key}\"")).unwrap(),
-            );
-            response.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&data.len().to_string()).unwrap(),
-            );
-            response
+            // Go's `backupDownload` calls `fsys.Serve`, which delegates to
+            // `http.ServeContent` with the blob's mtime: the response carries
+            // `Cache-Control`, `Last-Modified`, `Accept-Ranges: bytes` and a
+            // CSP, answers `Range` with a 206 (or a multipart body) and
+            // `If-Modified-Since` with a 304.
+            let name = key.rsplit('/').next().unwrap_or(key.as_str());
+            crate::files::serve_content(
+                &request,
+                crate::files::ServedContent {
+                    data,
+                    content_type: "application/zip".to_owned(),
+                    content_disposition: format!("attachment; filename={name:?}"),
+                    // `BackupFileInfo::modified` is always populated (Go's
+                    // local/S3 blob readers expose the object's mtime).
+                    modified: Some(info.modified),
+                },
+            )
         }
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
@@ -754,6 +752,28 @@ mod tests {
         let mut builder = HttpRequest::builder().method(method).uri(uri);
         if let Some(token) = token {
             builder = builder.header(header::AUTHORIZATION, token);
+        }
+        router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Sends a request with extra headers (conditional/range downloads).
+    async fn send_with_headers(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, token);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
         router
             .clone()
@@ -1976,6 +1996,134 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "token {token}");
         }
+    }
+
+    #[tokio::test]
+    async fn backup_download_sets_go_cache_and_conditional_headers() {
+        let (app, router) = test_app().await;
+        let _superuser = superuser_token(&app).await;
+        let file_token = superuser_file_token(&app).await;
+        let payload: Vec<u8> = (0..64).collect();
+        seed_backup(&app, "manual_probe.zip", &payload);
+        let uri = format!("/api/backups/manual_probe.zip?token={file_token}");
+
+        // Go's `fsys.Serve` -> `http.ServeContent` metadata.
+        let response = send_raw(&router, Method::GET, &uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "max-age=2592000, stale-while-revalidate=86400"
+        );
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+        );
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"manual_probe.zip\""
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string()
+        );
+        let last_modified = response.headers()[header::LAST_MODIFIED]
+            .to_str()
+            .expect("HTTP date")
+            .to_owned();
+        assert!(last_modified.ends_with(" GMT"), "{last_modified}");
+        assert_eq!(read_body(response).await, payload);
+
+        // HEAD keeps the full metadata but sends no body.
+        let response = send_raw(&router, Method::HEAD, &uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string()
+        );
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        assert!(read_body(response).await.is_empty());
+
+        // Single byte range -> 206.
+        let response =
+            send_with_headers(&router, Method::GET, &uri, None, &[("Range", "bytes=0-9")]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 0-9/{}", payload.len())
+        );
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+        assert_eq!(read_body(response).await, payload[..10].to_vec());
+
+        // Multiple ranges -> Go's multipart/byteranges body.
+        let response = send_with_headers(
+            &router,
+            Method::GET,
+            &uri,
+            None,
+            &[("Range", "bytes=0-1,4-5")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/byteranges; boundary=")
+        );
+
+        // `If-Modified-Since` -> 304 without representation metadata.
+        let response = send_with_headers(
+            &router,
+            Method::GET,
+            &uri,
+            None,
+            &[("If-Modified-Since", last_modified.as_str())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert!(!response.headers().contains_key(header::CONTENT_TYPE));
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        assert_eq!(
+            response.headers()[header::LAST_MODIFIED],
+            last_modified.as_str()
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "max-age=2592000, stale-while-revalidate=86400"
+        );
+        assert!(read_body(response).await.is_empty());
+
+        // `If-Unmodified-Since` in the past -> Go's 412.
+        let response = send_with_headers(
+            &router,
+            Method::GET,
+            &uri,
+            None,
+            &[("If-Unmodified-Since", "Mon, 30 Nov 2020 00:00:00 GMT")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+
+        // Unsatisfiable range -> Go's plain-text 416.
+        let response = send_with_headers(
+            &router,
+            Method::GET,
+            &uri,
+            None,
+            &[("Range", "bytes=999999-")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            read_body(response).await,
+            b"invalid range: failed to overlap\n"
+        );
     }
 
     #[tokio::test]

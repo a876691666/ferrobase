@@ -273,11 +273,64 @@ pub(crate) async fn serve(
         mime::content_disposition(&file.name, download_requested(&request), &content_type);
     let modified: Option<DateTime<Utc>> = file.modified.map(Into::into);
 
+    let mut response = serve_content(
+        &request,
+        ServedContent {
+            data: file.data,
+            content_type,
+            content_disposition: disposition,
+            modified,
+        },
+    );
+    response
+        .extensions_mut()
+        .insert(crate::router::ServedFileHeaders);
+    // PocketBase removes `X-Frame-Options` only for successfully served
+    // files; the security-headers middleware adds it for every other
+    // response.
+    response.headers_mut().remove("x-frame-options");
+    response
+}
+
+/// The representation metadata for a response served through Go's
+/// `http.ServeContent`.
+pub(crate) struct ServedContent {
+    /// The exact bytes to serve (or, for `HEAD`, the bytes whose size is
+    /// advertised).
+    pub data: Vec<u8>,
+    /// `Content-Type` set before `http.ServeContent` runs.
+    pub content_type: String,
+    /// `Content-Disposition` set before `http.ServeContent` runs.
+    pub content_disposition: String,
+    /// The representation's modification time, when known.
+    pub modified: Option<DateTime<Utc>>,
+}
+
+/// Serves `content` like Go's `http.ServeContent` for a resource without an
+/// `ETag`.
+///
+/// Shared by the `/api/files` download handler and the backup download
+/// handler: both call PocketBase's filesystem `Serve` (which delegates to
+/// `http.ServeContent`), so the cache headers, RFC 7232 preconditions,
+/// `Range`/`If-Range` handling and `HEAD` semantics must match.
+///
+/// The response sets `Cache-Control`, `Content-Security-Policy`,
+/// `Last-Modified` and the caller supplied representation headers;
+/// `Content-Type` is dropped from a `304` (`writeNotModified`) and `Range`
+/// errors use Go's plain-text `416` shape.
+pub(crate) fn serve_content(request: &Request, content: ServedContent) -> Response {
+    let ServedContent {
+        data,
+        content_type,
+        content_disposition,
+        modified,
+    } = content;
+
     let mut response = Response::new(Body::empty());
     {
         let headers = response.headers_mut();
         set_header(headers, header::CONTENT_TYPE, &content_type);
-        set_header(headers, header::CONTENT_DISPOSITION, &disposition);
+        set_header(headers, header::CONTENT_DISPOSITION, &content_disposition);
         set_header(headers, header::CACHE_CONTROL, mime::SERVED_CACHE_CONTROL);
         set_header(
             headers,
@@ -287,13 +340,9 @@ pub(crate) async fn serve(
         if let Some(modified) = modified {
             set_header(headers, header::LAST_MODIFIED, format_http_date(modified));
         }
-        headers.remove("x-frame-options");
     }
-    response
-        .extensions_mut()
-        .insert(crate::router::ServedFileHeaders);
 
-    let range = match check_preconditions(&request, modified) {
+    let range = match check_preconditions(request, modified) {
         Precondition::NotModified => {
             // Go's writeNotModified: drop representation metadata, keep the
             // cache-relevant headers. `Last-Modified` is kept because no ETag
@@ -320,7 +369,7 @@ pub(crate) async fn serve(
         Precondition::Proceed(range) => range,
     };
 
-    let size = file.data.len() as u64;
+    let size = data.len() as u64;
     let mut ranges = match parse_range(range.as_deref(), size) {
         Ok(ranges) => ranges,
         // Go 1.22+: an empty file ignores the Range header and returns 200.
@@ -358,7 +407,7 @@ pub(crate) async fn serve(
             set_header(headers, header::ACCEPT_RANGES, "bytes");
             set_header(headers, header::CONTENT_LENGTH, size.to_string());
             status = StatusCode::OK;
-            body_bytes = file.data;
+            body_bytes = data;
         }
         1 => {
             let range = ranges[0];
@@ -369,11 +418,11 @@ pub(crate) async fn serve(
             set_header(headers, header::ACCEPT_RANGES, "bytes");
             set_header(headers, header::CONTENT_LENGTH, range.length.to_string());
             status = StatusCode::PARTIAL_CONTENT;
-            body_bytes = file.data[start..end].to_vec();
+            body_bytes = data[start..end].to_vec();
         }
         _ => {
             let boundary = multipart_boundary();
-            let body = multipart_body(&ranges, &file.data, size, &content_type, &boundary);
+            let body = multipart_body(&ranges, &data, size, &content_type, &boundary);
             let headers = response.headers_mut();
             set_header(
                 headers,

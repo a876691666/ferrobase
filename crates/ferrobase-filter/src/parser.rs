@@ -172,11 +172,30 @@ impl Parser<'_> {
                     offset: self.peek().offset,
                 });
             }
-            let inner = self.parse_or(depth + 1)?;
+            let inner = match self.parse_or(depth + 1) {
+                Ok(inner) => inner,
+                // Go's scanner treats an unterminated group as a dedicated
+                // error (`invalid formatted group - missing N closing
+                // bracket(s)`), not as an incomplete expression.
+                Err(FilterError::UnexpectedEnd { offset }) => {
+                    return Err(FilterError::Syntax {
+                        message: format!(
+                            "invalid formatted group - missing {} closing bracket(s)",
+                            depth + 1
+                        ),
+                        offset,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if self.peek().kind != TokenKind::RParen {
                 let token = self.peek().clone();
                 return Err(match token.kind {
-                    TokenKind::Eof => FilterError::UnexpectedEnd {
+                    TokenKind::Eof => FilterError::Syntax {
+                        message: format!(
+                            "invalid formatted group - missing {} closing bracket(s)",
+                            depth + 1
+                        ),
                         offset: token.offset,
                     },
                     _ => FilterError::UnexpectedToken {
@@ -276,9 +295,20 @@ impl Parser<'_> {
     }
 
     fn parse_ident_operand(&mut self, token: &Token, depth: usize) -> Result<Operand, FilterError> {
-        let is_macro = token.text.starts_with('@');
+        let mut is_macro = token.text.starts_with('@');
         let draft = if is_macro {
-            parse_macro_draft(token)?
+            match parse_macro_draft(token) {
+                Ok(draft) => draft,
+                // `fexpr` has no macro vocabulary: `@foo` is just an
+                // identifier token and the *resolver* rejects it with
+                // `failed to resolve field "@foo"`. Keep it as a field
+                // operand so the resolver (and the logged detail) matches.
+                Err(FilterError::InvalidMacro { .. }) => {
+                    is_macro = false;
+                    parse_field_draft(token)?
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             parse_field_draft(token)?
         };

@@ -201,6 +201,20 @@ impl BackupFilesystem {
         }
     }
 
+    /// Reads a backup archive into memory together with its metadata.
+    ///
+    /// Mirrors Go's `filesystem.System.GetReader`, which exposes the bytes and
+    /// the blob modification time from the same read. The download endpoint
+    /// needs the modification time for `Last-Modified` and conditional
+    /// requests (`If-Modified-Since` / `If-Range`).
+    pub fn download_with_info(&self, key: &str) -> Result<(BackupFileInfo, Vec<u8>)> {
+        validate_backup_key(key)?;
+        match self {
+            Self::Local(local) => local.download_with_info(key),
+            Self::S3(s3) => s3.download_with_info(key),
+        }
+    }
+
     /// Downloads a backup archive to `destination`, replacing it when present.
     pub fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
         validate_backup_key(key)?;
@@ -332,6 +346,15 @@ impl LocalBackupFilesystem {
             return Err(JobsError::BackupNotFound(key.to_owned()));
         }
         Ok(fs::read(path)?)
+    }
+
+    fn download_with_info(&self, key: &str) -> Result<(BackupFileInfo, Vec<u8>)> {
+        let path = self.root.join(key);
+        if !path.is_file() {
+            return Err(JobsError::BackupNotFound(key.to_owned()));
+        }
+        let info = self.stat(key)?;
+        Ok((info, fs::read(path)?))
     }
 
     fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
@@ -526,6 +549,21 @@ impl S3BackupFilesystem {
         }
     }
 
+    fn download_with_info(&self, key: &str) -> Result<(BackupFileInfo, Vec<u8>)> {
+        match self.store.read(key) {
+            Ok(object) => Ok((
+                BackupFileInfo {
+                    modified: modified_or_now(object.attributes.modified),
+                    key: key.to_owned(),
+                    size: object.attributes.size,
+                },
+                object.data,
+            )),
+            Err(error) if is_not_found(&error) => Err(JobsError::BackupNotFound(key.to_owned())),
+            Err(error) => Err(JobsError::storage(error)),
+        }
+    }
+
     fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
         let data = self.download(key)?;
         if let Some(parent) = destination.parent() {
@@ -650,6 +688,13 @@ mod tests {
         assert_eq!(info.size, 9);
         assert_eq!(fsys.download("manual.zip").unwrap(), b"zip-bytes");
         assert!(fsys.exists("manual.zip").unwrap());
+
+        // The download endpoint also needs the blob mtime (`Last-Modified`).
+        let (downloaded, bytes) = fsys.download_with_info("manual.zip").unwrap();
+        assert_eq!(bytes, b"zip-bytes");
+        assert_eq!(downloaded.key, "manual.zip");
+        assert_eq!(downloaded.size, 9);
+        assert_eq!(downloaded.modified, info.modified);
 
         let target = dir.path().join("copy.zip");
         fsys.download_to("manual.zip", &target).unwrap();

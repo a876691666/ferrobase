@@ -118,21 +118,21 @@ pub async fn middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let settings = state.app.settings();
+    let started = Instant::now();
+    // Capture the request-derived data before the handler consumes it. The
+    // settings-dependent fields (`MaxDays`, `MinLevel`, `LogIP`, `LogAuthId`,
+    // `TrustedProxy`, data-size cap) are resolved *after* the handler runs.
+    let meta = RequestMeta::capture(&request);
+    let response = next.run(request).await;
 
-    // PocketBase: `Settings.Logs.MaxDays == 0` means the app keeps no logs.
+    // Go's `logRequest` reads `event.App.Settings()` after `e.Next()`, so the
+    // `PATCH /api/settings` request's own row is filtered with the *post-save*
+    // log configuration (and a save that disables logging keeps no row).
+    let settings = state.app.settings();
     if settings.logs.max_days <= 0 {
-        return next.run(request).await;
+        return response;
     }
 
-    let started = Instant::now();
-    let meta = RequestMeta::capture(
-        &request,
-        &settings.trusted_proxy,
-        settings.logs.log_ip,
-        settings.logs.log_auth_id,
-    );
-    let response = next.run(request).await;
     let status = response.status();
     let elapsed = started.elapsed();
     // `ApiError::into_response` attaches the envelope message and validation
@@ -156,7 +156,7 @@ pub async fn middleware(
         return response;
     }
 
-    let entry = meta.into_entry(status, elapsed, level, log_error);
+    let entry = meta.into_entry(status, elapsed, level, log_error, &settings);
     let queued = PendingLog {
         entry,
         max_data_size: settings.logs.max_data_size,
@@ -248,39 +248,31 @@ struct RequestMeta {
     path: String,
     referer: String,
     user_agent: String,
-    user_ip: Option<String>,
+    /// Request headers captured before the handler consumes the request; the
+    /// trusted-proxy resolution happens after the handler so it sees the
+    /// post-save settings.
+    headers: HeaderMap,
+    /// Socket peer address (Go's `RemoteIP`).
     remote_ip: Option<String>,
     auth: String,
+    /// Authenticated record id; only stored when `Settings.Logs.LogAuthId` was
+    /// enabled *at log time*.
     auth_id: Option<String>,
 }
 
 impl RequestMeta {
     /// Captures the fields PocketBase reads in `logRequest`.
-    fn capture(
-        request: &Request,
-        trusted_proxy: &TrustedProxyConfig,
-        log_ip: bool,
-        log_auth_id: bool,
-    ) -> Self {
-        let (user_ip, remote_ip) = if log_ip {
-            let remote_ip = request
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|connect_info| connect_info.0.ip().to_string());
-            let user_ip = real_ip(request.headers(), trusted_proxy).or_else(|| remote_ip.clone());
-            (user_ip, remote_ip)
-        } else {
-            // PocketBase gates both `userIP` and `remoteIP` behind LogIP.
-            (None, None)
-        };
+    fn capture(request: &Request) -> Self {
+        let remote_ip = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip().to_string());
 
         let auth = request.extensions().get::<crate::auth::AuthContext>();
         let auth_name = auth
             .map(|context| context.record.collection_name.clone())
             .unwrap_or_default();
-        let auth_id = auth
-            .filter(|_| log_auth_id)
-            .map(|context| context.record.id.clone());
+        let auth_id = auth.map(|context| context.record.id.clone());
 
         Self {
             method: cut_str(
@@ -297,7 +289,7 @@ impl RequestMeta {
                 header_str(request.headers(), "user-agent").unwrap_or(""),
                 MAX_USER_AGENT_LEN,
             ),
-            user_ip,
+            headers: request.headers().clone(),
             remote_ip,
             auth: auth_name,
             auth_id,
@@ -305,12 +297,17 @@ impl RequestMeta {
     }
 
     /// Builds the `_logs` row exactly once the response status is known.
+    ///
+    /// `settings` is read after the handler ran, matching Go's `logRequest`
+    /// (the `PATCH /api/settings` row therefore uses the new retention/log-IP
+    /// config).
     fn into_entry(
         self,
         status: StatusCode,
         elapsed: Duration,
         level: LogLevel,
         log_error: Option<ErrorLogData>,
+        settings: &ferrobase_core::Settings,
     ) -> LogEntry {
         let message = format!(
             "{} {}",
@@ -334,13 +331,20 @@ impl RequestMeta {
             .with_data("execTime", elapsed.as_secs_f64() * 1000.0)
             .with_data("auth", self.auth);
 
-        if let Some(ip) = self.user_ip {
-            entry = entry.with_data("userIP", ip);
+        // PocketBase gates both `userIP` and `remoteIP` behind LogIP.
+        if settings.logs.log_ip {
+            let user_ip =
+                real_ip(&self.headers, &settings.trusted_proxy).or_else(|| self.remote_ip.clone());
+            if let Some(ip) = user_ip {
+                entry = entry.with_data("userIP", ip);
+            }
+            if let Some(ip) = self.remote_ip {
+                entry = entry.with_data("remoteIP", ip);
+            }
         }
-        if let Some(ip) = self.remote_ip {
-            entry = entry.with_data("remoteIP", ip);
-        }
-        if let Some(auth_id) = self.auth_id {
+        if settings.logs.log_auth_id
+            && let Some(auth_id) = self.auth_id
+        {
             entry = entry.with_data("authId", auth_id);
         }
 
@@ -499,13 +503,20 @@ mod tests {
 
     fn entry_for(status: u16, elapsed: Duration) -> LogEntry {
         let request = sample_request(Method::GET, "/api/collections/demo/records?page=2");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
+        let meta = RequestMeta::capture(&request);
         let level = if is_ok_state(StatusCode::from_u16(status).unwrap()) {
             LogLevel::Info
         } else {
             LogLevel::Error
         };
-        meta.into_entry(StatusCode::from_u16(status).unwrap(), elapsed, level, None)
+        let settings = ferrobase_core::Settings::default();
+        meta.into_entry(
+            StatusCode::from_u16(status).unwrap(),
+            elapsed,
+            level,
+            None,
+            &settings,
+        )
     }
 
     #[test]
@@ -547,12 +558,13 @@ mod tests {
     #[test]
     fn message_percent_decodes_like_path_unescape() {
         let request = sample_request(Method::GET, "/api/collections/t%C3%A9st/records?q=a%20b");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
+        let meta = RequestMeta::capture(&request);
         let entry = meta.into_entry(
             StatusCode::OK,
             Duration::from_millis(1),
             LogLevel::Info,
             None,
+            &ferrobase_core::Settings::default(),
         );
 
         assert_eq!(entry.message, "GET /api/collections/tést/records?q=a b");
@@ -571,7 +583,7 @@ mod tests {
     fn success_skip_rules_match_pocketbase() {
         let skip = |method: Method, uri: &str| {
             let request = sample_request(method, uri);
-            let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
+            let meta = RequestMeta::capture(&request);
             should_skip_success(&meta)
         };
 
@@ -604,36 +616,61 @@ mod tests {
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))));
 
+        let settings = |proxy: TrustedProxyConfig| {
+            let mut settings = ferrobase_core::Settings::default();
+            settings.trusted_proxy = proxy;
+            settings.logs.log_ip = true;
+            settings
+        };
+        let entry_for_settings = |settings: &ferrobase_core::Settings| {
+            RequestMeta::capture(&request).into_entry(
+                StatusCode::OK,
+                Duration::from_millis(1),
+                LogLevel::Info,
+                None,
+                settings,
+            )
+        };
+
         let proxy = TrustedProxyConfig {
             headers: vec!["X-Forwarded-For".to_owned()],
             use_leftmost_ip: false,
         };
-        let meta = RequestMeta::capture(&request, &proxy, true, false);
-        assert_eq!(meta.user_ip.as_deref(), Some("198.51.100.7"));
-        assert_eq!(meta.remote_ip.as_deref(), Some("10.0.0.1"));
+        let entry = entry_for_settings(&settings(proxy));
+        assert_eq!(entry.data["userIP"], "198.51.100.7");
+        assert_eq!(entry.data["remoteIP"], "10.0.0.1");
 
         let proxy = TrustedProxyConfig {
             headers: vec!["X-Forwarded-For".to_owned()],
             use_leftmost_ip: true,
         };
-        let meta = RequestMeta::capture(&request, &proxy, true, false);
-        assert_eq!(meta.user_ip.as_deref(), Some("203.0.113.9"));
+        let entry = entry_for_settings(&settings(proxy));
+        assert_eq!(entry.data["userIP"], "203.0.113.9");
 
         // Nothing trusted configured -> falls back to the socket address.
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
-        assert_eq!(meta.user_ip.as_deref(), Some("10.0.0.1"));
+        let entry = entry_for_settings(&settings(TrustedProxyConfig::default()));
+        assert_eq!(entry.data["userIP"], "10.0.0.1");
+
         let request = sample_request(Method::GET, "/api/health");
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), true, false);
-        assert_eq!(meta.user_ip.as_deref(), Some("127.0.0.1"));
+        let entry = RequestMeta::capture(&request).into_entry(
+            StatusCode::OK,
+            Duration::from_millis(1),
+            LogLevel::Info,
+            None,
+            &settings(TrustedProxyConfig::default()),
+        );
+        assert_eq!(entry.data["userIP"], "127.0.0.1");
 
         // `logIP = false` suppresses both fields but keeps the rest.
-        let meta = RequestMeta::capture(&request, &TrustedProxyConfig::default(), false, false);
-        assert_eq!(meta.user_ip, None);
+        let mut no_ip = ferrobase_core::Settings::default();
+        no_ip.logs.log_ip = false;
+        let meta = RequestMeta::capture(&request);
         let entry = meta.into_entry(
             StatusCode::OK,
             Duration::from_millis(1),
             LogLevel::Info,
             None,
+            &no_ip,
         );
         assert!(entry.data.get("userIP").is_none());
         assert!(entry.data.get("remoteIP").is_none());
@@ -879,5 +916,79 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+    }
+
+    /// PATCHes `/api/settings` through the router (superuser token included).
+    async fn patch_settings(app: &TestApp, body: &str) -> StatusCode {
+        app.router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, &app.token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .expect("settings patch")
+            .status()
+    }
+
+    /// Go's `activityLogger` re-reads `Settings` after the handler ran, so a
+    /// settings save that changes `logs.minLevel`/`maxDays` filters (or keeps)
+    /// its own request row with the **post-save** configuration.
+    #[tokio::test]
+    async fn settings_save_self_log_uses_post_save_configuration() {
+        let app = test_app().await;
+
+        // Seed one info-level row and wait until the writer persisted it.
+        app.router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        wait_for_logs(&app, 1).await;
+
+        // minLevel 0 -> 8: the purge removes the info row and the PATCH's own
+        // success row is filtered by the new level.
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"minLevel":8}}"#).await,
+            StatusCode::OK
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+
+        // minLevel 8 -> 0: the PATCH's own success row is recorded.
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"minLevel":0}}"#).await,
+            StatusCode::OK
+        );
+        let logs = wait_for_logs(&app, 1).await;
+        assert_eq!(logs["totalItems"], 1);
+        assert_eq!(logs["items"][0]["message"], "PATCH /api/settings");
+
+        // maxDays -> 0 disables logging (and wipes previous rows).
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"maxDays":0}}"#).await,
+            StatusCode::OK
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+
+        // maxDays 0 -> 5 re-enables it; the enabling PATCH is recorded.
+        assert_eq!(
+            patch_settings(&app, r#"{"logs":{"maxDays":5}}"#).await,
+            StatusCode::OK
+        );
+        let logs = wait_for_logs(&app, 1).await;
+        assert_eq!(logs["totalItems"], 1);
+        assert_eq!(logs["items"][0]["message"], "PATCH /api/settings");
     }
 }

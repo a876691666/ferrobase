@@ -238,6 +238,9 @@ pub enum FilterError {
     /// A quoted string was not terminated.
     #[error("unterminated string literal starting at byte {offset}")]
     UnterminatedString {
+        /// Unconsumed literal, including the opening quote (Go's token
+        /// literal, used verbatim in `invalid quoted text %q`).
+        literal: String,
         /// Byte offset of the opening quote.
         offset: usize,
     },
@@ -264,6 +267,17 @@ pub enum FilterError {
         identifier: String,
         /// Byte offset in the original input.
         offset: usize,
+    },
+    /// The resolver rejected a plain field identifier, reported with Go's
+    /// `SimpleFieldResolver` wording (`failed to resolve field "x"`).
+    ///
+    /// The log filter resolver uses this variant: PocketBase renders a log
+    /// `?filter=` against `search.SimpleFieldResolver`, whose diagnostic
+    /// differs from the record field resolver's `unknown field`.
+    #[error("failed to resolve field \"{identifier}\"")]
+    UnresolvedField {
+        /// Rejected identifier.
+        identifier: String,
     },
     /// The resolver rejected a macro.
     #[error("unresolved filter macro `{macro_name}` at byte {offset}")]
@@ -332,16 +346,65 @@ impl FilterError {
             | Self::UnexpectedCharacter { offset, .. }
             | Self::Syntax { offset, .. }
             | Self::InvalidNumber { offset, .. }
-            | Self::UnterminatedString { offset }
+            | Self::UnterminatedString { offset, .. }
             | Self::UnknownModifier { offset, .. }
             | Self::InvalidMacro { offset, .. }
             | Self::UnresolvedIdentifier { offset, .. }
             | Self::UnresolvedMacro { offset, .. } => Some(*offset),
             Self::UnsupportedFunction { .. }
             | Self::Unsupported(_)
+            | Self::UnresolvedField { .. }
             | Self::NonFilterableField { .. }
             | Self::NonFilterableCollection { .. }
             | Self::InvalidOperand { .. } => None,
+        }
+    }
+
+    /// Renders the failure the way Go's `fexpr` scanner/parser and PocketBase's
+    /// field resolvers do.
+    ///
+    /// PocketBase logs the wrapped error text as the request log's `details`
+    /// attribute (`logger.normalizeLogAttrValue` calls `err.Error()` on the
+    /// `ApiError.RawData()`), so matching these strings is observable through
+    /// `GET /api/logs`. Go's messages never contain byte offsets; this method
+    /// therefore reconstructs the equivalent text instead of using
+    /// [`std::fmt::Display`].
+    #[must_use]
+    pub fn go_message(&self) -> String {
+        match self {
+            Self::Empty { .. } => "empty filter expression".to_owned(),
+            Self::UnexpectedEnd { .. } => "invalid or incomplete filter expression".to_owned(),
+            Self::UnexpectedToken { token, .. } => go_unexpected_token(token),
+            Self::UnexpectedCharacter { character, .. } => {
+                format!("unexpected character {}", go_rune_quote(character))
+            }
+            Self::Syntax { message, .. } => go_syntax_message(message),
+            Self::InvalidNumber { literal, .. } => format!("invalid number {literal:?}"),
+            Self::UnterminatedString { literal, .. } => {
+                format!("invalid quoted text {literal:?}")
+            }
+            Self::UnknownModifier { modifier, .. } => {
+                format!("unknown modifier in {:?}", format!(":{modifier}"))
+            }
+            Self::InvalidMacro { literal, .. } => {
+                format!("failed to resolve field {literal:?}")
+            }
+            Self::UnresolvedIdentifier { identifier, .. } => {
+                format!("unknown field {identifier:?}")
+            }
+            Self::UnresolvedField { identifier } => {
+                format!("failed to resolve field {identifier:?}")
+            }
+            Self::UnresolvedMacro { macro_name, .. } => {
+                format!("failed to resolve field {macro_name:?}")
+            }
+            Self::NonFilterableField { name } => format!("non-filterable field {name:?}"),
+            Self::NonFilterableCollection { name } => format!(
+                "{name:?} fields can be accessed only when allowHiddenFields is enabled or by superusers"
+            ),
+            Self::InvalidOperand { .. } => self.to_string(),
+            Self::UnsupportedFunction { name } => format!("unsupported function {name:?}"),
+            Self::Unsupported(message) => (*message).to_owned(),
         }
     }
 
@@ -359,6 +422,80 @@ impl FilterError {
             other => other,
         }
     }
+}
+
+/// Go `%q` for a single-rune scanner token (`unexpected character ')'`).
+fn go_rune_quote(value: &str) -> String {
+    let mut chars = value.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return format!("{value:?}");
+    };
+    match ch {
+        '\'' => "'\\''".to_owned(),
+        '\\' => "'\\\\'".to_owned(),
+        '\n' => "'\\n'".to_owned(),
+        '\r' => "'\\r'".to_owned(),
+        '\t' => "'\\t'".to_owned(),
+        ch if ch.is_control() => format!("'\\u{{{:x}}}'", ch as u32),
+        ch => format!("'{ch}'"),
+    }
+}
+
+/// Guesses the Go token type name used in `expected ... got %q (%s)`.
+fn go_token_type(token: &str) -> &'static str {
+    if token.starts_with('\'') || token.starts_with('"') {
+        "text"
+    } else if token.parse::<f64>().is_ok() {
+        "number"
+    } else {
+        "identifier"
+    }
+}
+
+/// Go's parser error for a token that cannot start or continue an expression.
+fn go_unexpected_token(token: &str) -> String {
+    let mut chars = token.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && !ch.is_alphanumeric()
+        && ch != '_'
+    {
+        return format!("unexpected character {}", go_rune_quote(token));
+    }
+    format!(
+        "expected && or ||, got {token:?} ({})",
+        go_token_type(token)
+    )
+}
+
+/// Rewrites the parser's private syntax messages into Go's `fexpr` wording.
+fn go_syntax_message(message: &str) -> String {
+    if let Some(rest) = message.strip_prefix("invalid operator `")
+        && let Some(op) = rest.strip_suffix('`')
+    {
+        return format!("invalid sign operator {op:?}");
+    }
+    if let Some(rest) = message.strip_prefix("invalid join operator `")
+        && let Some((op, _)) = rest.split_once('`')
+    {
+        return format!("invalid join operator {op:?}");
+    }
+    if message == "invalid comment; expected `//`" {
+        return "invalid comment".to_owned();
+    }
+    if let Some(rest) = message.strip_prefix("invalid identifier `")
+        && let Some(identifier) = rest.strip_suffix('`')
+    {
+        return format!("invalid identifier {identifier:?}");
+    }
+    if let Some(rest) = message.strip_prefix("expected an operator, found `")
+        && let Some(token) = rest.strip_suffix('`')
+    {
+        return format!(
+            "expected a sign operator, got {token:?} ({})",
+            go_token_type(token)
+        );
+    }
+    message.to_owned()
 }
 
 /// Parses a PocketBase filter expression.
@@ -398,5 +535,60 @@ mod tests {
     fn empty_raw_expression_is_empty() {
         assert!(Expr::raw("   ").is_empty());
         assert!(!Expr::raw("a = 1").is_empty());
+    }
+
+    /// Strings captured from the Go oracle (`pocketbase-go v0.42.3`), which
+    /// logs the raw `ApiError.RawData()` error text as the request log's
+    /// `details` attribute.
+    #[test]
+    fn go_messages_match_the_oracle() {
+        let compile = |input: &str| {
+            let mut resolver = SimpleResolver::strict().with_column("level", "\"level\"");
+            match parse(input) {
+                Ok(expr) => expr
+                    .compile(&mut resolver)
+                    .expect_err("filter must fail")
+                    .go_message(),
+                Err(error) => error.go_message(),
+            }
+        };
+
+        for (input, expected) in [
+            (
+                "nope=1",
+                "invalid left operand \"nope\" - unknown field \"nope\"",
+            ),
+            (
+                "1=nope",
+                "invalid right operand \"nope\" - unknown field \"nope\"",
+            ),
+            ("level>>8", "invalid sign operator \">>\""),
+            ("level>=1 & 2", "invalid join operator \"&\""),
+            ("level>=", "invalid or incomplete filter expression"),
+            (
+                "(level=1",
+                "invalid formatted group - missing 1 closing bracket(s)",
+            ),
+            (
+                "((level=1",
+                "invalid formatted group - missing 2 closing bracket(s)",
+            ),
+            ("level=1)", "unexpected character ')'"),
+            ("{}", "unexpected character '{'"),
+            ("level=1.2.3", "unexpected character '.'"),
+            (
+                "level=\"unterminated",
+                "invalid quoted text \"\\\"unterminated\"",
+            ),
+            ("level=0x", "expected && or ||, got \"x\" (identifier)"),
+            ("level=1 2", "expected && or ||, got \"2\" (number)"),
+            (
+                "level in (1,2)",
+                "expected a sign operator, got \"in\" (identifier)",
+            ),
+            ("level=1,", "unexpected character ','"),
+        ] {
+            assert_eq!(compile(input), expected, "{input}");
+        }
     }
 }

@@ -191,7 +191,12 @@ impl Lexer<'_> {
             }
         }
         if !closed {
-            return Err(FilterError::UnterminatedString { offset });
+            return Err(FilterError::UnterminatedString {
+                // Go's scanner keeps the consumed literal (including the
+                // opening quote) in `Token.Literal`.
+                literal: self.input[offset..].to_owned(),
+                offset,
+            });
         }
         Ok(Token {
             kind: TokenKind::Text,

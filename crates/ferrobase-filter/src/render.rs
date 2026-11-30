@@ -35,14 +35,33 @@ fn operand_literal(operand: &Operand) -> String {
 /// Wraps an operand resolution failure the way Go's `resolveTokenizedExpr`
 /// does (`invalid left operand "x" - unknown field "x"`).
 ///
-/// Only unknown identifiers are wrapped: the more specific typed errors
-/// (`NonFilterableField`, `Unsupported`, ...) keep their variant so callers
-/// can still match on them.
+/// Go wraps *every* resolver failure (unknown fields, unknown macros,
+/// non-filterable fields/collections) with the operand side and literal; the
+/// resolver error text becomes the reason. The record field resolver reports
+/// unknown columns as `unknown field "x"`, while its macro handling and the
+/// simple (log) resolver report `failed to resolve field "x"`.
 fn operand_error(side: &'static str, operand: &Operand, error: FilterError) -> FilterError {
     let reason = match &error {
         FilterError::UnresolvedIdentifier { identifier, .. } => {
-            format!("unknown field {identifier:?}")
+            if identifier.starts_with('@') {
+                format!("failed to resolve field {identifier:?}")
+            } else {
+                format!("unknown field {identifier:?}")
+            }
         }
+        FilterError::UnresolvedField { identifier } => {
+            format!("failed to resolve field {identifier:?}")
+        }
+        FilterError::UnresolvedMacro { macro_name, .. } => {
+            format!("failed to resolve field {macro_name:?}")
+        }
+        FilterError::InvalidMacro { literal, .. } => {
+            format!("failed to resolve field {literal:?}")
+        }
+        FilterError::NonFilterableField { name } => format!("non-filterable field {name:?}"),
+        FilterError::NonFilterableCollection { name } => format!(
+            "{name:?} fields can be accessed only when allowHiddenFields is enabled or by superusers"
+        ),
         _ => return error,
     };
     FilterError::InvalidOperand {
