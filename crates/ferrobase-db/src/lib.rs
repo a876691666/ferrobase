@@ -10,7 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
 use rusqlite::{Connection, Transaction, params};
@@ -95,8 +95,12 @@ CREATE TABLE IF NOT EXISTS _migrations (
 );
 "#;
 
+/// Default SQLite lock wait for callers that do not pass an explicit budget.
+pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct SqliteManager {
     path: PathBuf,
+    busy_timeout: Duration,
 }
 
 impl Manager for SqliteManager {
@@ -105,7 +109,7 @@ impl Manager for SqliteManager {
 
     async fn create(&self) -> std::result::Result<Self::Type, Self::Error> {
         let conn = Connection::open(&self.path)?;
-        configure(&conn)?;
+        configure(&conn, self.busy_timeout)?;
         Ok(conn)
     }
 
@@ -119,14 +123,18 @@ impl Manager for SqliteManager {
 }
 
 /// Applies the connection-level PRAGMAs PocketBase relies on.
-fn configure(conn: &Connection) -> rusqlite::Result<()> {
+///
+/// `busy_timeout` is PocketBase's `--queryTimeout` equivalent: it bounds how
+/// long a statement waits for a competing writer before returning
+/// `SQLITE_BUSY` (Go retries `database is locked` for a similar budget).
+fn configure(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 10000;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;",
-    )
+    )?;
+    conn.busy_timeout(busy_timeout)
 }
 
 /// A clonable SQLite handle with a serialized writer and a read pool.
@@ -134,6 +142,7 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 pub struct Database {
     path: PathBuf,
     read_pool: Pool<SqliteManager>,
+    busy_timeout: Duration,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
 }
@@ -149,16 +158,30 @@ impl std::fmt::Debug for Database {
 impl Database {
     /// Opens (or creates) the SQLite file and ensures the bootstrap schema.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_busy_timeout(path, DEFAULT_BUSY_TIMEOUT).await
+    }
+
+    /// Opens the database with an explicit SQLite lock-wait budget.
+    ///
+    /// Ferrobase maps PocketBase's `--queryTimeout` to this budget on every
+    /// data.db connection (the writer and the read pool).
+    pub async fn open_with_busy_timeout(
+        path: impl Into<PathBuf>,
+        busy_timeout: Duration,
+    ) -> Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         let write_conn = Connection::open(&path)?;
-        configure(&write_conn)?;
+        configure(&write_conn, busy_timeout)?;
         write_conn.execute_batch(BOOTSTRAP_SCHEMA)?;
 
-        let manager = SqliteManager { path: path.clone() };
+        let manager = SqliteManager {
+            path: path.clone(),
+            busy_timeout,
+        };
         let read_pool = Pool::builder(manager)
             .max_size(8)
             .build()
@@ -167,6 +190,7 @@ impl Database {
         Ok(Self {
             path,
             read_pool,
+            busy_timeout,
             write: Arc::new(Mutex::new(Some(write_conn))),
         })
     }
@@ -175,6 +199,12 @@ impl Database {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// SQLite lock-wait budget applied to new connections.
+    #[must_use]
+    pub fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
     }
 
     /// Closes the writer and the read pool.
@@ -256,7 +286,7 @@ impl Database {
             return Err(Error::Closed);
         }
         let conn = Connection::open(&self.path)?;
-        configure(&conn)?;
+        configure(&conn, self.busy_timeout)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(TransactionScope {
             connection: Arc::new(StdMutex::new(conn)),
@@ -523,6 +553,24 @@ mod tests {
         assert!(tables.iter().any(|t| t == "_collections"));
         assert!(tables.iter().any(|t| t == "_migrations"));
         assert!(db.sqlite_version().await.expect("version").starts_with('3'));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_busy_timeout_is_applied_to_connections() {
+        let dir = temp_dir("busy-timeout");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open_with_busy_timeout(dir.join("data.db"), Duration::from_secs(3))
+            .await
+            .expect("open db");
+
+        assert_eq!(db.busy_timeout(), Duration::from_secs(3));
+        let timeout: i64 = db
+            .with_conn(|conn| conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)))
+            .await
+            .expect("read busy_timeout");
+        assert_eq!(timeout, 3000);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

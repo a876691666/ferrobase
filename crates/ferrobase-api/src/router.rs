@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use ferrobase_core::App;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -22,6 +23,7 @@ use crate::error::ApiError;
 /// PocketBase's defaults so the later route groups can be mounted unchanged.
 pub fn router(app: Arc<App>) -> Router {
     let dev = app.config().dev;
+    let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
 
     // PocketBase serves the built dashboard at `/_/`. In dev it omits cache
     // headers; otherwise reproduce the upstream 14-day policy exactly.
@@ -160,7 +162,10 @@ pub fn router(app: Arc<App>) -> Router {
             any(crate::records::item),
         )
         .route("/api/batch", any(crate::batch::dispatch))
-        .fallback(fallback_not_found)
+        // The static route is PocketBase's last-registered `GET /{path...}`;
+        // axum's fallback gives it the same "only when nothing else matched"
+        // precedence while explicitly refusing to shadow `/api`/`/_`.
+        .fallback(public_or_not_found)
         .with_state(app.clone())
         .merge(ui)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -174,7 +179,7 @@ pub fn router(app: Arc<App>) -> Router {
             crate::request_log::middleware,
         ))
         .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
-        .layer(middleware::from_fn(cors))
+        .layer(middleware::from_fn_with_state(cors_policy, cors))
 }
 
 #[derive(Debug, Serialize)]
@@ -287,26 +292,104 @@ async fn method_not_found() -> Response {
     ApiError::not_found().into_response()
 }
 
-/// PocketBase's catch-all 404 for unmatched routes.
+/// PocketBase's catch-all for unmatched routes.
 ///
-/// The Go router resolves a missing route to `ErrFileNotFound` for `GET`/`HEAD`
-/// (the request may have been a dashboard/static-file lookup) and to the
-/// generic "requested resource wasn't found" envelope for every other method.
-async fn fallback_not_found(request: Request) -> Response {
+/// `GET`/`HEAD` first get a chance to be served from `--publicDir`, exactly
+/// like the last-registered `GET /{path...}` static route in `examples/base`.
+/// Everything else (including unsupported methods) keeps the generic
+/// "requested resource wasn't found" envelope.
+async fn public_or_not_found(State(app): State<Arc<App>>, request: Request) -> Response {
     if matches!(*request.method(), Method::GET | Method::HEAD) {
-        ApiError::file_not_found().into_response()
+        crate::public_static::dispatch(app.as_ref(), request).await
     } else {
         ApiError::not_found().into_response()
     }
 }
 
+/// Compiled CORS allow-list (`apis.CORS`).
+///
+/// Entries are exact origins, `*`, or host wildcard patterns (`*` and `?`
+/// segments). A wildcard entry echoes the request origin rather than `*`; an
+/// unmatched origin gets no `Access-Control-Allow-Origin` header at all.
+#[derive(Debug, Clone)]
+struct CorsPolicy {
+    origins: Vec<String>,
+    patterns: Vec<Regex>,
+}
+
+impl CorsPolicy {
+    fn new(origins: &[String]) -> Self {
+        let mut patterns = Vec::new();
+        for origin in origins {
+            if origin == "*" {
+                continue;
+            }
+            // Go's middleware QuoteMeta's the entry and then turns the escaped
+            // `\*`/`\?` back into regex wildcards.
+            let escaped = regex::escape(origin)
+                .replace(r"\*", ".*")
+                .replace(r"\?", ".");
+            if let Ok(pattern) = Regex::new(&format!("^{escaped}$")) {
+                patterns.push(pattern);
+            }
+        }
+        Self {
+            origins: origins.to_vec(),
+            patterns,
+        }
+    }
+
+    /// Returns the value for `Access-Control-Allow-Origin`, if allowed.
+    fn allow_origin(&self, origin: &str) -> Option<String> {
+        for allowed in &self.origins {
+            if allowed == "*" {
+                return Some("*".to_owned());
+            }
+            if allowed == origin || exact_wildcard_match(origin, allowed) {
+                return Some(origin.to_owned());
+            }
+        }
+        self.patterns
+            .iter()
+            .find(|pattern| pattern.is_match(origin))
+            .map(|_| origin.to_owned())
+    }
+}
+
+/// Go's `exactWildcardMatch`: compares scheme and equal-length host segments,
+/// where a pattern segment of `*` matches any one segment.
+fn exact_wildcard_match(domain: &str, pattern: &str) -> bool {
+    let Some((domain_scheme, domain_host)) = domain.split_once("://") else {
+        return false;
+    };
+    let Some((pattern_scheme, pattern_host)) = pattern.split_once("://") else {
+        return false;
+    };
+    if domain_scheme != pattern_scheme || domain_host.len() > 253 {
+        return false;
+    }
+
+    let domain_segments: Vec<&str> = domain_host.split('.').collect();
+    let pattern_segments: Vec<&str> = pattern_host.split('.').collect();
+    domain_segments.len() == pattern_segments.len()
+        && domain_segments
+            .iter()
+            .zip(&pattern_segments)
+            .all(|(domain, pattern)| *pattern == "*" || domain == pattern)
+}
+
 /// PocketBase's default CORS middleware (`apis/middlewares_cors.go`).
 ///
-/// Defaults: allow `*`, methods `GET,HEAD,PUT,PATCH,POST,DELETE`, no
-/// credentials. `Vary: Origin` is added to every response, and preflight
-/// requests terminate with `204 No Content` without running the inner chain.
-async fn cors(request: Request, next: Next) -> Response {
-    let origin = request.headers().get(header::ORIGIN).cloned();
+/// Methods are `GET,HEAD,PUT,PATCH,POST,DELETE`, no credentials/exposed headers
+/// and no `Max-Age`. `Vary: Origin` is added to every response, and preflights
+/// terminate with `204 No Content` without running the inner chain.
+async fn cors(State(policy): State<CorsPolicy>, request: Request, next: Next) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let requested_headers = request
         .headers()
         .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
@@ -325,31 +408,35 @@ async fn cors(request: Request, next: Next) -> Response {
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
 
-    if origin.is_some() {
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
+    let Some(origin) = origin else {
+        return response;
+    };
+    let Some(allow_origin) = policy.allow_origin(&origin) else {
+        return response;
+    };
+    let Ok(allow_origin) = HeaderValue::from_str(&allow_origin) else {
+        return response;
+    };
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
 
-        if preflight {
-            // Axum's method router adds `Allow` to OPTIONS responses; PocketBase
-            // returns a bare 204 for CORS preflight, so drop it.
-            headers.remove(header::ALLOW);
-            headers.append(
-                header::VARY,
-                HeaderValue::from_static("Access-Control-Request-Method"),
-            );
-            headers.append(
-                header::VARY,
-                HeaderValue::from_static("Access-Control-Request-Headers"),
-            );
-            headers.insert(
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET,HEAD,PUT,PATCH,POST,DELETE"),
-            );
-            if let Some(value) = requested_headers {
-                headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
-            }
+    if preflight {
+        // Axum's method router adds `Allow` to OPTIONS responses; PocketBase
+        // returns a bare 204 for CORS preflight, so drop it.
+        headers.remove(header::ALLOW);
+        headers.append(
+            header::VARY,
+            HeaderValue::from_static("Access-Control-Request-Method"),
+        );
+        headers.append(
+            header::VARY,
+            HeaderValue::from_static("Access-Control-Request-Headers"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET,HEAD,PUT,PATCH,POST,DELETE"),
+        );
+        if let Some(value) = requested_headers {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
         }
     }
 
@@ -400,9 +487,9 @@ mod tests {
 
     static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
 
-    async fn test_router() -> Router {
+    fn test_dir() -> std::path::PathBuf {
         let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        std::env::temp_dir().join(format!(
             "ferrobase-api-test-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -410,11 +497,52 @@ mod tests {
                 .unwrap()
                 .as_nanos(),
             id
-        ));
+        ))
+    }
+
+    async fn test_router() -> Router {
+        let dir = test_dir();
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        test_router_with_config(config).await
+    }
+
+    async fn test_router_with_config(config: ferrobase_core::Config) -> Router {
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
         router(Arc::new(app))
+    }
+
+    /// A router whose public directory contains `index.html`, `app.txt` and a
+    /// `docs/index.html` sub-page, plus decoy files under `/api` and `/_`.
+    async fn static_router(index_fallback: bool) -> (Router, std::path::PathBuf) {
+        let dir = test_dir();
+        let public = dir.join("pb_public");
+        std::fs::create_dir_all(public.join("docs")).expect("create public dir");
+        std::fs::create_dir_all(public.join("api")).expect("create api dir");
+        std::fs::create_dir_all(public.join("_")).expect("create dashboard dir");
+        std::fs::write(
+            public.join("index.html"),
+            "<!doctype html><title>spa</title>",
+        )
+        .expect("write index");
+        std::fs::write(public.join("app.txt"), "hello static").expect("write asset");
+        std::fs::write(
+            public.join("docs/index.html"),
+            "<!doctype html><title>docs</title>",
+        )
+        .expect("write docs index");
+        std::fs::write(public.join("api/secret.txt"), "api decoy").expect("write api decoy");
+        std::fs::write(public.join("_/secret.txt"), "dashboard decoy").expect("write ui decoy");
+
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true)
+            .with_public_dir(&public)
+            .with_index_fallback(index_fallback);
+        (test_router_with_config(config).await, public)
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     async fn body_json(response: Response) -> Value {
@@ -613,5 +741,485 @@ mod tests {
             "authorization"
         );
         assert!(response.headers().get(header::ALLOW).is_none());
+    }
+
+    async fn cors_router(origins: &[&str]) -> Router {
+        let dir = test_dir();
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true)
+            .with_allowed_origins(origins.iter().copied());
+        test_router_with_config(config).await
+    }
+
+    #[tokio::test]
+    async fn cors_echoes_configured_origin_and_rejects_others() {
+        let router = cors_router(&["https://app.example.com"]).await;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://app.example.com"
+        );
+        assert!(response.headers().get(header::VARY).unwrap() == "Origin");
+        // PocketBase's CORS config never enables credentials.
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_honors_configured_origins() {
+        let router = cors_router(&["https://app.example.com"]).await;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization,content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://app.example.com"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .unwrap(),
+            "GET,HEAD,PUT,PATCH,POST,DELETE"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .unwrap(),
+            "authorization,content-type"
+        );
+        assert!(response.headers().get(header::ALLOW).is_none());
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_treats_an_empty_origin_as_no_origin() {
+        let response = test_router()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers().get(header::VARY).unwrap(), "Origin");
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_wildcard_patterns_echo_the_request_origin() {
+        let router = cors_router(&["https://*.example.com"]).await;
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://api.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://api.example.com"
+        );
+    }
+
+    #[test]
+    fn exact_wildcard_match_requires_equal_scheme_and_segments() {
+        assert!(exact_wildcard_match(
+            "https://api.example.com",
+            "https://*.example.com"
+        ));
+        assert!(!exact_wildcard_match(
+            "http://api.example.com",
+            "https://*.example.com"
+        ));
+        assert!(!exact_wildcard_match(
+            "https://example.com",
+            "https://*.example.com"
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_dir_serves_index_and_static_files() {
+        let (router, _) = static_router(true).await;
+
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert!(body_text(response).await.contains("<title>spa</title>"));
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        assert!(response.headers().contains_key(header::LAST_MODIFIED));
+        assert_eq!(body_text(response).await, "hello static");
+
+        // `.../index.html` is canonicalized to its directory form.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/");
+    }
+
+    #[tokio::test]
+    async fn public_dir_index_fallback_serves_spa_routes() {
+        let (router, _) = static_router(true).await;
+
+        for path in ["/collections/abc", "/assets/missing.js"] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                body_text(response).await.contains("<title>spa</title>"),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_dir_without_index_fallback_returns_404_for_missing_paths() {
+        let (router, _) = static_router(false).await;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/collections/abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert!(response.headers().get(header::LAST_MODIFIED).is_none());
+        assert_eq!(
+            body_json(response).await,
+            json!({"status": 404, "message": "File not found.", "data": {}})
+        );
+
+        // Existing files are still served, and `/` still renders index.html.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("<title>spa</title>"));
+    }
+
+    #[tokio::test]
+    async fn public_dir_never_shadows_api_or_dashboard_routes() {
+        let (router, _) = static_router(true).await;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let text = body_text(response).await;
+        assert!(!text.contains("api decoy"));
+        assert!(text.contains("File not found."));
+
+        // A cleaned path must not smuggle a decoy through the fallback either.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/../api/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!body_text(response).await.contains("api decoy"));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/_/secret.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!body_text(response).await.contains("dashboard decoy"));
+    }
+
+    #[tokio::test]
+    async fn public_dir_handles_methods_directories_and_head() {
+        let (router, _) = static_router(false).await;
+
+        // Non-GET/HEAD methods never serve files.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "status": 404,
+                "message": "The requested resource wasn't found.",
+                "data": {},
+            })
+        );
+
+        // Directories are canonical with a trailing slash.
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri("/docs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/docs/");
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("<title>docs</title>"));
+
+        // HEAD keeps the GET headers/content length but no body.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "12"
+        );
+        assert!(body_text(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_dir_supports_conditional_and_range_requests() {
+        let (router, _) = static_router(false).await;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let last_modified = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::IF_MODIFIED_SINCE, last_modified)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert!(body_text(response).await.is_empty());
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::RANGE, "bytes=0-4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-4/12"
+        );
+        assert_eq!(body_text(response).await, "hello");
     }
 }
