@@ -187,7 +187,10 @@ fn default_public_dir_is_the_executable_sibling() {
         if response.contains("exe-adjacent") {
             break;
         }
-        assert!(attempt < 4, "expected exe-adjacent pb_public, got: {response}");
+        assert!(
+            attempt < 4,
+            "expected exe-adjacent pb_public, got: {response}"
+        );
     }
     assert!(
         response.contains("exe-adjacent"),
