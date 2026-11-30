@@ -174,28 +174,33 @@ async fn list(
                 let total = total as u64;
                 (total as i64, total.div_ceil(per_page as u64) as i64)
             };
-            let mut items: Vec<Value> = items
+            let mut items: Vec<Map<String, Value>> = items
                 .into_iter()
-                .map(|mut item| {
-                    if let Value::Object(map) = &mut item {
-                        map.insert("collectionId".to_owned(), json!(collection.id));
-                        map.insert("collectionName".to_owned(), json!(collection.name));
-                    }
-                    item
+                .filter_map(|item| match item {
+                    Value::Object(map) => Some(map),
+                    _ => None,
                 })
                 .collect();
+            for item in &mut items {
+                item.insert("collectionId".to_owned(), json!(collection.id));
+                item.insert("collectionName".to_owned(), json!(collection.name));
+            }
             if let Some(spec) = expand_spec.as_deref() {
                 for item in &mut items {
-                    if let Value::Object(map) = item {
-                        expand_record(&app, &collection, map, spec, auth.as_ref()).await;
-                    }
+                    expand_record(&app, &collection, item, spec, auth.as_ref()).await;
                 }
             }
+            // Apply the hidden-field/emailVisibility rules before `fields`
+            // picking so a hidden field can never be requested back into the
+            // response.
+            let mut items =
+                crate::record_visibility::visible_records(&app, &collection, &items, auth.as_ref())
+                    .await;
             if let Some(spec) = fields_spec.as_deref() {
                 for item in &mut items {
-                    match pick_fields(item, spec) {
-                        Ok(picked) => *item = picked,
-                        Err(_) => {
+                    match pick_fields(&Value::Object(item.clone()), spec) {
+                        Ok(Value::Object(picked)) => *item = picked,
+                        Ok(_) | Err(_) => {
                             return ApiError::bad_request(
                                 "Something went wrong while processing your request.",
                             )
@@ -274,6 +279,9 @@ async fn view(
             if let Some(spec) = expand_spec.as_deref() {
                 expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
             }
+            record =
+                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
+                    .await;
             if let Some(spec) = fields_spec.as_deref() {
                 match pick_fields(&Value::Object(record.clone()), spec) {
                     Ok(Value::Object(picked)) => record = picked,
@@ -381,6 +389,9 @@ async fn create(
                 ferrobase_realtime::RecordAction::Create,
             )
             .await;
+            let record =
+                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
+                    .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::internal("Something went wrong while processing your request.")
@@ -500,6 +511,9 @@ async fn update(
                 ferrobase_realtime::RecordAction::Update,
             )
             .await;
+            let record =
+                crate::record_visibility::visible_record(&app, &collection, &record, auth.as_ref())
+                    .await;
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found().into_response(),
@@ -850,21 +864,105 @@ pub(crate) async fn record_satisfies_rule(
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
 }
 
+/// Evaluates the auth collection `manageRule` for a batch of record ids.
+///
+/// Mirrors the single query `autoResolveRecordsFlags` runs to decide which
+/// records a manager may see with their email (Go selects the managed ids in
+/// one pass). An absent/empty manage rule manages nothing.
+pub(crate) async fn managed_record_ids(
+    app: &App,
+    collection: &Collection,
+    ids: &[String],
+    auth: Option<&AuthContext>,
+) -> Result<std::collections::HashSet<String>, String> {
+    let rule = collection
+        .options
+        .as_auth()
+        .ok()
+        .and_then(|options| options.manage_rule.clone())
+        .filter(|rule| !rule.is_empty());
+
+    let Some(rule) = rule else {
+        return Ok(std::collections::HashSet::new());
+    };
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+
+    let collections = app.collections();
+    let (rule_sql, mut values) =
+        compile_expression(collection, collections.as_slice(), &rule, auth)?;
+    values.extend(ids.iter().cloned().map(SqlValue::Text));
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT id FROM {table} WHERE ({rule_sql}) AND id IN ({placeholders})");
+
+    app.db()
+        .with_conn(move |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect()
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Evaluates a subscription collection rule against the record row with the
+/// subscription's mock request data (`@request.headers.*`, `@request.query.*`,
+/// `@request.method = "GET"` and `@request.context = "realtime"`).
+async fn record_satisfies_rule_with_options(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    rule: &str,
+    auth: Option<&AuthContext>,
+    options: &ferrobase_realtime::SubscriptionOptions,
+) -> Result<bool, String> {
+    let collections = app.collections();
+    let (rule_sql, values) = compile_expression_with_request(
+        collection,
+        collections.as_slice(),
+        rule,
+        auth,
+        "realtime",
+        Some(RuleRequest {
+            method: Some("GET"),
+            headers: Some(&options.headers),
+            query: Some(&options.query),
+        }),
+    )?;
+    record_satisfies_expression(app, collection, id, &rule_sql, values).await
+}
+
 /// Evaluates a subscription `?filter=` against the record row.
 ///
 /// This is Go's `realtimeCanAccessRecord` filter branch: the filter is compiled
 /// with the same resolver as the collection rules and AND-ed with the record id
-/// lookup, so `@request.auth.*` macros see the subscription client's auth.
+/// lookup, so `@request.auth.*` macros see the subscription client's auth and
+/// `@request.headers.*` sees the subscription options.
 async fn record_satisfies_filter(
     app: &App,
     collection: &Collection,
     id: &str,
     filter: &str,
     auth: Option<&AuthContext>,
+    options: &ferrobase_realtime::SubscriptionOptions,
 ) -> Result<bool, String> {
     let collections = app.collections();
-    let (filter_sql, values) =
-        compile_expression(collection, collections.as_slice(), filter, auth)?;
+    let (filter_sql, values) = compile_expression_with_request(
+        collection,
+        collections.as_slice(),
+        filter,
+        auth,
+        "realtime",
+        Some(RuleRequest {
+            method: Some("GET"),
+            headers: Some(&options.headers),
+            query: Some(&options.query),
+        }),
+    )?;
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
 
@@ -934,6 +1032,48 @@ fn compile_expression_with_context(
     let compiled = FilterCompiler::new(collections, collection)
         .with_auth(auth)
         .with_context(request_context)
+        .compile(expression)
+        .map_err(|err| err.to_string())?;
+    Ok((
+        compiled.sql,
+        compiled.params.into_iter().map(json_to_sql).collect(),
+    ))
+}
+
+/// Mock request data available to `@request.*` rule macros.
+#[derive(Debug, Clone, Copy, Default)]
+struct RuleRequest<'a> {
+    /// `@request.method`; `None` leaves the macro unbound.
+    method: Option<&'a str>,
+    /// `@request.headers.<name>`.
+    headers: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// `@request.query.<name>`.
+    query: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+fn compile_expression_with_request(
+    collection: &Collection,
+    collections: &[Collection],
+    expression: &str,
+    auth: Option<&AuthContext>,
+    request_context: &str,
+    request: Option<RuleRequest<'_>>,
+) -> Result<(String, Vec<SqlValue>), String> {
+    let auth = auth.map(|auth| FilterAuth {
+        collection_id: auth.record.collection_id.clone(),
+        record_id: auth.record.id.clone(),
+    });
+    let mut compiler = FilterCompiler::new(collections, collection)
+        .with_auth(auth)
+        .with_context(request_context);
+    if let Some(request) = request {
+        compiler = compiler.with_request(
+            request.method.map(str::to_owned),
+            request.headers.cloned().unwrap_or_default(),
+            request.query.cloned().unwrap_or_default(),
+        );
+    }
+    let compiled = compiler
         .compile(expression)
         .map_err(|err| err.to_string())?;
     Ok((
@@ -1537,15 +1677,14 @@ async fn prepare_record_broadcast(
     let prefixes = broadcast_prefixes(collection, record_id);
 
     // Auth is identical for every subscription of one client, so resolve it
-    // once (Go reads the `auth` store key on each prefix check).
+    // once (Go reads the `auth` store key on each prefix check). The auth
+    // identity is the only source of truth: a stale metadata flag must never
+    // be able to promote a guest to superuser.
     let clients: Vec<_> = clients
         .into_iter()
         .map(|client| {
             let auth = client_auth_context(app, &client);
-            let is_superuser = client
-                .metadata("fbSuperuser")
-                .and_then(|value| value.as_bool())
-                == Some(true);
+            let is_superuser = auth.as_ref().is_some_and(|auth| auth.record.is_superuser());
             (client, auth, is_superuser)
         })
         .collect();
@@ -1608,20 +1747,16 @@ fn send_record_events(pending: Vec<PendingRecordEvent>) {
 /// Rebuilds the client's [`AuthContext`] from the data bound by
 /// `GET/POST /api/realtime`.
 fn client_auth_context(app: &App, client: &ferrobase_realtime::Client) -> Option<AuthContext> {
-    let id = client.auth_id()?;
-    let collection_id = client
-        .metadata("fbAuthCollection")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let identity = client.auth_identity()?;
     let collection_name = app
-        .collection(&collection_id)
+        .collection(&identity.collection_id)
         .map(|collection| collection.name.clone())
         .unwrap_or_default();
 
     Some(AuthContext {
         record: crate::auth::AuthRecord {
-            id,
-            collection_id,
+            id: identity.id,
+            collection_id: identity.collection_id,
             collection_name,
         },
         token: String::new(),
@@ -1651,9 +1786,11 @@ async fn subscription_can_access(
             // Empty rule: public.
             Some("") => {}
             Some(rule_sql) => {
-                if !record_satisfies_rule(app, collection, record_id, rule_sql, auth)
-                    .await
-                    .unwrap_or(false)
+                if !record_satisfies_rule_with_options(
+                    app, collection, record_id, rule_sql, auth, options,
+                )
+                .await
+                .unwrap_or(false)
                 {
                     return false;
                 }
@@ -1677,7 +1814,7 @@ async fn subscription_can_access(
         return false;
     }
 
-    record_satisfies_filter(app, collection, record_id, filter, auth)
+    record_satisfies_filter(app, collection, record_id, filter, auth, options)
         .await
         .unwrap_or(false)
 }
@@ -1719,6 +1856,10 @@ async fn subscription_record_data(
         expand_record(app, collection, &mut record, expand, auth).await;
     }
 
+    // Apply the same hidden-field/emailVisibility rules as the HTTP record
+    // endpoints. The subscription's auth decides what this client may see, so
+    // a hidden field or another user's email can never leak through SSE.
+    let record = crate::record_visibility::visible_record(app, collection, &record, auth).await;
     let value = Value::Object(record);
 
     match options.query.get("fields").filter(|spec| !spec.is_empty()) {
@@ -1885,15 +2026,21 @@ async fn expand_path(
         }
     }
 
-    let mut by_id: std::collections::HashMap<String, Map<String, Value>> = rows
-        .into_iter()
-        .filter_map(|mut row| {
-            let id = row.get("id").and_then(Value::as_str).map(str::to_owned)?;
-            row.insert("collectionId".to_owned(), json!(target.id));
-            row.insert("collectionName".to_owned(), json!(target.name));
-            Some((id, row))
-        })
-        .collect();
+    // Hide the expanded collection's hidden fields / non-visible emails from
+    // the viewer before attaching the records (Go's `expandFetch` calls
+    // `autoResolveRecordsFlags` and serializes each expanded record with the
+    // request's auth).
+    let mut by_id: std::collections::HashMap<String, Map<String, Value>> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for mut row in rows {
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        row.insert("collectionId".to_owned(), json!(target.id));
+        row.insert("collectionName".to_owned(), json!(target.name));
+        let row = crate::record_visibility::visible_record(app, &target, &row, auth).await;
+        by_id.insert(id, row);
+    }
 
     let multiple = options.max_select > 1;
     let mut children = Vec::new();
@@ -2225,7 +2372,7 @@ mod realtime_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use ferrobase_realtime::{Client, Message, RecordAction};
+    use ferrobase_realtime::{AuthIdentity, Client, Message, RecordAction};
     use ferrobase_schema::Field;
     use tokio::sync::mpsc;
 
@@ -2322,6 +2469,111 @@ mod realtime_tests {
 
     fn options_subscription(topic: &str, query: Value) -> String {
         format!("{topic}?options={}", json!({ "query": query }))
+    }
+
+    /// Binds an auth identity to a test client, like a successful authenticated
+    /// `POST /api/realtime`.
+    fn authenticate(client: &Client, collection_id: &str, id: &str) {
+        client.set_auth(Some(AuthIdentity::new(collection_id, id)));
+    }
+
+    fn authenticate_superuser(client: &Client) {
+        authenticate(client, "_superusers", "superuser_record");
+    }
+
+    /// Seeds an auth record with the given visibility flag and extra fields,
+    /// then returns a signed auth token for it.
+    ///
+    /// Bypasses HTTP on purpose: the token is generated exactly like
+    /// `jwt::auth_claims` + the collection `authToken.secret` + the record
+    /// `tokenKey`, which is what `auth::load_record` verifies.
+    async fn seed_auth_record_full(
+        app: &App,
+        collection: &Collection,
+        id: &str,
+        email: &str,
+        email_visibility: bool,
+        extra: Value,
+    ) -> String {
+        let token_key = format!("tokenkey_{id}");
+        let mut data = json!({
+            "id": id,
+            "email": email,
+            "emailVisibility": email_visibility,
+            "verified": true,
+            "tokenKey": token_key,
+            "password": "",
+            "created": now_timestamp(),
+            "updated": now_timestamp(),
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                data[key] = value.clone();
+            }
+        }
+        insert_record(app, collection, data).await;
+
+        let secret = collection
+            .options
+            .as_auth()
+            .expect("auth collection options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims(id.to_owned(), collection.id.clone());
+        ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("{token_key}{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign auth token")
+    }
+
+    async fn seed_auth_record(
+        app: &App,
+        collection: &Collection,
+        id: &str,
+        email: &str,
+        email_visibility: bool,
+    ) -> String {
+        seed_auth_record_full(app, collection, id, email, email_visibility, json!({})).await
+    }
+
+    async fn superuser_token(app: &App, id: &str) -> String {
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        seed_auth_record(app, &superusers, id, &format!("{id}@example.com"), false).await
+    }
+
+    fn get_request(
+        uri: String,
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().uri(uri);
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder.body(axum::body::Body::empty()).expect("request")
+    }
+
+    async fn json_response(response: axum::response::Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        serde_json::from_slice(&body).expect("response json")
+    }
+
+    fn item_by_id<'a>(items: &'a [Value], id: &str) -> &'a Value {
+        items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("missing item {id} in {items:?}"))
+    }
+
+    fn has_key(value: &Value, key: &str) -> bool {
+        value.get(key).is_some()
     }
 
     #[tokio::test]
@@ -2634,15 +2886,7 @@ mod realtime_tests {
                 json!({"filter": "@request.auth.id != ''"}),
             )],
         );
-        superuser_client
-            .client
-            .set_auth_id(Some("superuser_record".to_owned()));
-        superuser_client
-            .client
-            .set_metadata("fbAuthCollection", json!("_superusers"));
-        superuser_client
-            .client
-            .set_metadata("fbSuperuser", json!(true));
+        authenticate_superuser(&superuser_client.client);
         broadcast_record(&app, &feed, &record, RecordAction::Create).await;
         assert_eq!(superuser_client.drain().len(), 1);
     }
@@ -2672,13 +2916,7 @@ mod realtime_tests {
 
         let mut guest = register_client(&app, &["secret/*".to_owned()]);
         let mut superuser = register_client(&app, &["secret/*".to_owned()]);
-        superuser
-            .client
-            .set_auth_id(Some("superuser_record".to_owned()));
-        superuser
-            .client
-            .set_metadata("fbAuthCollection", json!("_superusers"));
-        superuser.client.set_metadata("fbSuperuser", json!(true));
+        authenticate_superuser(&superuser.client);
 
         broadcast_record(&app, &secret, &allowed, RecordAction::Create).await;
         assert!(guest.drain().is_empty());
@@ -2692,7 +2930,7 @@ mod realtime_tests {
                 json!({"filter": "title = 'show'"}),
             )],
         );
-        filtered.client.set_metadata("fbSuperuser", json!(true));
+        authenticate_superuser(&filtered.client);
 
         broadcast_record(&app, &secret, &hidden, RecordAction::Create).await;
         assert!(filtered.drain().is_empty());
@@ -2716,12 +2954,7 @@ mod realtime_tests {
 
         let mut guest = register_client(&app, &["inbox/*".to_owned()]);
         let mut authenticated = register_client(&app, &["inbox/*".to_owned()]);
-        authenticated
-            .client
-            .set_auth_id(Some("user_record_001".to_owned()));
-        authenticated
-            .client
-            .set_metadata("fbAuthCollection", json!("users_collection"));
+        authenticate(&authenticated.client, "users_collection", "user_record_001");
 
         broadcast_record(&app, &inbox, &record, RecordAction::Create).await;
 
@@ -3367,13 +3600,7 @@ mod realtime_tests {
 
         let mut guest = register_client(&app, std::slice::from_ref(&subscription));
         let mut superuser = register_client(&app, std::slice::from_ref(&private_subscription));
-        superuser
-            .client
-            .set_auth_id(Some("superuser_record".to_owned()));
-        superuser
-            .client
-            .set_metadata("fbAuthCollection", json!("_superusers"));
-        superuser.client.set_metadata("fbSuperuser", json!(true));
+        authenticate_superuser(&superuser.client);
 
         broadcast_record(&app, &articles, &allowed, RecordAction::Create).await;
         let messages = guest.drain();
@@ -3548,5 +3775,530 @@ mod realtime_tests {
             list["items"][0]["expand"].get("author").is_none(),
             "guest list must not leak the expanded record: {list:?}"
         );
+    }
+    #[tokio::test]
+    async fn hidden_fields_are_omitted_for_guests_and_users_but_visible_to_superusers() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let vault = save_collection(&app, {
+            let mut collection = base_collection(
+                "visibility_vault",
+                vec![
+                    Field::text("title"),
+                    Field::text("secret").with_hidden(true),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &vault,
+            json!({
+                "id": "vault_record_001",
+                "title": "public",
+                "secret": "classified",
+            }),
+        )
+        .await;
+
+        let members = save_collection(&app, Collection::new_auth("visibility_members")).await;
+        let user_token = seed_auth_record(
+            &app,
+            &members,
+            "visibility_user1",
+            "user@example.com",
+            false,
+        )
+        .await;
+        let super_token = superuser_token(&app, "super_visibility").await;
+
+        let router = crate::router(Arc::new(app));
+
+        for (label, token, expect_secret) in [
+            ("guest", None, false),
+            ("regular-user", Some(user_token.as_str()), false),
+            ("superuser", Some(super_token.as_str()), true),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(get_request(
+                    "/api/collections/visibility_vault/records/vault_record_001".to_owned(),
+                    token,
+                ))
+                .await
+                .expect("view request");
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            let record = json_response(response).await;
+            assert_eq!(record["title"], "public", "{label}");
+            assert_eq!(
+                has_key(&record, "secret"),
+                expect_secret,
+                "hidden field visibility mismatch for {label}: {record:?}"
+            );
+        }
+
+        // The list endpoint applies the same rules.
+        for (label, token, expect_secret) in [
+            ("guest", None, false),
+            ("regular-user", Some(user_token.as_str()), false),
+            ("superuser", Some(super_token.as_str()), true),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(get_request(
+                    "/api/collections/visibility_vault/records".to_owned(),
+                    token,
+                ))
+                .await
+                .expect("list request");
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            let list = json_response(response).await;
+            let item = item_by_id(
+                list["items"].as_array().expect("items array"),
+                "vault_record_001",
+            );
+            assert_eq!(
+                has_key(item, "secret"),
+                expect_secret,
+                "hidden list field visibility mismatch for {label}: {item:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_email_visibility_matrix_on_rest_responses() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let members = save_collection(&app, {
+            let mut collection = Collection::new_auth("visibility_users");
+            collection.add_field(Field::text("role").with_hidden(true));
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        let alice_token = seed_auth_record_full(
+            &app,
+            &members,
+            "visibility_alice",
+            "alice@example.com",
+            false,
+            json!({"role": "admin"}),
+        )
+        .await;
+        seed_auth_record_full(
+            &app,
+            &members,
+            "visibility_bobby",
+            "bob@example.com",
+            true,
+            json!({"role": "editor"}),
+        )
+        .await;
+        seed_auth_record_full(
+            &app,
+            &members,
+            "visibility_carol",
+            "carol@example.com",
+            false,
+            json!({"role": "viewer"}),
+        )
+        .await;
+        let super_token = superuser_token(&app, "super_email_vis").await;
+
+        let router = crate::router(Arc::new(app));
+
+        let list_as = |token: Option<&str>| {
+            let router = router.clone();
+            let token = token.map(str::to_owned);
+            async move {
+                let response = router
+                    .oneshot(get_request(
+                        "/api/collections/visibility_users/records?perPage=50".to_owned(),
+                        token.as_deref(),
+                    ))
+                    .await
+                    .expect("list request");
+                assert_eq!(response.status(), StatusCode::OK);
+                json_response(response).await
+            }
+        };
+
+        // Guest: only `emailVisibility=true` exposes the email.
+        let guest = list_as(None).await;
+        let guest_items = guest["items"].as_array().expect("guest items");
+        assert!(!has_key(
+            item_by_id(guest_items, "visibility_alice"),
+            "email"
+        ));
+        assert!(has_key(
+            item_by_id(guest_items, "visibility_bobby"),
+            "email"
+        ));
+        assert!(!has_key(
+            item_by_id(guest_items, "visibility_carol"),
+            "email"
+        ));
+        for item in guest_items {
+            assert!(
+                !has_key(item, "role"),
+                "hidden role leaked to a guest: {item:?}"
+            );
+            assert!(has_key(item, "emailVisibility"));
+            assert!(!has_key(item, "password"));
+            assert!(!has_key(item, "tokenKey"));
+        }
+
+        // Alice: own email + public email, other private emails still hidden.
+        let alice = list_as(Some(&alice_token)).await;
+        let alice_items = alice["items"].as_array().expect("alice items");
+        assert!(has_key(
+            item_by_id(alice_items, "visibility_alice"),
+            "email"
+        ));
+        assert!(has_key(
+            item_by_id(alice_items, "visibility_bobby"),
+            "email"
+        ));
+        assert!(!has_key(
+            item_by_id(alice_items, "visibility_carol"),
+            "email"
+        ));
+        for item in alice_items {
+            assert!(
+                !has_key(item, "role"),
+                "hidden role leaked to a user: {item:?}"
+            );
+        }
+
+        // Superuser: every email and hidden field is exported.
+        let superuser = list_as(Some(&super_token)).await;
+        let super_items = superuser["items"].as_array().expect("superuser items");
+        for id in ["visibility_alice", "visibility_bobby", "visibility_carol"] {
+            let item = item_by_id(super_items, id);
+            assert!(has_key(item, "email"), "superuser missing email for {id}");
+            assert!(
+                has_key(item, "role"),
+                "superuser missing hidden role for {id}"
+            );
+            assert!(!has_key(item, "password"));
+            assert!(!has_key(item, "tokenKey"));
+        }
+
+        // Single-record view of the owner keeps the owner's email.
+        let response = router
+            .clone()
+            .oneshot(get_request(
+                "/api/collections/visibility_users/records/visibility_alice".to_owned(),
+                Some(&alice_token),
+            ))
+            .await
+            .expect("owner view request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let own = json_response(response).await;
+        assert_eq!(own["email"], "alice@example.com");
+        assert!(
+            !has_key(&own, "role"),
+            "hidden role leaked to its owner: {own:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manage_rule_grants_email_visibility_but_not_hidden_fields() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let members = save_collection(&app, {
+            let mut collection = Collection::new_auth("managed_users");
+            collection.add_field(Field::text("role").with_hidden(true));
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+                .options
+                .as_auth_mut()
+                .expect("auth options")
+                .manage_rule = Some("@request.auth.id != ''".to_owned());
+            collection
+        })
+        .await;
+
+        let manager_token = seed_auth_record(
+            &app,
+            &members,
+            "managed_manager",
+            "manager@example.com",
+            false,
+        )
+        .await;
+        seed_auth_record_full(
+            &app,
+            &members,
+            "managed_target",
+            "target@example.com",
+            false,
+            json!({"role": "secret"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let response = router
+            .oneshot(get_request(
+                "/api/collections/managed_users/records/managed_target".to_owned(),
+                Some(&manager_token),
+            ))
+            .await
+            .expect("manager view request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let record = json_response(response).await;
+        assert_eq!(record["email"], "target@example.com");
+        assert!(
+            !has_key(&record, "role"),
+            "manageRule must not unhide hidden fields: {record:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_events_apply_hidden_and_email_visibility() {
+        let app = test_app().await;
+
+        let members = save_collection(&app, {
+            let mut collection = Collection::new_auth("rt_visibility_users");
+            collection.add_field(Field::text("role").with_hidden(true));
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        let alice = insert_record(
+            &app,
+            &members,
+            json!({
+                "id": "rt_visibility_alice",
+                "email": "alice@example.com",
+                "emailVisibility": false,
+                "verified": true,
+                "role": "admin",
+                "tokenKey": "tokenkey_alice",
+                "password": "",
+                "created": now_timestamp(),
+                "updated": now_timestamp(),
+            }),
+        )
+        .await;
+        let bob = insert_record(
+            &app,
+            &members,
+            json!({
+                "id": "rt_visibility_bobby",
+                "email": "bob@example.com",
+                "emailVisibility": true,
+                "verified": true,
+                "role": "editor",
+                "tokenKey": "tokenkey_bobby",
+                "password": "",
+                "created": now_timestamp(),
+                "updated": now_timestamp(),
+            }),
+        )
+        .await;
+
+        let mut guest = register_client(&app, &["rt_visibility_users/*".to_owned()]);
+        let mut owner = register_client(&app, &["rt_visibility_users/*".to_owned()]);
+        authenticate(&owner.client, &members.id, "rt_visibility_alice");
+        let mut superuser = register_client(&app, &["rt_visibility_users/*".to_owned()]);
+        authenticate_superuser(&superuser.client);
+
+        broadcast_record(&app, &members, &alice, RecordAction::Create).await;
+
+        let guest_messages = guest.drain();
+        assert_eq!(guest_messages.len(), 1);
+        let guest_record = &guest_messages[0].1["record"];
+        assert!(!has_key(guest_record, "email"), "{guest_record:?}");
+        assert!(!has_key(guest_record, "role"), "{guest_record:?}");
+        assert!(!has_key(guest_record, "password"));
+        assert!(!has_key(guest_record, "tokenKey"));
+        assert!(has_key(guest_record, "emailVisibility"));
+
+        let owner_messages = owner.drain();
+        assert_eq!(owner_messages.len(), 1);
+        let owner_record = &owner_messages[0].1["record"];
+        assert_eq!(owner_record["email"], "alice@example.com");
+        assert!(!has_key(owner_record, "role"), "{owner_record:?}");
+
+        let super_messages = superuser.drain();
+        assert_eq!(super_messages.len(), 1);
+        let super_record = &super_messages[0].1["record"];
+        assert_eq!(super_record["email"], "alice@example.com");
+        assert_eq!(super_record["role"], "admin");
+        assert!(!has_key(super_record, "password"));
+        assert!(!has_key(super_record, "tokenKey"));
+
+        // `emailVisibility=true` exposes the email to guests, but hidden
+        // fields stay hidden.
+        broadcast_record(&app, &members, &bob, RecordAction::Create).await;
+        let guest_messages = guest.drain();
+        assert_eq!(guest_messages.len(), 1);
+        let guest_record = &guest_messages[0].1["record"];
+        assert_eq!(guest_record["email"], "bob@example.com");
+        assert!(!has_key(guest_record, "role"), "{guest_record:?}");
+    }
+
+    #[tokio::test]
+    async fn subscription_headers_bind_request_header_rule_macros() {
+        let app = test_app().await;
+
+        let gate = save_collection(&app, {
+            let mut collection = base_collection("header_gate", vec![Field::text("title")]);
+            collection.list_rule = Some("@request.headers.x_token = 'let-me-in'".to_owned());
+            collection.view_rule = Some("@request.headers.x_token = 'let-me-in'".to_owned());
+            collection
+        })
+        .await;
+        let record = insert_record(
+            &app,
+            &gate,
+            json!({"id": "header_gate_001", "title": "guarded"}),
+        )
+        .await;
+
+        let allowed = format!(
+            "header_gate/*?options={}",
+            json!({"headers": {"X-Token": "let-me-in"}})
+        );
+        let denied = format!(
+            "header_gate/*?options={}",
+            json!({"headers": {"X-Token": "nope"}})
+        );
+
+        let mut allowed_client = register_client(&app, std::slice::from_ref(&allowed));
+        let mut denied_client = register_client(&app, std::slice::from_ref(&denied));
+        let mut no_header_client = register_client(&app, &["header_gate/*".to_owned()]);
+
+        broadcast_record(&app, &gate, &record, RecordAction::Create).await;
+
+        let messages = allowed_client.drain();
+        assert_eq!(
+            messages.len(),
+            1,
+            "a matching x_token header must satisfy the rule"
+        );
+        assert_eq!(messages[0].0, allowed);
+        assert_eq!(messages[0].1["record"]["title"], "guarded");
+
+        assert!(
+            denied_client.drain().is_empty(),
+            "a mismatching x_token header must deny the rule"
+        );
+        assert!(
+            no_header_client.drain().is_empty(),
+            "a missing x_token header must deny the rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn resubscribe_rejects_same_id_from_another_auth_collection() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        let first = save_collection(&app, Collection::new_auth("rt_auth_first")).await;
+        let second = save_collection(&app, Collection::new_auth("rt_auth_second")).await;
+        let first_token =
+            seed_auth_record(&app, &first, "shared_record_01", "first@example.com", false).await;
+        let second_token = seed_auth_record(
+            &app,
+            &second,
+            "shared_record_01",
+            "second@example.com",
+            false,
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+
+        // 1. Open the SSE connection authenticated as the first collection's
+        //    record and capture the PB_CONNECT client id.
+        let response = router
+            .clone()
+            .oneshot(get_request("/api/realtime".to_owned(), Some(&first_token)))
+            .await
+            .expect("connect request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("PB_CONNECT frame timeout")
+            .expect("frame")
+            .expect("frame data");
+        let frame = String::from_utf8_lossy(&frame.into_data().expect("frame bytes")).into_owned();
+        let client_id = frame
+            .split("{\"clientId\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("client id")
+            .to_owned();
+
+        // 2. The first subscription stores the request auth on the client
+        //    (Go stores it in `realtimeSetSubscriptions`, not on connect).
+        let subscribe = |token: String, client_id: String| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/api/realtime")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .header(axum::http::header::AUTHORIZATION, token)
+                            .body(Body::from(
+                                json!({
+                                    "clientId": client_id,
+                                    "subscriptions": ["rt_auth_first/*"],
+                                })
+                                .to_string(),
+                            ))
+                            .expect("subscribe request"),
+                    )
+                    .await
+                    .expect("subscribe response")
+            }
+        };
+
+        let response = subscribe(first_token.clone(), client_id.clone()).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // 3. Re-subscribe with a record from another auth collection that has
+        //    the same id: Go's `isSameAuth` compares the collection id too, so
+        //    this must be rejected as an auth change.
+        let response = subscribe(second_token, client_id.clone()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "same record id in another auth collection must not pass isSameAuth"
+        );
+        let error = json_response(response).await;
+        assert_eq!(
+            error["message"],
+            "The current and the previous request authorization don't match."
+        );
+
+        // 4. The same auth can re-subscribe.
+        let response = subscribe(first_token, client_id).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // Keep the SSE body alive until here so the client stays registered.
+        drop(body);
     }
 }

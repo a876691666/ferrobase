@@ -118,6 +118,9 @@ pub struct FilterCompiler<'a> {
     auth: Option<FilterAuth>,
     now: String,
     context: String,
+    method: Option<String>,
+    headers: std::collections::BTreeMap<String, String>,
+    query: std::collections::BTreeMap<String, String>,
 }
 
 impl<'a> FilterCompiler<'a> {
@@ -130,6 +133,9 @@ impl<'a> FilterCompiler<'a> {
             auth: None,
             now: crate::now_timestamp(),
             context: String::new(),
+            method: None,
+            headers: std::collections::BTreeMap::new(),
+            query: std::collections::BTreeMap::new(),
         }
     }
 
@@ -155,6 +161,21 @@ impl<'a> FilterCompiler<'a> {
         self
     }
 
+    /// Binds the mock `@request.method`/`@request.headers.*`/`@request.query.*`
+    /// values used by realtime subscription rules.
+    #[must_use]
+    pub fn with_request(
+        mut self,
+        method: Option<impl Into<String>>,
+        headers: std::collections::BTreeMap<String, String>,
+        query: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.method = method.map(Into::into);
+        self.headers = headers;
+        self.query = query;
+        self
+    }
+
     /// Parses and compiles `expression` into SQL and bound parameters.
     ///
     /// # Errors
@@ -169,6 +190,9 @@ impl<'a> FilterCompiler<'a> {
             auth: self.auth.clone(),
             now: self.now.clone(),
             context: self.context.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            query: self.query.clone(),
         };
         let compiled = expr.compile(&mut resolver)?;
         Ok(CompiledFilter {
@@ -186,6 +210,9 @@ pub struct RecordFilterResolver<'a> {
     auth: Option<FilterAuth>,
     now: String,
     context: String,
+    method: Option<String>,
+    headers: std::collections::BTreeMap<String, String>,
+    query: std::collections::BTreeMap<String, String>,
 }
 
 impl<'a> RecordFilterResolver<'a> {
@@ -198,6 +225,9 @@ impl<'a> RecordFilterResolver<'a> {
             auth: None,
             now: crate::now_timestamp(),
             context: String::new(),
+            method: None,
+            headers: std::collections::BTreeMap::new(),
+            query: std::collections::BTreeMap::new(),
         }
     }
 
@@ -219,6 +249,20 @@ impl<'a> RecordFilterResolver<'a> {
     #[must_use]
     pub fn with_context(mut self, context: impl Into<String>) -> Self {
         self.context = context.into();
+        self
+    }
+
+    /// Binds mock request macro values.
+    #[must_use]
+    pub fn with_request(
+        mut self,
+        method: Option<String>,
+        headers: std::collections::BTreeMap<String, String>,
+        query: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.method = method;
+        self.headers = headers;
+        self.query = query;
         self
     }
 
@@ -552,6 +596,23 @@ impl Resolver for RecordFilterResolver<'_> {
             MacroKind::Request { root, path } if root == "context" && path.is_empty() => {
                 Ok(param_field(self.context.clone()))
             }
+            MacroKind::Request { root, path } if root == "method" && path.is_empty() => self
+                .method
+                .clone()
+                .map(param_field)
+                .ok_or_else(|| unresolved_macro(&mac.canonical())),
+            MacroKind::Request { root, path } if root == "headers" => self
+                .headers
+                .get(&path.join("."))
+                .cloned()
+                .map(param_field)
+                .ok_or_else(|| unresolved_macro(&mac.canonical())),
+            MacroKind::Request { root, path } if root == "query" => self
+                .query
+                .get(&path.join("."))
+                .cloned()
+                .map(param_field)
+                .ok_or_else(|| unresolved_macro(&mac.canonical())),
             MacroKind::Request { .. } => Err(FilterError::UnresolvedMacro {
                 macro_name: mac.canonical_with_modifier(),
                 offset: mac.offset,

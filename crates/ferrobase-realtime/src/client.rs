@@ -6,9 +6,10 @@
 //! - a random 40-character [`ClientId`];
 //! - a set of raw subscription strings (topic + optional
 //!   `?options={...}`), each mapped to its parsed [`SubscriptionOptions`];
-//! - an optional authenticated record id (PocketBase stores the whole record
-//!   under the `auth` context key; the library keeps the id and leaves the
-//!   collection/record payload to the integration layer);
+//! - an optional authenticated record identity (PocketBase stores the whole
+//!   record under the `auth` context key; the library keeps the
+//!   `(collectionId, id)` pair Go's `isSameAuth` compares and leaves the
+//!   record payload to the integration layer);
 //! - an arbitrary metadata map (PocketBase's `Set`/`Get`/`Unset` store, used
 //!   for `pbRealtimeClientIP`, `pbRealtimeOAuth2SubscriptionClientIP`, ...);
 //! - a bounded message channel consumed by the connection task;
@@ -52,10 +53,34 @@ pub const OAUTH2_SUBSCRIPTION_IP_METADATA_KEY: &str = "pbRealtimeOAuth2Subscript
 
 /// Go's client-store key for the authenticated record (`RealtimeClientAuthKey`).
 ///
-/// Ferrobase stores the record id in the dedicated [`Client`] auth slot instead
-/// of the metadata map; this constant documents the mapping for integrations
-/// that mirror PocketBase's store keys.
+/// Ferrobase stores the record identity in the dedicated [`Client`] auth slot
+/// instead of the metadata map; this constant documents the mapping for
+/// integrations that mirror PocketBase's store keys.
 pub const AUTH_METADATA_KEY: &str = "auth";
+
+/// Identity of the auth record bound to a realtime connection.
+///
+/// PocketBase stores the whole `*core.Record` under the `auth` client-store key
+/// and compares it with `isSameAuth` (`apis/realtime.go`), which checks the
+/// record **id and collection id**. Keeping only the pair is enough for every
+/// comparison the server performs and avoids holding a full record copy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuthIdentity {
+    /// Owning collection id.
+    pub collection_id: String,
+    /// Auth record id.
+    pub id: String,
+}
+
+impl AuthIdentity {
+    /// Creates an identity from a collection id and a record id.
+    pub fn new(collection_id: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            collection_id: collection_id.into(),
+            id: id.into(),
+        }
+    }
+}
 
 /// Default bounded-channel capacity for a client connection.
 ///
@@ -74,7 +99,7 @@ pub struct Client {
     receiver: Mutex<Option<mpsc::Receiver<Message>>>,
     subscriptions: RwLock<HashMap<String, SubscriptionOptions>>,
     metadata: RwLock<HashMap<String, Value>>,
-    auth_id: RwLock<Option<String>>,
+    auth: RwLock<Option<AuthIdentity>>,
     discarded: AtomicBool,
     closed_tx: watch::Sender<bool>,
 }
@@ -116,7 +141,7 @@ impl Client {
             receiver: Mutex::new(Some(receiver)),
             subscriptions: RwLock::new(HashMap::new()),
             metadata: RwLock::new(HashMap::new()),
-            auth_id: RwLock::new(None),
+            auth: RwLock::new(None),
             discarded: AtomicBool::new(false),
             closed_tx,
         }
@@ -241,32 +266,38 @@ impl Client {
     // Auth state
     // ---------------------------------------------------------------
 
+    /// The authenticated record identity, if the client performed an
+    /// authenticated subscription.
+    pub fn auth_identity(&self) -> Option<AuthIdentity> {
+        read_lock(&self.auth).clone()
+    }
+
     /// The authenticated record id, if the client performed an authenticated
     /// subscription.
     pub fn auth_id(&self) -> Option<String> {
-        read_lock(&self.auth_id).clone()
+        self.auth_identity().map(|identity| identity.id)
     }
 
-    /// Sets (or clears, with `None`) the authenticated record id.
+    /// Sets (or clears, with `None`) the authenticated record identity.
     ///
     /// The API layer must enforce PocketBase's auth transition rule first; see
     /// [`auth_transition_allowed`] and [`Client::can_switch_auth`].
-    pub fn set_auth_id(&self, auth_id: Option<String>) {
-        *write_lock(&self.auth_id) = auth_id;
+    pub fn set_auth(&self, auth: Option<AuthIdentity>) {
+        *write_lock(&self.auth) = auth;
     }
 
-    /// Clears the authenticated record id (password reset, deleted record,
+    /// Clears the authenticated record (password reset, deleted record,
     /// rotated auth token, ...).
-    pub fn clear_auth_id(&self) -> bool {
-        write_lock(&self.auth_id).take().is_some()
+    pub fn clear_auth(&self) -> bool {
+        write_lock(&self.auth).take().is_some()
     }
 
-    /// Returns `true` when switching to `next_auth_id` is allowed by
-    /// PocketBase's rule: only a guest-to-authenticated upgrade (or an
-    /// unchanged auth) is accepted.
-    pub fn can_switch_auth(&self, next_auth_id: Option<&str>) -> bool {
-        let current = self.auth_id();
-        auth_transition_allowed(current.as_deref(), next_auth_id)
+    /// Returns `true` when switching to `next` is allowed by PocketBase's
+    /// rule: only a guest-to-authenticated upgrade (or an unchanged
+    /// `(collectionId, id)` auth) is accepted.
+    pub fn can_switch_auth(&self, next: Option<&AuthIdentity>) -> bool {
+        let current = self.auth_identity();
+        auth_transition_allowed(current.as_ref(), next)
     }
 
     // ---------------------------------------------------------------
@@ -420,10 +451,12 @@ impl fmt::Debug for Client {
 /// `realtimeSetSubscriptions` rejects the request with `403` when the client
 /// already had an auth record and the new request's auth is not the same
 /// record: only a guest-to-authenticated upgrade (or no change) is allowed.
-/// The library compares record ids; the API layer should additionally compare
-/// the auth collection id if it wants byte-for-byte parity (store it in the
-/// client metadata).
-pub fn auth_transition_allowed(current: Option<&str>, next: Option<&str>) -> bool {
+/// "Same" is `isSameAuth`: equal record id **and** equal collection id, so two
+/// records with the same id in different auth collections are different users.
+pub fn auth_transition_allowed(
+    current: Option<&AuthIdentity>,
+    next: Option<&AuthIdentity>,
+) -> bool {
     match (current, next) {
         (None, _) => true,
         (Some(current), Some(next)) => current == next,
@@ -537,24 +570,33 @@ mod tests {
         );
         assert_eq!(client.metadata("pbRealtimeClientIP"), None);
 
-        assert!(client.can_switch_auth(Some("user1")));
-        client.set_auth_id(Some("user1".to_owned()));
+        let user1 = AuthIdentity::new("users_collection", "user1");
+        let user2 = AuthIdentity::new("users_collection", "user2");
+
+        assert!(client.can_switch_auth(Some(&user1)));
+        client.set_auth(Some(user1.clone()));
+        assert_eq!(client.auth_identity(), Some(user1.clone()));
         assert_eq!(client.auth_id().as_deref(), Some("user1"));
-        assert!(client.can_switch_auth(Some("user1")));
-        assert!(!client.can_switch_auth(Some("user2")));
+        assert!(client.can_switch_auth(Some(&user1)));
+        assert!(!client.can_switch_auth(Some(&user2)));
         assert!(!client.can_switch_auth(None));
-        assert!(client.clear_auth_id());
-        assert!(!client.clear_auth_id());
+        assert!(client.clear_auth());
+        assert!(!client.clear_auth());
         assert!(client.can_switch_auth(None));
     }
 
     #[test]
-    fn auth_transition_rules() {
+    fn auth_transition_rules_compare_collection_and_id() {
+        let a = AuthIdentity::new("collection_a", "same_id");
+        let b = AuthIdentity::new("collection_b", "same_id");
+
         assert!(auth_transition_allowed(None, None));
-        assert!(auth_transition_allowed(None, Some("a")));
-        assert!(auth_transition_allowed(Some("a"), Some("a")));
-        assert!(!auth_transition_allowed(Some("a"), Some("b")));
-        assert!(!auth_transition_allowed(Some("a"), None));
+        assert!(auth_transition_allowed(None, Some(&a)));
+        assert!(auth_transition_allowed(Some(&a), Some(&a)));
+        assert!(!auth_transition_allowed(Some(&a), Some(&b)));
+        assert!(!auth_transition_allowed(Some(&a), None));
+        // Two different collections are different auth even with equal ids.
+        assert!(!auth_transition_allowed(Some(&b), Some(&a)));
     }
 
     #[test]
@@ -636,7 +678,7 @@ mod tests {
     fn debug_does_not_leak_contents() {
         let client = Client::new();
         client.subscribe(["users/1"]);
-        client.set_auth_id(Some("record1".to_owned()));
+        client.set_auth(Some(AuthIdentity::new("users", "record1")));
 
         let debug = format!("{client:?}");
         assert!(debug.contains("subscriptions: 1"), "{debug}");

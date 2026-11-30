@@ -1088,6 +1088,15 @@ pub(crate) async fn with_oauth2(
         object.insert("isNew".to_owned(), json!(is_new));
     }
 
+    // The just-authenticated record is its own owner: its email is always
+    // visible and hidden fields are exported only to superusers
+    // (`recordAuthResponse`).
+    let record = crate::record_visibility::visible_record_for_owner(
+        &collection,
+        &record,
+        collection.name == "_superusers",
+    );
+
     axum::Json(json!({
         "meta": meta,
         "record": Value::Object(record),

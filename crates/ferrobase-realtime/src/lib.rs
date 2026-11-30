@@ -5,7 +5,7 @@
 //! found in `apis/realtime.go` and `tools/subscriptions`:
 //!
 //! - [`Client`] — subscriptions, parsed per-topic options, optional auth record
-//!   id, metadata store and a bounded message channel with Go-compatible
+//!   identity, metadata store and a bounded message channel with Go-compatible
 //!   discard semantics;
 //! - [`Broker`] — thread-safe registry and topic fan-out with explicit
 //!   slow-client policy and counters;
@@ -108,7 +108,7 @@ pub mod sse;
 
 pub use broker::{BroadcastReport, Broker, BrokerMetricsSnapshot, SlowClientPolicy};
 pub use client::{
-    AUTH_METADATA_KEY, CLIENT_IP_METADATA_KEY, Client, DEFAULT_CLIENT_BUFFER,
+    AUTH_METADATA_KEY, AuthIdentity, CLIENT_IP_METADATA_KEY, Client, DEFAULT_CLIENT_BUFFER,
     OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, auth_transition_allowed,
 };
 #[cfg(feature = "axum")]

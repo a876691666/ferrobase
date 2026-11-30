@@ -8,8 +8,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_realtime::{
-    BrokerError, CLIENT_IP_METADATA_KEY, Client, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC,
-    RealtimeSse, SubscribeForm, ValidationError, sse_response_headers,
+    AuthIdentity, BrokerError, CLIENT_IP_METADATA_KEY, Client, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY,
+    OAUTH2_TOPIC, RealtimeSse, SubscribeForm, ValidationError, sse_response_headers,
 };
 use serde_json::json;
 
@@ -34,14 +34,6 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
     // compare it with the redirect request IP.
     if let Some(ip) = crate::request_log::client_ip(&app, &request) {
         client.set_metadata(CLIENT_IP_METADATA_KEY, serde_json::json!(ip));
-    }
-    if let Some(auth) = request.extensions().get::<AuthContext>() {
-        client.set_auth_id(Some(auth.record.id.clone()));
-        client.set_metadata("fbSuperuser", serde_json::json!(auth.record.is_superuser()));
-        client.set_metadata(
-            "fbAuthCollection",
-            serde_json::json!(auth.record.collection_id),
-        );
     }
 
     match RealtimeSse::connect(app.realtime_broker(), client) {
@@ -86,24 +78,18 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
         client.set_metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, json!(ip));
     }
 
+    let auth_identity = auth
+        .as_ref()
+        .map(|auth| AuthIdentity::new(auth.record.collection_id.clone(), auth.record.id.clone()));
+
     match app.realtime_broker().update_subscriptions(
         validated.client_id(),
         validated.subscriptions(),
-        auth.as_ref().map(|auth| auth.record.id.clone()),
+        auth_identity,
     ) {
-        Ok(()) => {
-            // Persist the auth binding for per-subscription rule checks. A
-            // guest connection can authenticate with this POST (the broker
-            // rejects any other auth change), and the broadcast access check
-            // reads these keys.
-            if let Some(auth) = &auth
-                && let Ok(client) = app.realtime_broker().client_by_id(validated.client_id())
-            {
-                client.set_metadata("fbAuthCollection", json!(auth.record.collection_id));
-                client.set_metadata("fbSuperuser", json!(auth.record.is_superuser()));
-            }
-            StatusCode::NO_CONTENT.into_response()
-        }
+        // The broker stored the new auth identity (or cleared it for a guest
+        // request); per-subscription access checks read it directly.
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(BrokerError::ClientNotFound { .. }) => ApiError::new(
             StatusCode::NOT_FOUND,
             "Missing or invalid client id.",
