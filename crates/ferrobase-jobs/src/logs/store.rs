@@ -53,6 +53,10 @@ pub enum LogSortColumn {
     Message,
     /// Raw JSON payload column.
     Data,
+    /// SQLite `rowid` (`@rowid`).
+    RowId,
+    /// Random order (`@random`).
+    Random,
 }
 
 impl LogSortColumn {
@@ -63,6 +67,8 @@ impl LogSortColumn {
             Self::Level => "`level`",
             Self::Message => "`message`",
             Self::Data => "`data`",
+            Self::RowId => "`rowid`",
+            Self::Random => "RANDOM()",
         }
     }
 }
@@ -98,6 +104,8 @@ impl LogOrder {
                     "`level`" | "level" => LogSortColumn::Level,
                     "`message`" | "message" => LogSortColumn::Message,
                     "`data`" | "data" => LogSortColumn::Data,
+                    "`rowid`" | "rowid" | "_rowid_" | "@rowid" => LogSortColumn::RowId,
+                    "@random" => LogSortColumn::Random,
                     _ => return None,
                 };
                 Some(LogSortField { column, descending })
@@ -137,6 +145,9 @@ impl LogOrder {
         self.fields
             .iter()
             .map(|field| {
+                if field.column == LogSortColumn::Random {
+                    return "RANDOM()".to_owned();
+                }
                 let direction = if field.descending { "DESC" } else { "ASC" };
                 format!("{} {direction}", field.column.sql())
             })

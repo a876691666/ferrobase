@@ -162,6 +162,8 @@ fn parse_sort(raw: &str) -> std::result::Result<LogOrder, String> {
             "message" => "`message`",
             // `data` is a JSON column; sorting uses its raw text, like Go.
             "data" => "`data`",
+            "@rowid" => "`rowid`",
+            "@random" => "@random", // direction ignored; LogOrder renders RANDOM()
             _ => return Err(format!("invalid sort field {name:?}")),
         };
         clauses.push((column, descending));
@@ -662,6 +664,9 @@ mod tests {
             "sort=+level",
             "sort=%20level%20",
             "sort=data",
+            "sort=-%40rowid",
+            "sort=%40random",
+            "sort=-created,%40rowid",
         ] {
             let (status, body, _) = get(&router, &token, &format!("/api/logs?{query}")).await;
             assert_eq!(status, StatusCode::OK, "{query}: {body}");
@@ -670,6 +675,11 @@ mod tests {
 
         let (status, body, _) = get(&router, &token, "/api/logs?sort=-created,level").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["items"][0]["message"], "message 2");
+
+        // The admin UI requests `sort=-@rowid`.
+        let (status, body, _) = get(&router, &token, "/api/logs?sort=-%40rowid").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["items"][0]["message"], "message 2");
     }
 
