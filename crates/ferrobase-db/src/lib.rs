@@ -7,13 +7,15 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, ErrorCode, Transaction, params};
 use tokio::sync::Mutex;
 
 tokio::task_local! {
@@ -145,6 +147,41 @@ pub enum Error {
     /// The database handles were closed (e.g. before a backup restore).
     #[error("database is closed")]
     Closed,
+    /// A read query exceeded PocketBase's `--queryTimeout` budget.
+    ///
+    /// The message is the text Go's `database/sql` reports when the per-query
+    /// context expires (`context deadline exceeded`); PocketBase appends
+    /// `; failed query: <sql>` because its exec hook knows the statement text.
+    /// The Rust DB layer does not see the SQL string, so the suffix is omitted.
+    #[error("context deadline exceeded")]
+    QueryTimeout {
+        /// The configured per-query budget that expired.
+        timeout: Duration,
+    },
+}
+
+impl Error {
+    /// Returns `true` for a query cancelled by the per-query deadline.
+    #[must_use]
+    pub fn is_query_timeout(&self) -> bool {
+        matches!(self, Self::QueryTimeout { .. })
+    }
+
+    /// Maps a rusqlite error, converting an interrupt produced by the expired
+    /// query deadline into [`Error::QueryTimeout`].
+    fn from_query_error(error: rusqlite::Error, timed_out: bool, timeout: Duration) -> Self {
+        if timed_out
+            && matches!(
+                &error,
+                rusqlite::Error::SqliteFailure(inner, _)
+                    if inner.code == ErrorCode::OperationInterrupted
+            )
+        {
+            Self::QueryTimeout { timeout }
+        } else {
+            Self::Sqlite(error)
+        }
+    }
 }
 
 /// Result alias for this crate.
@@ -191,6 +228,65 @@ CREATE TABLE IF NOT EXISTS _migrations (
 /// Default SQLite lock wait for callers that do not pass an explicit budget.
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// PocketBase's default SELECT deadline (`core.DefaultQueryTimeout`).
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Approximate SQLite VM instructions between two deadline checks.
+///
+/// Small enough to stop a long query promptly (a recursive CTE executes
+/// millions of instructions per second), large enough that the callback is not
+/// measurable overhead for short statements.
+const QUERY_TIMEOUT_PROGRESS_OPS: i32 = 1000;
+
+/// Cancels the statement currently running on `conn` once `timeout` elapses.
+///
+/// SQLite's progress handler is invoked every [`QUERY_TIMEOUT_PROGRESS_OPS`]
+/// VM instructions; returning `true` makes the statement fail with
+/// `SQLITE_INTERRUPT`. The handler is installed on the connection for the
+/// duration of one query only and cleared afterwards (also on panic), so a
+/// pooled connection can never inherit a stale deadline.
+///
+/// This is the Rust equivalent of Go's per-query
+/// `context.WithTimeout` wrapping in `execLockRetry`: it aborts CPU-bound
+/// statements (recursive CTEs, cross joins, expensive sorts), not just lock
+/// waits.
+fn with_query_deadline<T>(
+    conn: &mut Connection,
+    timeout: Option<Duration>,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T> {
+    let Some(timeout) = timeout else {
+        return f(conn).map_err(Error::Sqlite);
+    };
+
+    let deadline = Instant::now() + timeout;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let expired = Arc::clone(&timed_out);
+    conn.progress_handler(
+        QUERY_TIMEOUT_PROGRESS_OPS,
+        Some(move || {
+            if Instant::now() >= deadline {
+                expired.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        }),
+    )?;
+
+    // Always remove the handler, even if the query closure panics; otherwise a
+    // recycled connection could be interrupted by a deadline from the past.
+    let outcome = catch_unwind(AssertUnwindSafe(|| f(conn)));
+    let _ = conn.progress_handler(0, None::<fn() -> bool>);
+
+    match outcome {
+        Ok(result) => result.map_err(|error| {
+            Error::from_query_error(error, timed_out.load(Ordering::SeqCst), timeout)
+        }),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 struct SqliteManager {
     path: PathBuf,
     busy_timeout: Duration,
@@ -217,9 +313,11 @@ impl Manager for SqliteManager {
 
 /// Applies the connection-level PRAGMAs PocketBase relies on.
 ///
-/// `busy_timeout` is PocketBase's `--queryTimeout` equivalent: it bounds how
-/// long a statement waits for a competing writer before returning
-/// `SQLITE_BUSY` (Go retries `database is locked` for a similar budget).
+/// `busy_timeout` bounds how long a statement waits for a competing writer
+/// before returning `SQLITE_BUSY`. PocketBase keeps this at 10s independently
+/// of `--queryTimeout`; Ferrobase derives it from the same flag for historical
+/// reasons. The per-query cancellation budget is enforced separately by
+/// [`with_query_deadline`].
 fn configure(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -236,6 +334,8 @@ pub struct Database {
     path: PathBuf,
     read_pool: Pool<SqliteManager>,
     busy_timeout: Duration,
+    /// Per-read-statement deadline (`--queryTimeout`). `None` disables it.
+    query_timeout: Option<Duration>,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
 }
@@ -251,16 +351,30 @@ impl std::fmt::Debug for Database {
 impl Database {
     /// Opens (or creates) the SQLite file and ensures the bootstrap schema.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_busy_timeout(path, DEFAULT_BUSY_TIMEOUT).await
+        Self::open_with_timeouts(path, DEFAULT_BUSY_TIMEOUT, DEFAULT_QUERY_TIMEOUT).await
     }
 
     /// Opens the database with an explicit SQLite lock-wait budget.
     ///
-    /// Ferrobase maps PocketBase's `--queryTimeout` to this budget on every
-    /// data.db connection (the writer and the read pool).
+    /// The per-query deadline stays at PocketBase's
+    /// [`DEFAULT_QUERY_TIMEOUT`].
     pub async fn open_with_busy_timeout(
         path: impl Into<PathBuf>,
         busy_timeout: Duration,
+    ) -> Result<Self> {
+        Self::open_with_timeouts(path, busy_timeout, DEFAULT_QUERY_TIMEOUT).await
+    }
+
+    /// Opens the database with explicit lock-wait and query budgets.
+    ///
+    /// `query_timeout` is PocketBase's `--queryTimeout`: every read executed
+    /// through [`Database::with_conn`] is cancelled once it elapses. A zero
+    /// duration disables the deadline (the CLI/config layer normalizes `0` and
+    /// negative values to [`DEFAULT_QUERY_TIMEOUT`] like Go's `BaseAppConfig`).
+    pub async fn open_with_timeouts(
+        path: impl Into<PathBuf>,
+        busy_timeout: Duration,
+        query_timeout: Duration,
     ) -> Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
@@ -284,6 +398,7 @@ impl Database {
             path,
             read_pool,
             busy_timeout,
+            query_timeout: (!query_timeout.is_zero()).then_some(query_timeout),
             write: Arc::new(Mutex::new(Some(write_conn))),
         })
     }
@@ -298,6 +413,12 @@ impl Database {
     #[must_use]
     pub fn busy_timeout(&self) -> Duration {
         self.busy_timeout
+    }
+
+    /// Per-read-statement deadline, or `None` when disabled.
+    #[must_use]
+    pub fn query_timeout(&self) -> Option<Duration> {
+        self.query_timeout
     }
 
     /// Closes the writer and the read pool.
@@ -327,24 +448,51 @@ impl Database {
     /// executed on the scope's connection instead, so that it sees the
     /// uncommitted writes of the surrounding batch transaction.
     ///
+    /// The read is bounded by the [`Database::query_timeout`] budget: a long
+    /// statement is interrupted (`SQLITE_INTERRUPT`) and reported as
+    /// [`Error::QueryTimeout`], mirroring PocketBase's per-SELECT context
+    /// deadline. The progress handler is removed before the connection goes
+    /// back to the pool.
+    ///
     /// Long queries should be wrapped in `tokio::task::spawn_blocking` by the
     /// caller; M1's record layer does that.
     pub async fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
+        self.with_conn_deadline(self.query_timeout, f).await
+    }
+
+    /// Runs a read against a pooled connection **without** a query deadline.
+    ///
+    /// Only for internal operations that PocketBase also runs outside the
+    /// per-SELECT timeout: the `VACUUM INTO` backup snapshot and the raw
+    /// `/api/sql` endpoint (which uses its own 3-minute budget upstream). Do not
+    /// use it for API-facing record reads.
+    pub async fn with_conn_unbounded<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        self.with_conn_deadline(None, f).await
+    }
+
+    async fn with_conn_deadline<T>(
+        &self,
+        deadline: Option<Duration>,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
         if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
-            return f(&conn).map_err(Error::Sqlite);
+            return with_query_deadline(&mut conn, deadline, f);
         }
 
-        let conn = self.read_pool.get().await.map_err(|err| match err {
+        let mut conn = self.read_pool.get().await.map_err(|err| match err {
             deadpool::managed::PoolError::Closed => Error::Closed,
             other => Error::Pool(other.to_string()),
         })?;
-        f(&conn).map_err(Error::Sqlite)
+        with_query_deadline(&mut conn, deadline, f)
     }
 
     /// Runs a closure against the single serialized write connection.
@@ -852,6 +1000,233 @@ mod tests {
             runner.applied(&db).await.unwrap(),
             vec!["1_init.go", "2_b.go"]
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A recursive CTE that outlives any test-scale deadline by a wide margin.
+    const LONG_QUERY: &str = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) \
+         SELECT COUNT(*) FROM cnt";
+
+    async fn timeout_db(name: &str, timeout: Duration) -> (PathBuf, Database) {
+        let dir = temp_dir(name);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db =
+            Database::open_with_timeouts(dir.join("data.db"), Duration::from_millis(500), timeout)
+                .await
+                .expect("open db");
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn long_query_is_cancelled_near_the_deadline() {
+        let timeout = Duration::from_millis(150);
+        let (dir, db) = timeout_db("query-deadline", timeout).await;
+
+        let started = Instant::now();
+        let error = db
+            .with_conn(|conn| conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0)))
+            .await
+            .expect_err("long query must be cancelled");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(error, Error::QueryTimeout { .. }),
+            "expected a query timeout, got {error:?}"
+        );
+        assert!(error.is_query_timeout());
+        // Go's error text for an expired per-query context.
+        assert_eq!(error.to_string(), "context deadline exceeded");
+        assert!(
+            elapsed >= timeout,
+            "query returned before the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < timeout + Duration::from_secs(2),
+            "query slept past the deadline: {elapsed:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn normal_reads_are_unaffected_by_the_deadline() {
+        let (dir, db) = timeout_db("query-fast", Duration::from_secs(5)).await;
+
+        for _ in 0..5 {
+            let value: i64 = db
+                .with_conn(|conn| conn.query_row("SELECT 42", [], |row| row.get(0)))
+                .await
+                .expect("short query");
+            assert_eq!(value, 42);
+        }
+        let tables: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("schema query");
+        assert!(tables >= 3);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn pooled_connection_is_reusable_after_a_timeout() {
+        let timeout = Duration::from_millis(100);
+        let (dir, db) = timeout_db("query-pool-reuse", timeout).await;
+
+        // The pool starts with a single object and hands the same connection
+        // back to sequential callers, so this exercises the reset path on the
+        // actual connection that was interrupted.
+        for _ in 0..3 {
+            let error = db
+                .with_conn(|conn| conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0)))
+                .await
+                .expect_err("long query must be cancelled");
+            assert!(matches!(error, Error::QueryTimeout { .. }), "{error:?}");
+
+            let value: i64 = db
+                .with_conn(|conn| conn.query_row("SELECT 7", [], |row| row.get(0)))
+                .await
+                .expect("connection must be usable after an interrupt");
+            assert_eq!(value, 7);
+        }
+
+        // A scoped transaction reader also resets its deadline and stays usable.
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        scope
+            .run(async {
+                let error = db
+                    .with_conn(|conn| conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0)))
+                    .await
+                    .expect_err("scoped long query must be cancelled");
+                assert!(matches!(error, Error::QueryTimeout { .. }), "{error:?}");
+
+                let value: i64 = db
+                    .with_conn(|conn| conn.query_row("SELECT 9", [], |row| row.get(0)))
+                    .await
+                    .expect("scoped connection must be usable after an interrupt");
+                assert_eq!(value, 9);
+            })
+            .await;
+        scope.rollback().expect("rollback");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_queries_cancel_only_the_slow_ones() {
+        let timeout = Duration::from_millis(150);
+        let (_dir, db) = timeout_db("query-concurrent", timeout).await;
+
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                if index % 2 == 0 {
+                    let result = db
+                        .with_conn(|conn| {
+                            conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0))
+                        })
+                        .await;
+                    assert!(
+                        matches!(result, Err(Error::QueryTimeout { .. })),
+                        "slot {index}: {result:?}"
+                    );
+                } else {
+                    let value: i64 = db
+                        .with_conn(|conn| conn.query_row("SELECT 11", [], |row| row.get(0)))
+                        .await
+                        .expect("fast query");
+                    assert_eq!(value, 11);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task");
+        }
+
+        // Every worker and pool slot still answers normally afterwards.
+        for _ in 0..8 {
+            let value: i64 = db
+                .with_conn(|conn| conn.query_row("SELECT 13", [], |row| row.get(0)))
+                .await
+                .expect("fast query after concurrency");
+            assert_eq!(value, 13);
+        }
+
+        let _ = tokio::fs::remove_dir_all(&_dir).await;
+    }
+
+    #[tokio::test]
+    async fn zero_query_timeout_disables_the_deadline() {
+        let dir = temp_dir("query-timeout-zero");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open_with_timeouts(
+            dir.join("data.db"),
+            Duration::from_millis(500),
+            Duration::ZERO,
+        )
+        .await
+        .expect("open db");
+
+        assert_eq!(db.query_timeout(), None);
+        // A small CTE that would exceed a 1ms budget still completes, proving
+        // no progress handler is armed.
+        let value: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+                     SELECT COUNT(*) FROM cnt",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("query without a deadline");
+        assert_eq!(value, 200_000);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn unbounded_reads_ignore_the_query_deadline() {
+        // Backup snapshots and `/api/sql` run outside `--queryTimeout`
+        // upstream, so their Ferrobase entry point must not arm a deadline.
+        let dir = temp_dir("query-timeout-unbounded");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open_with_timeouts(
+            dir.join("data.db"),
+            Duration::from_millis(500),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("open db");
+
+        let value: i64 = db
+            .with_conn_unbounded(|conn| {
+                conn.query_row(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+                     SELECT COUNT(*) FROM cnt",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("unbounded query");
+        assert_eq!(value, 200_000);
+
+        // The bounded variant on the same database still times out.
+        let error = db
+            .with_conn(|conn| conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0)))
+            .await
+            .expect_err("bounded query must time out");
+        assert!(matches!(error, Error::QueryTimeout { .. }), "{error:?}");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

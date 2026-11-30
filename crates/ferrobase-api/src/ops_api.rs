@@ -156,7 +156,10 @@ async fn create_backup(app: Arc<App>, request: Request) -> Response {
     let aux_path = app.config().data_dir.join("auxiliary.db");
     let result = app
         .db()
-        .with_conn(move |conn| {
+        // Go's backup runs `VACUUM INTO` on `ConcurrentDB()` without a
+        // per-query context, so a large backup must not be cut off by
+        // `--queryTimeout`.
+        .with_conn_unbounded(move |conn| {
             let aux = aux_path
                 .is_file()
                 .then(|| rusqlite::Connection::open(&aux_path).ok())

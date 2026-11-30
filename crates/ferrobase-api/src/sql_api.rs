@@ -389,7 +389,13 @@ async fn execute(app: &App, query: &str) -> Result<SqlOutcome, String> {
             Err(error) => Err(db_error_message(&error)),
         }
     } else {
-        match app.db().with_conn(|conn| run_read(conn, &statements)).await {
+        // Go's `/api/sql` uses its own 3-minute context
+        // (`runSQLMaxTimeout`), never `--queryTimeout`.
+        match app
+            .db()
+            .with_conn_unbounded(|conn| run_read(conn, &statements))
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(error) => Err(db_error_message(&error)),
         }

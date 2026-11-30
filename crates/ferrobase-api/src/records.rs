@@ -68,6 +68,21 @@ pub(crate) struct RequestContextOverride(pub(crate) String);
 /// never exposed, including for hidden/non-filterable fields).
 const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your request.";
 
+/// Go's `recordFetchError`: a failed single-record fetch is reported as a 404.
+///
+/// `recordView`/`recordUpdate`/`recordDelete` run their fetch inside
+/// `recordFetchError`, which turns every non-`ApiError` (including an expired
+/// query context) into the generic 404 while the raw error goes to the request
+/// log as `details`. Ferrobase keeps its existing 500 for unrelated database
+/// failures and mirrors the 404 only for a `--queryTimeout` cancellation.
+fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
+    if error.is_query_timeout() {
+        ApiError::not_found().with_raw_data(json!(error.to_string()))
+    } else {
+        ApiError::internal("Something went wrong while processing your request.")
+    }
+}
+
 /// The HTTP request data available to `@request.*` rule macros.
 ///
 /// Mirrors PocketBase's `core.RequestInfo` for the fields the filter resolver
@@ -420,6 +435,14 @@ async fn list(
         }
         Err(error) => {
             tracing::warn!(%error, "list records failed");
+            // Go's list handler wraps the provider error with
+            // `e.BadRequestError("", err)`: a query-timeout cancellation is a
+            // 400 with the generic message (the raw error goes to the log).
+            if error.is_query_timeout() {
+                return ApiError::bad_request(GENERIC_BAD_REQUEST)
+                    .with_raw_data(json!(error.to_string()))
+                    .into_response();
+            }
             ApiError::internal("Something went wrong while processing your request.")
                 .into_response()
         }
@@ -513,8 +536,7 @@ async fn view(
         Ok(None) => ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "view record failed");
-            ApiError::internal("Something went wrong while processing your request.")
-                .into_response()
+            record_fetch_db_error(error).into_response()
         }
     }
 }
@@ -772,8 +794,7 @@ async fn update(
         Ok(None) => return ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "load record failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            return record_fetch_db_error(error).into_response();
         }
     };
 
@@ -1468,8 +1489,7 @@ async fn delete(
         Ok(None) => return ApiError::not_found_row().into_response(),
         Err(error) => {
             tracing::warn!(%error, "load record for delete failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            return record_fetch_db_error(error).into_response();
         }
     };
 
@@ -10439,5 +10459,125 @@ mod realtime_tests {
                 "{value:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod query_timeout_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Bootstraps a throw-away app with an explicit `--queryTimeout` budget.
+    async fn test_app(query_timeout: Duration) -> (App, std::path::PathBuf) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-query-timeout-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true)
+            .with_query_timeout(query_timeout);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        (app, dir)
+    }
+
+    /// A public view collection whose row source is a large recursive CTE.
+    ///
+    /// `LIMIT 30` stops after a few VM steps, but the provider's
+    /// `COUNT(DISTINCT id)` and a single-record `WHERE id = ...` lookup have to
+    /// walk the whole CTE, so both exceed a short query budget.
+    async fn slow_view(app: &App) {
+        let mut view = Collection::new_view("slow_view");
+        view.view_options_mut().unwrap().view_query = "WITH RECURSIVE cnt(x) AS \
+             (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 2000000) \
+             SELECT x AS id FROM cnt"
+            .to_owned();
+        // `Some("")` is PocketBase's public rule (nil would be superuser-only).
+        view.list_rule = Some(String::new());
+        view.view_rule = Some(String::new());
+        app.save_collection(&mut view, None)
+            .await
+            .expect("save view collection");
+    }
+
+    async fn public_base(app: &App) {
+        let mut collection = Collection::new_base("fast_items");
+        collection.list_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save base collection");
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    async fn send(router: Router, uri: &str) -> (StatusCode, Value) {
+        let response = router.oneshot(get(uri)).await.expect("send");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&body).expect("json body"))
+    }
+
+    #[tokio::test]
+    async fn list_query_timeout_returns_go_bad_request_envelope() {
+        let (app, dir) = test_app(Duration::from_millis(150)).await;
+        slow_view(&app).await;
+        public_base(&app).await;
+        let router = crate::router::router(Arc::new(app));
+
+        let (status, body) = send(router.clone(), "/api/collections/slow_view/records").await;
+        // Go v0.42.3: `firstApiError(err, e.BadRequestError("", err))`.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(body["status"], 400);
+        assert_eq!(
+            body["message"],
+            "Something went wrong while processing your request."
+        );
+        assert_eq!(body["data"], json!({}));
+
+        // A normal list still works on the same server right afterwards.
+        let (status, body) = send(router, "/api/collections/fast_items/records").await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["totalItems"], 0);
+        assert_eq!(body["items"], json!([]));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn view_query_timeout_returns_go_not_found_envelope() {
+        let (app, dir) = test_app(Duration::from_millis(150)).await;
+        slow_view(&app).await;
+        let router = crate::router::router(Arc::new(app));
+
+        let (status, body) = send(router, "/api/collections/slow_view/records/1999999").await;
+        // Go's `recordFetchError` normalizes the failed fetch to 404.
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        assert_eq!(body["status"], 404);
+        assert_eq!(body["message"], "The requested resource wasn't found.");
+        assert_eq!(body["data"], json!({}));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

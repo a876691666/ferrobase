@@ -69,6 +69,7 @@ rusqlite = { version = "0.43", default-features = false, features = [
     "cache",
     "column_decltype",
     "functions",
+    "hooks",
     "serde_json",
 ] }
 serde = { version = "1", features = ["derive"] }
