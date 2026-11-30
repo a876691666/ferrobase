@@ -491,3 +491,24 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `serve`/`superuser` fail on a real v0.42 `pb_data`. Added a BLOB round-trip
   test and booted Ferrobase successfully against a copy of a Go-created data
   directory (`/api/health` 200).
+
+## 2026-11-30 — rate limits, cron jobs, auth mail and CLI migrate
+
+- Merged `lane/rate`: fixed-window `settings.rateLimits` middleware with Go's
+  rule matching, route tags, trusted-proxy/excluded IP handling and exact
+  `429 {"status":429,"message":"Too Many Requests.","data":{}}` (no
+  `Retry-After`, matching Go). Live test: custom 1-request rule → second
+  `/api/health` returns 429.
+- Merged `lane/cron`: `App` owns a scheduler with the four default jobs
+  (`__pbDBOptimize__`, `__pbMFACleanup__`, `__pbOTPCleanup__`,
+  `__pbLogsCleanup__`), `GET /api/crons` is dynamic, `POST /api/crons/{id}`
+  returns 204/Go 404, and `serve` starts/stops the ticker. Live: four jobs
+  listed, OTP cleanup run 204, unknown id 404.
+- Merged `lane/mail`: auth verification/reset/email-change requests and OTP
+  now send rendered PocketBase templates through `App::mailer()` (SMTP or
+  sendmail fallback), with the Go 400 envelope only for email-change failures.
+- Merged `lane/cli`: `migrate up/down/history/create`, global `--dir`.
+- Fixed a real drop-in blocker: PocketBase stores `_params.value` as a BLOB,
+  which previously broke `Settings::load`; Ferrobase now boots against a copy
+  of a Go v0.42.3 `pb_data` (health 200). `ferrobase-api` is at **218 tests**;
+  workspace green; differential **16/16**.

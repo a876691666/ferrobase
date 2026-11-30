@@ -104,10 +104,15 @@ Both servers were started on separate data dirs and compared with `curl` and
 
 Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 
-- **Rate limiting** and the **cron scheduler** are being wired in separate lanes;
-  `/api/crons` currently returns the four default jobs but does not run them.
-- **SMTP delivery** exists (`settings/test/email`), but auth request endpoints
-  still generate tokens without sending; OTP likewise.
+- **Rate limiting** and the **cron scheduler** are implemented (fixed-window
+  `settings.rateLimits` rules, 429 envelope without `Retry-After` like Go;
+  four default `__pb*` jobs run when `serve` starts, `POST /api/crons/{id}`
+  fires a job). Remaining deviations: expired tokens are rejected before the
+  limiter, batch sub-requests skip inline CRUD checks, Go's internal OTP
+  limiter is absent, and the scheduler evaluates cron expressions in UTC.
+- **SMTP delivery** covers `settings/test/email` and the auth request/OTP
+  emails (verification, reset, email-change, OTP) through the configured SMTP
+  or sendmail fallback.
 - **S3** is connectivity-checked only (no signed upload/delete).
 - **OAuth2** user-info mapping is generic (GitHub email fallback only), avatar
   download into `file` fields is skipped, and provider-specific edge fields are
@@ -121,6 +126,9 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   auth email visibility are not modeled.
 - **Admin UI** assets support `Range`; `ETag`/`Last-Modified` are not emitted
   for embedded assets (Go's `http.ServeContent` behavior is otherwise matched).
+- **CLI** adds `migrate up/down/history/create`; Ferrobase migrations are
+  compile-time Rust, so `create` emits an inert stub and `down` cannot roll
+  back Go's JS migrations.
 
 ## 4. Domain ownership
 
