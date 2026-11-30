@@ -72,3 +72,17 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `POST /api/realtime` 204/400/404 envelopes match Go; valid subscribe tested
   with a live SSE client. Commit `9c3998c`.
 - Full workspace tests pass.
+
+## 2026-11-30 — M1 superuser auth, settings and collections
+
+- Global auth middleware matches PocketBase precedence: invalid token on public
+  routes → 401 generic; on protected routes → route-specific 401; non-superuser
+  → 403.
+- `GET/PATCH /api/settings`: byte-identical guest/invalid errors and settings
+  JSON (including secret redaction); partial PATCH merges and persists.
+- `/api/collections` list/view/create/update/delete/truncate: superuser only;
+  list envelope and all six system collections compare equal to Go (timestamps
+  excluded); create/update/delete of a test collection works on both.
+- Per-instance auth token secrets are generated on fresh bootstrap instead of
+  reusing fixture secrets.
+- Commits `1d4779a` (auth/settings) and `7f7456b` (collections).
