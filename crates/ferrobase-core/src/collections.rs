@@ -63,7 +63,7 @@ pub async fn save(
             Ok(new)
         })
         .await
-        .map_err(Error::Db)?;
+        .map_err(db_error)?;
 
     *collection = saved;
     Ok(())
@@ -101,6 +101,28 @@ fn apply_pocketbase_collection_save_hooks(new: &mut Collection, old: Option<&Col
     if auth_rule_changed && let Ok(options) = new.options.as_auth_mut() {
         options.rotate_auth_token_secret();
     }
+
+}
+
+/// Unwraps a [`ferrobase_schema::SchemaError::ValidationErrors`] that the sync
+/// layer boxed into a `rusqlite::Error` (e.g. an index whose SQL fails) into
+/// [`Error::Validation`], so the API can serialize PocketBase's nested `data`
+/// validation object instead of a bare 400.
+fn db_error(error: ferrobase_db::Error) -> Error {
+    if let ferrobase_db::Error::Sqlite(rusqlite::Error::ToSqlConversionFailure(boxed)) = &error
+        && let Some(schema_error) = boxed.downcast_ref::<ferrobase_schema::SchemaError>()
+    {
+        match schema_error {
+            ferrobase_schema::SchemaError::Validation(item) => {
+                return Error::Validation(vec![item.clone()]);
+            }
+            ferrobase_schema::SchemaError::ValidationErrors(items) => {
+                return Error::Validation(items.clone());
+            }
+            _ => {}
+        }
+    }
+    Error::Db(error)
 }
 
 /// Deletes a collection table/view and its `_collections` row.

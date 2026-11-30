@@ -519,6 +519,10 @@ async fn create(
     collection: Arc<Collection>,
     request: Request,
 ) -> Response {
+    // Go's `recordCreate` rejects view collections before touching the body.
+    if collection.is_view() {
+        return ApiError::bad_request("Unsupported collection type.").into_response();
+    }
     let auth = auth_context(&request);
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
@@ -720,6 +724,10 @@ async fn update(
     id: String,
     request: Request,
 ) -> Response {
+    // Go's `recordUpdate` rejects view collections before touching the body.
+    if collection.is_view() {
+        return ApiError::bad_request("Unsupported collection type.").into_response();
+    }
     let auth = auth_context(&request);
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
@@ -1372,6 +1380,10 @@ async fn delete(
     id: String,
     request: Request,
 ) -> Response {
+    // Go's `recordDelete` rejects view collections before the rule checks.
+    if collection.is_view() {
+        return ApiError::bad_request("Unsupported collection type.").into_response();
+    }
     let auth = auth_context(&request);
     if collection.delete_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
@@ -2269,8 +2281,8 @@ async fn validate_storage_constraints(
                 if !exists {
                     errors.push(
                         ferrobase_schema::ValidationError::new(
-                            "validation_invalid_relation",
-                            "Invalid relation value.",
+                            "validation_missing_rel_records",
+                            "Failed to find all relation records with the provided ids.",
                         )
                         .at(field),
                     );
@@ -3302,6 +3314,13 @@ pub(crate) async fn expand_record(
     // of the request info whose context is `"expand"`.
     let request = request.map(|info| info.in_context(REQUEST_CONTEXT_EXPAND));
     for path in normalize_expands(spec) {
+        // Go's `ExpandRecords` validates the entire path before setting the
+        // expand store, so an invalid nested segment (`author.email` where
+        // `email` is a plain field) must not leave `"expand":{}` behind.
+        if let Err(error) = validate_expand_path(app, collection, &path) {
+            tracing::warn!(%error, path = %path, "invalid expand path");
+            continue;
+        }
         if let Err(error) =
             expand_path(app, collection, record, &path, auth, request.as_ref(), 1).await
         {
@@ -3408,6 +3427,108 @@ async fn back_relation_ids(
         .map_err(|error| error.to_string())
 }
 
+/// Resolved target of one `expand` path segment.
+struct ExpandTarget {
+    target: Arc<Collection>,
+    multiple: bool,
+    back_relation: Option<String>,
+}
+
+/// Resolves a single `expand` path segment against a collection.
+///
+/// Go resolves a back relation (`comments_via_post`) when no direct field
+/// matches: the prefix names the related collection (by name or id) and the
+/// suffix its relation field, which must point back to the current collection.
+fn resolve_expand_target(
+    app: &App,
+    collection: &Collection,
+    field_name: &str,
+) -> Result<ExpandTarget, String> {
+    if let Some(field) = collection.field(field_name) {
+        if field.field_type != FieldType::Relation {
+            return Err(format!(
+                "field {field_name:?} in collection {:?} is not a relation",
+                collection.name
+            ));
+        }
+        let options = field
+            .as_relation()
+            .map_err(|_| format!("invalid relation field {field_name:?}"))?;
+        let target = app.collection(&options.collection_id).ok_or_else(|| {
+            format!(
+                "couldn't find related collection {:?} for field {field_name:?}",
+                options.collection_id
+            )
+        })?;
+        return Ok(ExpandTarget {
+            target,
+            multiple: options.max_select > 1,
+            back_relation: None,
+        });
+    }
+
+    let (back_collection_name, back_field_name) = parse_back_relation_field(field_name)
+        .ok_or_else(|| {
+            format!(
+                "couldn't find relation field {field_name:?} in collection {:?}",
+                collection.name
+            )
+        })?;
+    let back_collection = app
+        .collection(back_collection_name)
+        .ok_or_else(|| format!("couldn't find back-related collection {back_collection_name:?}"))?;
+    let back_field = back_collection.field(back_field_name).ok_or_else(|| {
+        format!(
+            "couldn't find back-relation field {back_field_name:?} in collection {:?}",
+            back_collection.name
+        )
+    })?;
+    if back_field.field_type != FieldType::Relation {
+        return Err(format!(
+            "back relation field {back_field_name:?} in collection {:?} is not a relation",
+            back_collection.name
+        ));
+    }
+    let back_options = back_field
+        .as_relation()
+        .map_err(|_| format!("invalid back relation field {back_field_name:?}"))?;
+    if back_options.collection_id != collection.id {
+        return Err(format!(
+            "invalid collection reference of back relation field {back_field_name:?}"
+        ));
+    }
+    // Go expands back relations as a list unless the back field has a
+    // single-column unique index (then at most one record can match).
+    let multiple =
+        find_single_column_unique_index(&back_collection.indexes, back_field_name).is_none();
+    let back_relation = Some(back_field.name.clone());
+    Ok(ExpandTarget {
+        target: back_collection,
+        multiple,
+        back_relation,
+    })
+}
+
+/// Schema-walks an expand path once before any record is touched.
+///
+/// Go's `ExpandRecords` resolves the whole path up-front, so a nested path on
+/// a non-relation (`author.email`) fails before `Record.SetExpand` is called
+/// and the response omits the `expand` key entirely. Returning `Err` here lets
+/// [`expand_record`] skip the path instead of emitting `"expand":{}` for the
+/// records that have no relation ids.
+fn validate_expand_path(app: &App, collection: &Collection, path: &str) -> Result<(), String> {
+    let mut current = collection.clone();
+    for (index, segment) in path.split('.').enumerate() {
+        // Go's `maxNestedRels`: deeper segments are silently ignored.
+        if index + 1 > MAX_NESTED_RELS {
+            return Ok(());
+        }
+        let resolved = resolve_expand_target(app, &current, segment)?;
+        current = resolved.target.as_ref().clone();
+    }
+    Ok(())
+}
+
 /// Expands one normalized relation path, recursing into the remaining path.
 async fn expand_path(
     app: &App,
@@ -3427,69 +3548,11 @@ async fn expand_path(
         None => (path, None),
     };
 
-    // Go resolves a back relation (`comments_via_post`) when no direct field
-    // matches: the prefix names the related collection (by name or id) and the
-    // suffix its relation field, which must point back to the current
-    // collection.
-    let mut back_relation: Option<String> = None;
-    let target: Arc<Collection>;
-    let multiple: bool;
-
-    if let Some(field) = collection.field(field_name) {
-        if field.field_type != FieldType::Relation {
-            return Err(format!(
-                "field {field_name:?} in collection {:?} is not a relation",
-                collection.name
-            ));
-        }
-        let options = field
-            .as_relation()
-            .map_err(|_| format!("invalid relation field {field_name:?}"))?;
-        target = app.collection(&options.collection_id).ok_or_else(|| {
-            format!(
-                "couldn't find related collection {:?} for field {field_name:?}",
-                options.collection_id
-            )
-        })?;
-        multiple = options.max_select > 1;
-    } else {
-        let (back_collection_name, back_field_name) = parse_back_relation_field(field_name)
-            .ok_or_else(|| {
-                format!(
-                    "couldn't find relation field {field_name:?} in collection {:?}",
-                    collection.name
-                )
-            })?;
-        let back_collection = app.collection(back_collection_name).ok_or_else(|| {
-            format!("couldn't find back-related collection {back_collection_name:?}")
-        })?;
-        let back_field = back_collection.field(back_field_name).ok_or_else(|| {
-            format!(
-                "couldn't find back-relation field {back_field_name:?} in collection {:?}",
-                back_collection.name
-            )
-        })?;
-        if back_field.field_type != FieldType::Relation {
-            return Err(format!(
-                "back relation field {back_field_name:?} in collection {:?} is not a relation",
-                back_collection.name
-            ));
-        }
-        let back_options = back_field
-            .as_relation()
-            .map_err(|_| format!("invalid back relation field {back_field_name:?}"))?;
-        if back_options.collection_id != collection.id {
-            return Err(format!(
-                "invalid collection reference of back relation field {back_field_name:?}"
-            ));
-        }
-        // Go expands back relations as a list unless the back field has a
-        // single-column unique index (then at most one record can match).
-        multiple =
-            find_single_column_unique_index(&back_collection.indexes, back_field_name).is_none();
-        back_relation = Some(back_field.name.clone());
-        target = back_collection;
-    }
+    let ExpandTarget {
+        target,
+        multiple,
+        back_relation,
+    } = resolve_expand_target(app, collection, field_name)?;
 
     // Go's `expandFetch`: superusers bypass the target view rule; a nil rule
     // denies everyone else; an empty rule is public; otherwise the rule is
@@ -3587,7 +3650,7 @@ async fn expand_path(
             children.push(Value::Object(child));
         }
     }
-if children.is_empty() {
+    if children.is_empty() {
         // Go initializes the record's expand store even when nothing was
         // resolved (denied by the target `viewRule`, empty relation), so the
         // serialized record contains `"expand":{}` rather than omitting it.
@@ -3721,17 +3784,29 @@ async fn read_record_body(
     let is_multipart = crate::request_body::is_multipart(&request);
     let is_urlencoded = crate::request_body::is_urlencoded(&request);
     if !is_multipart && !is_urlencoded {
-        if request
+        // Go's `BindBody`: any content type other than JSON/XML/form is
+        // rejected with `Unsupported Content-Type.` instead of being parsed as
+        // JSON. A zero-length body returns early with an empty map.
+        let content_type = request
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("text/"))
-        {
-            return Err(ApiError::bad_request("Unsupported Content-Type."));
-        }
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
             .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
+        if body.is_empty() {
+            return Ok((Map::new(), Vec::new()));
+        }
+        if !content_type.starts_with("application/json") {
+            if content_type.starts_with("text/xml") || content_type.starts_with("application/xml") {
+                // The record handlers have no XML form; Go's decoder fails on
+                // the map target and reports the generic bad request.
+                return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+            }
+            return Err(ApiError::bad_request("Unsupported Content-Type."));
+        }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         let object = value
@@ -3769,7 +3844,14 @@ async fn read_record_body(
         let Some(name) = field.name().map(str::to_owned) else {
             continue;
         };
-        if let Some(filename) = field.file_name().map(str::to_owned) {
+        // Go's `mime/multipart` reader treats a part with an empty `filename`
+        // as a plain form value (`Request.ParseMultipartForm` only fills
+        // `Request.MultipartForm.File` for non-empty names). PocketBase then
+        // binds the raw text as a filename and the file field rejects it with
+        // `validation_invalid_file`.
+        if let Some(filename) = field.file_name().map(str::to_owned)
+            && !filename.is_empty()
+        {
             let content_type = field.content_type().map(str::to_owned);
             let bytes = field
                 .bytes()
@@ -9853,5 +9935,88 @@ mod realtime_tests {
         assert_eq!(status, StatusCode::OK, "{updated:?}");
         let doc = updated["doc"].as_str().expect("doc name").to_owned();
         assert!(doc.starts_with("valid"), "{doc}");
+    }
+
+    /// Go's `mime/multipart` parser treats a file part with an empty
+    /// `filename` as a plain form value, so the file field receives the raw
+    /// content (`"data"`) and rejects it as a new plain-string filename.
+    #[tokio::test]
+    async fn multipart_empty_filename_is_a_plain_value_and_rejected() {
+        let app = test_app().await;
+        let collection = file_marker_collection(&app, "empty_filename_files").await;
+        assert!(collection.field("avatar").is_some());
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/empty_filename_files/records",
+                &[("title", "EmptyFileName")],
+                &[("avatar", "", b"data")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body["data"]["avatar"]["code"], "validation_invalid_file",
+            "{body:?}"
+        );
+        assert_eq!(
+            body["data"]["avatar"]["message"], "Invalid new files: [data].",
+            "{body:?}"
+        );
+        assert_eq!(
+            body["data"]["avatar"]["params"]["invalidFiles"],
+            json!(["data"]),
+            "{body:?}"
+        );
+    }
+
+    /// A view collection has no write handler: create/update/delete answer
+    /// `Unsupported collection type.` before the body is parsed.
+    #[tokio::test]
+    async fn view_collection_writes_are_rejected_with_unsupported_type() {
+        let app = test_app().await;
+        save_collection(
+            &app,
+            base_collection("view_guard_posts", vec![Field::text("title")]),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, view) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections",
+                json!({
+                    "name": "view_guard",
+                    "type": "view",
+                    "viewQuery": "select id, title from view_guard_posts",
+                }),
+                Some(&superuser_token(&app, "view_guard_su_001").await),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view:?}");
+
+        let cases = [
+            ("POST", "/api/collections/view_guard/records"),
+            ("PATCH", "/api/collections/view_guard/records/abc123"),
+            ("DELETE", "/api/collections/view_guard/records/abc123"),
+        ];
+        for (method, uri) in cases {
+            let request = json_request(method, uri, json!({"title": "x"}), None);
+            let (status, value) = send(&router, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {value:?}");
+            assert_eq!(
+                value["message"], "Unsupported collection type.",
+                "{value:?}"
+            );
+        }
     }
 }

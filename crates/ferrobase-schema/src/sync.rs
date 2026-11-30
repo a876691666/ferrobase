@@ -23,7 +23,7 @@ use std::ops::Deref;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::collection::{Collection, CollectionType};
-use crate::error::SchemaError;
+use crate::error::{SchemaError, ValidationError};
 use crate::field::Field;
 use crate::field_type::FieldType;
 use crate::index::IndexExpr;
@@ -31,6 +31,24 @@ use crate::util::pseudorandom_string;
 
 /// Maximum length of a generated index name (SQLite's limit).
 const MAX_INDEX_NAME_LENGTH: usize = 64;
+
+/// Formats a SQLite failure the way Go's `modernc.org/sqlite` driver renders
+/// it (`SQL logic error: no such column: nope (1)`), so the index validation
+/// error body matches PocketBase byte for byte.
+fn sqlite_error_message(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, Some(message)) => {
+            format!("SQL logic error: {message} ({})", failure.extended_code)
+        }
+        // SQLite with `SQLITE_ENABLE_ERROR_OFFSET` (the bundled build) reports
+        // the failing token, SQL and offset; Go only prints the raw message
+        // plus the result code.
+        rusqlite::Error::SqlInputError { error, msg, .. } => {
+            format!("SQL logic error: {msg} ({})", error.extended_code)
+        }
+        other => format!("SQL logic error: {other}"),
+    }
+}
 
 /// A schema-mutation transaction that can be nested inside an outer one.
 ///
@@ -449,18 +467,46 @@ fn create_indexes(
         return Ok(());
     }
 
-    for raw in &collection.indexes {
+    let mut errors = Vec::new();
+    for (index, raw) in collection.indexes.iter().enumerate() {
         let mut parsed = IndexExpr::parse(raw);
         parsed.table_name = collection.name.clone();
         if !parsed.is_valid() {
-            return Err(SchemaError::InvalidIndex(raw.clone()));
+            errors.push(
+                ValidationError::new(
+                    "validation_invalid_index_expression",
+                    "Invalid CREATE INDEX expression.",
+                )
+                .at(format!("indexes.{index}")),
+            );
+            continue;
         }
         let sql = parsed.build();
-        tx.execute_batch(&sql)?;
-        report.push(SyncOperation::CreateIndex {
-            name: parsed.index_name.clone(),
-            sql,
-        });
+        match tx.execute_batch(&sql) {
+            Ok(()) => report.push(SyncOperation::CreateIndex {
+                name: parsed.index_name.clone(),
+                sql,
+            }),
+            Err(error) => {
+                // Go surfaces index SQL failures (unknown column, bad
+                // expression, ...) as `data.indexes.<i>` validation errors
+                // instead of aborting the collection save with a bare 400.
+                errors.push(
+                    ValidationError::new(
+                        "validation_invalid_index_expression",
+                        format!(
+                            "Failed to create index {} - {}.",
+                            parsed.index_name,
+                            sqlite_error_message(&error)
+                        ),
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(SchemaError::ValidationErrors(errors));
     }
 
     // Honor the optional `unique: true` field flag (not part of Go's model, but

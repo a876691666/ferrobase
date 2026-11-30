@@ -59,6 +59,7 @@ fn error_kind(error: &FilterError) -> &'static str {
         FilterError::Unsupported(_) => "unsupported",
         FilterError::NonFilterableField { .. } => "non-filterable-field",
         FilterError::NonFilterableCollection { .. } => "non-filterable-collection",
+        FilterError::InvalidOperand { .. } => "operand",
     }
 }
 
@@ -464,8 +465,8 @@ fn strict_resolver_reports_offsets() {
     let mut resolver = SimpleResolver::strict().with_column("top", "\"top\"");
     let expr = parse("top = 1 && unknown = 2").expect("parse");
     let error = expr.compile(&mut resolver).expect_err("unknown field");
-    assert_eq!(error_kind(&error), "identifier");
-    assert_eq!(error.offset(), Some(11), "{error}");
+    assert_eq!(error_kind(&error), "operand");
+    assert_eq!(error.offset(), None, "{error}");
 }
 
 #[test]

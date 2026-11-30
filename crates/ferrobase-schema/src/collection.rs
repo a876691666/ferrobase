@@ -854,9 +854,11 @@ impl Collection {
 
         // type
         if !self.collection_type.is_known() {
+            // Go uses `validation.In(base, auth, view)`, whose error code is
+            // `validation_in_invalid` and whose message is the generic
+            // "must be a valid value".
             errors.push(
-                ValidationError::new("validation_in_", "Must be one of: base, auth, view.")
-                    .at("type"),
+                ValidationError::new("validation_in_invalid", "Must be a valid value.").at("type"),
             );
         }
 
@@ -1148,7 +1150,6 @@ impl Collection {
         map.insert("updated".to_owned(), json!(self.updated));
         map
     }
-
 }
 
 /// Auth-only flattened option keys. Go omits them from base/view collection

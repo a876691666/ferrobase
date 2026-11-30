@@ -85,7 +85,9 @@ pub async fn bootstrap(db: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Loads all collections ordered by name.
+/// Loads all collections in PocketBase's default order (`rowid`, i.e. creation
+/// order). Go's `FindAllCollections` and the unpaginated collection list both
+/// use this order; an explicit `?sort=` is applied by the API layer.
 pub async fn load(db: &Database) -> Result<Vec<Collection>> {
     db.with_conn(select_collections).await.map_err(Error::Db)
 }
@@ -95,7 +97,7 @@ fn select_collections(conn: &Connection) -> rusqlite::Result<Vec<Collection>> {
         "SELECT id, system, type, name, fields, indexes,
                 listRule, viewRule, createRule, updateRule, deleteRule,
                 options, created, updated
-         FROM _collections ORDER BY name",
+         FROM _collections ORDER BY rowid",
     )?;
     let rows = stmt.query_map([], row_to_collection)?;
     let mut collections = Vec::new();
@@ -289,10 +291,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "_authOrigins",
-                "_externalAuths",
                 "_mfas",
                 "_otps",
+                "_externalAuths",
+                "_authOrigins",
                 "_superusers",
                 "users"
             ]
