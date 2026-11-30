@@ -183,7 +183,7 @@ async fn insert_origin(
         "INSERT INTO {table} (`id`, `collectionRef`, `recordRef`, `fingerprint`, `created`, `updated`) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?5)"
     );
-    let values = vec![
+    let values = [
         SqlValue::Text(id),
         SqlValue::Text(collection_id.to_owned()),
         SqlValue::Text(record_id.to_owned()),
@@ -204,7 +204,7 @@ async fn update_origin(
 ) -> Result<(), String> {
     let table = quote_identifier(&origins_collection.name);
     let sql = format!("UPDATE {table} SET `updated` = ?1 WHERE `id` = ?2");
-    let values = vec![
+    let values = [
         SqlValue::Text(crate::records::now_timestamp()),
         SqlValue::Text(origin_id.to_owned()),
     ];

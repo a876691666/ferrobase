@@ -545,10 +545,10 @@ impl App {
             let now = Utc::now();
             if max_days <= 0 {
                 store.delete_created_before(now)?;
-            } else if let Some(days) = chrono::Duration::try_days(max_days) {
-                if let Some(before) = now.checked_sub_signed(days) {
-                    store.delete_created_before(before)?;
-                }
+            } else if let Some(days) = chrono::Duration::try_days(max_days)
+                && let Some(before) = now.checked_sub_signed(days)
+            {
+                store.delete_created_before(before)?;
             }
             store.delete_below_level(min_level)?;
 

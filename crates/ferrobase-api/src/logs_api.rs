@@ -633,7 +633,7 @@ mod tests {
             );
         }
 
-        let too_many = vec!["level"; 9].join(",");
+        let too_many = ["level"; 9].join(",");
         let (status, body, log) = get(&router, &token, &format!("/api/logs?sort={too_many}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, generic_400());

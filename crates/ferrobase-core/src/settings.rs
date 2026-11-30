@@ -1441,6 +1441,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn superuser_ips_validation_matches_go_fixtures() {
         for value in ["bad", "10.0.0.0/33"] {
             let mut settings = Settings::default();
