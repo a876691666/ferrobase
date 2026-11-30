@@ -285,7 +285,7 @@ pub(crate) async fn with_otp(
         tracing::warn!(%error, "failed to mark otp record as verified");
     }
 
-    match issue_response(&app, &collection, &record_ref).await {
+    match issue_response(&app, &collection, &record_ref, None).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
