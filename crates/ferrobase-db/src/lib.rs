@@ -6,13 +6,24 @@
 //! split because SQLite allows one writer but many concurrent readers under WAL.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::Mutex;
+
+tokio::task_local! {
+    /// Connection override installed by [`TransactionScope::run`].
+    ///
+    /// While set, every [`Database::with_conn`]/[`Database::with_write`] call in
+    /// the current task is routed through this connection so that a sequence of
+    /// handler calls shares one SQLite transaction (PocketBase's `txApp`).
+    static SCOPED_CONNECTION: Arc<StdMutex<Connection>>;
+}
 
 /// Name of PocketBase's migration history table.
 pub const MIGRATIONS_TABLE: &str = "_migrations";
@@ -32,6 +43,9 @@ pub enum Error {
     /// Pool construction error.
     #[error("sqlite pool build error: {0}")]
     Build(String),
+    /// Transaction scope error.
+    #[error("sqlite transaction error: {0}")]
+    Transaction(String),
     /// Migration bookkeeping error.
     #[error("migration error: {0}")]
     Migration(String),
@@ -161,12 +175,23 @@ impl Database {
 
     /// Runs a short, blocking read against a pooled connection.
     ///
+    /// When a [`TransactionScope`] is active in the current task the read is
+    /// executed on the scope's connection instead, so that it sees the
+    /// uncommitted writes of the surrounding batch transaction.
+    ///
     /// Long queries should be wrapped in `tokio::task::spawn_blocking` by the
     /// caller; M1's record layer does that.
     pub async fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
+        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+            let conn = conn
+                .lock()
+                .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+            return f(&conn).map_err(Error::Sqlite);
+        }
+
         let conn = self
             .read_pool
             .get()
@@ -176,12 +201,38 @@ impl Database {
     }
 
     /// Runs a closure against the single serialized write connection.
+    ///
+    /// When a [`TransactionScope`] is active in the current task the write is
+    /// executed on the scope's connection instead.
     pub async fn with_write<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
+        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+            let mut conn = conn
+                .lock()
+                .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+            return f(&mut conn).map_err(Error::Sqlite);
+        }
+
         let mut conn = self.write.lock().await;
         f(&mut conn).map_err(Error::Sqlite)
+    }
+
+    /// Starts a dedicated `BEGIN IMMEDIATE` transaction.
+    ///
+    /// The returned scope can be used with [`TransactionScope::run`] to route
+    /// all nested database calls through the transaction and then be committed
+    /// or rolled back explicitly. This mirrors PocketBase's `RunInTransaction`
+    /// for the batch endpoint, where a sequence of independent HTTP handlers
+    /// must share one transaction.
+    pub async fn begin_transaction_scope(&self) -> Result<TransactionScope> {
+        let conn = Connection::open(&self.path)?;
+        configure(&conn)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(TransactionScope {
+            connection: Arc::new(StdMutex::new(conn)),
+        })
     }
 
     /// Runs a closure inside an immediate transaction on the write connection.
@@ -205,6 +256,51 @@ impl Database {
     pub async fn ping(&self) -> Result<()> {
         self.with_conn(|conn| conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)))
             .await?;
+        Ok(())
+    }
+}
+
+/// A dedicated connection with an open transaction.
+///
+/// Created with [`Database::begin_transaction_scope`]. The transaction is not
+/// tied to a Rust borrow, so asynchronous handler calls can be executed inside
+/// [`TransactionScope::run`] and the transaction can then be committed or
+/// rolled back explicitly.
+pub struct TransactionScope {
+    connection: Arc<StdMutex<Connection>>,
+}
+
+impl std::fmt::Debug for TransactionScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionScope").finish_non_exhaustive()
+    }
+}
+
+impl TransactionScope {
+    /// Runs `future` with all [`Database`] operations of the current task
+    /// routed through this scope's connection.
+    pub async fn run<T>(&self, future: impl Future<Output = T>) -> T {
+        SCOPED_CONNECTION
+            .scope(Arc::clone(&self.connection), future)
+            .await
+    }
+
+    /// Commits the transaction.
+    pub fn commit(&self) -> Result<()> {
+        self.execute("COMMIT")
+    }
+
+    /// Rolls the transaction back.
+    pub fn rollback(&self) -> Result<()> {
+        self.execute("ROLLBACK")
+    }
+
+    fn execute(&self, sql: &str) -> Result<()> {
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+        conn.execute_batch(sql)?;
         Ok(())
     }
 }
@@ -427,6 +523,72 @@ mod tests {
             .await
             .expect("read");
         assert_eq!(value, "{\"ok\":true}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn transaction_scope_routes_reads_and_writes() {
+        let dir = temp_dir("scope");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| {
+            conn.execute_batch("CREATE TABLE scope_test (id INTEGER PRIMARY KEY)")
+        })
+        .await
+        .expect("create table");
+
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        scope
+            .run(async {
+                db.with_write(|conn| conn.execute("INSERT INTO scope_test (id) VALUES (1)", []))
+                    .await
+                    .expect("scoped insert");
+                db.with_conn(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM scope_test", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                })
+                .await
+                .expect("scoped read")
+            })
+            .await;
+
+        // Uncommitted writes are invisible to the shared read pool.
+        let outside: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM scope_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("outside read");
+        assert_eq!(outside, 0);
+
+        scope.rollback().expect("rollback");
+        let after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM scope_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("post rollback read");
+        assert_eq!(after, 0);
+
+        // A committed scope is visible to the pool.
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        scope
+            .run(async {
+                db.with_write(|conn| conn.execute("INSERT INTO scope_test (id) VALUES (2)", []))
+                    .await
+                    .expect("scoped insert")
+            })
+            .await;
+        scope.commit().expect("commit");
+        let after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM scope_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("post commit read");
+        assert_eq!(after, 1);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

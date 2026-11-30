@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod auth_api;
+pub mod batch;
 pub mod collections;
 pub mod email_api;
 pub mod error;
