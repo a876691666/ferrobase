@@ -222,3 +222,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - `GET /api/collections/meta/oauth2-providers` returns the full 32-provider
   metadata list (name/displayName/SVG logo) byte-for-byte equal to Go; guest
   gets PocketBase's `401`.
+
+## 2026-11-30 — byte-identical HS256 JWT headers
+
+- JWT signing now writes `{"alg":"HS256","typ":"JWT"}` in Go's key order instead
+  of jsonwebtoken's `typ,alg` order, making emitted tokens byte-identical to
+  PocketBase while remaining verify-compatible.

@@ -345,9 +345,28 @@ pub fn compose_signing_key(token_key: &str, collection_secret: &str) -> Result<S
 /// Returns [`AuthError::MissingSigningKey`] for an empty secret and
 /// [`AuthError::Signing`] when encoding fails.
 pub fn sign(claims: &Claims, secret: &str) -> Result<String> {
-    let key =
-        EncodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::MissingSigningKey)?;
-    encode(&Header::new(Algorithm::HS256), claims, &key).map_err(|_| AuthError::Signing)
+    if secret.is_empty() {
+        return Err(AuthError::MissingSigningKey);
+    }
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac as _};
+    use sha2::Sha256;
+
+    // Go's `security.NewToken` writes the header in `alg`,`typ` order; encode it
+    // manually so tokens are byte-identical to PocketBase's.
+    let header = r#"{"alg":"HS256","typ":"JWT"}"#;
+    let payload = serde_json::to_vec(claims).map_err(|_| AuthError::Signing)?;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let signing_input = format!(
+        "{}.{}",
+        engine.encode(header.as_bytes()),
+        engine.encode(payload)
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+        .map_err(|_| AuthError::MissingSigningKey)?;
+    mac.update(signing_input.as_bytes());
+    let signature = engine.encode(mac.finalize().into_bytes());
+    Ok(format!("{signing_input}.{signature}"))
 }
 
 /// Signs `claims` with `exp = now + duration`.
