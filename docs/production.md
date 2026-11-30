@@ -56,11 +56,14 @@ Operational rules:
   copy.db"`, or stop the server first.
 - **JavaScript migrations are not supported.** Ferrobase has no JS runtime, so
   `serve`, every `superuser` command and `migrate up|down|history` fail with exit
-  code 1 if the default `<dataDir>/../pb_migrations` contains `.js`/`.ts` files,
-  or if `--migrationsDir` is passed. This is intentional: booting without them
-  would silently serve a schema that was never applied. Port the migrations to
-  compiled Rust (`ferrobase migrate create`) or run PocketBase for that step
-  before switching binaries.
+  code 1 when the selected migrations directory contains `.js`/`.ts` files. The
+  selected directory is `--migrationsDir` when given, otherwise the default
+  `<dataDir>/../pb_migrations`; an empty/missing directory or one with only
+  non-JavaScript files (such as Rust stubs) is accepted, matching PocketBase,
+  which ignores everything except `.js`/`.ts`. This is intentional: booting
+  without the JS migrations would silently serve a schema that was never
+  applied. Port the migrations to compiled Rust (`ferrobase migrate create`) or
+  run PocketBase for that step before switching binaries.
 
 ## 3. First run and superusers
 

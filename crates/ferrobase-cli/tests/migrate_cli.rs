@@ -148,29 +148,75 @@ fn up_is_idempotent_and_records_go_history() {
 }
 
 #[test]
-fn down_with_only_builtin_history_is_a_noop() {
+fn down_with_only_builtin_history_prompts_and_cancels_on_eof() {
     let dir = temp_dir("down");
     let data = dir_string(&dir.join("pb_data"));
     let expected = expected_migrations();
+    let newest = expected.last().expect("built-in migrations").clone();
 
+    // `Command::output()` gives the child EOF on stdin, exactly like a script
+    // or CI invocation. PocketBase prints the prompt to stderr, cancels with
+    // exit code 0 and leaves `_migrations` untouched.
     let output = run(&["migrate", "down", "--dir", &data]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "The command has been cancelled\n");
+    let prompt = stderr(&output);
+    assert!(prompt.starts_with('\n'), "prompt: {prompt:?}");
+    assert!(prompt.contains(&newest), "prompt: {prompt:?}");
+    assert!(
+        prompt.contains("Do you really want to revert the last 1 applied migration(s)? (y/N) "),
+        "prompt: {prompt:?}"
+    );
     assert_eq!(
-        stdout(&output),
-        format!(
-            "No registered migrations to revert ({} applied migration(s) have no Rust counterpart in this binary).\n",
-            expected.len()
-        )
+        stored_migrations(&dir.join("pb_data/data.db")).len(),
+        expected.len()
     );
 
     let output = run(&["migrate", "down", "5", "--dir", &data]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "The command has been cancelled\n");
+    let prompt = stderr(&output);
+    assert!(
+        prompt.contains("Do you really want to revert the last 5 applied migration(s)? (y/N) "),
+        "prompt: {prompt:?}"
+    );
+    // Go lists the newest names first.
+    let first = prompt.split('\n').nth(1).unwrap_or_default();
+    assert_eq!(first, newest, "prompt: {prompt:?}");
     assert_eq!(
-        stdout(&output),
-        format!(
-            "No registered migrations to revert ({} applied migration(s) have no Rust counterpart in this binary).\n",
-            expected.len()
-        )
+        stored_migrations(&dir.join("pb_data/data.db")).len(),
+        expected.len()
+    );
+
+    // Confirming is honest: Ferrobase cannot run a `down` for PocketBase's
+    // built-in migrations and must not pretend it did.
+    let mut child = Command::new(BIN)
+        .args(["migrate", "down", "--dir", &data])
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ferrobase");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"y\n")
+            .expect("answer prompt");
+    }
+    let output = child.wait_with_output().expect("wait for ferrobase");
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("has no compiled down migration"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stored_migrations(&dir.join("pb_data/data.db")).len(),
+        expected.len()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -277,12 +323,25 @@ fn history_reads_a_pocketbase_style_migration_table() {
         ]
     );
 
-    // Go migrations have no Rust counterpart, so down must refuse to fake it.
+    // Go migrations have no Rust counterpart, so down prompts like Go and
+    // cancels on EOF instead of faking a reversion.
     let output = run(&["migrate", "down", "1", "--dir", &data_arg]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "The command has been cancelled\n");
+    let prompt = stderr(&output);
+    assert!(
+        prompt.contains("1778828400_normalize_indexes.go"),
+        "{prompt:?}"
+    );
     assert_eq!(
-        stdout(&output),
-        "No registered migrations to revert (2 applied migration(s) have no Rust counterpart in this binary).\n"
+        stored_migrations(&data.join("data.db")),
+        vec![
+            ("1640988000_init.go".to_owned(), 1796034479696261),
+            (
+                "1778828400_normalize_indexes.go".to_owned(),
+                1796034479700219
+            ),
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -359,13 +418,14 @@ fn user_migration_files_are_never_marked_applied() {
 }
 
 #[test]
-fn unknown_action_fails_nonzero() {
+fn unknown_action_matches_go_exit_code_and_wording() {
     let dir = temp_dir("unknown");
     let data = dir_string(&dir.join("pb_data"));
 
     let output = run(&["migrate", "bogus", "--dir", &data]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("unrecognized subcommand"));
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "unsupported command: \"bogus\"\n");
+    assert!(stdout(&output).is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

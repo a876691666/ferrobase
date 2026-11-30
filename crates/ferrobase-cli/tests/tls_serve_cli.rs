@@ -27,14 +27,20 @@ const BIN: &str = env!("CARGO_BIN_EXE_ferrobase");
 const AUTOCERT_CACHE_DIR: &str = ".autocert_cache";
 
 fn temp_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "ferrobase-cli-tls-{name}-{}-{}",
-        std::process::id(),
+    // Nest under a per-run base directory: several tests pass the returned
+    // directory itself as `--dir`, so PocketBase's default migrations
+    // directory is its parent. Keeping that parent private prevents an
+    // unrelated `/tmp/pb_migrations` from affecting these tests.
+    let base = std::env::temp_dir().join(format!("ferrobase-cli-tls-{}", std::process::id()));
+    let dir = base.join(format!(
+        "{name}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ))
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn free_port() -> u16 {

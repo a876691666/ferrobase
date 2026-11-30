@@ -187,7 +187,10 @@ fn default_public_dir_is_the_executable_sibling() {
         if response.contains("exe-adjacent") {
             break;
         }
-        assert!(attempt < 4, "expected exe-adjacent pb_public, got: {response}");
+        assert!(
+            attempt < 4,
+            "expected exe-adjacent pb_public, got: {response}"
+        );
     }
     assert!(
         response.contains("exe-adjacent"),
@@ -199,12 +202,96 @@ fn default_public_dir_is_the_executable_sibling() {
 }
 
 #[test]
-fn migrations_dir_flag_fails_clearly_on_every_command_that_uses_it() {
+fn migrations_dir_without_js_files_is_accepted() {
+    let dir = temp_dir("migrations-accepted");
+    let data = dir.join("pb_data");
+    let data_arg = dir_string(&data);
+
+    let empty = dir.join("empty-migrations");
+    std::fs::create_dir_all(&empty).unwrap();
+    let rust_only = dir.join("rust-migrations");
+    std::fs::create_dir_all(&rust_only).unwrap();
+    std::fs::write(
+        rust_only.join("1700000000_add_widgets.rs"),
+        "// inert stub\n",
+    )
+    .unwrap();
+    let missing = dir.join("does-not-exist");
+
+    for (index, migrations) in [&empty, &rust_only, &missing].into_iter().enumerate() {
+        let migrations_arg = dir_string(migrations);
+        let email = format!("user{index}@example.com");
+        let output = run(
+            &dir,
+            &[
+                "superuser",
+                "create",
+                &email,
+                "pass12345",
+                "--dir",
+                &data_arg,
+                "--migrationsDir",
+                &migrations_arg,
+            ],
+        );
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+        // Non-dev successful commands are silent on stderr, like PocketBase.
+        assert_eq!(stderr(&output), "", "stderr: {}", stderr(&output));
+
+        let output = run(
+            &dir,
+            &[
+                "migrate",
+                "up",
+                "--dir",
+                &data_arg,
+                "--migrationsDir",
+                &migrations_arg,
+            ],
+        );
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+    }
+
+    // `serve` must boot too: the explicit directory is empty, so there is no
+    // JavaScript schema change to skip.
+    let empty_arg = dir_string(&empty);
+    for attempt in 0..5 {
+        let port = free_port();
+        let mut child = Command::new(BIN)
+            .args([
+                "serve",
+                "--http",
+                &format!("127.0.0.1:{port}"),
+                "--dir",
+                &data_arg,
+                "--migrationsDir",
+                &empty_arg,
+            ])
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server");
+        let response = wait_for_http(port, "/api/health", &mut child).unwrap_or_default();
+        stop(child);
+        if response.contains("200 OK") {
+            break;
+        }
+        assert!(attempt < 4, "serve did not start, got: {response}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrations_dir_with_js_files_fails_clearly() {
     let dir = temp_dir("migrations-flag");
     let data = dir.join("pb_data");
     let data_arg = dir_string(&data);
     let js_dir = dir.join("js-migrations");
     std::fs::create_dir_all(&js_dir).unwrap();
+    std::fs::write(js_dir.join("1700000000_create_widgets.js"), "// js\n").unwrap();
+    std::fs::write(js_dir.join("1700000001_types.ts"), "// types\n").unwrap();
     let js_dir_arg = dir_string(&js_dir);
 
     for args in [
@@ -220,13 +307,15 @@ fn migrations_dir_flag_fails_clearly_on_every_command_that_uses_it() {
         vec!["superuser", "ips", "127.0.0.1", "--dir", &data_arg],
         vec!["migrate", "up", "--dir", &data_arg],
         vec!["migrate", "history", "--dir", &data_arg],
+        vec!["migrate", "down", "--dir", &data_arg],
     ] {
         let mut command = vec![args[0]];
         command.extend_from_slice(&args[1..]);
         command.extend_from_slice(&["--migrationsDir", &js_dir_arg]);
         let output = run(&dir, &command);
-        assert!(
-            !output.status.success(),
+        assert_eq!(
+            output.status.code(),
+            Some(1),
             "`{command:?}` must fail instead of silently skipping JS migrations"
         );
         let message = stderr(&output);
@@ -235,10 +324,15 @@ fn migrations_dir_flag_fails_clearly_on_every_command_that_uses_it() {
                 && message.contains("no JavaScript migration loader"),
             "`{command:?}` stderr: {message}"
         );
+        assert!(
+            message.contains("1700000000_create_widgets.js")
+                && message.contains("1700000001_types.ts"),
+            "`{command:?}` should list the offending files: {message}"
+        );
     }
 
     // `migrate create` is the one command where the flag is meaningful: it
-    // writes a Rust stub, never JS.
+    // writes a Rust stub, never JS, and does not need a JS loader.
     let output = run(
         &dir,
         &[
@@ -250,15 +344,16 @@ fn migrations_dir_flag_fails_clearly_on_every_command_that_uses_it() {
         ],
     );
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    let created = std::fs::read_dir(&js_dir).unwrap().count();
-    assert_eq!(created, 1);
-    let stub = std::fs::read_dir(&js_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(stub.to_string_lossy().ends_with("_add_widgets.rs"));
+    assert!(
+        std::fs::read_dir(&js_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("_add_widgets.rs")),
+        "migrate create writes a Rust stub next to the JS files"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

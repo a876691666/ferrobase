@@ -28,10 +28,23 @@ mod tls;
 #[derive(Debug, Parser)]
 #[command(
     name = "ferrobase",
-    version,
+    // Clap prints `<name> <version>`; PocketBase (cobra) prints
+    // `<name> version <version>`, so fold the word into the version metadata
+    // and disable the built-in `-V/--version` flag in favour of `-v/--version`.
+    version = concat!("version ", env!("CARGO_PKG_VERSION")),
+    disable_version_flag = true,
     about = "Ferrobase — the iron box for your data (PocketBase-compatible BaaS in Rust)"
 )]
 struct Cli {
+    /// Print version information and exit (PocketBase's `-v`/`--version`).
+    #[arg(short = 'v', long = "version", action = ArgAction::Version)]
+    _version: (),
+
+    /// PocketBase ignores the unknown `-V` flag and prints the root help; do
+    /// the same so the observable output and exit code match.
+    #[arg(short = 'V', action = ArgAction::Help, hide = true)]
+    _upper_version: (),
+
     /// Data directory (PocketBase-compatible).
     ///
     /// Defaults to `pb_data` next to the executable (`argv[0]`'s directory),
@@ -47,10 +60,11 @@ struct Cli {
 
     /// Directory with user-defined migrations (PocketBase-compatible flag).
     ///
-    /// Ferrobase has no JavaScript migration loader. A non-empty value is
-    /// rejected by every command except `migrate create` (which writes a Rust
-    /// stub), and JavaScript/TypeScript files in the default `pb_migrations`
-    /// directory are rejected instead of being silently ignored.
+    /// Ferrobase has no JavaScript migration loader, so `.js`/`.ts` files in
+    /// this directory (or in the default `<dataDir>/../pb_migrations`) are
+    /// rejected instead of being silently skipped. Empty directories and
+    /// non-JavaScript files such as Ferrobase's own `.rs` stubs are accepted,
+    /// matching PocketBase, which ignores everything except `.js`/`.ts`.
     #[arg(long = "migrationsDir", global = true, value_name = "DIR")]
     migrations_dir: Option<PathBuf>,
 
@@ -142,6 +156,10 @@ enum Command {
     Migrate(migrate::MigrateArgs),
     /// Not supported: Ferrobase has no online self-update channel.
     Update(UpdateArgs),
+    /// Captures an unknown command so it can be reported with PocketBase's
+    /// wording and exit code 1 instead of clap's default exit code 2.
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Debug, Args)]
@@ -323,7 +341,28 @@ async fn main() -> anyhow::Result<()> {
                  replace the executable (data directories and `--dir` are preserved)"
             )
         }
+        Command::External(args) => {
+            // PocketBase (cobra) reports unknown commands on stderr with exit
+            // code 1; clap would exit 2 with usage text. Match Go's observable
+            // behavior instead.
+            let name = args.first().map(String::as_str).unwrap_or_default();
+            eprintln!("unknown command {name:?} for {:?}", app_name());
+            std::process::exit(1);
+        }
     }
+}
+
+/// The executable name PocketBase uses in user-facing messages
+/// (`filepath.Base(os.Args[0])`).
+fn app_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|arg| {
+            std::path::Path::new(&arg)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "ferrobase".to_owned())
 }
 
 /// Prints the root help, or one subcommand's help when `name` is given.
@@ -362,7 +401,6 @@ struct ServeSetup {
 ///   disables TLS only when no domain args are present (Go fills the HTTPS
 ///   default back in for the domain form).
 fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<ServeSetup> {
-    migrate::reject_explicit_migrations_dir(flags.migrations_dir.as_deref())?;
     if let Some(hooks_dir) = &flags.hooks_dir
         && !hooks_dir.as_os_str().is_empty()
     {
@@ -981,9 +1019,13 @@ fn now_timestamp() -> String {
 }
 
 fn init_tracing(dev: bool) {
-    let default_level = if dev { "debug" } else { "info" };
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("ferrobase={default_level},info")));
+    // PocketBase is silent on stderr for successful commands (`serve` prints
+    // its banner to stdout) and only turns on verbose/SQL logging with
+    // `--dev`. Keep startup `INFO` lines out of normal CLI output; set
+    // `RUST_LOG` to opt back in explicitly.
+    let default_level = if dev { "debug" } else { "warn" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
     // PocketBase writes diagnostics to stderr; keeping stdout clean lets shell
     // scripts consume command results (OTP id/pass, settings tree) directly.
@@ -1196,7 +1238,10 @@ mod tests {
     }
 
     #[test]
-    fn migrations_dir_is_global_and_rejected_for_serve() {
+    fn migrations_dir_is_global_and_accepted_without_js_files() {
+        // PocketBase accepts any `--migrationsDir`; only `.js`/`.ts` files are
+        // something Ferrobase must refuse to skip. An empty/missing directory
+        // (or one with Rust stubs) resolves fine.
         let cli = parse(&[
             "ferrobase",
             "serve",
@@ -1212,9 +1257,42 @@ mod tests {
             Command::Serve(args) => args,
             other => panic!("expected serve, got {other:?}"),
         };
-        let err = resolve_serve(&flags, &args).expect_err("must reject");
-        assert!(err.to_string().contains("--migrationsDir="));
-        assert!(err.to_string().contains("no JavaScript migration loader"));
+        resolve_serve(&flags, &args).expect("an empty/missing migrations dir is accepted");
+    }
+
+    #[test]
+    fn unknown_commands_are_captured_for_go_wording() {
+        let cli = parse(&["ferrobase", "nope"]);
+        match cli.command.unwrap() {
+            Command::External(args) => assert_eq!(args, ["nope"]),
+            other => panic!("expected external command, got {other:?}"),
+        }
+
+        let cli = parse(&["ferrobase", "migrate", "bogus"]);
+        match cli.command.unwrap() {
+            Command::Migrate(args) => match args.action.unwrap() {
+                migrate::MigrateAction::External(args) => assert_eq!(args, ["bogus"]),
+                other => panic!("expected external migrate action, got {other:?}"),
+            },
+            other => panic!("expected migrate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn version_flags_follow_pocketbase() {
+        // `-v`/`--version` exit 0 and print `<name> version <version>`.
+        for args in [["ferrobase", "-v"], ["ferrobase", "--version"]] {
+            let err = Cli::try_parse_from(args).expect_err("version exits parsing");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert!(
+                err.to_string().contains("ferrobase version"),
+                "unexpected version text: {err}"
+            );
+        }
+
+        // Go treats `-V` as an unknown (ignored) flag and prints the root help.
+        let err = Cli::try_parse_from(["ferrobase", "-V"]).expect_err("help exits parsing");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 
     #[test]
