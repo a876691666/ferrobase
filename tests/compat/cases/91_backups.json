@@ -19,6 +19,18 @@
       }
     },
     {
+      "name": "file_token",
+      "method": "POST",
+      "path": "/api/files/token",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "file_token": "token"
+      }
+    },
+    {
       "name": "cleanup_test_backup",
       "method": "DELETE",
       "path": "/api/backups/compat_test.zip",
@@ -69,6 +81,50 @@
       "body": {
         "name": "compat_test.zip"
       }
+    },
+    {
+      "name": "backups.download_with_file_token",
+      "description": "The dashboard download path: `?token=<superuser file token>` returns the zip with no Authorization header.",
+      "method": "GET",
+      "path": "/api/backups/compat_test.zip?token=${file_token}",
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "backups.download_head_with_file_token",
+      "description": "HEAD with the file token keeps the 200/zip contract without a body.",
+      "method": "HEAD",
+      "path": "/api/backups/compat_test.zip?token=${file_token}",
+      "expected_status": 200,
+      "compare_body": "none"
+    },
+    {
+      "name": "backups.download_header_only_forbidden",
+      "description": "A superuser Authorization header is not a download credential (Go 403); only the query file token is.",
+      "method": "GET",
+      "path": "/api/backups/compat_test.zip",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 403,
+      "compare_body": "json"
+    },
+    {
+      "name": "backups.download_bad_token",
+      "description": "An invalid query token is rejected with Go's 403 envelope.",
+      "method": "GET",
+      "path": "/api/backups/compat_test.zip?token=bogus",
+      "expected_status": 403,
+      "compare_body": "json"
+    },
+    {
+      "name": "backups.download_unknown_key",
+      "description": "A valid token with an unknown key returns Go's generic resource 404 envelope.",
+      "method": "GET",
+      "path": "/api/backups/nope.zip?token=${file_token}",
+      "expected_status": 404,
+      "compare_body": "json"
     },
     {
       "name": "backups.list_single",

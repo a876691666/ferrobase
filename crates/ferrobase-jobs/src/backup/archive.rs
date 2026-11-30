@@ -9,13 +9,19 @@
 //! 2. Only regular files and directories are archived/extracted. Symlinks,
 //!    sockets, pipes and other irregular files are skipped, exactly like
 //!    `tools/archive.Extract`.
+//!
+//! Timestamps follow Go's `archive/zip` writer: the legacy DOS fields store the
+//! **UTC** wall clock and an Info-ZIP extended-timestamp (`0x5455`) extra field
+//! carries the same Unix time, so `unzip`/`zipinfo` render identical dates for
+//! Go- and Ferrobase-created archives. Deflate runs at level 1
+//! (`flate.BestSpeed` upstream).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use zip::write::SimpleFileOptions;
+use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{JobsError, Result};
@@ -240,19 +246,45 @@ pub fn add_dir_to_zip(
     add_directory_contents(writer, root, root, excludes)
 }
 
-/// Builds the zip options used for every entry (deflate, file mode, mtime).
-pub(crate) fn file_options(metadata: &fs::Metadata) -> SimpleFileOptions {
-    let modified = metadata
-        .modified()
-        .ok()
-        .map(DateTime::<Utc>::from)
-        .map(zip_datetime)
-        .unwrap_or_default();
+/// Info-ZIP "extended timestamp" extra field ID (`0x5455`), the one Go's
+/// `archive/zip` writer emits next to the DOS date/time fields.
+pub(crate) const EXTENDED_TIMESTAMP_EXTRA_ID: u16 = 0x5455;
 
-    SimpleFileOptions::default()
+/// Deflate level used by PocketBase (`flate.BestSpeed`).
+const DEFLATE_LEVEL: i64 = 1;
+
+/// Builds the zip options used for every entry (deflate, file mode, mtime).
+///
+/// The DOS timestamp is written in UTC and mirrored into an extended-timestamp
+/// extra field, exactly like Go's `archive/zip` writer; without the extra field
+/// legacy readers (and `unzip`) would display the UTC wall clock instead of the
+/// local one Go archives show.
+pub(crate) fn file_options(metadata: &fs::Metadata) -> FullFileOptions<'static> {
+    let modified = metadata.modified().ok().map(DateTime::<Utc>::from);
+
+    let mut options = FullFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(DEFLATE_LEVEL))
         .unix_permissions(unix_mode(metadata))
-        .last_modified_time(modified)
+        .last_modified_time(modified.map(zip_datetime).unwrap_or_default());
+
+    if let Some(modified) = modified {
+        // Layout: flags (1 = mod time present) followed by a little-endian
+        // Unix timestamp, matching Go's `extTimeExtraID` block.
+        let mut extra = [0u8; 5];
+        extra[0] = 0x01;
+        extra[1..].copy_from_slice(&(modified.timestamp() as u32).to_le_bytes());
+        // `central_only = false` writes the field into both the local and the
+        // central header, like Go.
+        if options
+            .add_extra_data(EXTENDED_TIMESTAMP_EXTRA_ID, Box::new(extra), false)
+            .is_err()
+        {
+            tracing::debug!("backup: could not add the extended timestamp field");
+        }
+    }
+
+    options
 }
 
 /// Extracts a zip archive into `dest`, validating every entry.
@@ -370,6 +402,7 @@ fn unix_mode(_metadata: &fs::Metadata) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn safe_entry_path_accepts_normal_names() {

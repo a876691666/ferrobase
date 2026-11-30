@@ -20,21 +20,30 @@
 //! `original-filename` user metadata, exactly like `filesystem.System.UploadFile`
 //! (`mimetype.DetectReader` reports `application/zip` for a zip stream).
 //!
+//! Like Go's `fileblob` driver, the local backend also writes a `<key>.attrs`
+//! JSON sidecar next to each archive (content type, original filename and MD5).
+//! Sidecars are skipped by [`BackupFilesystem::list`] and removed together with
+//! their archive, so they never surface as separate backups.
+//!
 //! # Errors
 //!
 //! Local operations return [`JobsError::BackupNotFound`] for missing keys. S3
 //! `DELETE` is idempotent (a missing key is not an error), matching both S3 and
 //! PocketBase's `s3blob` driver; reads still report [`JobsError::BackupNotFound`].
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use ferrobase_files::{
     META_ORIGINAL_FILENAME, ObjectStore, S3Config, S3ObjectStore, StorageError, WriteOptions,
 };
+use md5::{Digest, Md5};
 
 use crate::datetime;
 use crate::error::{JobsError, Result};
@@ -259,6 +268,12 @@ impl LocalBackupFilesystem {
             if !metadata.is_file() {
                 continue;
             }
+            // PocketBase's local blob driver stores a `<key>.attrs` JSON
+            // sidecar next to every blob and skips it when listing; backups
+            // must not show up as separate entries.
+            if entry.file_name().to_string_lossy().ends_with(ATTRS_SUFFIX) {
+                continue;
+            }
             files.push(file_info(entry.path(), &metadata));
         }
 
@@ -290,12 +305,24 @@ impl LocalBackupFilesystem {
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
+        if let Err(error) = write_attrs(&self.root, key, &md5_bytes(data)) {
+            remove_attrs(&self.root, key);
+            let _ = fs::remove_file(&destination);
+            return Err(error);
+        }
         self.stat(key)
     }
 
     fn upload_file(&self, key: &str, source: &Path) -> Result<BackupFileInfo> {
         fs::create_dir_all(&self.root)?;
-        super::replace_file(source, &self.root.join(key))?;
+        let digest = md5_file(source)?;
+        let destination = self.root.join(key);
+        super::replace_file(source, &destination)?;
+        if let Err(error) = write_attrs(&self.root, key, &digest) {
+            remove_attrs(&self.root, key);
+            let _ = fs::remove_file(&destination);
+            return Err(error);
+        }
         self.stat(key)
     }
 
@@ -324,6 +351,7 @@ impl LocalBackupFilesystem {
             return Err(JobsError::BackupNotFound(key.to_owned()));
         }
         fs::remove_file(path)?;
+        remove_attrs(&self.root, key);
         Ok(())
     }
 
@@ -343,6 +371,85 @@ impl LocalBackupFilesystem {
         }
         Ok(info)
     }
+}
+
+/// Suffix of PocketBase's local blob attribute sidecar (`fileblob.attrsExt`).
+pub const ATTRS_SUFFIX: &str = ".attrs";
+
+/// Path of the attribute sidecar stored next to a local backup.
+#[must_use]
+pub fn attrs_path(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{key}{ATTRS_SUFFIX}"))
+}
+
+/// JSON sidecar written next to local backup files.
+///
+/// Field names and order match Go's `fileblob.xattrs`
+/// (`tools/filesystem/internal/fileblob/attrs.go`). Go always serializes every
+/// field, including the empty strings and the base64 MD5 digest, so the sidecar
+/// is byte-comparable with a PocketBase-created one.
+#[derive(serde::Serialize)]
+struct BackupAttrs<'a> {
+    #[serde(rename = "user.cache_control")]
+    cache_control: &'a str,
+    #[serde(rename = "user.content_disposition")]
+    content_disposition: &'a str,
+    #[serde(rename = "user.content_encoding")]
+    content_encoding: &'a str,
+    #[serde(rename = "user.content_language")]
+    content_language: &'a str,
+    #[serde(rename = "user.content_type")]
+    content_type: &'a str,
+    #[serde(rename = "user.metadata")]
+    metadata: BTreeMap<String, String>,
+    md5: String,
+}
+
+/// Writes the `<key>.attrs` sidecar for a stored backup archive.
+fn write_attrs(root: &Path, key: &str, digest: &[u8]) -> Result<()> {
+    let attrs = BackupAttrs {
+        cache_control: "",
+        content_disposition: "",
+        content_encoding: "",
+        content_language: "",
+        content_type: BACKUP_CONTENT_TYPE,
+        metadata: BTreeMap::from([(META_ORIGINAL_FILENAME.to_owned(), key.to_owned())]),
+        md5: base64::engine::general_purpose::STANDARD.encode(digest),
+    };
+    let encoded = serde_json::to_vec(&attrs)?;
+    fs::write(attrs_path(root, key), encoded)?;
+    Ok(())
+}
+
+/// Removes the sidecar of a deleted backup, ignoring a missing file.
+fn remove_attrs(root: &Path, key: &str) {
+    match fs::remove_file(attrs_path(root, key)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, key, "backup: failed to remove the attrs sidecar");
+        }
+    }
+}
+
+/// Hashes an in-memory archive for the sidecar digest.
+fn md5_bytes(data: &[u8]) -> Vec<u8> {
+    Md5::digest(data).to_vec()
+}
+
+/// Streams the archive at `path` through MD5 without buffering it.
+fn md5_file(path: &Path) -> Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Md5::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().to_vec())
 }
 
 /// Backups stored at the root of an S3-compatible bucket.

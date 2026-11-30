@@ -157,6 +157,17 @@ impl App {
         db.ping().await?;
         self.db = Some(db);
 
+        // PocketBase's jsvm plugin refreshes `<dataDir>/types.d.ts` on every
+        // bootstrap. The declaration file is part of `pb_data`, so backups must
+        // contain it too; a failure is only a warning upstream.
+        match crate::types_decl::refresh(&self.config.data_dir) {
+            Ok(true) => tracing::debug!("refreshed app types file"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, "unable to refresh app types file");
+            }
+        }
+
         crate::system::bootstrap(self.db()).await?;
         let collections = crate::system::load(self.db()).await?;
         self.collections.store(collections);
