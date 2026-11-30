@@ -1057,7 +1057,17 @@ pub(crate) async fn with_oauth2(
 
     let mut record = record;
     if let Some(spec) = expand_spec.as_deref() {
-        crate::records::expand_record(&app, &collection, &mut record, spec).await;
+        // Go's `recordAuthResponse` expands with the just-authenticated record
+        // as `requestInfo.Auth`, so the target view rules see that user.
+        let auth = crate::auth::AuthContext {
+            record: crate::auth::AuthRecord {
+                id: record_id.clone(),
+                collection_id: collection.id.clone(),
+                collection_name: collection.name.clone(),
+            },
+            token: token.clone(),
+        };
+        crate::records::expand_record(&app, &collection, &mut record, spec, Some(&auth)).await;
     }
 
     let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));

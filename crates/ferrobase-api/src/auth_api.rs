@@ -402,7 +402,17 @@ pub(crate) async fn record_response(
     record.insert("collectionId".to_owned(), json!(collection.id));
     record.insert("collectionName".to_owned(), json!(collection.name));
     if let Some(expand) = expand {
-        expand_record(app, collection, &mut record, expand).await;
+        // Go's `recordAuthResponse` expands with the just-authenticated record
+        // as `requestInfo.Auth`, so the target view rules see that user.
+        let auth = AuthContext {
+            record: crate::auth::AuthRecord {
+                id: record_id.to_owned(),
+                collection_id: collection.id.clone(),
+                collection_name: collection.name.clone(),
+            },
+            token: token.clone(),
+        };
+        expand_record(app, collection, &mut record, expand, Some(&auth)).await;
     }
 
     Ok(Json(json!({

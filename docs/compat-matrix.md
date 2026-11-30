@@ -72,7 +72,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `ferrobase superuser ...` | create/update/upsert/delete | works | ✅ |
 | `POST /api/files/token` | short-lived file JWT | works | ✅ |
 | `GET /api/files/...` | bytes + headers + protected | works; Range/304 verified | ✅ |
-| Records `?expand=rel` | one-level/nested relation expansion | works | 🟡 |
+| Records `?expand=rel` | view-rule enforced, nested paths (max depth 6) | works | 🟡 |
 | `GET /api/collections/meta/scaffolds` | base/auth/view templates | equal except random index suffixes | ✅ |
 | Create/update auth record | tokenKey + bcrypt password | works; login verified | ✅ |
 | Duplicate unique value | `400 validation_not_unique` | identical | ✅ |
