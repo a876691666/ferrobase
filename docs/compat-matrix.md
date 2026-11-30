@@ -122,8 +122,19 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 - **Import** is sequential rather than a single transaction and imported view
   fields are not regenerated from the query.
 - **Realtime** subscription `expand` does not enforce the target collection's
-  view rule; filters lack relation joins/`@collection.*`; hidden fields and
-  auth email visibility are not modeled.
+  view rule; hidden fields and auth email visibility are not modeled.
+- **Filter relation joins** are implemented (dotted relation paths, back
+  relations, `@collection.*`, `@request.auth.*` relation paths, `?`/`!`-operator
+  multi-match semantics and the Go JSON/array extraction guards). Remaining
+  deviations: joined collections' own `listRule`/hidden-field restrictions are
+  not enforced (Go enforces them when `allowHiddenFields` is disabled, e.g. in
+  realtime subscription filters), `@request.body.*` and
+  `@request.context|method|query|headers` are unresolved, time macros other
+  than `@now` are unresolved, and SQL functions with relation-path arguments
+  are rejected. The standalone `:each` modifier keeps the compiler crate's
+  documented any-value semantics (Go additionally applies its all-match guard
+  for multi-valued fields) and `:length` keeps `LENGTH()` for non-multi
+  fields (Go ignores the modifier there).
 - **Admin UI** assets support `Range`; `ETag`/`Last-Modified` are not emitted
   for embedded assets (Go's `http.ServeContent` behavior is otherwise matched).
 - **CLI** adds `migrate up/down/history/create`; Ferrobase migrations are
@@ -142,7 +153,7 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
-| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter` | M2 |
+| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden/listRule joins pending) |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON subset, shared transaction; multipart uploads/hooks pending) |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |

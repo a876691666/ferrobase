@@ -3,10 +3,14 @@
 //! All values become `?` placeholders; the only SQL text taken from the caller
 //! is the resolver's output (trusted) and the `doc(hidden)` raw expression.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use crate::ast::{CompareOp, Filter, LogicalOp, Modifier, Operand};
-use crate::resolver::{Join, NullFallback, ResolvedField, Resolver, quote_identifier};
+use crate::resolver::{
+    Join, NullFallback, RelationJoin, RelationPath, ResolvedField, Resolver, quote_identifier,
+};
 use crate::{Compiled, ExprNode, FilterError};
 
 /// Maximum depth accepted while rendering a composed expression tree.
@@ -41,6 +45,8 @@ struct OperandSql {
     null_fallback: NullFallback,
     multi_value: bool,
     each: Option<ArrayExpr>,
+    array_sql: Option<String>,
+    path: Option<RelationPath>,
 }
 
 /// The array expression a `:each` modifier iterates over.
@@ -58,6 +64,8 @@ impl OperandSql {
             null_fallback: NullFallback::Auto,
             multi_value: false,
             each: None,
+            array_sql: None,
+            path: None,
         }
     }
 
@@ -68,6 +76,8 @@ impl OperandSql {
             null_fallback: NullFallback::Auto,
             multi_value: false,
             each: None,
+            array_sql: None,
+            path: None,
         }
     }
 
@@ -78,6 +88,8 @@ impl OperandSql {
             null_fallback: field.null_fallback(),
             multi_value: field.is_multi_value(),
             each: None,
+            array_sql: field.array_sql().map(str::to_owned),
+            path: field.relation_path().cloned(),
         }
     }
 
@@ -96,6 +108,8 @@ impl OperandSql {
             null_fallback: self.null_fallback,
             multi_value: false,
             each: None,
+            array_sql: self.array_sql,
+            path: self.path,
         }
     }
 
@@ -121,6 +135,8 @@ impl OperandSql {
             null_fallback: self.null_fallback,
             multi_value: false,
             each: None,
+            array_sql: self.array_sql,
+            path: self.path,
         }
     }
 }
@@ -255,6 +271,11 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                             "the `:each` modifier is not supported inside function arguments",
                         ));
                     }
+                    if operand.path.is_some() {
+                        return Err(FilterError::Unsupported(
+                            "relation paths are not supported inside function arguments",
+                        ));
+                    }
                     args.push(
                         ResolvedField::expression(operand.sql)
                             .with_params(operand.params)
@@ -275,6 +296,8 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     null_fallback: field.null_fallback(),
                     multi_value: field.is_multi_value(),
                     each: None,
+                    array_sql: field.array_sql().map(str::to_owned),
+                    path: field.relation_path().cloned(),
                 })
             }
         }
@@ -316,26 +339,32 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
             Modifier::Upper => Ok(base.wrap(|sql| format!("UPPER({sql})"))),
             Modifier::Length => {
                 let multi = base.multi_value;
-                Ok(base.wrap(move |sql| {
-                    if multi {
-                        format!("json_array_length({sql})")
-                    } else {
-                        format!("LENGTH({sql})")
-                    }
+                let array_sql = base.array_sql.clone();
+                Ok(base.wrap(move |sql| match array_sql {
+                    Some(array) => format!("json_array_length({array})"),
+                    None if multi => format!("json_array_length({sql})"),
+                    None => format!("LENGTH({sql})"),
                 }))
             }
             Modifier::Isset => Ok(base.wrap(|sql| format!("({sql} IS NOT NULL)"))),
             Modifier::Excerpt { max, ellipsis } => Ok(base.excerpt(*max, ellipsis.as_deref())),
-            Modifier::Each => Ok(OperandSql {
-                sql: String::new(),
-                params: Vec::new(),
-                null_fallback: base.null_fallback,
-                multi_value: false,
-                each: Some(ArrayExpr {
-                    sql: base.sql,
-                    params: base.params,
-                }),
-            }),
+            Modifier::Each => {
+                // `:each` iterates the coerced JSON array; when the resolver
+                // supplied one, its parameters replace the leaf expression's.
+                let (array, params) = match base.array_sql {
+                    Some(array) => (array, Vec::new()),
+                    None => (base.sql, base.params),
+                };
+                Ok(OperandSql {
+                    sql: String::new(),
+                    params: Vec::new(),
+                    null_fallback: base.null_fallback,
+                    multi_value: false,
+                    each: Some(ArrayExpr { sql: array, params }),
+                    array_sql: None,
+                    path: base.path,
+                })
+            }
             Modifier::Changed => Err(FilterError::Unsupported(
                 "the `:changed` modifier requires a context-aware resolver",
             )),
@@ -348,6 +377,9 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         mut left: OperandSql,
         mut right: OperandSql,
     ) -> Result<Frag, FilterError> {
+        if left.path.is_some() || right.path.is_some() {
+            return self.render_relation_cmp(op, left, right);
+        }
         if let Some(array) = left.each.take() {
             let alias = self.next_alias("each");
             let inner_left = OperandSql::bare(format!("\"{alias}\".value"));
@@ -411,6 +443,85 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
             }
         }
         render_base(op, &left, &right)
+    }
+
+    /// Renders a comparison that references at least one correlated relation
+    /// path.
+    ///
+    /// PocketBase's resolver `LEFT JOIN`s relation fields onto the query and,
+    /// for non-`?` operators, additionally requires that *no* related row
+    /// violates the comparison (`NOT EXISTS (... NOT cmp)`). The equivalent
+    /// here is a correlated product rooted at a synthetic one-row table: the
+    /// `LEFT JOIN` chain reproduces the `NULL`-extended row of an empty
+    /// relation and the `EXISTS`/`NOT EXISTS` pair reproduces the multi-match
+    /// semantics without joining the caller's query, so no duplicate rows are
+    /// produced and no `DISTINCT` is needed.
+    fn render_relation_cmp(
+        &mut self,
+        op: CompareOp,
+        mut left: OperandSql,
+        mut right: OperandSql,
+    ) -> Result<Frag, FilterError> {
+        let mut joins: Vec<RelationJoin> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for operand in [&mut left, &mut right] {
+            if let Some(path) = operand.path.take() {
+                for join in path.joins {
+                    // Both operands may traverse the same relation path (for
+                    // example `author.name = author.email`); share the join so
+                    // the comparison sees one related row, like PocketBase's
+                    // deterministic join aliases.
+                    if seen.insert(join.alias.clone()) {
+                        joins.push(join);
+                    }
+                }
+            }
+        }
+
+        // Render the comparison against the path leaves; recursion terminates
+        // because both operands no longer carry a path.
+        let predicate = self.render_cmp(op, left, right)?;
+        let product = join_product(&joins);
+
+        let mut frag = Frag::new(format!("EXISTS (SELECT 1 FROM {product} WHERE "));
+        push_join_params(&mut frag, &joins);
+        frag.push(Frag {
+            sql: predicate.sql.clone(),
+            params: predicate.params.clone(),
+        });
+        frag.sql.push(')');
+
+        if !op.is_any() {
+            frag.sql.push_str(" AND NOT EXISTS (SELECT 1 FROM ");
+            frag.sql.push_str(&product);
+            frag.sql.push_str(" WHERE NOT (");
+            push_join_params(&mut frag, &joins);
+            frag.push(predicate);
+            frag.sql.push_str("))");
+        }
+
+        Ok(frag)
+    }
+}
+
+/// Builds the `LEFT JOIN` product used to evaluate a relation path.
+fn join_product(joins: &[RelationJoin]) -> String {
+    let mut from = String::from("(SELECT 1) AS \"__fb_path\"");
+    for join in joins {
+        from.push_str(" LEFT JOIN ");
+        from.push_str(&join.table);
+        from.push_str(" AS ");
+        from.push_str(&quote_identifier(&join.alias));
+        from.push_str(" ON ");
+        from.push_str(&join.on);
+    }
+    from
+}
+
+/// Appends the parameters referenced by the product's `ON` conditions.
+fn push_join_params(frag: &mut Frag, joins: &[RelationJoin]) {
+    for join in joins {
+        frag.params.extend(join.params.iter().cloned());
     }
 }
 

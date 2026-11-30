@@ -8,7 +8,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
-use ferrobase_filter::{SimpleResolver, parse};
+use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
@@ -80,6 +80,18 @@ async fn list(
         .unwrap_or(DEFAULT_PER_PAGE)
         .clamp(1, MAX_PER_PAGE);
 
+    // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
+    // not reference the superuser-only request macros.
+    if !is_superuser(auth.as_ref()) {
+        for field in ["@collection.", "@request."] {
+            if param(&params, "filter").is_some_and(|value| value.contains(field)) {
+                return ApiError::forbidden(format!("Only superusers can filter by {field}"))
+                    .into_response();
+            }
+        }
+    }
+
+    let collections = app.collections();
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<SqlValue> = Vec::new();
 
@@ -89,7 +101,7 @@ async fn list(
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match compile_rule(&collection, rule, auth.as_ref()) {
+        match compile_rule(&collection, collections.as_slice(), rule, auth.as_ref()) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
@@ -99,7 +111,7 @@ async fn list(
     }
 
     if let Some(filter) = param(&params, "filter").filter(|value| !value.is_empty()) {
-        match compile_expression(&collection, filter, auth.as_ref()) {
+        match compile_expression(&collection, collections.as_slice(), filter, auth.as_ref()) {
             Ok((sql, mut params)) => {
                 clauses.push(format!("({sql})"));
                 values.append(&mut params);
@@ -215,7 +227,13 @@ async fn view(
     let (where_sql, values) = if is_superuser(auth.as_ref()) {
         ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
     } else {
-        match rule_clause(&collection, collection.view_rule.as_deref(), auth.as_ref()) {
+        let collections = app.collections();
+        match rule_clause(
+            &collection,
+            collections.as_slice(),
+            collection.view_rule.as_deref(),
+            auth.as_ref(),
+        ) {
             Ok((sql, params)) => {
                 if sql.is_empty() {
                     ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
@@ -816,7 +834,8 @@ pub(crate) async fn record_satisfies_rule(
     rule: &str,
     auth: Option<&AuthContext>,
 ) -> Result<bool, String> {
-    let (rule_sql, values) = compile_expression(collection, rule, auth)?;
+    let collections = app.collections();
+    let (rule_sql, values) = compile_expression(collection, collections.as_slice(), rule, auth)?;
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
 }
 
@@ -832,7 +851,9 @@ async fn record_satisfies_filter(
     filter: &str,
     auth: Option<&AuthContext>,
 ) -> Result<bool, String> {
-    let (filter_sql, values) = compile_expression(collection, filter, auth)?;
+    let collections = app.collections();
+    let (filter_sql, values) =
+        compile_expression(collection, collections.as_slice(), filter, auth)?;
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
 
@@ -860,57 +881,49 @@ async fn record_satisfies_expression(
 
 fn compile_rule(
     collection: &Collection,
+    collections: &[Collection],
     rule: &str,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    compile_expression(collection, rule, auth)
+    compile_expression(collection, collections, rule, auth)
 }
 
+/// Compiles a rule or `?filter=` expression with the schema-aware resolver.
+///
+/// Relation paths (`author.name`), back relations (`comments_via_post.text`),
+/// `@collection.*` joins and `@request.auth.*` relation paths are compiled to
+/// correlated `EXISTS` subqueries, so the surrounding query needs no extra
+/// joins and returns no duplicate rows.
 fn compile_expression(
     collection: &Collection,
+    collections: &[Collection],
     expression: &str,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
-    let expr = parse(expression).map_err(|err| err.to_string())?;
-    let mut resolver = SimpleResolver::new();
-    for field in &collection.fields {
-        if field.field_type == FieldType::Json
-            || matches!(
-                field.field_type,
-                FieldType::Select | FieldType::Relation | FieldType::File
-            ) && is_multi_field(field)
-        {
-            resolver =
-                resolver.with_multi_column(field.name.clone(), quote_identifier(&field.name));
-        } else {
-            resolver = resolver.with_column(field.name.clone(), quote_identifier(&field.name));
-        }
-    }
-    resolver = resolver
-        .bind_macro(
-            "@request.auth.id",
-            auth.map(|a| a.record.id.as_str()).unwrap_or_default(),
-        )
-        .bind_macro(
-            "@request.auth.collectionId",
-            auth.map(|a| a.record.collection_id.as_str())
-                .unwrap_or_default(),
-        )
-        .bind_macro("@now", now_timestamp());
-
-    let (sql, params) = expr.to_sql(&mut resolver).map_err(|err| err.to_string())?;
-    Ok((sql, params.into_iter().map(json_to_sql).collect()))
+    let auth = auth.map(|auth| FilterAuth {
+        collection_id: auth.record.collection_id.clone(),
+        record_id: auth.record.id.clone(),
+    });
+    let compiled = FilterCompiler::new(collections, collection)
+        .with_auth(auth)
+        .compile(expression)
+        .map_err(|err| err.to_string())?;
+    Ok((
+        compiled.sql,
+        compiled.params.into_iter().map(json_to_sql).collect(),
+    ))
 }
 
 fn rule_clause(
     collection: &Collection,
+    collections: &[Collection],
     rule: Option<&str>,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
     match rule {
         None => Ok((String::new(), Vec::new())),
         Some("") => Ok((String::new(), Vec::new())),
-        Some(rule) => compile_expression(collection, rule, auth),
+        Some(rule) => compile_expression(collection, collections, rule, auth),
     }
 }
 
@@ -2550,5 +2563,195 @@ mod realtime_tests {
         assert_eq!(record["expand"]["author"]["id"], "author_record_01");
         assert_eq!(record["expand"]["author"]["name"], "Alice");
         assert_eq!(record["expand"]["author"]["collectionName"], "authors");
+    }
+
+    /// Builds the HTTP router for end-to-end list/view requests.
+    async fn get_json(app: &Arc<App>, uri: &str) -> (StatusCode, Value) {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let response = crate::router(Arc::clone(app))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes();
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn list_filters_and_rules_support_relation_joins() {
+        let app = Arc::new(test_app().await);
+
+        let mut authors = base_collection("join_authors", vec![Field::text("name")]);
+        authors.list_rule = Some(String::new());
+        let authors = save_collection(&app, authors).await;
+        let alice = insert_record(
+            &app,
+            &authors,
+            json!({"id": "join_author_ali", "name": "Alice"}),
+        )
+        .await;
+        let bob = insert_record(
+            &app,
+            &authors,
+            json!({"id": "join_author_bob", "name": "Bob"}),
+        )
+        .await;
+
+        let mut posts = base_collection(
+            "join_posts",
+            vec![
+                Field::text("title"),
+                Field::relation("author", &authors.id, 1),
+            ],
+        );
+        posts.list_rule = Some(String::new());
+        let posts = save_collection(&app, posts).await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "join_post_alice", "title": "One", "author": alice["id"]}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "join_post_bob", "title": "Two", "author": bob["id"]}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "join_post_none", "title": "Three", "author": ""}),
+        )
+        .await;
+
+        // Client `?filter=` relation joins.
+        let uri =
+            "/api/collections/join_posts/records?perPage=50&filter=author.name%20%3D%20%22Alice%22";
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let ids = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["join_post_alice"]);
+
+        // Negative operator + empty relation: `!=` matches the missing author.
+        let uri = "/api/collections/join_posts/records?perPage=50&filter=author.name%20!%3D%20%22Alice%22";
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let mut ids = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, vec!["join_post_bob", "join_post_none"]);
+
+        // Superuser-only macros are rejected for client filters (Go's
+        // `checkForSuperuserOnlyRuleFields`).
+        let uri = "/api/collections/join_posts/records?filter=%40collection.join_authors.name%20%3D%20%22Alice%22";
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert_eq!(
+            body["message"],
+            "Only superusers can filter by @collection."
+        );
+
+        // A `listRule` that uses the same relation join also works and keeps
+        // the empty-relation semantics.
+        let mut restricted = posts.clone();
+        restricted.list_rule = Some("author.name ?= \"Alice\"".to_owned());
+        app.save_collection(&mut restricted, Some(&posts))
+            .await
+            .expect("update list rule");
+        let (status, body) = get_json(&app, "/api/collections/join_posts/records?perPage=50").await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let ids = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["join_post_alice"]);
+        assert_eq!(restricted.name, "join_posts");
+    }
+
+    #[tokio::test]
+    async fn subscription_filters_support_relation_joins() {
+        let app = test_app().await;
+
+        let mut authors = base_collection("rt_authors", vec![Field::text("name")]);
+        authors.list_rule = Some(String::new());
+        let authors = save_collection(&app, authors).await;
+        let alice = insert_record(
+            &app,
+            &authors,
+            json!({"id": "rt_author_alice", "name": "Alice"}),
+        )
+        .await;
+        let bob = insert_record(
+            &app,
+            &authors,
+            json!({"id": "rt_author_bobby", "name": "Bob"}),
+        )
+        .await;
+
+        let mut posts = base_collection(
+            "rt_posts",
+            vec![
+                Field::text("title"),
+                Field::relation("author", &authors.id, 1),
+            ],
+        );
+        posts.list_rule = Some(String::new());
+        let posts = save_collection(&app, posts).await;
+
+        let from_alice = insert_record(
+            &app,
+            &posts,
+            json!({"id": "rt_post_alice1", "title": "One", "author": alice["id"]}),
+        )
+        .await;
+        let from_bob = insert_record(
+            &app,
+            &posts,
+            json!({"id": "rt_post_bob_01", "title": "Two", "author": bob["id"]}),
+        )
+        .await;
+
+        let subscription =
+            options_subscription("rt_posts/*", json!({"filter": "author.name = \"Alice\""}));
+        let mut client = register_client(&app, std::slice::from_ref(&subscription));
+
+        broadcast_record(&app, &posts, &from_bob, RecordAction::Create).await;
+        assert!(client.drain().is_empty(), "non-matching relation");
+
+        broadcast_record(&app, &posts, &from_alice, RecordAction::Create).await;
+        let messages = client.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, subscription);
+        assert_eq!(messages[0].1["record"]["title"], "One");
     }
 }

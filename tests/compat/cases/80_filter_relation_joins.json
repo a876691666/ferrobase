@@ -1,0 +1,417 @@
+{
+  "schema": 1,
+  "description": "Record filter relation joins: forward relation paths (`author.name`), multi-value relations (`reviewers.name`), back relations (`comments_via_post.text`), non-superuser @collection rejection and relation-join list rules. Fixtures create three deterministic collections and records (fixed 15-char ids) so list bodies are identical on both servers after the default id/timestamp normalization.",
+  "defaults": {
+    "compare_body": "json",
+    "normalize_keys": [
+      "created",
+      "updated",
+      "token"
+    ]
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_comments",
+      "method": "DELETE",
+      "path": "/api/collections/compat_filters_comments",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_posts",
+      "method": "DELETE",
+      "path": "/api/collections/compat_filters_posts",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_authors",
+      "method": "DELETE",
+      "path": "/api/collections/compat_filters_authors",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "create_authors_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_filters_authors",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          },
+          {
+            "name": "email",
+            "type": "email"
+          },
+          {
+            "name": "roles",
+            "type": "select",
+            "maxSelect": 3,
+            "values": [
+              "admin",
+              "member",
+              "guest"
+            ]
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "authors_collection_id": "id"
+      }
+    },
+    {
+      "name": "create_posts_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_filters_posts",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "author",
+            "type": "relation",
+            "collectionId": "${authors_collection_id}",
+            "maxSelect": 1
+          },
+          {
+            "name": "reviewers",
+            "type": "relation",
+            "collectionId": "${authors_collection_id}",
+            "maxSelect": 3
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "posts_collection_id": "id"
+      }
+    },
+    {
+      "name": "create_comments_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_filters_comments",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "text",
+            "type": "text"
+          },
+          {
+            "name": "post",
+            "type": "relation",
+            "collectionId": "${posts_collection_id}",
+            "maxSelect": 1
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_author_alice",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_authors/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "aualice00000000",
+        "name": "Alice",
+        "email": "alice@example.com",
+        "roles": [
+          "admin"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_author_bob",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_authors/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "aubobbb00000000",
+        "name": "Bob",
+        "email": "bob@example.com",
+        "roles": [
+          "admin",
+          "member"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_author_carol",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_authors/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "aucarol00000000",
+        "name": "Carol",
+        "email": "carol@example.com",
+        "roles": []
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_post_one",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "pooneee00000000",
+        "title": "One",
+        "author": "aualice00000000",
+        "reviewers": [
+          "aualice00000000",
+          "aubobbb00000000"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_post_two",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "potwooo00000000",
+        "title": "Two",
+        "author": "aubobbb00000000",
+        "reviewers": [
+          "aucarol00000000"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_post_three",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "pothree00000000",
+        "title": "Three",
+        "author": "",
+        "reviewers": []
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_comment_hello",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_comments/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cmhello00000000",
+        "text": "hello",
+        "post": "pooneee00000000"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_comment_hello_world",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_comments/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cmworld00000000",
+        "text": "hello world",
+        "post": "potwooo00000000"
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_comment_draft",
+      "method": "POST",
+      "path": "/api/collections/compat_filters_comments/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "id": "cmdraft00000000",
+        "text": "draft",
+        "post": ""
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "filters.relation_eq",
+      "description": "author.name = \"Alice\" joins the single relation and matches only post One.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.name%20%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.relation_neq_empty_relation",
+      "description": "author.name != \"Alice\" matches non-Alice authors and the record whose author relation is empty (NULL/'' normalization).",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.name%20!%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.relation_multi_value_field",
+      "description": "author.roles ~ \"admin\" compares the joined multi-select JSON column with LIKE.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.roles%20~%20%22admin%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.multi_relation_all_values",
+      "description": "reviewers.name = \"Alice\" requires every related reviewer to match (PocketBase's non-? multi-match semantics).",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=reviewers.name%20%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.multi_relation_any_value",
+      "description": "reviewers.name ?= \"Alice\" matches at least one related reviewer.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=reviewers.name%20%3F%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.back_relation_any",
+      "description": "compat_filters_comments_via_post.text ?= \"hello\" joins the back relation.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=compat_filters_comments_via_post.text%20%3F%3D%20%22hello%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.back_relation_all_values",
+      "description": "The same back relation without ? requires all related comments to match.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=compat_filters_comments_via_post.text%20%3D%20%22hello%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.collection_macro_superuser",
+      "description": "@collection.compat_filters_comments.text ?= \"hello\" is an uncorrelated join (global EXISTS).",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=%40collection.compat_filters_comments.text%20%3F%3D%20%22hello%22",
+      "expected_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "filters.collection_macro_guest_forbidden",
+      "description": "Non-superusers cannot use @collection.* in a client filter.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?filter=%40collection.compat_filters_comments.text%20%3F%3D%20%22hello%22",
+      "expected_status": 403
+    },
+    {
+      "name": "filters.request_macro_guest_forbidden",
+      "description": "Non-superusers cannot use @request.* in a client filter.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?filter=%40request.auth.id%20!%3D%20%22%22",
+      "expected_status": 403
+    },
+    {
+      "name": "filters.relation_rule_setup",
+      "description": "Applies a relation-join listRule so the next case exercises rule compilation.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_filters_posts",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "listRule": "author.name = \"Alice\""
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "filters.relation_rule_applies",
+      "description": "Guest list uses the relation-join listRule set by the previous case.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.relation_rule_restore",
+      "description": "Restores the public listRule after the relation-rule check.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_filters_posts",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "listRule": ""
+      },
+      "expected_status": 200
+    }
+  ]
+}

@@ -13,10 +13,11 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: 16 cases / 15 exact matches / 1 tracked difference
-(`GET /api/files/...` `Content-Type` charset, see below). The stateful cases
-(auth, relation expansion, multipart upload) seed their own fixtures twice —
-once per server — and do not depend on manually created data.
+Current coverage: 29 cases / 29 exact matches (the former
+`Content-Type` charset tracked difference on `GET /api/files/...` is gone).
+The stateful cases (auth, relation expansion/joins, multipart upload) seed
+their own fixtures twice — once per server — and do not depend on manually
+created data.
 
 ```text
 RESULT  CASE                             ORACLE/RUST FIRST DIFF
@@ -35,8 +36,21 @@ PASS    auth_password.invalid_credentials 400/400     -
 PASS    records.expand_author_list       200/200     -
 PASS    records.expand_author_view       200/200     -
 PASS    records.multipart_upload         200/200     -
-XFAIL   records.multipart_file_get       200/200     header:content-type: oracle=text/plain; charset=utf-8 ferrobase=text/plain
+PASS    records.multipart_file_get       200/200     -
 PASS    users.duplicate_email            400/400     -
+PASS    filters.relation_eq              200/200     -
+PASS    filters.relation_neq_empty_relation 200/200     -
+PASS    filters.relation_multi_value_field 200/200     -
+PASS    filters.multi_relation_all_values 200/200     -
+PASS    filters.multi_relation_any_value 200/200     -
+PASS    filters.back_relation_any        200/200     -
+PASS    filters.back_relation_all_values 200/200     -
+PASS    filters.collection_macro_superuser 200/200     -
+PASS    filters.collection_macro_guest_forbidden 403/403     -
+PASS    filters.request_macro_guest_forbidden 403/403     -
+PASS    filters.relation_rule_setup      200/200     -
+PASS    filters.relation_rule_applies    200/200     -
+PASS    filters.relation_rule_restore    200/200     -
 ```
 
 ## 1. Layout
@@ -396,7 +410,20 @@ added), and review the diff before committing.
 | `records.expand_author_list` | `GET .../compat_expand_posts/records?expand=author&perPage=1` | 200 expanded | same | PASS |
 | `records.expand_author_view` | `GET .../records/{id}?expand=author` (per-side id) | 200 expanded | same | PASS |
 | `records.multipart_upload` | `POST .../compat_files/records` multipart file | 200 record | same (generated file name normalized) | PASS |
-| `records.multipart_file_get` | `GET /api/files/compat_files/{id}/{file}` | 200 bytes | same bytes, `text/plain` without charset | **XFAIL** |
+| `records.multipart_file_get` | `GET /api/files/compat_files/{id}/{file}` | 200 bytes | same bytes + `text/plain` charset | PASS |
+| `filters.relation_eq` | `GET .../records?filter=author.name%20%3D%20%22Alice%22` | 200 one post | same | PASS |
+| `filters.relation_neq_empty_relation` | same with `!=` (empty relation) | 200 two posts | same | PASS |
+| `filters.relation_multi_value_field` | `author.roles ~ "admin"` | 200 two posts | same | PASS |
+| `filters.multi_relation_all_values` | `reviewers.name = "Alice"` | 200 empty | same | PASS |
+| `filters.multi_relation_any_value` | `reviewers.name ?= "Alice"` | 200 one post | same | PASS |
+| `filters.back_relation_any` | `compat_filters_comments_via_post.text ?= "hello"` | 200 one post | same | PASS |
+| `filters.back_relation_all_values` | same without `?` | 200 empty | same | PASS |
+| `filters.collection_macro_superuser` | `@collection.compat_filters_comments.text ?= "hello"` (superuser) | 200 all posts | same | PASS |
+| `filters.collection_macro_guest_forbidden` | same as guest | 403 `Only superusers can filter by @collection.` | same | PASS |
+| `filters.request_macro_guest_forbidden` | `@request.auth.id != ""` as guest | 403 `Only superusers can filter by @request.` | same | PASS |
+| `filters.relation_rule_setup` | PATCH `listRule: author.name = "Alice"` | 200 | same | PASS |
+| `filters.relation_rule_applies` | guest list under that rule | 200 one post | same | PASS |
+| `filters.relation_rule_restore` | PATCH `listRule: ""` | 200 | same | PASS |
 | `users.duplicate_email` | `POST /api/collections/users/records` duplicate email | 400 `validation_not_unique` | same | PASS |
 
 Remaining known gaps not yet encoded as cases:

@@ -1008,6 +1008,7 @@ dependencies = [
 name = "ferrobase-schema"
 version = "0.1.0"
 dependencies = [
+ "ferrobase-filter",
  "regex",
  "rusqlite",
  "serde",

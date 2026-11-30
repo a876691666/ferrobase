@@ -63,6 +63,88 @@ impl Join {
     }
 }
 
+/// One `LEFT JOIN` step of a [`RelationPath`].
+///
+/// `table` may be a plain quoted table name or a table-valued expression such
+/// as `json_each(...)`. `on` and `params` are trusted resolver output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationJoin {
+    /// Table name or table-valued expression.
+    pub table: String,
+    /// Table alias.
+    pub alias: String,
+    /// `ON` condition (always present for a path step).
+    pub on: String,
+    /// Values for `?` placeholders in `on`, in order.
+    pub params: Vec<Value>,
+}
+
+impl RelationJoin {
+    /// Creates a join step with a parameterless `ON` condition.
+    #[must_use]
+    pub fn new(table: impl Into<String>, alias: impl Into<String>, on: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            alias: alias.into(),
+            on: on.into(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Adds one bound parameter referenced by `on`.
+    #[must_use]
+    pub fn with_param(mut self, value: impl Into<Value>) -> Self {
+        self.params.push(value.into());
+        self
+    }
+
+    /// Adds several bound parameters referenced by `on`.
+    #[must_use]
+    pub fn with_params(mut self, params: impl IntoIterator<Item = Value>) -> Self {
+        self.params.extend(params);
+        self
+    }
+}
+
+/// A correlated relation path that must be traversed before a field can be
+/// compared.
+///
+/// The renderer turns a path into a `LEFT JOIN` product rooted at a synthetic
+/// one-row table, which reproduces PocketBase's resolver joins (including the
+/// "all related values must match" semantics of non-`?` operators and the
+/// `NULL`-extended row used when a relation is empty) without touching the
+/// caller's `FROM` clause or producing duplicate rows.
+///
+/// Steps are de-duplicated by alias when several operands traverse the same
+/// path, so `author.name = author.email` compares fields of one related
+/// record (like PocketBase's shared join aliases).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RelationPath {
+    /// `LEFT JOIN` steps, in order, each targeting a unique alias.
+    pub joins: Vec<RelationJoin>,
+}
+
+impl RelationPath {
+    /// Creates a path from its join steps.
+    #[must_use]
+    pub fn new(joins: Vec<RelationJoin>) -> Self {
+        Self { joins }
+    }
+
+    /// Adds a join step.
+    #[must_use]
+    pub fn with_join(mut self, join: RelationJoin) -> Self {
+        self.joins.push(join);
+        self
+    }
+
+    /// Returns `true` when the path has no join steps.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.joins.is_empty()
+    }
+}
+
 /// A resolved operand: SQL text, its bound parameters and optional joins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedField {
@@ -71,6 +153,8 @@ pub struct ResolvedField {
     joins: Vec<Join>,
     multi_value: bool,
     null_fallback: NullFallback,
+    array_sql: Option<String>,
+    relation_path: Option<RelationPath>,
 }
 
 impl ResolvedField {
@@ -83,6 +167,8 @@ impl ResolvedField {
             joins: Vec::new(),
             multi_value: false,
             null_fallback: NullFallback::Auto,
+            array_sql: None,
+            relation_path: None,
         }
     }
 
@@ -130,6 +216,28 @@ impl ResolvedField {
         self
     }
 
+    /// Supplies a SQL expression that coerces this field to a JSON array.
+    ///
+    /// PocketBase guards multi-value columns with
+    /// `CASE WHEN json_valid(col) ... END` before `json_each`/`json_array_length`.
+    /// Setting this lets `:length` and `:each` use that expression while plain
+    /// comparisons keep using [`ResolvedField::sql`].
+    #[must_use]
+    pub fn with_array_sql(mut self, sql: impl Into<String>) -> Self {
+        self.array_sql = Some(sql.into());
+        self
+    }
+
+    /// Marks the field as the leaf of a correlated relation path.
+    ///
+    /// The comparison is rendered inside the path's join product; see
+    /// [`RelationPath`].
+    #[must_use]
+    pub fn with_relation_path(mut self, path: RelationPath) -> Self {
+        self.relation_path = Some(path);
+        self
+    }
+
     /// Returns the SQL expression.
     #[must_use]
     pub fn sql(&self) -> &str {
@@ -146,6 +254,18 @@ impl ResolvedField {
     #[must_use]
     pub fn joins(&self) -> &[Join] {
         &self.joins
+    }
+
+    /// Returns the JSON array coercion expression, when configured.
+    #[must_use]
+    pub fn array_sql(&self) -> Option<&str> {
+        self.array_sql.as_deref()
+    }
+
+    /// Returns the correlated relation path, when this field is a path leaf.
+    #[must_use]
+    pub fn relation_path(&self) -> Option<&RelationPath> {
+        self.relation_path.as_ref()
     }
 
     /// Returns `true` when the field holds a multi-value (JSON array) value.
