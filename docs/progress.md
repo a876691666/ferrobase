@@ -59,3 +59,16 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   commit `0cb10c9`.
 - Filter: fexpr lexer/parser/AST/macros and `Resolver`-driven SQL compiler
   with params/joins. 29 tests; commit `$(git rev-parse --short HEAD)`.
+
+## 2026-11-30 — Lane 6 (jobs) + M1 system bootstrap/realtime
+
+- Jobs: 5-field cron with PocketBase AND semantics, backup zip/VACUUM INTO/
+  restore, SMTP mailer, `_logs` store/retention. 108 tests; commit `b866362`.
+- System bootstrap: six bootstrap collections parsed from a real v0.42.3
+  instance, all tables/indexes created through `ferrobase-schema`; `_collections`
+  JSON (fields/indexes/rules/options) compares equal to Go after dropping
+  timestamps. 9 tables, `_superusers`/`users` columns match Go order.
+- Realtime endpoints: `GET /api/realtime` SSE headers/PB_CONNECT frame and
+  `POST /api/realtime` 204/400/404 envelopes match Go; valid subscribe tested
+  with a live SSE client. Commit `9c3998c`.
+- Full workspace tests pass.

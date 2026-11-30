@@ -53,6 +53,12 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `_collections` DDL + index | exact | exact | ✅ |
 | `_migrations` DDL | exact | exact | ✅ |
 | `POST /api/health` | `404` resource envelope | `404` resource envelope | ✅ |
+| Bootstrap tables | 9 tables (`_superusers`, `users`, ...) | 9 tables, same columns | ✅ |
+| `_collections` rows | 6 rows, JSON fields/indexes/options | equal (timestamps excluded) | ✅ |
+| `GET /api/realtime` | `200` SSE + `PB_CONNECT` | same headers/frame | ✅ |
+| `POST /api/realtime` valid | `204` empty | `204` empty | ✅ |
+| `POST /api/realtime` unknown id | `404` `Missing or invalid client id.` | same | ✅ |
+| `POST /api/realtime` blank id | `400` validation envelope | same | ✅ |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
@@ -64,8 +70,6 @@ Known **expected** differences at M0/M1:
   instead of PocketBase's `401`; M1 mounts the auth middleware and route.
 - Superuser-only health fields (`canBackup`, `realIP`, `possibleProxyHeader`)
   require auth (M3).
-- Go creates 8 additional system tables (`_superusers`, `_mfas`, `_otps`,
-  `_externalAuths`, `_authOrigins`, `users`, ...). M1 adds them.
 - Admin UI is mounted and byte-identical for the index/redirect/asset probes.
   Known gaps: no `Accept-Ranges`/`Range`/`ETag`/`Last-Modified` (the dashboard
   does not range-request), OS-dependent `.md` MIME in Go vs `text/markdown`,
@@ -81,7 +85,7 @@ Known **expected** differences at M0/M1:
 |---|---|---|---|
 | Bootstrap / lifecycle | `core/base.go`, `pocketbase.go` | `ferrobase-core` | M0 🟡 |
 | Health | `apis/health.go` | `ferrobase-api` | M0 ✅ |
-| Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 |
+| Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 🟡 (schema/bootstrap done; endpoints pending) |
 | Physical schema sync | `core/collection_record_table_sync.go` | `ferrobase-core` | M1 |
 | Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core` | M1 🟡 (model/storage done) |
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
@@ -92,7 +96,7 @@ Known **expected** differences at M0/M1:
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
 | Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
-| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 |
+| Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟡 (connect/subscribe done; record fan-out pending) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
