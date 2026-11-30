@@ -423,7 +423,7 @@ fn cut_str(value: &str, max: usize) -> String {
 ///
 /// Returns `None` for malformed escapes or non-UTF-8 output so callers can
 /// fall back to the raw URI, like PocketBase does.
-fn path_unescape(value: &str) -> Option<String> {
+pub(crate) fn path_unescape(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

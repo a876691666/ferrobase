@@ -77,6 +77,20 @@ impl ApiError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message, json!({}))
     }
 
+    /// PocketBase's default 429 payload (`TooManyRequestsError`).
+    ///
+    /// Go's `NewTooManyRequestsError("", ...)` normalizes the empty message to
+    /// `"Too Many Requests."` and serializes `data` as `{}` because the wrapped
+    /// error is not a validation error.
+    #[must_use]
+    pub fn too_many_requests() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too Many Requests.",
+            json!({}),
+        )
+    }
+
     /// Serializes the envelope.
     #[must_use]
     pub fn body(&self) -> Value {
