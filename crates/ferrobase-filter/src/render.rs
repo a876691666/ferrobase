@@ -400,7 +400,7 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 join.params = base.params.clone();
                 joins.push(join);
                 Ok(OperandSql {
-                    sql: format!("{}", quote_identifier(&alias)) + ".value",
+                    sql: quote_identifier(&alias).to_string() + ".value",
                     params: Vec::new(),
                     null_fallback: base.null_fallback,
                     multi_value: true,
@@ -1031,8 +1031,8 @@ fn relation_not_exists(product: &str, joins: &[RelationJoin], body: Frag) -> Fra
 /// Replaces every quoted occurrence of `old` with `new`.
 fn rename_quoted_alias(sql: &str, old: &str, new: &str) -> String {
     sql.replace(
-        &format!("{}", quote_identifier(old)),
-        &format!("{}", quote_identifier(new)),
+        &quote_identifier(old).to_string(),
+        &quote_identifier(new).to_string(),
     )
 }
 
