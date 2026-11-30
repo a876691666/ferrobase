@@ -15,7 +15,7 @@ use ferrobase_db::Database;
 pub const SETTINGS_KEY: &str = "settings";
 
 /// Top-level settings object.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Optional superuser IP allowlist (CIDR or plain IP).
@@ -39,22 +39,6 @@ pub struct Settings {
     pub batch: BatchConfig,
     /// Logs configuration.
     pub logs: LogsConfig,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            superuser_ips: Vec::new(),
-            smtp: SmtpConfig::default(),
-            backups: BackupsConfig::default(),
-            s3: S3Config::default(),
-            meta: MetaConfig::default(),
-            rate_limits: RateLimitsConfig::default(),
-            trusted_proxy: TrustedProxyConfig::default(),
-            batch: BatchConfig::default(),
-            logs: LogsConfig::default(),
-        }
-    }
 }
 
 /// SMTP configuration.
@@ -97,7 +81,7 @@ impl Default for SmtpConfig {
 }
 
 /// S3 configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct S3Config {
     /// Enable S3 storage.
@@ -117,20 +101,6 @@ pub struct S3Config {
     /// Use path-style addressing.
     #[serde(rename = "forcePathStyle")]
     pub force_path_style: bool,
-}
-
-impl Default for S3Config {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            access_key: String::new(),
-            secret: String::new(),
-            force_path_style: false,
-        }
-    }
 }
 
 /// Backup configuration.
@@ -194,7 +164,7 @@ impl Default for MetaConfig {
 }
 
 /// One rate limit rule.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimitRule {
     /// Label (tag, path, or path prefix).
@@ -206,17 +176,6 @@ pub struct RateLimitRule {
     /// Max requests per window.
     #[serde(rename = "maxRequests")]
     pub max_requests: i64,
-}
-
-impl Default for RateLimitRule {
-    fn default() -> Self {
-        Self {
-            label: String::new(),
-            audience: String::new(),
-            duration: 0,
-            max_requests: 0,
-        }
-    }
 }
 
 /// Rate limiting configuration.
@@ -268,7 +227,7 @@ impl Default for RateLimitsConfig {
 }
 
 /// Trusted proxy configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrustedProxyConfig {
     /// Explicit trusted headers.
@@ -276,15 +235,6 @@ pub struct TrustedProxyConfig {
     /// Use the left-most IP from trusted headers.
     #[serde(rename = "useLeftmostIP")]
     pub use_leftmost_ip: bool,
-}
-
-impl Default for TrustedProxyConfig {
-    fn default() -> Self {
-        Self {
-            headers: Vec::new(),
-            use_leftmost_ip: false,
-        }
-    }
 }
 
 /// Batch endpoint configuration.

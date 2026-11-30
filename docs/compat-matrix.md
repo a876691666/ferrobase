@@ -64,6 +64,8 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `PATCH /api/settings` | `200`, partial merge/persist | same | ✅ |
 | `GET /api/collections` (superuser) | paginated envelope + 6 items | equal (timestamps excluded) | ✅ |
 | `/api/collections` CRUD | create/view/update/delete/truncate | works | 🟡 basic parity |
+| Records list/create/view/patch/delete | paginated + filter/sort/rules | works | 🟡 basic parity |
+| Guest `users` records list | `200` empty envelope | same | ✅ |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
@@ -95,7 +97,7 @@ Known **expected** differences at M0/M1:
 | Settings | `apis/settings.go`, `core/settings_model.go` | `ferrobase-core` | M1 🟡 (GET/PATCH done; test endpoints pending) |
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
-| Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 |
+| Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
 | Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter` | M2 |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 |

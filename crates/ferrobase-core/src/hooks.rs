@@ -19,6 +19,7 @@ pub struct Handler<E> {
     pub func: Arc<dyn Fn(&mut E) -> Result<()> + Send + Sync>,
 }
 
+#[allow(clippy::derivable_impls)]
 impl<E> Clone for Handler<E> {
     fn clone(&self) -> Self {
         Self {

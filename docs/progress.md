@@ -86,3 +86,16 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Per-instance auth token secrets are generated on fresh bootstrap instead of
   reusing fixture secrets.
 - Commits `1d4779a` (auth/settings) and `7f7456b` (collections).
+
+## 2026-11-30 — M2 records CRUD (basic)
+
+- `/api/collections/{collection}/records` list/create and `/{id}`
+  view/update/delete; page/perPage, sort, filter DSL, list/view/update/delete
+  rules, superuser bypass, schema value validation, generated ids and
+  autodate timestamps.
+- Live Go/Rust comparison: create/view/patch/filter/sort/delete envelopes and
+  field values matched; guest `users` list returned the same empty envelope;
+  list items now include `collectionId`/`collectionName` like PocketBase.
+- Full workspace tests pass.
+- Known gaps: relation expand, `@request.body` rules, unique/relation checks,
+  create/update rule nuances, file fields (next).
