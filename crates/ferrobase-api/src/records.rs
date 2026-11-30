@@ -32,6 +32,9 @@ const REQUEST_CONTEXT_DEFAULT: &str = "default";
 const REQUEST_CONTEXT_EXPAND: &str = "expand";
 /// Go's `RequestInfoContextRealtime`: set for realtime subscription checks.
 const REQUEST_CONTEXT_REALTIME: &str = "realtime";
+/// Go's `RequestInfoContextProtectedFile`: set when a protected file's
+/// `viewRule` is evaluated (`apis/file.go`).
+pub(crate) const REQUEST_CONTEXT_PROTECTED_FILE: &str = "protectedFile";
 
 /// Go's default client-filter error message.
 ///

@@ -9,8 +9,11 @@
 //! The token is signed like any other record token, with the *file-token*
 //! secret: `record.tokenKey() + collection.fileToken.secret`.
 //!
-//! [`file_token_authorizes`] is the pure part of PocketBase's check; the rule
-//! evaluation itself belongs to the integration layer.
+//! The token does **not** authorize a specific record id: Go loads the token's
+//! record as `requestInfo.Auth` and evaluates the *target* record's `viewRule`,
+//! so one token can open any protected file its record may view. The rule
+//! evaluation belongs to the integration layer; [`file_token_authorizes`] is
+//! only a pure claims-subject predicate for callers that need that check.
 
 use std::time::Duration;
 
