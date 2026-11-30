@@ -25,7 +25,8 @@
 //! [`SafeFileOptions`] so the API layer can be exercised by tests against a
 //! local mock server without ever touching the public network.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_files::mime;
@@ -185,8 +186,18 @@ async fn download(
     original_name: &str,
 ) -> Result<DownloadedFile, SafeFileError> {
     // Redirects are handled manually so that every hop can be validated.
+    //
+    // The custom DNS resolver validates the addresses at *connect* time. The
+    // pre-resolution in `validate_target` alone is a time-of-check/time-of-use
+    // race: a hostile authoritative DNS server can answer the pre-check with a
+    // public address and the actual connection attempt with an internal one
+    // (DNS rebinding, finding F8). Requiring the connection's own resolution to
+    // pass `check_ip` closes that window.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver {
+            allow_private_hosts: options.allow_private_hosts,
+        }))
         .build()
         .map_err(|error| SafeFileError::Request(error.to_string()))?;
 
@@ -266,6 +277,43 @@ async fn download(
             original_name: original_name.to_owned(),
             content_type,
         });
+    }
+}
+
+/// DNS resolver that applies [`check_ip`] to the addresses actually used for
+/// the connection.
+///
+/// This is deliberately separate from the pre-flight [`validate_target`] check:
+/// validating only the pre-flight lookup leaves a DNS-rebinding window between
+/// that lookup and the HTTP client's own lookup (finding F8). reqwest resolves
+/// through this resolver immediately before dialing, so an internal address can
+/// never be connected to even when the two lookups return different answers.
+#[derive(Debug, Clone)]
+struct SafeDnsResolver {
+    allow_private_hosts: bool,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_private_hosts = self.allow_private_hosts;
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(format!("host {host:?} resolved to no addresses").into());
+            }
+            if !allow_private_hosts {
+                for address in &resolved {
+                    check_ip(address.ip()).map_err(
+                        |error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) },
+                    )?;
+                }
+            }
+            Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -531,5 +579,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, SafeFileError::Empty), "{error}");
+    }
+
+    /// Finding F8: the connect-time resolver (the one reqwest actually dials
+    /// through) must reject private/loopback answers, so a second DNS answer
+    /// that differs from the pre-flight lookup cannot reach the internal
+    /// network (DNS rebinding).
+    #[tokio::test]
+    async fn connect_time_dns_resolver_rejects_private_addresses() {
+        use std::str::FromStr;
+
+        use reqwest::dns::Resolve;
+
+        let resolver = SafeDnsResolver {
+            allow_private_hosts: false,
+        };
+        let name = reqwest::dns::Name::from_str("localhost").expect("name");
+        assert!(
+            resolver.resolve(name).await.is_err(),
+            "the connect-time resolver must reject a loopback DNS answer"
+        );
+
+        // The narrow test-only escape hatch still works for mock servers.
+        let resolver = SafeDnsResolver {
+            allow_private_hosts: true,
+        };
+        let name = reqwest::dns::Name::from_str("localhost").expect("name");
+        let addresses = resolver.resolve(name).await.expect("allowed");
+        assert!(
+            addresses
+                .into_iter()
+                .all(|address| address.ip().is_loopback())
+        );
     }
 }

@@ -885,6 +885,9 @@ async fn update_auth_record(
     assignments: Vec<(&str, SqlValue)>,
 ) -> Result<(), String> {
     let table = quote_identifier(&collection.name);
+    // Go's OTP hook deletes every pending OTP of the record as soon as
+    // `tokenKey` changes (password reset / verification / email change).
+    let rotates_token_key = assignments.iter().any(|(column, _)| *column == "tokenKey");
     let sets = assignments
         .iter()
         .map(|(column, _)| format!("`{column}` = ?"))
@@ -893,9 +896,21 @@ async fn update_auth_record(
     let sql = format!("UPDATE {table} SET {sets} WHERE `id` = ?");
     let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
     values.push(SqlValue::Text(record_id.to_owned()));
+    let otp_collection_id = collection.id.clone();
+    let otp_record_id = record_id.to_owned();
     let result = app
         .db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            if rotates_token_key {
+                crate::records::delete_otps_for_record_conn(
+                    conn,
+                    &otp_collection_id,
+                    &otp_record_id,
+                )?;
+            }
+            Ok(())
+        })
         .await
         .map(|_| ());
     if result.is_ok() {
@@ -1297,6 +1312,44 @@ mod tests {
         crate::auth::load_token_key(app, &collection, id)
             .await
             .expect("token key")
+    }
+
+    /// Seeds a pending `_otps` row so token-key rotation tests can assert it is
+    /// deleted (finding F4).
+    async fn seed_otp(app: &App, collection_name: &str, record_id: &str) {
+        let collection = app.collection(collection_name).expect("collection");
+        let collection_id = collection.id.clone();
+        let record_id = record_id.to_owned();
+        let otp_id = ferrobase_auth::random::random_string(15);
+        let now = now_timestamp();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "INSERT INTO `_otps`
+                        (id, collectionRef, recordRef, password, sentTo, created, updated)
+                     VALUES (?1, ?2, ?3, '', '', ?4, ?4)",
+                    rusqlite::params![otp_id, collection_id, record_id, now],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed otp");
+    }
+
+    async fn otp_count_for_record(app: &App, collection_name: &str, record_id: &str) -> i64 {
+        let collection = app.collection(collection_name).expect("collection");
+        let collection_id = collection.id.clone();
+        let record_id = record_id.to_owned();
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM `_otps` WHERE collectionRef = ?1 AND recordRef = ?2",
+                    rusqlite::params![collection_id, record_id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("otp count")
     }
 
     fn secret_for(collection: &Collection, kind: TokenType) -> String {
@@ -2185,6 +2238,8 @@ mod tests {
         let user_id =
             seed_auth_record(&app, "users", "test@example.com", false, "1234567890").await;
         let before = token_key(&app, "users", &user_id).await;
+        seed_otp(&app, "users", &user_id).await;
+        assert_eq!(otp_count_for_record(&app, "users", &user_id).await, 1);
 
         let token = sign_claims(
             &app,
@@ -2204,6 +2259,11 @@ mod tests {
         assert!(verified(&app, "users", &user_id).await);
         let after = token_key(&app, "users", &user_id).await;
         assert_ne!(before, after, "random password must rotate tokenKey");
+        assert_eq!(
+            otp_count_for_record(&app, "users", &user_id).await,
+            0,
+            "rotating tokenKey must delete every pending OTP of the record (F4)"
+        );
 
         let (status, body, _) = post(
             &router,

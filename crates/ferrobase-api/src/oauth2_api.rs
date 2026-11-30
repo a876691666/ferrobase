@@ -44,8 +44,12 @@
 //! * **`state` is not a CSRF token in the auth endpoint**, exactly like
 //!   PocketBase: it is bound to the realtime subscription client by the redirect
 //!   relay. PKCE is forwarded as the `code_verifier` token-endpoint parameter.
-//! * **MFA challenge is not implemented** (auth-with-password/OTP have the same
-//!   limitation in this codebase): the response is always the token envelope.
+//! * **MFA is enforced.** Like Go's `recordAuthResponse`, `auth-with-oauth2`
+//!   runs `checkMFA` with `authMethod = oauth2` after the `authRule` check: the
+//!   first factor answers `401 {"mfaId":"..."}` and the client must repeat the
+//!   flow through a *different* enabled method (password/OTP) with that
+//!   `mfaId`. OAuth2 itself can also complete an MFA session started by
+//!   password/OTP.
 //! * **No transaction wrapper.** PocketBase runs the record upsert in a
 //!   transaction; the sequential statements below are idempotent enough for a
 //!   single-process SQLite deployment but are not atomic.
@@ -56,6 +60,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -561,43 +566,116 @@ impl ReqwestOAuth2Client {
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
     }
+}
 
-    async fn fetch_github_email(access_token: &str) -> Option<String> {
-        let response = Self::http()
-            .get("https://api.github.com/user/emails")
-            .bearer_auth(access_token)
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let emails: Value = response.json().await.ok()?;
-        let emails = emails.as_array()?;
-        emails
+/// Response shape of a provider's account-email list endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmailListStyle {
+    /// GitHub/Gitea: `[{email, verified, primary}]`.
+    VerifiedPrimaryArray,
+    /// Bitbucket: `{values: [{email, is_primary, is_confirmed}]}`.
+    BitbucketValues,
+    /// Gitee: `[{email, state, scope: [...]}]`.
+    GiteeConfirmedPrimary,
+}
+
+/// Resolves the account-email endpoint for a provider whose user-info email
+/// must not be trusted directly (finding F2).
+fn email_endpoint(provider: &OAuth2Provider) -> Option<(String, EmailListStyle)> {
+    let base = provider.user_info_url.trim_end_matches('/');
+    Some(match provider.name.as_str() {
+        "github" | "gitea" => (
+            format!("{base}/emails"),
+            EmailListStyle::VerifiedPrimaryArray,
+        ),
+        "bitbucket" => (format!("{base}/emails"), EmailListStyle::BitbucketValues),
+        "gitee" => (
+            "https://gitee.com/api/v5/emails".to_owned(),
+            EmailListStyle::GiteeConfirmedPrimary,
+        ),
+        _ => return None,
+    })
+}
+
+/// Fetches the verified **primary** account email.
+///
+/// Mirrors Go's `fetchVerifiedPrimaryEmail` / `fetchPrimaryEmail` helpers: an
+/// accessible endpoint that returns no matching address yields `None` (the
+/// email is optional), and non-success responses are ignored.
+async fn fetch_verified_primary_email(
+    client: &reqwest::Client,
+    endpoint: &str,
+    access_token: &str,
+    style: EmailListStyle,
+) -> Option<String> {
+    let response = client
+        .get(endpoint)
+        .bearer_auth(access_token)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().await.ok()?;
+
+    match style {
+        EmailListStyle::VerifiedPrimaryArray => payload
+            .as_array()?
             .iter()
             .find(|email| {
                 email
-                    .get("primary")
+                    .get("verified")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                     && email
-                        .get("verified")
+                        .get("primary")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
-            })
-            .or_else(|| {
-                emails.iter().find(|email| {
-                    email
-                        .get("verified")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                })
             })
             .and_then(|email| email.get("email"))
             .and_then(Value::as_str)
-            .map(str::to_owned)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned),
+        EmailListStyle::BitbucketValues => payload
+            .get("values")?
+            .as_array()?
+            .iter()
+            .find(|email| {
+                email
+                    .get("is_confirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && email
+                        .get("is_primary")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .and_then(|email| email.get("email"))
+            .and_then(Value::as_str)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned),
+        EmailListStyle::GiteeConfirmedPrimary => payload
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                let confirmed = entry.get("state").and_then(Value::as_str) == Some("confirmed");
+                let primary = entry
+                    .get("scope")
+                    .and_then(Value::as_array)
+                    .is_some_and(|scopes| {
+                        scopes.iter().any(|scope| scope.as_str() == Some("primary"))
+                    });
+                let email = entry
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                confirmed && primary && looks_like_email(email)
+            })
+            .and_then(|entry| entry.get("email"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -680,11 +758,33 @@ impl OAuth2Client for ReqwestOAuth2Client {
             };
 
             let mut user = map_user_info(&provider.name, &body, token);
-            if user.email.is_empty()
-                && provider.name == "github"
-                && let Some(email) = Self::fetch_github_email(&token.access_token).await
-            {
-                user.email = email;
+            // GitHub/Bitbucket/Gitea always re-fetch the verified primary email
+            // (the userinfo email is untrusted); Gitee only does so when its
+            // public primary email is missing/invalid.
+            if let Some((endpoint, style)) = email_endpoint(provider) {
+                match provider_email_trust(&provider.name) {
+                    Some(EmailTrust::FetchedVerifiedPrimary) => {
+                        user.email = fetch_verified_primary_email(
+                            Self::http(),
+                            &endpoint,
+                            &token.access_token,
+                            style,
+                        )
+                        .await
+                        .unwrap_or_default();
+                    }
+                    Some(EmailTrust::GiteePublic) if user.email.is_empty() => {
+                        user.email = fetch_verified_primary_email(
+                            Self::http(),
+                            &endpoint,
+                            &token.access_token,
+                            style,
+                        )
+                        .await
+                        .unwrap_or_default();
+                    }
+                    _ => {}
+                }
             }
             if user.id.is_empty() {
                 return Err("missing OAuth2 user id".to_owned());
@@ -726,8 +826,34 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         .cloned()
         .unwrap_or_default();
 
-    let sources: Vec<&Map<String, Value>> =
-        vec![&nested, &kakao_profile, &kakao, &raw_user, &claims];
+    // Provider profiles are not uniformly flat: monday/linear/patreon nest the
+    // profile under `data.*`, so expose those objects as additional sources.
+    let data_me = body
+        .pointer("/data/me")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let data_viewer = body
+        .pointer("/data/viewer")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let data_attributes = body
+        .pointer("/data/attributes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let sources: Vec<&Map<String, Value>> = vec![
+        &data_me,
+        &data_viewer,
+        &data_attributes,
+        &nested,
+        &kakao_profile,
+        &kakao,
+        &raw_user,
+        &claims,
+    ];
 
     let find = |keys: &[&str]| -> String {
         for map in &sources {
@@ -775,11 +901,41 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         "avatar",
         "picture",
     ]);
-    let email = find(&["email", "emailAddress", "account_email", "mail"]);
+    let mut email = find(&["email", "emailAddress", "account_email", "mail"]);
+    // Providers whose user-info payload names the email differently.
+    if email.is_empty() {
+        match provider {
+            // Box returns the account email as `login`.
+            "box" => email = find(&["login"]),
+            // Yandex returns the primary address as `default_email`.
+            "yandex" => email = find(&["default_email"]),
+            // X/Twitter returns the confirmed address as `confirmed_email`.
+            "twitter" => email = find(&["confirmed_email"]),
+            // Twitch wraps the profile in a one-element `data` array.
+            "twitch" => {
+                if let Some(value) = body.pointer("/data/0/email").and_then(Value::as_str) {
+                    email = value.to_owned();
+                }
+            }
+            // Notion exposes it on the bot owner person object.
+            "notion" => {
+                if let Some(value) = body
+                    .pointer("/bot/owner/user/person/email")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    email = value.to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
     // Provider email trust rules. PocketBase only takes the email from the
-    // provider response when the provider explicitly reports it as verified for
-    // the providers that expose such a flag; accepting it unconditionally is an
-    // account-takeover vector (blocker AUTH-10).
+    // provider response when the provider explicitly reports it as verified (or
+    // when the provider is known to only return the account's own address);
+    // accepting an unverified email from an unknown provider is an
+    // account-takeover vector (blocker AUTH-10 / finding F2), so the default
+    // for providers without an explicit rule is **deny**.
     let email = trusted_provider_email(provider, &email, &sources, body);
 
     // Facebook and a few other providers return the avatar as
@@ -815,6 +971,72 @@ fn string_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
+/// How a bundled provider's email may be trusted.
+///
+/// Every upstream provider is listed explicitly: there is deliberately **no
+/// default-trust** arm. A provider missing from [`provider_email_trust`] (an
+/// older/newer name, an extension, or garbage from a hand-crafted collection
+/// config) yields an empty email, which fails record validation instead of
+/// allowing an attacker to claim an existing local account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmailTrust {
+    /// The provider reports the address as verified under one of these keys
+    /// (`email_verified`, Discord's `verified`, ...).
+    VerifiedFlag(&'static [&'static str]),
+    /// Kakao requires both `is_email_valid` and `is_email_verified`.
+    Kakao,
+    /// GitLab only returns the address after the account was confirmed.
+    GitLabConfirmed,
+    /// Patreon's `data.attributes.is_email_verified`.
+    Patreon,
+    /// The provider only returns the account's own address (documented by Go's
+    /// provider implementation), so the value is trusted as-is.
+    ProviderGuaranteed,
+    /// The user-info email is ignored; the verified primary address must be
+    /// fetched from the provider's `/emails` endpoint.
+    FetchedVerifiedPrimary,
+    /// Gitee returns the public primary email; it is trusted only when it is a
+    /// syntactically valid address, otherwise the confirmed primary is fetched.
+    GiteePublic,
+}
+
+/// Per-provider email trust policy.
+///
+/// Mirrors PocketBase v0.42.3 `tools/auth/*.go`. Keep this exhaustive: the
+/// fallback is **deny** (finding F2).
+fn provider_email_trust(provider: &str) -> Option<EmailTrust> {
+    Some(match provider {
+        // OIDC-family and every provider whose payload carries a flat
+        // `email_verified` boolean.
+        "oidc" | "oidc2" | "oidc3" | "google" | "apple" | "livechat" => {
+            EmailTrust::VerifiedFlag(&["email_verified"])
+        }
+        // Discord returns a flat `email` + `verified` flag.
+        "discord" => EmailTrust::VerifiedFlag(&["verified"]),
+        // monday.com: `data.me.is_verified`.
+        "monday" => EmailTrust::VerifiedFlag(&["is_verified"]),
+        // WakaTime: `data.is_email_confirmed`.
+        "wakatime" => EmailTrust::VerifiedFlag(&["is_email_confirmed"]),
+        "kakao" => EmailTrust::Kakao,
+        "gitlab" => EmailTrust::GitLabConfirmed,
+        "patreon" => EmailTrust::Patreon,
+        // Go always re-fetches the verified primary address for these.
+        "github" | "bitbucket" | "gitea" => EmailTrust::FetchedVerifiedPrimary,
+        "gitee" => EmailTrust::GiteePublic,
+        // Go trusts the provider payload as-is for these providers: the
+        // endpoint only exposes the authenticated account's own address.
+        "box" | "facebook" | "linear" | "mailcow" | "microsoft" | "notion" | "twitch"
+        | "twitter" | "yandex" => EmailTrust::ProviderGuaranteed,
+        // Providers whose PocketBase implementation never maps an email. A
+        // userinfo `email` claim from them must not be trusted.
+        "instagram2" | "lark" | "planningcenter" | "spotify" | "strava" | "trakt" | "vk" => {
+            return None;
+        }
+        // Unknown provider: deny.
+        _ => return None,
+    })
+}
+
 /// Applies PocketBase's per-provider email trust rules to a mapped email.
 ///
 /// Go's providers only copy the email into `AuthUser.Email` when the provider
@@ -833,34 +1055,31 @@ fn trusted_provider_email(
         return String::new();
     }
 
-    let verified_flag = |key: &str| sources.iter().any(|source| truthy(source.get(key)));
+    let verified_flag = |keys: &[&str]| {
+        sources
+            .iter()
+            .any(|source| keys.iter().any(|key| truthy(source.get(*key))))
+    };
 
-    let trusted = match provider {
-        // `oidc`, `oidc2`, `oidc3`, Google, Apple and LiveChat only set the
-        // email when `email_verified` is truthy.
-        "oidc" | "oidc2" | "oidc3" | "google" | "apple" | "livechat" => {
-            verified_flag("email_verified")
-        }
-        "kakao" => {
-            let account = body.get("kakao_account");
-            account.is_some_and(|account| {
-                truthy(account.get("is_email_valid")) && truthy(account.get("is_email_verified"))
-            })
-        }
-        // Go's GitHub provider ignores the userinfo email and always re-fetches
-        // the verified primary address from `/user/emails`.
-        "github" => false,
-        // GitLab only uses the email when `confirmed_at` is a valid timestamp.
-        "gitlab" => body
+    let trusted = match provider_email_trust(provider) {
+        None => false,
+        Some(EmailTrust::VerifiedFlag(keys)) => verified_flag(keys),
+        Some(EmailTrust::Kakao) => body.get("kakao_account").is_some_and(|account| {
+            truthy(account.get("is_email_valid")) && truthy(account.get("is_email_verified"))
+        }),
+        Some(EmailTrust::GitLabConfirmed) => body
             .get("confirmed_at")
             .and_then(Value::as_str)
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
             .is_some_and(|value| value.timestamp() != 0),
-        // Patreon nests the flag under `data.attributes`.
-        "patreon" => body
+        Some(EmailTrust::Patreon) => body
             .pointer("/data/attributes/is_email_verified")
             .is_some_and(|value| truthy(Some(value))),
-        _ => true,
+        Some(EmailTrust::ProviderGuaranteed) => true,
+        // The userinfo value is discarded; `fetch_user` replaces it with the
+        // verified primary address from the provider's `/emails` endpoint.
+        Some(EmailTrust::FetchedVerifiedPrimary) => false,
+        Some(EmailTrust::GiteePublic) => looks_like_email(email),
     };
 
     if trusted {
@@ -868,6 +1087,18 @@ fn trusted_provider_email(
     } else {
         String::new()
     }
+}
+
+/// Minimal email-shape check used for Gitee's public email (Go validates it
+/// with `is.EmailFormat` before trusting it, otherwise it fetches `/emails`).
+fn looks_like_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !value.chars().any(char::is_whitespace)
 }
 
 /// `spf13/cast.ToBool` for JSON values.
@@ -974,6 +1205,10 @@ pub(crate) async fn with_oauth2(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    // Go's `checkMFA` reads `mfaId` from the query string first and only then
+    // from the JSON body; capture the query string before the request body is
+    // consumed below.
+    let query_mfa_id = query_param(&request, "mfaId");
 
     let Some(body_object) = crate::request_body::read_object(request).await else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
@@ -1175,6 +1410,34 @@ pub(crate) async fn with_oauth2(
     .await
     {
         return error.into_response();
+    }
+
+    // MFA: Go's `recordAuthResponse` runs the same `checkMFA` state machine for
+    // OAuth2 (`authMethod = oauth2`). The first factor creates an `_mfas`
+    // session and answers `401 {"mfaId"}`; the second factor must use a
+    // different method, and reusing OAuth2 is rejected. This check must run
+    // before the token is issued and before the login alert is tracked.
+    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body_object) {
+        Ok(mfa_id) => mfa_id,
+        Err(error) => return error.into_response(),
+    };
+    match crate::mfa_api::check_mfa(
+        &app,
+        &collection,
+        &record_id,
+        ferrobase_auth::mfa::MFA_METHOD_OAUTH2,
+        mfa_id.as_deref(),
+        internal_auth.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(mfa_id)) => {
+            // PocketBase writes the MFA response eagerly and aborts the auth
+            // response, so the body contains *only* the `mfaId` field.
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error.into_response(),
     }
 
     // Login alert for OAuth2 auth (`authMethod = oauth2` in Go).
@@ -1960,6 +2223,199 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    /// Enables MFA on the `users` collection (password + OAuth2 are already
+    /// enabled, satisfying PocketBase's ">= 2 auth methods" rule).
+    async fn enable_users_mfa(app: &App) {
+        let mut collection = (*app.collection("users").expect("users")).clone();
+        let old = collection.clone();
+        collection
+            .options
+            .as_auth_mut()
+            .expect("auth options")
+            .mfa
+            .enabled = true;
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("enable mfa");
+    }
+
+    /// Seeds an auth record with a known password (bypassing the create API,
+    /// which would require `passwordConfirm`).
+    async fn seed_user(app: &App, id: &str, email: &str, password: &str) {
+        let collection = app.collection("users").expect("users");
+        let hash = ferrobase_auth::password::hash_password(password).expect("hash");
+        let token_key = ferrobase_auth::random::random_string(50);
+        let now = crate::records::now_timestamp();
+        let sql = format!(
+            "INSERT INTO {} (`id`, `password`, `tokenKey`, `email`, `emailVisibility`, `verified`, `created`, `updated`)
+             VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
+            quote_identifier(&collection.name)
+        );
+        let id = id.to_owned();
+        let email = email.to_owned();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(&sql, rusqlite::params![id, hash, token_key, email, now])?;
+                Ok(())
+            })
+            .await
+            .expect("seed user");
+    }
+
+    fn mfa_id_from(body: &Value) -> String {
+        body["mfaId"]
+            .as_str()
+            .expect("mfaId in 401 response")
+            .to_owned()
+    }
+
+    /// Mobile/desktop field bug F1: OAuth2 logins completely bypassed MFA.
+    /// The first OAuth2 factor must answer `401 {"mfaId"}` and a *different*
+    /// method (password) must consume the session.
+    #[tokio::test]
+    async fn oauth2_login_requires_mfa_and_completes_with_password() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        enable_users_mfa(&app).await;
+        seed_user(&app, "mfa-user-0000001", "mfa@example.com", "secret1234").await;
+
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("mfa-provider-1", "mfa@example.com", "MFA User")),
+            ..MockState::default()
+        });
+
+        // First factor: OAuth2 alone is not enough.
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-mfa-1"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        let body = body.expect("401 body");
+        assert_eq!(body.as_object().map(Map::len), Some(1), "{body:?}");
+        let mfa_id = mfa_id_from(&body);
+
+        // Second factor: password + mfaId completes the auth.
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &json!({
+                "identity": "mfa@example.com",
+                "password": "secret1234",
+                "mfaId": mfa_id,
+            })
+            .to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("auth body");
+        assert_eq!(body["record"]["email"], json!("mfa@example.com"));
+        assert!(
+            body["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+    }
+
+    /// OAuth2 is a distinct MFA method: reusing it for the second factor must be
+    /// rejected exactly like password/OTP (`checkMFA` "same method" branch).
+    ///
+    /// Also verifies that OAuth2 can complete an MFA session started by the
+    /// password method.
+    #[tokio::test]
+    async fn oauth2_mfa_rejects_same_method_and_completes_password_session() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        enable_users_mfa(&app).await;
+        seed_user(&app, "mfa-user-0000002", "mfa2@example.com", "secret1234").await;
+
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user(
+                "mfa-provider-2",
+                "mfa2@example.com",
+                "MFA User 2",
+            )),
+            ..MockState::default()
+        });
+
+        // Start with OAuth2, then repeat OAuth2: same-method rejection.
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-mfa-2"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        let mfa_id = mfa_id_from(&body.expect("401 body"));
+
+        let same_method = json!({
+            "provider": "github",
+            "code": "code-mfa-2b",
+            "codeVerifier": "verifier-123",
+            "redirectURL": "https://app.example.com/api/oauth2-redirect",
+            "mfaId": mfa_id,
+        })
+        .to_string();
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &same_method,
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            body.expect("error body")["message"],
+            json!("A different authentication method is required.")
+        );
+
+        // Start with password, then complete with OAuth2 (query `mfaId`).
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &json!({"identity": "mfa2@example.com", "password": "secret1234"}).to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        let mfa_id = mfa_id_from(&body.expect("401 body"));
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            &format!("/api/collections/users/auth-with-oauth2?mfaId={mfa_id}"),
+            "application/json",
+            &auth_body("github", "code-mfa-2c"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body.expect("auth body")["record"]["email"],
+            json!("mfa2@example.com")
+        );
     }
 
     // -- avatar download helpers -----------------------------------------
@@ -3482,11 +3938,228 @@ mod tests {
             ""
         );
 
-        // GitHub ignores the userinfo email entirely (it re-fetches the
-        // verified primary address from `/user/emails`).
+        // GitHub/Bitbucket/Gitea ignore the userinfo email entirely (they
+        // re-fetch the verified primary address from `/emails`).
+        for provider in ["github", "bitbucket", "gitea"] {
+            assert_eq!(
+                email(provider, &json!({"id": 1, "email": "a@example.com"})),
+                "",
+                "{provider} must ignore the userinfo email"
+            );
+        }
+
+        // Discord trusts a flat `email` only when `verified` is truthy.
         assert_eq!(
-            email("github", &json!({"id": 1, "email": "a@example.com"})),
+            email(
+                "discord",
+                &json!({"id": "1", "email": "a@example.com", "verified": false})
+            ),
             ""
+        );
+        assert_eq!(
+            email(
+                "discord",
+                &json!({"id": "1", "email": "a@example.com", "verified": true})
+            ),
+            "a@example.com"
+        );
+
+        // monday.com nests both the address and the flag under `data.me`.
+        assert_eq!(
+            email(
+                "monday",
+                &json!({"data": {"me": {"email": "a@example.com", "is_verified": false}}})
+            ),
+            ""
+        );
+        assert_eq!(
+            email(
+                "monday",
+                &json!({"data": {"me": {"email": "a@example.com", "is_verified": true}}})
+            ),
+            "a@example.com"
+        );
+
+        // WakaTime nests `is_email_confirmed` under `data`.
+        assert_eq!(
+            email(
+                "wakatime",
+                &json!({"data": {"email": "a@example.com", "is_email_confirmed": false}})
+            ),
+            ""
+        );
+        assert_eq!(
+            email(
+                "wakatime",
+                &json!({"data": {"email": "a@example.com", "is_email_confirmed": true}})
+            ),
+            "a@example.com"
+        );
+
+        // Provider-specific email keys are mapped before the trust gate.
+        assert_eq!(
+            email("box", &json!({"id": "1", "login": "a@example.com"})),
+            "a@example.com"
+        );
+        assert_eq!(
+            email(
+                "yandex",
+                &json!({"id": "1", "default_email": "a@example.com"})
+            ),
+            "a@example.com"
+        );
+        assert_eq!(
+            email(
+                "twitter",
+                &json!({"data": {"id": "1", "confirmed_email": "a@example.com"}})
+            ),
+            "a@example.com"
+        );
+        assert_eq!(
+            email(
+                "twitch",
+                &json!({"data": [{"id": "1", "email": "a@example.com"}]})
+            ),
+            "a@example.com"
+        );
+        assert_eq!(
+            email(
+                "notion",
+                &json!({"bot": {"owner": {"user": {"person": {"email": "a@example.com"}}}}})
+            ),
+            "a@example.com"
+        );
+
+        // `gitee` trusts a syntactically valid public primary email only.
+        assert_eq!(
+            email("gitee", &json!({"id": 1, "email": "not-an-email"})),
+            ""
+        );
+        assert_eq!(
+            email("gitee", &json!({"id": 1, "email": "a@example.com"})),
+            "a@example.com"
+        );
+
+        // Unknown/unmapped providers are denied by default (finding F2).
+        for provider in ["myspace", "lark", "spotify", "strava", "trakt", "vk", ""] {
+            assert_eq!(
+                email(provider, &json!({"id": "1", "email": "a@example.com"})),
+                "",
+                "{provider:?} must not trust an unverified userinfo email"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bundled_provider_has_an_explicit_email_trust_policy() {
+        for provider in ferrobase_auth::oauth2::names() {
+            assert!(
+                provider_email_trust(provider).is_some()
+                    || matches!(
+                        provider,
+                        "instagram2"
+                            | "lark"
+                            | "planningcenter"
+                            | "spotify"
+                            | "strava"
+                            | "trakt"
+                            | "vk"
+                    ),
+                "{provider} needs an explicit email trust rule"
+            );
+        }
+    }
+
+    /// Builds a provider whose user-info endpoint points at a local mock.
+    fn mock_provider(name: &str, user_info_url: String) -> OAuth2Provider {
+        let mut config = github_config();
+        config.name = name.to_owned();
+        config.user_info_url = user_info_url;
+        provider_from_config(&config).expect("provider")
+    }
+
+    /// Real HTTP probe of the provider user-info + `/emails` flow through
+    /// [`ReqwestOAuth2Client`]: a Discord payload with `verified:false` (and a
+    /// Gitea payload whose userinfo email is arbitrary) must never populate the
+    /// auth email; only a verified primary address may.
+    #[tokio::test]
+    async fn discord_unverified_and_gitea_fetched_email_mocks() {
+        let base = spawn_avatar_server(
+            axum::Router::new()
+                .route(
+                    "/discord",
+                    get(|| async {
+                        axum::Json(json!({
+                            "id": "d1",
+                            "email": "victim@example.com",
+                            "verified": false,
+                        }))
+                    }),
+                )
+                .route(
+                    "/gitea/user",
+                    get(|| async {
+                        axum::Json(json!({
+                            "id": 7,
+                            "login": "gitea-user",
+                            "email": "victim@example.com",
+                        }))
+                    }),
+                )
+                .route(
+                    "/gitea/user/emails",
+                    get(|| async {
+                        axum::Json(json!([
+                            {"email": "attacker@example.com", "verified": true, "primary": false},
+                            {"email": "owner@example.com", "verified": true, "primary": true},
+                        ]))
+                    }),
+                )
+                .route(
+                    "/gitea-unverified/user",
+                    get(|| async {
+                        axum::Json(json!({"id": 8, "login": "u", "email": "victim@example.com"}))
+                    }),
+                )
+                .route(
+                    "/gitea-unverified/user/emails",
+                    get(|| async {
+                        axum::Json(json!([
+                            {"email": "victim@example.com", "verified": false, "primary": true},
+                        ]))
+                    }),
+                ),
+        )
+        .await;
+
+        let client = ReqwestOAuth2Client;
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            ..TokenResponse::default()
+        };
+
+        let discord = mock_provider("discord", format!("{base}/discord"));
+        let user = client.fetch_user(&discord, &token).await.expect("discord");
+        assert_eq!(
+            user.email, "",
+            "an unverified Discord email must not be trusted"
+        );
+
+        let gitea = mock_provider("gitea", format!("{base}/gitea/user"));
+        let user = client.fetch_user(&gitea, &token).await.expect("gitea");
+        assert_eq!(
+            user.email, "owner@example.com",
+            "gitea must use the verified primary email, not userinfo"
+        );
+
+        let gitea_unverified = mock_provider("gitea", format!("{base}/gitea-unverified/user"));
+        let user = client
+            .fetch_user(&gitea_unverified, &token)
+            .await
+            .expect("gitea unverified");
+        assert_eq!(
+            user.email, "",
+            "an unverified Gitea primary email must not be trusted"
         );
     }
 }

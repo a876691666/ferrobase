@@ -711,19 +711,47 @@ async fn delete_superuser(db: &ferrobase_db::Database, email: &str) -> anyhow::R
     Ok(())
 }
 
+/// Changes a superuser's password from the CLI.
+///
+/// Mirrors PocketBase's record save hook (`onRecordSaveExecute` +
+/// `registerOTPHooks`): a password change rotates `tokenKey` so every previously
+/// issued JWT (including the one printed by an earlier login) is immediately
+/// invalid, and every pending `_otps` row of the record is deleted so a
+/// pre-existing OTP cannot be used to authenticate after the credential change
+/// (findings F3/F4). The update and the OTP cleanup are one transaction.
 async fn update_password(
     db: &ferrobase_db::Database,
     email: &str,
     password: &str,
 ) -> anyhow::Result<()> {
+    use rusqlite::OptionalExtension;
+
     let hash = ferrobase_auth::password::hash_password(password)?;
+    let token_key = random_alnum(50);
     let email = email.to_owned();
     let now = now_timestamp();
     db.with_write(move |conn| {
-        conn.execute(
-            "UPDATE `_superusers` SET password = ?1, updated = ?2 WHERE email = ?3",
-            rusqlite::params![hash, now, email],
-        )?;
+        let tx = conn.transaction()?;
+        let id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM `_superusers` WHERE email = ?1",
+                rusqlite::params![email],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            tx.execute(
+                "UPDATE `_superusers`
+                    SET password = ?1, tokenKey = ?2, updated = ?3
+                  WHERE id = ?4",
+                rusqlite::params![hash, token_key, now, id],
+            )?;
+            tx.execute(
+                "DELETE FROM `_otps` WHERE recordRef = ?1",
+                rusqlite::params![id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     })
     .await?;

@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 
 use ferrobase_core::App;
-use ferrobase_schema::{Collection, CollectionType};
+use ferrobase_schema::{Collection, CollectionType, FieldType};
 use serde_json::{Map, Value};
 
 use crate::auth::AuthContext;
@@ -130,6 +130,13 @@ pub(crate) fn apply(
 
     for field in &collection.fields {
         if field.hidden && !visibility.is_superuser {
+            continue;
+        }
+        // Go's `PasswordField` getter returns the (cleared) *plain* value, never
+        // the stored bcrypt hash, for every password-type field. Serializing the
+        // hash here would both diverge from PocketBase and leak credentials.
+        if field.field_type == FieldType::Password {
+            output.insert(field.name.clone(), Value::String(String::new()));
             continue;
         }
         if let Some(value) = record.get(&field.name) {
