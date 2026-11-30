@@ -250,6 +250,12 @@ async fn list(
     let query = request.uri().query().unwrap_or_default();
     let params = query_pairs(query);
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // Go's `search.Provider.Parse` uses `strconv.ParseBool` for `skipTotal`;
+    // anything else (`maybe`, `2`, `-1`, ...) fails the whole list request.
+    let skip_total = match go_parse_bool(param(&params, "skipTotal")) {
+        Ok(value) => value,
+        Err(()) => return ApiError::bad_request(GENERIC_BAD_REQUEST).into_response(),
+    };
     // Go's `search.Provider.Parse` uses `strconv.Atoi`: a non-numeric `page`
     // or `perPage` aborts the whole list request with the generic 400 envelope
     // instead of silently falling back to the defaults.
@@ -296,13 +302,20 @@ async fn list(
         }
     }
 
-    if let Some(filter) = param(&params, "filter").filter(|value| !value.is_empty()) {
+    let client_filter = match param(&params, "filter") {
+        Some(value) if !value.is_empty() => match normalize_client_filter(value) {
+            Ok(filter) => Some(filter),
+            Err(error) => return error.into_response(),
+        },
+        _ => None,
+    };
+    if let Some(filter) = client_filter {
         // Client filters/sorts may not reference hidden fields unless the
         // caller is a superuser (Go's `SetAllowHiddenFields(false)`).
         match compile_client_filter(
             &collection,
             collections.as_slice(),
-            filter,
+            &filter,
             auth.as_ref(),
             &request_info,
             is_superuser(auth.as_ref()),
@@ -324,8 +337,6 @@ async fn list(
 
     let expand_spec = param(&params, "expand").cloned();
     let fields_spec = param(&params, "fields").cloned();
-    let skip_total = param(&params, "skipTotal")
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let sort_param = param(&params, "sort").map(String::as_str);
     let sort = match client_sort(
         &collection,
@@ -409,17 +420,15 @@ async fn list(
                 item.insert("collectionName".to_owned(), json!(collection.name));
             }
             if let Some(spec) = expand_spec.as_deref() {
-                for item in &mut items {
-                    expand_record(
-                        &app,
-                        &collection,
-                        item,
-                        spec,
-                        auth.as_ref(),
-                        Some(&request_info),
-                    )
-                    .await;
-                }
+                expand_record_batch(
+                    &app,
+                    &collection,
+                    &mut items,
+                    spec,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await;
             }
             // Apply the hidden-field/emailVisibility rules before `fields`
             // picking so a hidden field can never be requested back into the
@@ -2963,6 +2972,73 @@ fn parse_paging(params: &[(String, String)]) -> Result<(usize, usize), ApiError>
     Ok((page, per_page))
 }
 
+/// Go's `search.MaxFilterLength`.
+const MAX_FILTER_LENGTH: usize = 3500;
+
+/// Parses `skipTotal` like Go's `strconv.ParseBool`.
+fn go_parse_bool(raw: Option<&String>) -> Result<bool, ()> {
+    match raw.map(String::as_str) {
+        None | Some("") => Ok(false),
+        Some(value) => match value {
+            "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+            "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+            _ => Err(()),
+        },
+    }
+}
+
+/// Normalizes a client `?filter=` value like PocketBase's `fexpr` scanner.
+///
+/// The scanner treats a NUL rune as `eof`: inside an identifier or number it
+/// ends the token and scanning continues after it, while elsewhere it stops the
+/// input. Inside quoted text a NUL makes the text unterminated. This reproduces
+/// Go's observed 200 (truncated/terminated) and 400 (leading NUL/in-string NUL)
+/// behavior.
+fn normalize_client_filter(raw: &str) -> Result<String, ApiError> {
+    if raw.len() > MAX_FILTER_LENGTH {
+        return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut previous: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            } else if ch == '\0' {
+                return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
+            }
+            out.push(ch);
+            previous = Some(ch);
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            '\0' => {
+                let terminates_identifier = previous.is_some_and(|previous| {
+                    previous.is_ascii_alphanumeric() || matches!(previous, '_' | '.' | ':' | '#')
+                });
+                if terminates_identifier {
+                    out.push(' ');
+                } else {
+                    break;
+                }
+            }
+            _ => out.push(ch),
+        }
+        previous = Some(ch);
+    }
+    Ok(out)
+}
+
 fn query_pairs(query: &str) -> Vec<(String, String)> {
     query
         .split('&')
@@ -3567,15 +3643,121 @@ pub(crate) async fn expand_record(
     auth: Option<&AuthContext>,
     request: Option<&RequestInfo>,
 ) {
+    expand_record_inner(app, collection, record, spec, auth, request, None).await;
+}
+
+/// Expands a batch of records from the same collection.
+///
+/// Go's `ExpandRecords` resolves an invalid nested path once for the whole
+/// batch: if any record has a related row, the recursion fails and *no* record
+/// initializes its `expand` store; if the batch has no related rows at all,
+/// every record still gets `"expand":{}`. A per-record decision (as used by the
+/// single-record endpoints) cannot reproduce that mix.
+pub(crate) async fn expand_record_batch(
+    app: &App,
+    collection: &Collection,
+    records: &mut [Map<String, Value>],
+    spec: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) {
+    let mut flags = std::collections::HashMap::new();
+    for path in normalize_expands(spec) {
+        if validate_expand_path(app, collection, &path).is_ok() {
+            continue;
+        }
+        let first = path.split('.').next().unwrap_or(path.as_str());
+        let Ok(target) = resolve_expand_target(app, collection, first) else {
+            continue;
+        };
+        let mut has_relation = false;
+        for record in records.iter() {
+            if let Some(back_field_name) = target.back_relation.as_deref() {
+                let Some(back_field) = target.target.field(back_field_name) else {
+                    has_relation = true;
+                    break;
+                };
+                let parent_id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+                let related = if parent_id.is_empty() {
+                    Vec::new()
+                } else {
+                    back_relation_ids(app, &target.target, back_field, parent_id)
+                        .await
+                        .unwrap_or_default()
+                };
+                if !related.is_empty() {
+                    has_relation = true;
+                    break;
+                }
+            } else if !relation_ids(record.get(first)).is_empty() {
+                has_relation = true;
+                break;
+            }
+        }
+        flags.insert(path, has_relation);
+    }
+    for record in records.iter_mut() {
+        expand_record_inner(app, collection, record, spec, auth, request, Some(&flags)).await;
+    }
+}
+
+async fn expand_record_inner(
+    app: &App,
+    collection: &Collection,
+    record: &mut Map<String, Value>,
+    spec: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+    invalid_nested_flags: Option<&std::collections::HashMap<String, bool>>,
+) {
     // Go's `expandFetch` evaluates the target view rules with a shallow clone
     // of the request info whose context is `"expand"`.
     let request = request.map(|info| info.in_context(REQUEST_CONTEXT_EXPAND));
     for path in normalize_expands(spec) {
-        // Go's `ExpandRecords` validates the entire path before setting the
-        // expand store, so an invalid nested segment (`author.email` where
-        // `email` is a plain field) must not leave `"expand":{}` behind.
+        // Go resolves the first segment before recursing into the nested path.
+        // A fully unknown first segment fails for every record; a valid first
+        // segment with an invalid nested path only initializes `expand` when
+        // the recursion sees zero related rows (handled below).
         if let Err(error) = validate_expand_path(app, collection, &path) {
             tracing::warn!(%error, path = %path, "invalid expand path");
+            // Go resolves the first path segment before recursing into the
+            // rest. When only a nested segment is invalid, the outer relation
+            // still initializes the `expand` store for records whose first
+            // relation is empty (the nested recursion sees zero records and
+            // returns nil); records with related rows fail before
+            // `SetExpand`, so they keep no `expand` key. A fully unknown first
+            // segment fails for every record.
+            let first = path.split('.').next().unwrap_or(path.as_str());
+            if let Some(has_relation) = invalid_nested_flags.and_then(|flags| flags.get(&path)) {
+                if !*has_relation {
+                    ensure_expand(record);
+                }
+                continue;
+            }
+            if let Ok(target) = resolve_expand_target(app, collection, first) {
+                let empty = if let Some(back_field_name) = target.back_relation.as_deref() {
+                    match target.target.field(back_field_name) {
+                        Some(back_field) => {
+                            let parent_id =
+                                record.get("id").and_then(Value::as_str).unwrap_or_default();
+                            if parent_id.is_empty() {
+                                true
+                            } else {
+                                back_relation_ids(app, &target.target, back_field, parent_id)
+                                    .await
+                                    .map(|ids| ids.is_empty())
+                                    .unwrap_or(true)
+                            }
+                        }
+                        None => true,
+                    }
+                } else {
+                    relation_ids(record.get(first)).is_empty()
+                };
+                if empty {
+                    ensure_expand(record);
+                }
+            }
             continue;
         }
         if let Err(error) =
@@ -11629,6 +11811,122 @@ mod realtime_tests {
             body["expand"]["author"]["location"],
             json!({"lon": 8.25, "lat": 7.5})
         );
+    }
+
+    #[tokio::test]
+    async fn client_filter_limits_nul_skip_total_and_nested_expand_match_go() {
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("limit_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "limit_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(&app, &authors, json!({"id": "la1", "name": "Alice"})).await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "lp1", "title": "one", "author": ""}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "lp2", "title": "two", "author": "la1"}),
+        )
+        .await;
+
+        let router = crate::router(Arc::new(app));
+        let list = |query: String| {
+            let uri = format!("/api/collections/limit_posts/records?{query}");
+            router
+                .clone()
+                .oneshot(http_request("GET", &uri, None, &[], None))
+        };
+
+        // Go's `strconv.ParseBool`: only the documented spellings are accepted.
+        for value in ["maybe", "2", "-1"] {
+            let response = list(format!("perPage=1&skipTotal={value}"))
+                .await
+                .expect("skipTotal request");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "skipTotal={value}"
+            );
+        }
+        let response = list("perPage=1&skipTotal=1".to_owned())
+            .await
+            .expect("skipTotal request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["totalItems"], json!(-1));
+        assert_eq!(body["totalPages"], json!(-1));
+
+        // `search.MaxFilterLength` is 3500 bytes.
+        let long = format!("filter={}", "x".repeat(3600));
+        let response = list(long).await.expect("long filter request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A trailing NUL ends the filter (Go's scanner treats NUL as EOF).
+        let response = list("filter=title%3D%22a%22%00&perPage=1&sort=id".to_owned())
+            .await
+            .expect("NUL filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_response(response).await["totalItems"], json!(0));
+
+        // 120 nested parentheses are accepted by Go's fexpr scanner.
+        let parens = format!(
+            "filter={}{}{}&perPage=1",
+            "(".repeat(120),
+            "title%20!%3D%20%22%22",
+            ")".repeat(120)
+        );
+        let response = list(parens).await.expect("nested filter request");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // An invalid *nested* expand path still initializes `expand` for a
+        // record whose first relation is empty (Go's nested recursion sees no
+        // related rows).
+        let response = list("perPage=1&sort=id&expand=author.nope".to_owned())
+            .await
+            .expect("nested expand request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_response(response).await;
+        assert_eq!(body["items"][0]["expand"], json!({}));
+
+        // With another record that has a related row, Go's recursion fails
+        // before `SetExpand`, so no record in the batch gets the key.
+        let response = list("perPage=2&sort=id&expand=author.nope".to_owned())
+            .await
+            .expect("batch nested expand request");
+        let body = json_response(response).await;
+        for item in body["items"].as_array().expect("items") {
+            assert!(item.get("expand").is_none(), "{item:?}");
+        }
+
+        // A fully unknown first segment never initializes the key.
+        let response = list("perPage=1&sort=id&expand=nope".to_owned())
+            .await
+            .expect("unknown expand request");
+        let body = json_response(response).await;
+        assert!(body["items"][0].get("expand").is_none());
     }
 }
 

@@ -73,10 +73,12 @@
 //!
 //! - A joined collection's non-empty `listRule` is gated (requires non-nil)
 //!   but not applied as an additional constraint on client filters.
-//! - SQL functions with relation-path arguments are rejected.
-//! - The standalone `:each` modifier keeps `ferrobase-filter`'s documented
-//!   any-value semantics; PocketBase additionally requires every multi-value
-//!   element to match for non-`?` operators.
+//! - `:each`/`:length` follow PocketBase's `MultiValuer` rules: they are
+//!   ignored on scalar fields and plain relation-path leaves, and `:each`
+//!   requires *every* element to match for non-`?` operators.
+//! - Auth `email` fields are guarded by `emailVisibility = TRUE` whenever
+//!   hidden fields are not allowed (every non-superuser client filter);
+//!   `@request.auth.email` is exempt, like Go's `IgnoreEmailVisibility(true)`.
 //! - `@request.body.<relation>.<path>` uses a stable join alias instead of
 //!   PocketBase's per-resolution random suffix; the resulting SQL semantics are
 //!   the same.
@@ -276,8 +278,10 @@ impl<'a> FilterCompiler<'a> {
     /// hidden-field filtering is disabled, and relation joins rejected by the
     /// hidden-field gate.
     pub fn resolve_sort(&self, name: &str) -> Result<CompiledSortField, FilterError> {
+        let (field_name, modifier) = split_sort_modifier(name)?;
         let mut resolver = self.resolver();
-        let field = resolver.resolve(name)?;
+        let field = resolver.resolve(field_name)?;
+        let field = apply_sort_modifier(field, modifier)?;
 
         // Go: `err != nil || len(result.Params) > 0 || result.Identifier == "" ||
         // strings.EqualFold(result.Identifier, "null")`.
@@ -325,6 +329,82 @@ impl<'a> FilterCompiler<'a> {
             body: self.body.clone(),
             allow_hidden_fields: self.allow_hidden_fields,
         }
+    }
+}
+
+/// Atomic suffix for `:each` sort joins, keeping aliases unique when several
+/// sort fields iterate arrays.
+static SORT_EACH_ALIAS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Splits PocketBase's `field:modifier` sort token.
+///
+/// Go's `splitModifier` treats anything that is not exactly two colon parts as
+/// a plain field name; a two-part token with an unknown suffix is an error.
+fn split_sort_modifier(name: &str) -> Result<(&str, Option<&str>), FilterError> {
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() != 2 {
+        return Ok((name, None));
+    }
+    match parts[1] {
+        "isset" | "each" | "length" | "lower" | "changed" => Ok((parts[0], Some(parts[1]))),
+        _ => Err(FilterError::UnresolvedIdentifier {
+            identifier: name.to_owned(),
+            offset: 0,
+        }),
+    }
+}
+
+/// Applies a sort field modifier exactly like PocketBase's
+/// `finalizeActivePropsProcessing`: `:length`/`:each` only for multi-value
+/// fields, `:lower` wraps the identifier, and `:isset`/`:changed` are ignored.
+fn apply_sort_modifier(
+    field: ResolvedField,
+    modifier: Option<&str>,
+) -> Result<ResolvedField, FilterError> {
+    let Some(modifier) = modifier else {
+        return Ok(field);
+    };
+    match modifier {
+        "lower" => {
+            let mut out = ResolvedField::expression(format!("LOWER({})", field.sql()))
+                .with_multi_value(field.is_multi_value());
+            if let Some(path) = field.relation_path() {
+                out = out.with_relation_path(path.clone());
+            }
+            Ok(out)
+        }
+        "length" => {
+            let Some(array) = field.array_sql() else {
+                return Ok(field);
+            };
+            let mut out = ResolvedField::expression(format!("json_array_length({array})"))
+                .with_multi_value(field.is_multi_value());
+            if let Some(path) = field.relation_path() {
+                out = out.with_relation_path(path.clone());
+            }
+            Ok(out)
+        }
+        "each" => {
+            let Some(array) = field.array_sql() else {
+                return Ok(field);
+            };
+            let suffix = SORT_EACH_ALIAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let alias = format!("__sort_each_{suffix}");
+            let mut path = field.relation_path().cloned().unwrap_or_default();
+            path.joins.push(RelationJoin::new(
+                format!("json_each({array})"),
+                alias.clone(),
+                "1",
+            ));
+            Ok(
+                ResolvedField::expression(format!("{}.value", quote_identifier(&alias)))
+                    .with_relation_path(path)
+                    .with_multi_value(true),
+            )
+        }
+        // Go ignores these two for regular sort fields.
+        "isset" | "changed" => Ok(field),
+        _ => Ok(field),
     }
 }
 
@@ -527,6 +607,8 @@ impl<'a> RecordFilterResolver<'a> {
             collection: target,
             alias,
             joins: vec![join],
+            multi: false,
+            guard_auth_email: true,
         };
         let segments: Vec<&str> = rest.iter().map(String::as_str).collect();
         self.walk(state, &segments, canonical)
@@ -599,6 +681,8 @@ impl<'a> RecordFilterResolver<'a> {
             collection: self.base,
             alias: columnify(&self.base.name),
             joins: Vec::new(),
+            multi: false,
+            guard_auth_email: true,
         };
         self.walk(state, &segments, identifier)
     }
@@ -630,6 +714,8 @@ impl<'a> RecordFilterResolver<'a> {
                 alias,
                 "1",
             )],
+            multi: false,
+            guard_auth_email: true,
         };
         let segments: Vec<&str> = path.iter().map(String::as_str).collect();
         self.walk(state, &segments, canonical)
@@ -683,6 +769,11 @@ impl<'a> RecordFilterResolver<'a> {
             collection,
             alias,
             joins: vec![auth_join],
+            multi: false,
+            // `@request.auth.email` is bound from the auth record with
+            // `IgnoreEmailVisibility(true)` in Go, so it never carries the
+            // auth-email visibility guard.
+            guard_auth_email: false,
         };
         let segments: Vec<&str> = path.iter().map(String::as_str).collect();
         match self.walk(state, &segments, canonical) {
@@ -745,6 +836,7 @@ impl<'a> RecordFilterResolver<'a> {
         state: &mut WalkState<'a>,
         field: &'a Field,
     ) -> Result<(), FilterError> {
+        state.multi |= field.is_multiple();
         let options = field.as_relation().map_err(|_| unresolved(&field.name))?;
         let target = self
             .find_collection(&options.collection_id)
@@ -813,6 +905,10 @@ impl<'a> RecordFilterResolver<'a> {
             return Err(unresolved(identifier));
         }
         self.check_filterable(back_field)?;
+        // A back relation always expands to zero or more related records; Go
+        // enables the multi-match guard unless the relation field has a
+        // single-column unique index (a rare optimization, not modelled here).
+        state.multi = true;
         let options = back_field
             .as_relation()
             .map_err(|_| unresolved(identifier))?;
@@ -887,6 +983,23 @@ impl<'a> RecordFilterResolver<'a> {
         if field.is_multiple() {
             resolved = resolved.with_array_sql(json_array_expr(&leaf));
         }
+        if state.multi {
+            resolved = resolved.with_multi_value(true);
+        }
+        // PocketBase's record resolver restricts auth emails to
+        // `emailVisibility = TRUE` whenever hidden fields are not allowed
+        // (i.e. every non-superuser client filter), even for the record owner.
+        if state.guard_auth_email
+            && !self.allow_hidden_fields
+            && state.collection.is_auth()
+            && field.name == "email"
+        {
+            resolved = resolved.with_guard(format!(
+                "{}.{} = TRUE",
+                quote_identifier(&state.alias),
+                quote_identifier("emailVisibility")
+            ));
+        }
         Ok(attach_path(resolved, state))
     }
 
@@ -903,8 +1016,11 @@ impl<'a> RecordFilterResolver<'a> {
             quote_identifier(&state.alias),
             quote_identifier(&field.name)
         );
-        let resolved = ResolvedField::expression(json_extract_expr(&leaf, &path))
+        let mut resolved = ResolvedField::expression(json_extract_expr(&leaf, &path))
             .with_null_fallback(NullFallback::Disabled);
+        if state.multi {
+            resolved = resolved.with_multi_value(true);
+        }
         Ok(attach_path(resolved, state))
     }
 }
@@ -963,6 +1079,10 @@ struct WalkState<'a> {
     collection: &'a Collection,
     alias: String,
     joins: Vec<RelationJoin>,
+    /// A multiple relation or back relation was traversed.
+    multi: bool,
+    /// Whether an auth `email` leaf gets PocketBase's `emailVisibility` guard.
+    guard_auth_email: bool,
 }
 
 /// Attaches the accumulated relation joins to a resolved leaf field.

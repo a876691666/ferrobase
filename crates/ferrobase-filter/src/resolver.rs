@@ -155,6 +155,8 @@ pub struct ResolvedField {
     null_fallback: NullFallback,
     array_sql: Option<String>,
     relation_path: Option<RelationPath>,
+    guard: Option<String>,
+    no_multi_match: bool,
 }
 
 impl ResolvedField {
@@ -169,6 +171,8 @@ impl ResolvedField {
             null_fallback: NullFallback::Auto,
             array_sql: None,
             relation_path: None,
+            guard: None,
+            no_multi_match: false,
         }
     }
 
@@ -228,6 +232,28 @@ impl ResolvedField {
         self
     }
 
+    /// Adds a row-level guard predicate (PocketBase's `AfterBuild`).
+    ///
+    /// The guard is SQL controlled by the resolver (never end-user input) and
+    /// is AND-ed into the comparison without participating in the
+    /// "all related values must match" check. It is used for auth
+    /// `emailVisibility` filtering.
+    #[must_use]
+    pub fn with_guard(mut self, sql: impl Into<String>) -> Self {
+        self.guard = Some(sql.into());
+        self
+    }
+
+    /// Disables PocketBase's multi-match "all values" constraint.
+    ///
+    /// `geoDistance(...)` is documented as not applying the constraint even
+    /// when one of its arguments traverses a multi-value relation.
+    #[must_use]
+    pub fn with_no_multi_match(mut self) -> Self {
+        self.no_multi_match = true;
+        self
+    }
+
     /// Marks the field as the leaf of a correlated relation path.
     ///
     /// The comparison is rendered inside the path's join product; see
@@ -266,6 +292,18 @@ impl ResolvedField {
     #[must_use]
     pub fn relation_path(&self) -> Option<&RelationPath> {
         self.relation_path.as_ref()
+    }
+
+    /// Returns the row-level guard predicate, when configured.
+    #[must_use]
+    pub fn guard(&self) -> Option<&str> {
+        self.guard.as_deref()
+    }
+
+    /// Returns `true` when the multi-match "all values" constraint is disabled.
+    #[must_use]
+    pub fn no_multi_match(&self) -> bool {
+        self.no_multi_match
     }
 
     /// Returns `true` when the field holds a multi-value (JSON array) value.
@@ -447,9 +485,12 @@ impl SimpleResolver {
         identifier: impl Into<String>,
         sql: impl Into<String>,
     ) -> Self {
+        let sql = sql.into();
         self.columns.insert(
             identifier.into(),
-            ResolvedField::expression(sql).with_multi_value(true),
+            ResolvedField::expression(sql.clone())
+                .with_multi_value(true)
+                .with_array_sql(sql),
         );
         self
     }
