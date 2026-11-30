@@ -2244,12 +2244,20 @@ fn random_auth_token() -> String {
 /// field type, mirroring Go's `Record.Load` (which never stores NULL columns).
 fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
     for (name, value) in data.iter_mut() {
-        if !value.is_null() {
-            continue;
-        }
         let Some(field) = collection.field(name) else {
             continue;
         };
+        // Go's `types.ParseBool` accepts the JSON strings "true"/"false"/"1"/"0".
+        if field.field_type == FieldType::Bool
+            && let Some(text) = value.as_str()
+            && matches!(text, "true" | "false" | "1" | "0")
+        {
+            *value = json!(text == "true" || text == "1");
+            continue;
+        }
+        if !value.is_null() {
+            continue;
+        }
         *value = match field.field_type {
             FieldType::Text
             | FieldType::Email
@@ -3332,6 +3340,14 @@ async fn read_record_body(
     let is_multipart = crate::request_body::is_multipart(&request);
     let is_urlencoded = crate::request_body::is_urlencoded(&request);
     if !is_multipart && !is_urlencoded {
+        if request
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("text/"))
+        {
+            return Err(ApiError::bad_request("Unsupported Content-Type."));
+        }
         let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
             .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
@@ -3459,6 +3475,9 @@ fn multipart_value(collection: &Collection, name: &str, text: &str) -> Value {
             if let Ok(value) = text.parse::<f64>() {
                 return json!(value);
             }
+            // Go's multipart form coercion leaves an unparsable number at its
+            // zero value instead of rejecting the request.
+            return json!(0);
         }
         if field.field_type == FieldType::Bool {
             return json!(text == "true" || text == "1");
