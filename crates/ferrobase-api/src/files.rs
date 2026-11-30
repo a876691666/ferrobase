@@ -330,10 +330,14 @@ pub(crate) async fn serve(
                 header::CONTENT_RANGE,
                 HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
             );
-            return range_error(response, &request, "invalid range: failed to overlap");
+            return range_error(
+                response,
+                request.method() == Method::HEAD,
+                "invalid range: failed to overlap",
+            );
         }
         Err(RangeError::Invalid) => {
-            return range_error(response, &request, "invalid range");
+            return range_error(response, request.method() == Method::HEAD, "invalid range");
         }
     };
     // Go ignores ranges whose combined size exceeds the file (range flood
@@ -599,13 +603,13 @@ fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
 
 /// A satisfiable byte range, in Go's `httpRange` shape (`start` + `length`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ByteRange {
-    start: u64,
-    length: u64,
+pub(crate) struct ByteRange {
+    pub(crate) start: u64,
+    pub(crate) length: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeError {
+pub(crate) enum RangeError {
     /// Malformed `Range` header.
     Invalid,
     /// Well-formed but nothing overlaps the representation.
@@ -614,7 +618,7 @@ enum RangeError {
 
 /// Go's `parseRange`: first overlapping range list wins, unsatisfiable ranges
 /// are dropped unless none remains (`errNoOverlap`).
-fn parse_range(header: Option<&str>, size: u64) -> Result<Vec<ByteRange>, RangeError> {
+pub(crate) fn parse_range(header: Option<&str>, size: u64) -> Result<Vec<ByteRange>, RangeError> {
     let Some(value) = header else {
         return Ok(Vec::new());
     };
@@ -690,7 +694,7 @@ fn parse_range_int(value: &str) -> Result<u64, RangeError> {
 }
 
 /// `Content-Range` value for a single range (Go's `httpRange.contentRange`).
-fn content_range(range: ByteRange, size: u64) -> String {
+pub(crate) fn content_range(range: ByteRange, size: u64) -> String {
     let start = range.start as i64;
     let end = start + range.length as i64 - 1;
     format!("bytes {start}-{end}/{size}")
@@ -698,7 +702,7 @@ fn content_range(range: ByteRange, size: u64) -> String {
 
 /// Builds the `multipart/byteranges` body exactly like Go's `mime/multipart`
 /// writer (`CreatePart` + `Close`), so `Content-Length` matches as well.
-fn multipart_body(
+pub(crate) fn multipart_body(
     ranges: &[ByteRange],
     data: &[u8],
     size: u64,
@@ -726,7 +730,7 @@ fn multipart_body(
 
 /// Random 60-character hex boundary, matching the shape (and therefore the
 /// `Content-Length` contribution) of Go's `mime/multipart` boundary.
-fn multipart_boundary() -> String {
+pub(crate) fn multipart_boundary() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -756,7 +760,7 @@ fn multipart_boundary() -> String {
 
 /// Go's `http.Error` shape for a bad `Range` request: plain-text body, the
 /// message and a newline, and no `Accept-Ranges`.
-fn range_error(mut response: Response, request: &Request, message: &str) -> Response {
+pub(crate) fn range_error(mut response: Response, is_head: bool, message: &str) -> Response {
     let body = format!("{message}\n");
     *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
     let headers = response.headers_mut();
@@ -772,7 +776,7 @@ fn range_error(mut response: Response, request: &Request, message: &str) -> Resp
     set_header(headers, header::CONTENT_TYPE, "text/plain; charset=utf-8");
     headers.remove(header::CONTENT_LENGTH);
     set_header(headers, header::CONTENT_LENGTH, body.len().to_string());
-    if request.method() == Method::HEAD {
+    if is_head {
         response
     } else {
         *response.body_mut() = Body::from(body);
@@ -780,7 +784,7 @@ fn range_error(mut response: Response, request: &Request, message: &str) -> Resp
     }
 }
 
-fn set_header(headers: &mut HeaderMap, name: HeaderName, value: impl AsRef<str>) {
+pub(crate) fn set_header(headers: &mut HeaderMap, name: HeaderName, value: impl AsRef<str>) {
     if let Ok(value) = HeaderValue::from_str(value.as_ref()) {
         headers.insert(name, value);
     }
