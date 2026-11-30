@@ -263,3 +263,16 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Removed the `text/plain; charset=utf-8` xfail after the MIME fix.
 - `./scripts/compat/oracle.sh` → **16 passed, 0 failed, 0 xfail** against
   PocketBase Go on fresh data dirs.
+
+## 2026-11-30 — collections import + dry-run-view
+
+- `PUT /api/collections/import` (superuser) upserts by id/name, supports
+  `deleteMissing` while preserving system collections, saves views last, and
+  returns Go's `204 No Content`.
+- `POST /api/collections/meta/dry-run-view` normalizes the query, infers fields
+  (including `id` relation/cast and `count`/`total`/`cast` heuristics), executes
+  `LIMIT 10`, and returns `{fields, sample}` with Go's validation messages.
+- `delete_table` now also drops view collections, so `deleteMissing` can remove
+  imported views; sparse field JSON falls back to PocketBase zero values.
+- Verified: 58 `ferrobase-api` tests, workspace tests green, differential
+  `./scripts/compat/oracle.sh` **16/16 pass**, live dry-run on the users view.
