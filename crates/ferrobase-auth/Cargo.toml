@@ -5,4 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "ferrobase_auth"
+path = "src/lib.rs"
+
 [dependencies]
+base64 = "0.22"
+bcrypt = "0.19"
+hmac = "0.12"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+totp-rs = { version = "6", features = ["gen_secret", "otpauth"] }
+url = "2"
