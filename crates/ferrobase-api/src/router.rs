@@ -43,6 +43,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/collections/{collection}",
             any(crate::collections::item),
         )
+        .route(
+            "/api/collections/{collection}/records",
+            any(crate::records::root),
+        )
+        .route(
+            "/api/collections/{collection}/records/{id}",
+            any(crate::records::item),
+        )
         .fallback(not_found)
         .with_state(app.clone())
         .merge(ui)

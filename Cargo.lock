@@ -807,8 +807,10 @@ name = "ferrobase-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "ferrobase-auth",
  "ferrobase-core",
+ "ferrobase-filter",
  "ferrobase-plugin-api",
  "ferrobase-realtime",
  "ferrobase-schema",

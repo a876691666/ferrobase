@@ -1,0 +1,839 @@
+//! `/api/collections/{collection}/records` CRUD with PocketBase rules.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use ferrobase_core::App;
+use ferrobase_filter::{SimpleResolver, parse};
+use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{Connection, params_from_iter};
+use serde_json::{Map, Value, json};
+
+use crate::auth::AuthContext;
+use crate::error::ApiError;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_PER_PAGE: usize = 30;
+const MAX_PER_PAGE: usize = 500;
+
+/// `/api/collections/{collection}/records`
+pub(crate) async fn root(
+    State(app): State<Arc<App>>,
+    Path(collection): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(collection) = app.collection(&collection) else {
+        return ApiError::not_found().into_response();
+    };
+
+    match *request.method() {
+        Method::GET => list(State(app), collection, request).await,
+        Method::POST => create(State(app), collection, request).await,
+        Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
+        _ => ApiError::not_found().into_response(),
+    }
+}
+
+/// `/api/collections/{collection}/records/{id}`
+pub(crate) async fn item(
+    State(app): State<Arc<App>>,
+    Path((collection, id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let Some(collection) = app.collection(&collection) else {
+        return ApiError::not_found().into_response();
+    };
+
+    match *request.method() {
+        Method::GET => view(State(app), collection, id, request).await,
+        Method::PATCH => update(State(app), collection, id, request).await,
+        Method::DELETE => delete(State(app), collection, id, request).await,
+        Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
+        _ => ApiError::not_found().into_response(),
+    }
+}
+
+async fn list(
+    State(app): State<Arc<App>>,
+    collection: Arc<Collection>,
+    request: Request,
+) -> Response {
+    let auth = auth_context(&request);
+    if let Err(error) = require_rule(&collection, collection.list_rule.as_deref(), auth.as_ref()) {
+        return error.into_response();
+    }
+
+    let query = request.uri().query().unwrap_or_default();
+    let params = query_pairs(query);
+    let page: usize = param(&params, "page")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let per_page: usize = param(&params, "perPage")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_PER_PAGE)
+        .clamp(1, MAX_PER_PAGE);
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    if let Some(rule) = collection
+        .list_rule
+        .as_deref()
+        .filter(|rule| !rule.is_empty())
+    {
+        match compile_rule(&collection, rule, auth.as_ref()) {
+            Ok((sql, mut params)) => {
+                clauses.push(format!("({sql})"));
+                values.append(&mut params);
+            }
+            Err(error) => return ApiError::bad_request(error).into_response(),
+        }
+    }
+
+    if let Some(filter) = param(&params, "filter").filter(|value| !value.is_empty()) {
+        match compile_expression(&collection, filter, auth.as_ref()) {
+            Ok((sql, mut params)) => {
+                clauses.push(format!("({sql})"));
+                values.append(&mut params);
+            }
+            Err(error) => return ApiError::bad_request(error).into_response(),
+        }
+    }
+
+    let table = quote_identifier(&collection.name);
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    let sort = record_sort(&collection, param(&params, "sort").map(String::as_str));
+    let offset = (page - 1).saturating_mul(per_page);
+    let select_sql = format!(
+        "SELECT * FROM {table}{where_sql} ORDER BY {sort} LIMIT {per_page} OFFSET {offset}"
+    );
+    let count_sql = format!("SELECT COUNT(*) FROM {table}{where_sql}");
+
+    let page_values = values.clone();
+    let collection_for_query = Arc::clone(&collection);
+    let result = app
+        .db()
+        .with_conn(move |conn| {
+            let total: i64 =
+                conn.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+                    row.get(0)
+                })?;
+            let items = query_records(conn, &select_sql, &page_values, &collection_for_query)?;
+            Ok((total, items))
+        })
+        .await;
+
+    match result {
+        Ok((total, items)) => {
+            let total = usize::try_from(total).unwrap_or(0);
+            let items: Vec<Value> = items
+                .into_iter()
+                .map(|mut item| {
+                    if let Value::Object(map) = &mut item {
+                        map.insert("collectionId".to_owned(), json!(collection.id));
+                        map.insert("collectionName".to_owned(), json!(collection.name));
+                    }
+                    item
+                })
+                .collect();
+            Json(json!({
+                "page": page,
+                "perPage": per_page,
+                "totalItems": total,
+                "totalPages": total.div_ceil(per_page),
+                "items": items,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "list records failed");
+            ApiError::internal("Something went wrong while processing your request.")
+                .into_response()
+        }
+    }
+}
+
+async fn view(
+    State(app): State<Arc<App>>,
+    collection: Arc<Collection>,
+    id: String,
+    request: Request,
+) -> Response {
+    let auth = auth_context(&request);
+    if collection.view_rule.is_none() && !is_superuser(auth.as_ref()) {
+        return only_superusers().into_response();
+    }
+
+    let table = quote_identifier(&collection.name);
+    let (where_sql, values) =
+        match rule_clause(&collection, collection.view_rule.as_deref(), auth.as_ref()) {
+            Ok((sql, params)) => {
+                if sql.is_empty() {
+                    ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
+                } else {
+                    (format!("id = ?1 AND ({sql})"), {
+                        let mut values = vec![SqlValue::Text(id)];
+                        values.extend(params);
+                        values
+                    })
+                }
+            }
+            Err(error) => return ApiError::bad_request(error).into_response(),
+        };
+
+    let sql = format!("SELECT * FROM {table} WHERE {where_sql}");
+    let collection_for_query = Arc::clone(&collection);
+    let result = app
+        .db()
+        .with_conn(move |conn| query_one(conn, &sql, &values, &collection_for_query))
+        .await;
+
+    match result {
+        Ok(Some(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            Json(Value::Object(record)).into_response()
+        }
+        Ok(None) => ApiError::not_found().into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "view record failed");
+            ApiError::internal("Something went wrong while processing your request.")
+                .into_response()
+        }
+    }
+}
+
+async fn create(
+    State(app): State<Arc<App>>,
+    collection: Arc<Collection>,
+    request: Request,
+) -> Response {
+    let auth = auth_context(&request);
+    if collection.create_rule.is_none() && !is_superuser(auth.as_ref()) {
+        return only_superusers().into_response();
+    }
+    if collection
+        .create_rule
+        .as_deref()
+        .is_some_and(|rule| !rule.is_empty())
+        && auth.is_none()
+    {
+        return ApiError::forbidden("Only superusers can perform this action.").into_response();
+    }
+
+    let Some(body) = read_json(request).await else {
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    };
+    let Some(mut data) = body.as_object().cloned() else {
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    };
+
+    sanitize_input(&mut data);
+    if !data.contains_key("id") {
+        data.insert("id".to_owned(), json!(generate_id(&collection)));
+    }
+    let now = now_timestamp();
+    if collection.field("created").is_some() {
+        data.insert("created".to_owned(), json!(now));
+    }
+    if collection.field("updated").is_some() {
+        data.insert("updated".to_owned(), json!(now));
+    }
+
+    if let Err(errors) = collection.validate_record_values(&data) {
+        return validation_errors(errors).into_response();
+    }
+
+    let sql = insert_sql(&collection, &data);
+    let values = sql_values(&collection, &data);
+    let collection_for_query = Arc::clone(&collection);
+    let result = app
+        .db()
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            query_one_by_id(
+                conn,
+                &collection_for_query,
+                data.get("id").and_then(Value::as_str).unwrap_or_default(),
+            )
+        })
+        .await;
+
+    match result {
+        Ok(Some(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            Json(Value::Object(record)).into_response()
+        }
+        Ok(None) => ApiError::internal("Something went wrong while processing your request.")
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "create record failed");
+            ApiError::bad_request("Failed to create record.").into_response()
+        }
+    }
+}
+
+async fn update(
+    State(app): State<Arc<App>>,
+    collection: Arc<Collection>,
+    id: String,
+    request: Request,
+) -> Response {
+    let auth = auth_context(&request);
+    if collection.update_rule.is_none() && !is_superuser(auth.as_ref()) {
+        return only_superusers().into_response();
+    }
+
+    let Some(body) = read_json(request).await else {
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    };
+    let Some(patch) = body.as_object().cloned() else {
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    };
+
+    let table = quote_identifier(&collection.name);
+    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
+    let id_for_query = id.clone();
+    let collection_for_query = Arc::clone(&collection);
+    let existing = app
+        .db()
+        .with_conn(move |conn| {
+            query_one(
+                conn,
+                &select_sql,
+                &[SqlValue::Text(id_for_query)],
+                &collection_for_query,
+            )
+        })
+        .await;
+
+    let existing = match existing {
+        Ok(Some(record)) => record,
+        Ok(None) => return ApiError::not_found().into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "load record failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+
+    if let Some(rule) = collection
+        .update_rule
+        .as_deref()
+        .filter(|rule| !rule.is_empty())
+    {
+        match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => return ApiError::not_found().into_response(),
+            Err(error) => return ApiError::bad_request(error).into_response(),
+        }
+    }
+
+    let mut merged = existing;
+    for (key, value) in patch {
+        merged.insert(key, value);
+    }
+    sanitize_input(&mut merged);
+    merged.insert("id".to_owned(), json!(id));
+    if collection.field("updated").is_some() {
+        merged.insert("updated".to_owned(), json!(now_timestamp()));
+    }
+
+    if let Err(errors) = collection.validate_record_values(&merged) {
+        return validation_errors(errors).into_response();
+    }
+
+    let (sql, values) = update_sql(&collection, &merged, &id);
+    let collection_for_query = Arc::clone(&collection);
+    let id_for_query = id.clone();
+    let result = app
+        .db()
+        .with_write(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+
+    match result {
+        Ok(Some(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            Json(Value::Object(record)).into_response()
+        }
+        Ok(None) => ApiError::not_found().into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "update record failed");
+            ApiError::bad_request("Failed to update record.").into_response()
+        }
+    }
+}
+
+async fn delete(
+    State(app): State<Arc<App>>,
+    collection: Arc<Collection>,
+    id: String,
+    request: Request,
+) -> Response {
+    let auth = auth_context(&request);
+    if collection.delete_rule.is_none() && !is_superuser(auth.as_ref()) {
+        return only_superusers().into_response();
+    }
+
+    if let Some(rule) = collection
+        .delete_rule
+        .as_deref()
+        .filter(|rule| !rule.is_empty())
+    {
+        match record_satisfies_rule(&app, &collection, &id, rule, auth.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => return ApiError::not_found().into_response(),
+            Err(error) => return ApiError::bad_request(error).into_response(),
+        }
+    }
+
+    let table = quote_identifier(&collection.name);
+    let sql = format!("DELETE FROM {table} WHERE id = ?1");
+    let result = app
+        .db()
+        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id)]))
+        .await;
+
+    match result {
+        Ok(0) => ApiError::not_found().into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "delete record failed");
+            ApiError::bad_request("Failed to delete record.").into_response()
+        }
+    }
+}
+
+fn require_rule(
+    collection: &Collection,
+    rule: Option<&str>,
+    auth: Option<&AuthContext>,
+) -> Result<(), ApiError> {
+    if is_superuser(auth) {
+        return Ok(());
+    }
+    if rule.is_none() {
+        return Err(only_superusers());
+    }
+    let _ = collection;
+    Ok(())
+}
+
+fn only_superusers() -> ApiError {
+    ApiError::forbidden("Only superusers can perform this action.")
+}
+
+async fn record_satisfies_rule(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    rule: &str,
+    auth: Option<&AuthContext>,
+) -> Result<bool, String> {
+    let table = quote_identifier(&collection.name);
+    let (rule_sql, mut values) = compile_expression(collection, rule, auth)?;
+    let sql = format!("SELECT COUNT(*) FROM {table} WHERE id = ?1 AND ({rule_sql})");
+    let mut all = vec![SqlValue::Text(id.to_owned())];
+    all.append(&mut values);
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, params_from_iter(all.iter()), |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .await
+        .map(|count| count > 0)
+        .map_err(|err| err.to_string())
+}
+
+fn compile_rule(
+    collection: &Collection,
+    rule: &str,
+    auth: Option<&AuthContext>,
+) -> Result<(String, Vec<SqlValue>), String> {
+    compile_expression(collection, rule, auth)
+}
+
+fn compile_expression(
+    collection: &Collection,
+    expression: &str,
+    auth: Option<&AuthContext>,
+) -> Result<(String, Vec<SqlValue>), String> {
+    let expr = parse(expression).map_err(|err| err.to_string())?;
+    let mut resolver = SimpleResolver::new();
+    for field in &collection.fields {
+        if field.field_type == FieldType::Json
+            || matches!(
+                field.field_type,
+                FieldType::Select | FieldType::Relation | FieldType::File
+            ) && is_multi_field(field)
+        {
+            resolver =
+                resolver.with_multi_column(field.name.clone(), quote_identifier(&field.name));
+        } else {
+            resolver = resolver.with_column(field.name.clone(), quote_identifier(&field.name));
+        }
+    }
+    resolver = resolver
+        .bind_macro(
+            "@request.auth.id",
+            auth.map(|a| a.record.id.as_str()).unwrap_or_default(),
+        )
+        .bind_macro(
+            "@request.auth.collectionId",
+            auth.map(|a| a.record.collection_id.as_str())
+                .unwrap_or_default(),
+        )
+        .bind_macro("@now", now_timestamp());
+
+    let (sql, params) = expr.to_sql(&mut resolver).map_err(|err| err.to_string())?;
+    Ok((sql, params.into_iter().map(json_to_sql).collect()))
+}
+
+fn rule_clause(
+    collection: &Collection,
+    rule: Option<&str>,
+    auth: Option<&AuthContext>,
+) -> Result<(String, Vec<SqlValue>), String> {
+    match rule {
+        None => Ok((String::new(), Vec::new())),
+        Some("") => Ok((String::new(), Vec::new())),
+        Some(rule) => compile_expression(collection, rule, auth),
+    }
+}
+
+fn auth_context(request: &Request) -> Option<AuthContext> {
+    request.extensions().get::<AuthContext>().cloned()
+}
+
+fn is_superuser(auth: Option<&AuthContext>) -> bool {
+    auth.is_some_and(|auth| auth.record.is_superuser())
+}
+
+fn query_records(
+    conn: &Connection,
+    sql: &str,
+    values: &[SqlValue],
+    collection: &Collection,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+        row_to_record(collection, row)
+    })?;
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(Value::Object(row?));
+    }
+    Ok(records)
+}
+
+fn query_one(
+    conn: &Connection,
+    sql: &str,
+    values: &[SqlValue],
+    collection: &Collection,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params_from_iter(values.iter()))?;
+    rows.next()?
+        .map(|row| row_to_record(collection, row))
+        .transpose()
+}
+
+fn query_one_by_id(
+    conn: &Connection,
+    collection: &Collection,
+    id: &str,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
+    let sql = format!(
+        "SELECT * FROM {} WHERE id = ?1",
+        quote_identifier(&collection.name)
+    );
+    query_one(conn, &sql, &[SqlValue::Text(id.to_owned())], collection)
+}
+
+fn row_to_record(
+    collection: &Collection,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Map<String, Value>> {
+    let mut record = Map::new();
+    let columns = row.as_ref().column_count();
+    for index in 0..columns {
+        let name = row.as_ref().column_name(index)?.to_owned();
+        let value = match row.get_ref(index)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(value) => {
+                if collection
+                    .field(&name)
+                    .is_some_and(|f| f.field_type == FieldType::Bool)
+                {
+                    Value::Bool(value != 0)
+                } else {
+                    json!(value)
+                }
+            }
+            ValueRef::Real(value) => json!(value),
+            ValueRef::Text(bytes) => {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                let parse_json = collection.field(&name).is_some_and(|f| {
+                    f.field_type == FieldType::Json
+                        || matches!(
+                            f.field_type,
+                            FieldType::Select | FieldType::Relation | FieldType::File
+                        ) && is_multi_field(f)
+                });
+                if parse_json {
+                    serde_json::from_str(&text).unwrap_or(Value::String(text))
+                } else {
+                    Value::String(text)
+                }
+            }
+            ValueRef::Blob(_) => Value::Null,
+        };
+        record.insert(name, value);
+    }
+    Ok(record)
+}
+
+fn is_multi_field(field: &Field) -> bool {
+    match field.field_type {
+        FieldType::Select => field
+            .as_select()
+            .is_ok_and(|options| options.max_select > 1),
+        FieldType::Relation => field
+            .as_relation()
+            .is_ok_and(|options| options.max_select > 1),
+        FieldType::File => field.as_file().is_ok_and(|options| options.max_select > 1),
+        _ => false,
+    }
+}
+
+fn insert_fields<'a>(collection: &'a Collection, data: &Map<String, Value>) -> Vec<&'a Field> {
+    collection
+        .fields
+        .iter()
+        .filter(|field| data.contains_key(&field.name))
+        .collect()
+}
+
+fn insert_sql(collection: &Collection, data: &Map<String, Value>) -> String {
+    let fields = insert_fields(collection, data);
+    let columns: Vec<String> = fields
+        .iter()
+        .map(|field| quote_identifier(&field.name))
+        .collect();
+    let placeholders: Vec<String> = (1..=columns.len())
+        .map(|index| format!("?{index}"))
+        .collect();
+    format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        quote_identifier(&collection.name),
+        columns.join(", "),
+        placeholders.join(", ")
+    )
+}
+
+fn update_sql(
+    collection: &Collection,
+    data: &Map<String, Value>,
+    id: &str,
+) -> (String, Vec<SqlValue>) {
+    let mut columns = Vec::new();
+    let mut values = Vec::new();
+    for field in &collection.fields {
+        if field.name == "id" || !data.contains_key(&field.name) {
+            continue;
+        }
+        columns.push(format!(
+            "{} = ?{}",
+            quote_identifier(&field.name),
+            values.len() + 1
+        ));
+        values.push(json_to_sql(
+            data.get(&field.name).cloned().unwrap_or(Value::Null),
+        ));
+    }
+    if columns.is_empty() {
+        return (
+            format!(
+                "UPDATE {} SET id = id WHERE id = ?1",
+                quote_identifier(&collection.name)
+            ),
+            vec![SqlValue::Text(id.to_owned())],
+        );
+    }
+    values.push(SqlValue::Text(id.to_owned()));
+    let sql = format!(
+        "UPDATE {} SET {} WHERE id = ?{}",
+        quote_identifier(&collection.name),
+        columns.join(", "),
+        values.len()
+    );
+    (sql, values)
+}
+
+fn sql_values(collection: &Collection, data: &Map<String, Value>) -> Vec<SqlValue> {
+    insert_fields(collection, data)
+        .iter()
+        .map(|field| json_to_sql(data.get(&field.name).cloned().unwrap_or(Value::Null)))
+        .collect()
+}
+
+fn json_to_sql(value: Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value) => SqlValue::Integer(i64::from(value)),
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                SqlValue::Integer(int)
+            } else {
+                SqlValue::Real(number.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(value) => SqlValue::Text(value),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
+    }
+}
+
+fn sanitize_input(data: &mut Map<String, Value>) {
+    data.remove("collectionId");
+    data.remove("collectionName");
+    data.remove("created");
+    data.remove("updated");
+    data.remove("expand");
+}
+
+fn generate_id(_collection: &Collection) -> String {
+    use ferrobase_auth::random::random_string_with_alphabet;
+    let mut id = random_string_with_alphabet(15, "abcdefghijklmnopqrstuvwxyz0123456789")
+        .unwrap_or_else(|_| "abcdefghijklmno".to_owned());
+    id.truncate(15);
+    while id.len() < 15 {
+        id.push('0');
+    }
+    id
+}
+
+fn now_timestamp() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S%.3fZ")
+        .to_string()
+}
+
+fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a String> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            (decode(key), decode(value))
+        })
+        .collect()
+}
+
+fn decode(value: &str) -> String {
+    let value = value.replace('+', " ");
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn record_sort(collection: &Collection, sort: Option<&str>) -> String {
+    let Some(sort) = sort else {
+        return if collection.field("created").is_some() {
+            "created DESC".to_owned()
+        } else {
+            "id DESC".to_owned()
+        };
+    };
+    let (desc, name) = if let Some(name) = sort.strip_prefix('-') {
+        (true, name)
+    } else if let Some(name) = sort.strip_prefix('+') {
+        (false, name)
+    } else {
+        (false, sort)
+    };
+    if name.is_empty() || collection.field(name).is_none() {
+        return "id DESC".to_owned();
+    }
+    format!(
+        "{} {}",
+        quote_identifier(name),
+        if desc { "DESC" } else { "ASC" }
+    )
+}
+
+fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>) -> ApiError {
+    let mut data = Map::new();
+    for error in errors {
+        if !error.path.is_empty() {
+            data.insert(
+                error.path.clone(),
+                json!({"code": error.code, "message": error.message}),
+            );
+        }
+    }
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "Failed to create record.",
+        Value::Object(data),
+    )
+}
+
+async fn read_json(request: Request) -> Option<Value> {
+    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
+    serde_json::from_slice(&body).ok()
+}
