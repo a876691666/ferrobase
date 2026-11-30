@@ -8,7 +8,7 @@ runtime**.
 - License: MIT
 - Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
-  Differential oracle: 206/206; Playwright admin suite: 15/15. See
+  Differential oracle: 257/257; official JS SDK checks: 46/46; Playwright admin suite: 23/23. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
 
 ## Why
