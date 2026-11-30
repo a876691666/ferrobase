@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "description": "Auth methods metadata (GET /api/collections/{c}/auth-methods) for both builtin auth collections. The body is compared verbatim, so any added/removed/mistyped key or a different identityFields/mfa/otp wiring fails.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "cases": [
+    {
+      "name": "auth_methods.superusers",
+      "description": "System _superusers collection: password auth enabled with the email identity field, no oauth2/mfa/otp providers.",
+      "method": "GET",
+      "path": "/api/collections/_superusers/auth-methods",
+      "expected_status": 200,
+      "golden": "auth_methods_superusers.json"
+    },
+    {
+      "name": "auth_methods.users",
+      "description": "Default users collection: same auth-method shape as _superusers (deep JSON equality).",
+      "method": "GET",
+      "path": "/api/collections/users/auth-methods",
+      "expected_status": 200,
+      "golden": "auth_methods_users.json"
+    }
+  ]
+}

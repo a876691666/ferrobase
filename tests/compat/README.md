@@ -8,12 +8,15 @@ oracle over HTTP:
 ```
 
 The script builds both binaries, starts them on **separate temporary data
-directories**, waits for `/api/health`, replays the cases in
-[`cases/`](cases/), and prints a PASS/FAIL table. Exit code is `0` only when
-every case is either identical or an explicitly tracked `xfail`.
+directories**, seeds the same superuser into both, waits for `/api/health`,
+replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
+code is `0` only when every case is either identical or an explicitly tracked
+`xfail`.
 
-Current M0 coverage: 7 cases, 6 exact matches, 1 tracked difference
-(`POST /api/health`, see below).
+Current coverage: 16 cases / 15 exact matches / 1 tracked difference
+(`GET /api/files/...` `Content-Type` charset, see below). The stateful cases
+(auth, relation expansion, multipart upload) seed their own fixtures twice —
+once per server — and do not depend on manually created data.
 
 ```text
 RESULT  CASE                             ORACLE/RUST FIRST DIFF
@@ -21,10 +24,19 @@ RESULT  CASE                             ORACLE/RUST FIRST DIFF
 PASS    health.get                       200/200     -
 PASS    health.get_origin                200/200     -
 PASS    health.head                      200/200     -
-XFAIL   health.post_method               404/405     status: oracle=404 ferrobase=405
+PASS    health.post_method               404/404     -
 PASS    not_found.api_nope               404/404     -
 PASS    not_found.api_root               404/404     -
 PASS    cors.preflight                   204/204     -
+PASS    auth_methods.superusers          200/200     -
+PASS    auth_methods.users               200/200     -
+PASS    auth_password.user_success       200/200     -
+PASS    auth_password.invalid_credentials 400/400     -
+PASS    records.expand_author_list       200/200     -
+PASS    records.expand_author_view       200/200     -
+PASS    records.multipart_upload         200/200     -
+XFAIL   records.multipart_file_get       200/200     header:content-type: oracle=text/plain; charset=utf-8 ferrobase=text/plain
+PASS    users.duplicate_email            400/400     -
 ```
 
 ## 1. Layout
@@ -33,7 +45,7 @@ PASS    cors.preflight                   204/204     -
 |---|---|
 | `scripts/compat/oracle.sh` | Build/start/stop both servers, run the diff, cleanup. |
 | `tests/compat/diff_api.py` | Stdlib-only runner, normalizers and comparison logic. |
-| `tests/compat/cases/*.json` | Case definitions (checked in; one file per feature area). |
+| `tests/compat/cases/*.json` | Case definitions plus optional per-file `fixtures` (checked in; one file per feature area). |
 | `tests/compat/golden/*.json` | Captured Go responses for offline drift checks. |
 | `tests/compat/README.md` | This document. |
 | `tests/playwright/` | Optional admin-UI smoke skeleton (see its README). |
@@ -45,6 +57,10 @@ PASS    cors.preflight                   204/204     -
 - Rust toolchain (`cargo build -p ferrobase-cli`).
 - No network access and **no pip installs**: the runner uses only the Python
   standard library.
+- `oracle.sh` seeds a superuser (default `compat@example.com` /
+  `compat-pass-123`) into both fresh data dirs with `superuser upsert`, because
+  the fixture setup creates collections and records through the API. Override
+  the credentials with `COMPAT_SU_EMAIL` / `COMPAT_SU_PASSWORD`.
 
 ## 3. Running
 
@@ -61,7 +77,8 @@ PASS    cors.preflight                   204/204     -
 # Keep the temp data dirs and server logs
 KEEP=1 ./scripts/compat/oracle.sh
 
-# Refresh golden files from the live Go oracle
+# Refresh golden files from the live Go oracle, then diff Ferrobase against
+# the freshly captured responses (a single process, so fixtures run once per side)
 CAPTURE_GOLDEN=1 ./scripts/compat/oracle.sh
 
 # Reuse already-built binaries
@@ -87,6 +104,8 @@ Everything after `oracle.sh` is forwarded to `diff_api.py`; run
 | `CAPTURE_GOLDEN` | `0` | `1` recaptures `tests/compat/golden` before diffing. |
 | `RUST_DEV` | `0` | `1` starts Ferrobase with `--dev`. |
 | `ORACLE_LABEL` | derived | Label stored in golden metadata. |
+| `COMPAT_SU_EMAIL` | `compat@example.com` | Superuser seeded into both data dirs and used as `${su_email}` by fixtures. |
+| `COMPAT_SU_PASSWORD` | `compat-pass-123` | Password for the seeded superuser (`${su_password}`). |
 
 Relative `PB_ROOT`, `GO_BIN` and `RUST_BIN` overrides resolve against the
 project root. The harness only kills processes it started. If a port is already in use
@@ -113,7 +132,9 @@ and Ferrobase and compares:
    `access-control-max-age`, `allow`.
    Header names are case-insensitive. `Vary` is compared as a sorted,
    lowercased set (Go emits three separate `Vary` headers, axum one combined
-   header — semantically identical). Values of other headers are exact.
+   header — semantically identical). `Content-Disposition` keeps its
+   disposition type but the volatile `filename="..."` parameter is masked.
+   Values of other headers are exact.
 3. **Content-Length** — automatically compared when both responses carry a
    non-empty body and the method is not `HEAD`. It is skipped for `204`, for
    `HEAD`, and when only one side sent a body (the body diff reports that).
@@ -121,7 +142,7 @@ and Ferrobase and compares:
    text. `HEAD` cases normally use `"compare_body": "none"`.
 5. **`Date`** is always ignored. Redirects are **not** followed: a `3xx`
    status (and its headers/body) is compared like any other response.
-6. Expected M0 differences are **not** ignored: they are declared as `xfail`
+6. Expected differences are **not** ignored: they are declared as `xfail`
    cases, which must still fail in the expected way (see §6).
 
 ## 5. Case format
@@ -138,6 +159,7 @@ directory). A file is either a JSON array of cases or:
     "compare_body": "json",
     "compare_headers": ["content-type", "vary", "allow"]
   },
+  "fixtures": [ /* optional setup requests, see below */ ],
   "cases": [ /* ... */ ]
 }
 ```
@@ -168,7 +190,9 @@ Minimal case:
 | `method` | **required** | HTTP method, upper-cased. |
 | `path` | **required** | Path beginning with `/` (query string included). |
 | `headers` | `{}` | Request headers, string→string. |
-| `body` | `null` | String body sent verbatim. Objects/arrays are JSON-encoded and get `Content-Type: application/json` unless already set. |
+| `body` | `null` | String body sent verbatim. Objects/arrays are JSON-encoded and get `Content-Type: application/json` unless already set. Mutually exclusive with `multipart`. |
+| `multipart` | `null` | Declarative `multipart/form-data` body: `{ "fields": {...}, "files": [{ "field", "filename", "content", "content_type"? }] }`. A deterministic boundary and the content-type header are added automatically. |
+| `extract` | `{}` | Map of variable name → dotted JSON path (`id`, `record.id`, `items.0.id`) captured from the response for later cases; resolved per server. |
 | `expected_status` | unset | Status the Go oracle is expected to return; drift fails the run. |
 | `compare_headers` | default set above | Full override of the compared header list (lowercased). |
 | `compare_body` | `"auto"` | `auto`, `json`, `text` or `none`. |
@@ -197,15 +221,65 @@ Minimal case:
 - Request/response `Date` is never compared. `Content-Length` for body-bearing
   responses is compared as described in §4.
 - Request bodies and status codes are never normalized: a case must be
-  deterministic. Cases run against **fresh temp data dirs**; tests that need
-  seeded records/auth will require a future seed hook (not implemented yet).
+  deterministic. Stateful tests use fixtures (next section) against **fresh
+  temp data dirs**; they must not depend on manually created data.
+
+### Fixtures and variables
+
+A file may declare `fixtures`: setup requests that are executed **once per
+server** before that file's cases. Fixture responses can populate variables,
+and later fixtures/cases reference them as `${name}` in `path`, `headers` and
+`body` (strings are substituted recursively; `multipart` parts too). Each
+server resolves its own variables, so record ids and tokens differ per side
+while the compared responses stay identical. Two builtin variables are always
+available: `${su_email}` and `${su_password}` for the superuser seeded by
+`scripts/compat/oracle.sh`.
+
+```json
+"fixtures": [
+  {
+    "name": "login_superuser",
+    "method": "POST",
+    "path": "/api/collections/_superusers/auth-with-password",
+    "body": { "identity": "${su_email}", "password": "${su_password}" },
+    "expect_status": 200,
+    "extract": { "su_token": "token" }
+  },
+  {
+    "name": "cleanup_authors",
+    "method": "DELETE",
+    "path": "/api/collections/compat_expand_authors",
+    "headers": { "Authorization": "Bearer ${su_token}" },
+    "expect_status": [204, 404]
+  }
+]
+```
+
+Fixture fields are the request fields above plus:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | **required** | Stable step name shown in failure notes. |
+| `expect_status` | any `2xx` | Accepted status, as an integer or a list. |
+| `extract` | `{}` | Variables captured from the JSON response. |
+
+Fixtures are intentionally strict: a wrong status or a missing extraction
+value fails every case in the file with a `fixture '...'` note (the runner
+does not continue with a half-seeded database). Cases that extract variables
+fail the same way if the value is absent. Fixture steps should be idempotent
+when cheap (the examples delete fixed-name collections first); creating a
+fixed-email user is not, so the harness always starts from fresh data dirs.
+
+**Realtime/SSE is not covered by this runner.** It is a request/response
+differ and never holds a streaming connection open; realtime parity is
+covered by the `crates/ferrobase-realtime` tests instead.
 
 ## 6. xfail: known differences stay visible
 
 ```json
 "xfail": {
-  "reason": "M0: axum MethodRouter answers 405 for POST /api/health; Go returns its 404 envelope.",
-  "expected_diff_kinds": ["status", "header:content-type", "header:allow", "body"]
+  "reason": "Ferrobase serves text/plain without PocketBase's charset=utf-8 parameter for text/* files.",
+  "expected_diff_kinds": ["header:content-type"]
 }
 ```
 
@@ -221,19 +295,24 @@ Minimal case:
 ## 7. Adding a case (for future routes)
 
 1. Implement the route in Ferrobase (outside this lane).
-2. Add a case to a new file such as `tests/compat/cases/30_collections.json`
-   following §5. Prefer one small case per behavior: status/body, CORS, error
-   envelope, auth-required, method handling.
-3. Capture the oracle response:
+2. Add a case to the matching file (or a new one such as
+   `tests/compat/cases/80_my_feature.json`) following §5. Prefer one small case
+   per behavior: status/body, CORS, error envelope, auth-required, method
+   handling.
+3. If the request needs authentication or seeded data, describe the setup as
+   `fixtures` in the same file (§5). Use only deterministic values
+   (`compat_*` names/emails) and clean up fixed-name collections first.
+4. Capture the oracle response:
    ```bash
    CAPTURE_GOLDEN=1 ./scripts/compat/oracle.sh
    ```
-   This (re)writes every `golden` file. New cases without a `golden` field get
-   a slug derived from the name.
-4. Run `./scripts/compat/oracle.sh`, fix Ferrobase until the case passes.
-5. If the difference is deliberate/known, add an `xfail` with the reason and
+   This (re)writes every `golden` file and immediately diffs Ferrobase against
+   the captured responses. New cases without a `golden` field get a slug
+   derived from the name.
+5. Run `./scripts/compat/oracle.sh`, fix Ferrobase until the case passes.
+6. If the difference is deliberate/known, add an `xfail` with the reason and
    the exact diff kinds. Never weaken header/body comparison to hide it.
-6. Report the new case to the main agent so `docs/compat-matrix.md` can be
+7. Report the new case to the main agent so `docs/compat-matrix.md` can be
    updated (this lane does not touch `docs/`).
 
 To iterate on one case:
@@ -274,40 +353,57 @@ a readable record of the expected wire response:
 ```
 
 Transport headers (`Date`, `Connection`, `Transfer-Encoding`, ...) are not
-stored. To compare Ferrobase against the saved responses instead of a live
-oracle:
+stored, and the request block keeps the case template (including `${...}`
+placeholders) so no fixture token or per-run id is written to disk. Golden
+capture and the comparison run in the same process when
+`CAPTURE_GOLDEN=1`: the freshly captured oracle responses are reused as the
+reference, so stateful fixtures are executed only once per server.
+
+To compare Ferrobase against the saved responses instead of a live oracle:
 
 ```bash
+rm -rf /tmp/fb-golden-data
+target/debug/ferrobase superuser --dir /tmp/fb-golden-data \
+  upsert compat@example.com compat-pass-123
 target/debug/ferrobase serve --http 127.0.0.1:8091 --dir /tmp/fb-golden-data &
 python3 tests/compat/diff_api.py \
   --golden tests/compat/golden \
   --rust http://127.0.0.1:8091
 ```
 
+Stateful cases still run their Rust-side fixtures in this mode, so the server
+needs the seeded superuser (as above); no live Go oracle is required.
+
 Cases without a golden file are reported as `SKIP` in this mode. Regenerate
 goldens only when the target PocketBase version changes (or a new case is
 added), and review the diff before committing.
 
-## 9. Current M0 cases
+## 9. Current cases
 
 | Case | Request | Oracle | Ferrobase | Result |
 |---|---|---|---:|---|
 | `health.get` | `GET /api/health` | 200 | 200 | PASS |
 | `health.get_origin` | `GET /api/health` + `Origin` | 200 | 200 | PASS |
 | `health.head` | `HEAD /api/health` | 200 | 200 | PASS |
-| `health.post_method` | `POST /api/health` | 404 envelope | 405 + `Allow` | **XFAIL** |
+| `health.post_method` | `POST /api/health` | 404 envelope | same | PASS |
 | `not_found.api_nope` | `GET /api/nope` | 404 `File not found.` | same | PASS |
 | `not_found.api_root` | `GET /api` | 404 `File not found.` | same | PASS |
 | `cors.preflight` | `OPTIONS /api/health` + CORS headers | 204 | 204 | PASS |
+| `auth_methods.superusers` | `GET /api/collections/_superusers/auth-methods` | deep JSON | same | PASS |
+| `auth_methods.users` | `GET /api/collections/users/auth-methods` | deep JSON | same | PASS |
+| `auth_password.user_success` | `POST /api/collections/users/auth-with-password` (fixtures) | 200 token+record | same (ids/JWT/timestamps normalized) | PASS |
+| `auth_password.invalid_credentials` | same, wrong password | 400 `Failed to authenticate.` | same | PASS |
+| `records.expand_author_list` | `GET .../compat_expand_posts/records?expand=author&perPage=1` | 200 expanded | same | PASS |
+| `records.expand_author_view` | `GET .../records/{id}?expand=author` (per-side id) | 200 expanded | same | PASS |
+| `records.multipart_upload` | `POST .../compat_files/records` multipart file | 200 record | same (generated file name normalized) | PASS |
+| `records.multipart_file_get` | `GET /api/files/compat_files/{id}/{file}` | 200 bytes | same bytes, `text/plain` without charset | **XFAIL** |
+| `users.duplicate_email` | `POST /api/collections/users/records` duplicate email | 400 `validation_not_unique` | same | PASS |
 
-Known M0 gaps not yet encoded as cases (they need M1 routes/auth):
+Remaining known gaps not yet encoded as cases:
 
-- `/api/collections` is `404` in Ferrobase vs PocketBase's `401` (auth
-  middleware not mounted until M1).
-- Superuser-only health fields (`canBackup`, `realIP`, `possibleProxyHeader`)
-  arrive with auth in M3.
-- `/_/` (admin UI) is not mounted; the Playwright smoke test skips itself
-  until M1.
+- Realtime/SSE (see §5: the runner is not a streaming client).
+- Superuser-only health fields (`canBackup`, `realIP`, `possibleProxyHeader`).
+- `/_/` (admin UI) smoke coverage lives in `tests/playwright/`.
 
 ## 10. Troubleshooting
 
@@ -319,3 +415,6 @@ Known M0 gaps not yet encoded as cases (they need M1 routes/auth):
 | `xfail ... unexpected difference` | The known difference changed. Fix the code or update `expected_diff_kinds` (do not delete the marker to hide a regression). |
 | `XPASS` | The known gap is gone. Remove `xfail` from the case. |
 | Golden drift (`oracle: expected status ...`) | The target PocketBase version or case expectations changed. Recapture goldens after reviewing. |
+| `fixture '...': expected status ... got ...` | Setup failed (dirty data dir, missing seeded superuser, or a Ferrobase gap). Use a fresh run; check `COMPAT_SU_EMAIL`/`COMPAT_SU_PASSWORD` if the login fixture fails. |
+| `undefined variable ${...}` | A fixture/case `extract` did not run, or the previous case failed before extracting it. Fix the failing setup step first. |
+| `could not capture ...: fixture ...` | `CAPTURE_GOLDEN=1` could not seed the oracle. The goldens for that file were not written. |

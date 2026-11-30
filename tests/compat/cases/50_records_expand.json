@@ -1,0 +1,152 @@
+{
+  "schema": 1,
+  "description": "Record relation expansion (GET .../records?expand=author and GET .../records/{id}?expand=author). Fixtures create two unique base collections (authors <- posts) plus one deterministic author and post record, logging in as the seeded superuser. Record ids differ per server and are resolved per side, then masked before comparison.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_authors",
+      "description": "Idempotent cleanup so the file can be replayed against a reused data dir.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_expand_authors",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_posts",
+      "method": "DELETE",
+      "path": "/api/collections/compat_expand_posts",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_authors_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_expand_authors",
+        "type": "base",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text",
+            "required": true
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "authors_collection_id": "id"
+      }
+    },
+    {
+      "name": "create_posts_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_expand_posts",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "author",
+            "type": "relation",
+            "collectionId": "${authors_collection_id}",
+            "maxSelect": 1,
+            "cascadeDelete": false
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_author_record",
+      "method": "POST",
+      "path": "/api/collections/compat_expand_authors/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "Ada"
+      },
+      "expect_status": 200,
+      "extract": {
+        "author_id": "id"
+      }
+    },
+    {
+      "name": "create_post_record",
+      "method": "POST",
+      "path": "/api/collections/compat_expand_posts/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "title": "Hello",
+        "author": "${author_id}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "post_id": "id"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "records.expand_author_list",
+      "description": "List posts with ?expand=author&perPage=1: the relation value stays the author id and expand.author carries the full related record.",
+      "method": "GET",
+      "path": "/api/collections/compat_expand_posts/records?expand=author&perPage=1",
+      "expected_status": 200,
+      "golden": "records_expand_author_list.json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "records.expand_author_view",
+      "description": "Single-record view with ?expand=author, using the per-side post id captured from the fixture.",
+      "method": "GET",
+      "path": "/api/collections/compat_expand_posts/records/${post_id}?expand=author",
+      "expected_status": 200,
+      "golden": "records_expand_author_view.json",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ]
+}

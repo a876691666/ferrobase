@@ -25,6 +25,10 @@
 #   CAPTURE_GOLDEN=1 capture the Go responses into tests/compat/golden first
 #   RUST_DEV=1     start the Rust server with --dev
 #   ORACLE_LABEL   label stored in golden files
+#   COMPAT_SU_EMAIL / COMPAT_SU_PASSWORD
+#                  superuser seeded into both fresh data dirs and exposed to the
+#                  fixtures as ${su_email}/${su_password}
+#                  (defaults: compat@example.com / compat-pass-123)
 #
 # The script owns only the processes it starts; an already-running server on a
 # configured port is never killed, it is bypassed by choosing the next free
@@ -47,6 +51,8 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 CAPTURE_GOLDEN="${CAPTURE_GOLDEN:-0}"
 RUST_DEV="${RUST_DEV:-0}"
 ORACLE_LABEL="${ORACLE_LABEL:-}"
+COMPAT_SU_EMAIL="${COMPAT_SU_EMAIL:-compat@example.com}"
+COMPAT_SU_PASSWORD="${COMPAT_SU_PASSWORD:-compat-pass-123}"
 
 # Relative overrides are resolved against the project root.
 if [[ "$GO_BIN" != /* ]]; then
@@ -238,6 +244,21 @@ build_rust_bin() {
         "Rust binary not found at $RUST_BIN; run cargo build -p ferrobase-cli or set RUST_BIN"
 }
 
+seed_superusers() {
+    [[ -n "$COMPAT_SU_EMAIL" ]] || die "COMPAT_SU_EMAIL must not be empty"
+    [[ -n "$COMPAT_SU_PASSWORD" ]] || die "COMPAT_SU_PASSWORD must not be empty"
+
+    log "Seeding superuser $COMPAT_SU_EMAIL into the Go data dir"
+    if ! "$GO_BIN" superuser upsert "$COMPAT_SU_EMAIL" "$COMPAT_SU_PASSWORD" --dir "$GO_DATA"; then
+        die "failed to seed the Go oracle superuser"
+    fi
+
+    log "Seeding superuser $COMPAT_SU_EMAIL into the Rust data dir"
+    if ! "$RUST_BIN" superuser --dir "$RUST_DATA" upsert "$COMPAT_SU_EMAIL" "$COMPAT_SU_PASSWORD"; then
+        die "failed to seed the Ferrobase superuser"
+    fi
+}
+
 oracle_label() {
     local describe=""
     local version=""
@@ -295,6 +316,8 @@ trap 'exit 143' TERM
 log "Go data dir:   $GO_DATA"
 log "Rust data dir: $RUST_DATA"
 
+seed_superusers
+
 log "Starting Go oracle on http://127.0.0.1:$GO_PORT"
 (
     cd "$TMP_DIR/go/cwd"
@@ -325,24 +348,34 @@ RUST_URL="http://127.0.0.1:$RUST_PORT"
 LABEL="${ORACLE_LABEL:-$(oracle_label)}"
 
 if [[ "$CAPTURE_GOLDEN" == "1" ]]; then
-    log "Capturing Go golden responses into tests/compat/golden"
+    # Single process: capture the oracle responses, then compare Ferrobase
+    # against those captured responses. Capturing and replaying in two
+    # processes would execute the stateful fixtures twice, and fixture setups
+    # such as "create this fixed user" are intentionally not idempotent.
+    log "Capturing Go goldens and comparing Ferrobase against them"
+    set +e
     python3 "$ROOT/tests/compat/diff_api.py" \
         --go "$GO_URL" \
         --rust "$RUST_URL" \
         --capture-golden "$ROOT/tests/compat/golden" \
-        --capture-only \
         --oracle-label "$LABEL" \
+        --superuser-email "$COMPAT_SU_EMAIL" \
+        --superuser-password "$COMPAT_SU_PASSWORD" \
         "$@"
+    status=$?
+    set -e
+else
+    log "Running differential cases (oracle=$GO_URL, ferrobase=$RUST_URL)"
+    set +e
+    python3 "$ROOT/tests/compat/diff_api.py" \
+        --go "$GO_URL" \
+        --rust "$RUST_URL" \
+        --superuser-email "$COMPAT_SU_EMAIL" \
+        --superuser-password "$COMPAT_SU_PASSWORD" \
+        "$@"
+    status=$?
+    set -e
 fi
-
-log "Running differential cases (oracle=$GO_URL, ferrobase=$RUST_URL)"
-set +e
-python3 "$ROOT/tests/compat/diff_api.py" \
-    --go "$GO_URL" \
-    --rust "$RUST_URL" \
-    "$@"
-status=$?
-set -e
 
 if (( status != 0 )); then
     print_log_tail "Go oracle" "$GO_LOG"

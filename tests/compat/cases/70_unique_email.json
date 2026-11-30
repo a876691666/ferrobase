@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "description": "Unique-constraint error envelope. Fixtures create a deterministic users record; the case posts the same email again and compares the full 400 body (validation_not_unique under data.email) verbatim.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "create_duplicate_candidate",
+      "description": "Create the record whose email the case will try to reuse (fresh DB per run).",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "compat-dup@example.com",
+        "password": "compat-pass-123",
+        "passwordConfirm": "compat-pass-123"
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "users.duplicate_email",
+      "description": "Creating a second users record with the same email returns 400 with the exact validation_not_unique body.",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "compat-dup@example.com",
+        "password": "compat-pass-123",
+        "passwordConfirm": "compat-pass-123"
+      },
+      "expected_status": 400,
+      "golden": "users_duplicate_email.json"
+    }
+  ]
+}

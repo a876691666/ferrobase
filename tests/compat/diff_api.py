@@ -14,6 +14,22 @@ timestamps and tokens do not cause false failures.  Known, deliberate gaps can
 be marked ``xfail``; the runner then *verifies* that the failure is still the
 expected one instead of hiding it.
 
+Stateful cases (auth, relations, uploads) use **fixtures**: a declarative list
+of setup requests executed once per server before the cases of that file.
+Fixture responses can be mined for variables (``"extract": {"token": "token"}``)
+which later fixtures/cases reference as ``${token}``.  Variables are resolved
+per side, so the oracle and Ferrobase may receive their own ids/tokens while
+the compared responses stay identical.  Two builtin variables are always
+available: ``${su_email}`` and ``${su_password}`` (the superuser seeded by
+``scripts/compat/oracle.sh``).
+
+Cases and fixtures may also send a real ``multipart/form-data`` request, which
+is needed to cover record file uploads (see ``_build_request_body``).
+
+Realtime/SSE is intentionally **not** covered here: the runner is a strict
+request/response differ and does not keep a streaming connection open.  It is
+tracked separately by ``crates/ferrobase-realtime`` tests.
+
 Stdlib only: this file must run with the system ``python3`` and no pip
 installs.  See ``tests/compat/README.md`` for the case-file schema.
 """
@@ -81,6 +97,17 @@ TRANSPORT_HEADERS = ("connection", "keep-alive", "proxy-connection", "transfer-e
 
 _JSON_BODY_MODES = ("auto", "json", "text", "none")
 
+#: Deterministic multipart boundary: requests are not compared byte-for-byte,
+#: but a fixed boundary keeps failures reproducible.
+_MULTIPART_BOUNDARY = "----ferrobase-compat-boundary"
+
+_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z0-9_][A-Za-z0-9_.-]*)\}")
+
+_MISSING = object()
+
+#: ``filename="..."`` parameter inside a ``Content-Disposition`` header.
+_DISPOSITION_FILENAME_RE = re.compile(r'filename="[^"]*"')
+
 _ID_RE = re.compile(r"^[a-z0-9]{15}$")
 _TIMESTAMP_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$"
@@ -90,6 +117,44 @@ _JWT_RE = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+$")
 
 class CaseError(ValueError):
     """Raised when a case file or the CLI arguments are invalid."""
+
+
+class VariableError(ValueError):
+    """Raised when a ``${name}`` placeholder cannot be resolved."""
+
+
+@dataclasses.dataclass
+class MultipartFile:
+    """One file part of a ``multipart/form-data`` request body."""
+
+    field: str
+    filename: str
+    content: str
+    content_type: str = "application/octet-stream"
+
+
+@dataclasses.dataclass
+class Multipart:
+    """A declarative ``multipart/form-data`` body."""
+
+    fields: Dict[str, str]
+    files: List[MultipartFile]
+    boundary: str = _MULTIPART_BOUNDARY
+
+
+@dataclasses.dataclass
+class Fixture:
+    """A setup request executed once per server before a file's cases."""
+
+    name: str
+    method: str
+    path: str
+    headers: Dict[str, str]
+    body: Any
+    multipart: Optional[Multipart]
+    expect_status: Tuple[int, ...]
+    extract: Dict[str, str]
+    group: int
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -129,7 +194,8 @@ class Case:
     method: str
     path: str
     headers: Dict[str, str]
-    body: Optional[bytes]
+    body: Any
+    multipart: Optional[Multipart]
     expected_status: Optional[int]
     compare_headers: Tuple[str, ...]
     compare_body: str
@@ -139,6 +205,9 @@ class Case:
     golden: Optional[str]
     description: str
     source: str
+    fixtures: Tuple[Fixture, ...]
+    fixture_group: int
+    extract: Dict[str, str]
 
 
 @dataclasses.dataclass
@@ -195,13 +264,149 @@ def _as_str_tuple(value: Any, field: str, source: str) -> Tuple[str, ...]:
     return tuple(out)
 
 
-def _encode_request_body(raw: Any, headers: Dict[str, str]) -> Optional[bytes]:
-    """Encodes a case body, adding a JSON content-type for non-string bodies."""
+def _parse_extract(raw: Any, source: str) -> Dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CaseError("{}: 'extract' must be an object".format(source))
+    out: Dict[str, str] = {}
+    for name, path in raw.items():
+        if not isinstance(name, str) or not name:
+            raise CaseError(
+                "{}: 'extract' names must be non-empty strings".format(source)
+            )
+        if not isinstance(path, str) or not path:
+            raise CaseError(
+                "{}: 'extract.{}' must be a JSON path string".format(source, name)
+            )
+        out[name] = path
+    return out
+
+
+def _parse_multipart(raw: Any, source: str) -> Optional[Multipart]:
     if raw is None:
         return None
+    if not isinstance(raw, dict):
+        raise CaseError("{}: 'multipart' must be an object".format(source))
+    fields_raw = raw.get("fields") or {}
+    if not isinstance(fields_raw, dict):
+        raise CaseError("{}: 'multipart.fields' must be an object".format(source))
+    fields: Dict[str, str] = {}
+    for name, value in fields_raw.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise CaseError(
+                "{}: 'multipart.fields' must map strings to strings".format(source)
+            )
+        fields[name] = value
+    files_raw = raw.get("files") or []
+    if not isinstance(files_raw, list):
+        raise CaseError("{}: 'multipart.files' must be a list".format(source))
+    files: List[MultipartFile] = []
+    for index, entry in enumerate(files_raw):
+        where = "{}.files[{}]".format(source, index)
+        if not isinstance(entry, dict):
+            raise CaseError("{}: file part must be an object".format(where))
+        field = entry.get("field")
+        filename = entry.get("filename")
+        content = entry.get("content")
+        content_type = entry.get("content_type", "application/octet-stream")
+        if not isinstance(field, str) or not field:
+            raise CaseError("{}: 'field' is required".format(where))
+        if not isinstance(filename, str) or not filename:
+            raise CaseError("{}: 'filename' is required".format(where))
+        if not isinstance(content, str):
+            raise CaseError("{}: 'content' must be a string".format(where))
+        if not isinstance(content_type, str) or not content_type:
+            raise CaseError("{}: 'content_type' must be a string".format(where))
+        files.append(MultipartFile(field, filename, content, content_type))
+    if not fields and not files:
+        raise CaseError("{}: 'multipart' needs fields and/or files".format(source))
+    return Multipart(fields=fields, files=files)
+
+
+def _encode_multipart(
+    multipart: Multipart, variables: Dict[str, str], where: str
+) -> bytes:
+    boundary = multipart.boundary
+    chunks: List[bytes] = []
+    for name, value in multipart.fields.items():
+        value = _substitute(value, variables, where)
+        chunks.append(
+            (
+                "--{boundary}\r\n"
+                'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                "{value}\r\n"
+            )
+            .format(boundary=boundary, name=name, value=value)
+            .encode("utf-8")
+        )
+    for part in multipart.files:
+        filename = _substitute(part.filename, variables, where)
+        content = _substitute(part.content, variables, where)
+        chunks.append(
+            (
+                "--{boundary}\r\n"
+                "Content-Disposition: form-data; "
+                'name="{field}"; filename="{filename}"\r\n'
+                "Content-Type: {content_type}\r\n\r\n"
+                "{content}\r\n"
+            )
+            .format(
+                boundary=boundary,
+                field=part.field,
+                filename=filename,
+                content_type=part.content_type,
+                content=content,
+            )
+            .encode("utf-8")
+        )
+    chunks.append("--{}--\r\n".format(boundary).encode("utf-8"))
+    return b"".join(chunks)
+
+
+def _substitute(value: Any, variables: Dict[str, str], where: str) -> Any:
+    """Replaces ``${name}`` placeholders in strings, recursively."""
+    if isinstance(value, str):
+
+        def replace(match: "re.Match[str]") -> str:
+            name = match.group(1)
+            if name not in variables:
+                raise VariableError(
+                    "undefined variable ${{{}}} in {}".format(name, where)
+                )
+            return variables[name]
+
+        return _PLACEHOLDER_RE.sub(replace, value)
+    if isinstance(value, dict):
+        return {key: _substitute(item, variables, where) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_substitute(item, variables, where) for item in value]
+    return value
+
+
+def _build_request_body(
+    spec: Any, headers: Dict[str, str], variables: Dict[str, str]
+) -> Optional[bytes]:
+    """Builds the request body after placeholder substitution."""
+    where = getattr(spec, "name", "case")
+    raw = spec.body
+    if spec.multipart is not None:
+        if raw is not None:
+            raise VariableError(
+                "{}: 'body' and 'multipart' are mutually exclusive".format(where)
+            )
+        boundary = spec.multipart.boundary
+        if not any(name.lower() == "content-type" for name in headers):
+            headers["Content-Type"] = "multipart/form-data; boundary={}".format(
+                boundary
+            )
+        return _encode_multipart(spec.multipart, variables, where)
+
+    if raw is None:
+        return None
+    raw = _substitute(raw, variables, where)
     if isinstance(raw, str):
         return raw.encode("utf-8")
-
     if not any(name.lower() == "content-type" for name in headers):
         headers["Content-Type"] = "application/json"
     return json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -231,11 +436,90 @@ def _parse_xfail(raw: Any, source: str) -> Optional[Dict[str, Any]]:
     return {"reason": reason.strip(), "expected_diff_kinds": kinds}
 
 
+def _request_parts(
+    merged: Dict[str, Any], where: str
+) -> Tuple[str, str, Dict[str, str], Any, Optional[Multipart]]:
+    """Validates the request fields shared by cases and fixtures."""
+    method = merged.get("method")
+    if not isinstance(method, str) or not method.strip():
+        raise CaseError("{}: 'method' is required".format(where))
+    method = method.strip().upper()
+
+    path = merged.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise CaseError("{}: 'path' must start with '/'".format(where))
+
+    headers_raw = merged.get("headers") or {}
+    if not isinstance(headers_raw, dict):
+        raise CaseError("{}: 'headers' must be an object".format(where))
+    headers: Dict[str, str] = {}
+    for key, value in headers_raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise CaseError("{}: headers must map strings to strings".format(where))
+        headers[key] = value
+
+    body = merged.get("body")
+    if body is not None and not isinstance(body, (str, dict, list)):
+        raise CaseError(
+            "{}: 'body' must be a string, object or array".format(where)
+        )
+    multipart = _parse_multipart(merged.get("multipart"), where)
+    if body is not None and multipart is not None:
+        raise CaseError(
+            "{}: 'body' and 'multipart' are mutually exclusive".format(where)
+        )
+
+    return method, path, headers, body, multipart
+
+
+def _fixture_from_dict(
+    entry: Dict[str, Any], source: str, index: int, group: int
+) -> Fixture:
+    where = "{} fixtures[{}]".format(source, index)
+    if not isinstance(entry, dict):
+        raise CaseError("{}: fixture must be an object".format(where))
+
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CaseError("{}: 'name' is required".format(where))
+    where = "{} ({})".format(where, name)
+
+    method, path, headers, body, multipart = _request_parts(entry, where)
+
+    expected = entry.get("expect_status")
+    if expected is None:
+        expect_status = tuple(range(200, 300))
+    elif isinstance(expected, bool):
+        raise CaseError("{}: 'expect_status' must be an integer or list".format(where))
+    elif isinstance(expected, int):
+        expect_status = (expected,)
+    elif isinstance(expected, list) and all(
+        isinstance(item, int) and not isinstance(item, bool) for item in expected
+    ):
+        expect_status = tuple(expected)
+    else:
+        raise CaseError("{}: 'expect_status' must be an integer or list".format(where))
+
+    return Fixture(
+        name=name.strip(),
+        method=method,
+        path=path,
+        headers=headers,
+        body=body,
+        multipart=multipart,
+        expect_status=expect_status,
+        extract=_parse_extract(entry.get("extract"), where),
+        group=group,
+    )
+
+
 def _case_from_dict(
     entry: Dict[str, Any],
     source: str,
     index: int,
     defaults: Dict[str, Any],
+    fixtures: Tuple[Fixture, ...],
+    fixture_group: int,
 ) -> Case:
     where = "{}[{}]".format(source, index)
     if not isinstance(entry, dict):
@@ -247,36 +531,15 @@ def _case_from_dict(
     name = merged.get("name")
     if not isinstance(name, str) or not name.strip():
         raise CaseError("{}: 'name' is required".format(where))
+    where = "{} ({})".format(where, name)
 
-    method = merged.get("method")
-    if not isinstance(method, str) or not method.strip():
-        raise CaseError("{} ({}): 'method' is required".format(where, name))
-    method = method.strip().upper()
-
-    path = merged.get("path")
-    if not isinstance(path, str) or not path.startswith("/"):
-        raise CaseError("{} ({}): 'path' must start with '/'".format(where, name))
-
-    headers_raw = merged.get("headers") or {}
-    if not isinstance(headers_raw, dict):
-        raise CaseError("{} ({}): 'headers' must be an object".format(where, name))
-    headers: Dict[str, str] = {}
-    for key, value in headers_raw.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise CaseError(
-                "{} ({}): headers must map strings to strings".format(where, name)
-            )
-        headers[key] = value
-
-    body = _encode_request_body(merged.get("body"), headers)
+    method, path, headers, body, multipart = _request_parts(merged, where)
 
     expected_status = merged.get("expected_status")
     if expected_status is not None and (
         isinstance(expected_status, bool) or not isinstance(expected_status, int)
     ):
-        raise CaseError(
-            "{} ({}): 'expected_status' must be an integer".format(where, name)
-        )
+        raise CaseError("{}: 'expected_status' must be an integer".format(where))
 
     compare_headers = DEFAULT_COMPARE_HEADERS
     if "compare_headers" in merged:
@@ -290,8 +553,8 @@ def _case_from_dict(
     compare_body = merged.get("compare_body", "auto")
     if compare_body not in _JSON_BODY_MODES:
         raise CaseError(
-            "{} ({}): 'compare_body' must be one of {}".format(
-                where, name, ", ".join(_JSON_BODY_MODES)
+            "{}: 'compare_body' must be one of {}".format(
+                where, ", ".join(_JSON_BODY_MODES)
             )
         )
 
@@ -309,11 +572,11 @@ def _case_from_dict(
 
     golden = merged.get("golden")
     if golden is not None and (not isinstance(golden, str) or not golden):
-        raise CaseError("{} ({}): 'golden' must be a file name".format(where, name))
+        raise CaseError("{}: 'golden' must be a file name".format(where))
 
     description = merged.get("description", "")
     if not isinstance(description, str):
-        raise CaseError("{} ({}): 'description' must be a string".format(where, name))
+        raise CaseError("{}: 'description' must be a string".format(where))
 
     return Case(
         name=name.strip(),
@@ -321,6 +584,7 @@ def _case_from_dict(
         path=path,
         headers=headers,
         body=body,
+        multipart=multipart,
         expected_status=expected_status,
         compare_headers=compare_headers,
         compare_body=compare_body,
@@ -330,6 +594,9 @@ def _case_from_dict(
         golden=golden,
         description=description,
         source=source,
+        fixtures=fixtures,
+        fixture_group=fixture_group,
+        extract=_parse_extract(merged.get("extract"), where),
     )
 
 
@@ -337,6 +604,7 @@ def load_cases(paths: Sequence[Path]) -> List[Case]:
     """Loads and validates all cases from ``paths`` (JSON files, in order)."""
     cases: List[Case] = []
     seen: Dict[str, str] = {}
+    group_counter = 0
 
     for path in paths:
         data = _load_json(path)
@@ -347,15 +615,32 @@ def load_cases(paths: Sequence[Path]) -> List[Case]:
             raw_cases = data.get("cases")
             if raw_cases is None:
                 raise CaseError("{}: missing 'cases' list".format(path))
+            raw_fixtures = data.get("fixtures") or []
+            if not isinstance(raw_fixtures, list):
+                raise CaseError("{}: 'fixtures' must be a list".format(path))
         else:
             defaults = {}
             raw_cases = data
+            raw_fixtures = []
 
         if not isinstance(raw_cases, list):
             raise CaseError("{}: 'cases' must be a list".format(path))
 
+        if raw_fixtures:
+            fixture_group = group_counter
+            group_counter += 1
+            fixtures = tuple(
+                _fixture_from_dict(entry, str(path), index, fixture_group)
+                for index, entry in enumerate(raw_fixtures)
+            )
+        else:
+            fixture_group = -1
+            fixtures = ()
+
         for index, entry in enumerate(raw_cases):
-            case = _case_from_dict(entry, str(path), index, defaults)
+            case = _case_from_dict(
+                entry, str(path), index, defaults, fixtures, fixture_group
+            )
             if case.name in seen:
                 raise CaseError(
                     "duplicate case name {!r} in {} and {}".format(
@@ -396,27 +681,40 @@ def canonical_headers(message: Any) -> Dict[str, List[str]]:
     return headers
 
 
-def perform_request(base_url: str, case: Case, timeout: float) -> Response:
-    """Executes one case; transport failures become ``Response.error``."""
-    url = base_url.rstrip("/") + case.path
-    request = urllib.request.Request(url, data=case.body, method=case.method)
-    for name, value in case.headers.items():
+def perform_request(
+    base_url: str, spec: Any, timeout: float, variables: Dict[str, str]
+) -> Response:
+    """Executes one case/fixture; transport and variable errors become ``error``."""
+    where = getattr(spec, "name", "case")
+    try:
+        path = _substitute(spec.path, variables, where)
+        headers = {
+            name: _substitute(value, variables, where)
+            for name, value in spec.headers.items()
+        }
+        body = _build_request_body(spec, headers, variables)
+    except VariableError as err:
+        return Response(status=0, headers={}, body=b"", error=str(err))
+
+    url = base_url.rstrip("/") + path
+    request = urllib.request.Request(url, data=body, method=spec.method)
+    for name, value in headers.items():
         request.add_header(name, value)
 
     try:
         with _OPENER.open(request, timeout=timeout) as raw:
-            body = b"" if case.method == "HEAD" else raw.read()
+            payload = b"" if spec.method == "HEAD" else raw.read()
             return Response(
                 status=raw.status,
                 headers=canonical_headers(raw.headers),
-                body=body,
+                body=payload,
             )
     except urllib.error.HTTPError as err:
-        body = b"" if case.method == "HEAD" else err.read()
+        payload = b"" if spec.method == "HEAD" else err.read()
         return Response(
             status=err.code,
             headers=canonical_headers(err.headers),
-            body=body,
+            body=payload,
         )
     except Exception as err:  # noqa: BLE001 - surfaced as a failed case
         return Response(
@@ -518,6 +816,13 @@ def normalize_header_value(name: str, values: Optional[List[str]]) -> Any:
                 if part:
                     parts.add(part.lower())
         return tuple(sorted(parts))
+    if name == "content-disposition":
+        # Uploaded file names carry a per-server random suffix; the disposition
+        # type (inline/attachment) is still compared.
+        return tuple(
+            _DISPOSITION_FILENAME_RE.sub('filename="<volatile>"', value)
+            for value in values
+        )
     return tuple(values)
 
 
@@ -558,6 +863,110 @@ def _short(value: Any, limit: int = 70) -> str:
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and variable extraction
+# ---------------------------------------------------------------------------
+
+
+def _json_path_get(value: Any, path: str) -> Any:
+    """Resolves a dotted JSON path (``record.id``, ``items.0.id``)."""
+    current = value
+    for part in path.split("."):
+        if isinstance(current, dict):
+            if part not in current:
+                return _MISSING
+            current = current[part]
+        elif isinstance(current, list):
+            try:
+                index = int(part)
+            except ValueError:
+                return _MISSING
+            if index < 0 or index >= len(current):
+                return _MISSING
+            current = current[index]
+        else:
+            return _MISSING
+    return current
+
+
+def extract_variables(
+    response: Response,
+    extract: Dict[str, str],
+    variables: Dict[str, str],
+    where: str,
+) -> Optional[str]:
+    """Stores values from a JSON response into ``variables``; returns an error."""
+    if not extract:
+        return None
+    kind, parsed = parse_body(response, "json")
+    if kind != "json":
+        return "{}: cannot extract variables, response is {} (not JSON)".format(
+            where, kind
+        )
+    for name, path in extract.items():
+        found = _json_path_get(parsed, path)
+        if found is _MISSING:
+            return "{}: cannot extract {!r}: no value at {!r}".format(where, name, path)
+        if found is None:
+            return "{}: cannot extract {!r}: value at {!r} is null".format(
+                where, name, path
+            )
+        if isinstance(found, (dict, list)):
+            variables[name] = json.dumps(
+                found, separators=(",", ":"), sort_keys=True
+            )
+        else:
+            variables[name] = str(found)
+    return None
+
+
+class FixtureRunner:
+    """Runs a file's fixture group once per server and caches its variables."""
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+        self._cache: Dict[Tuple[str, int], Tuple[Dict[str, str], Optional[str]]] = {}
+
+    def run(
+        self,
+        fixtures: Tuple[Fixture, ...],
+        group: int,
+        base_url: str,
+        builtins: Dict[str, str],
+    ) -> Tuple[Dict[str, str], Optional[str]]:
+        key = (base_url, group)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+
+        variables: Dict[str, str] = dict(builtins)
+        error: Optional[str] = None
+        for step in fixtures:
+            response = perform_request(base_url, step, self.timeout, variables)
+            if response.error:
+                error = "fixture {!r} failed: {}".format(step.name, response.error)
+                break
+            if response.status not in step.expect_status:
+                body_text, _ = _decode_body(response.body)
+                error = "fixture {!r}: expected status {}, got {} (body: {!r})".format(
+                    step.name,
+                    " or ".join(str(status) for status in step.expect_status),
+                    response.status,
+                    body_text[:300],
+                )
+                break
+            extract_error = extract_variables(
+                response, step.extract, variables, "fixture {!r}".format(step.name)
+            )
+            if extract_error:
+                error = extract_error
+                break
+
+        result = (variables, error)
+        self._cache[key] = result
+        return result
 
 
 def first_json_difference(
@@ -745,12 +1154,36 @@ def capture_goldens(
     directory: Path,
     timeout: float,
     oracle_label: str,
-) -> int:
-    """Records the live Go oracle responses as golden files."""
+    builtins: Optional[Dict[str, str]] = None,
+    responses: Optional[Dict[str, Response]] = None,
+) -> Tuple[int, Dict[str, Response]]:
+    """Records the live Go oracle responses as golden files.
+
+    Returns ``(exit_status, captured)`` where ``captured`` maps case names to
+    the oracle response used for the golden file.  When the caller continues
+    with a comparison run, these responses are reused as the reference so the
+    stateful fixtures are not executed twice against the same servers.
+    """
     directory.mkdir(parents=True, exist_ok=True)
+    fixtures = FixtureRunner(timeout)
+    variables: Dict[str, str] = dict(builtins or {})
     failures = 0
     for case in cases:
-        response = perform_request(go_base, case, timeout)
+        fixture_vars, fixture_error = fixtures.run(
+            case.fixtures, case.fixture_group, go_base, builtins or {}
+        )
+        if fixture_error:
+            print(
+                "error: could not capture {}: {}".format(case.name, fixture_error),
+                file=sys.stderr,
+            )
+            for name, value in fixture_vars.items():
+                variables.setdefault(name, value)
+            failures += 1
+            continue
+        variables.update(fixture_vars)
+
+        response = perform_request(go_base, case, timeout, variables)
         path = golden_path(directory, case)
         if response.error:
             print(
@@ -759,6 +1192,19 @@ def capture_goldens(
             )
             failures += 1
             continue
+        extract_error = extract_variables(
+            response, case.extract, variables, "case {!r}".format(case.name)
+        )
+        if extract_error:
+            print(
+                "error: could not capture {}: {}".format(case.name, extract_error),
+                file=sys.stderr,
+            )
+            failures += 1
+            continue
+
+        if responses is not None:
+            responses[case.name] = response
 
         text, _ = _decode_body(response.body)
         headers = {
@@ -812,13 +1258,14 @@ def capture_goldens(
             json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         print("captured {} -> {}".format(case.name, path))
+    captured = responses if responses is not None else {}
     if failures:
         print(
             "error: {} golden capture(s) failed".format(failures), file=sys.stderr
         )
-        return 1
+        return 1, captured
     print("captured {} golden response(s) in {}".format(len(cases), directory))
-    return 0
+    return 0, captured
 
 
 def load_golden(path: Path, case: Case) -> Response:
@@ -1040,10 +1487,22 @@ def run(args: argparse.Namespace) -> int:
                 "no case matched --only {}".format(", ".join(args.only))
             )
 
+    builtins = {
+        "su_email": args.superuser_email,
+        "su_password": args.superuser_password,
+    }
+
+    captured: Dict[str, Response] = {}
     if args.capture_golden:
         directory = Path(args.capture_golden).expanduser().resolve()
-        status = capture_goldens(
-            cases, args.go, directory, args.timeout, args.oracle_label
+        status, captured = capture_goldens(
+            cases,
+            args.go,
+            directory,
+            args.timeout,
+            args.oracle_label,
+            builtins,
+            captured,
         )
         if status or args.capture_only:
             return status
@@ -1052,6 +1511,31 @@ def run(args: argparse.Namespace) -> int:
     golden_dir = (
         Path(args.golden).expanduser().resolve() if args.golden else None
     )
+
+    fixtures = FixtureRunner(args.timeout)
+    oracle_vars: Dict[str, str] = dict(builtins)
+    rust_vars: Dict[str, str] = dict(builtins)
+
+    def side_request(
+        case: Case, base_url: str, variables: Dict[str, str]
+    ) -> Response:
+        fixture_vars, fixture_error = fixtures.run(
+            case.fixtures, case.fixture_group, base_url, builtins
+        )
+        if fixture_error:
+            return Response(0, {}, b"", error=fixture_error)
+        variables.update(fixture_vars)
+        response = perform_request(base_url, case, args.timeout, variables)
+        if response.error:
+            return response
+        extract_error = extract_variables(
+            response, case.extract, variables, "case {!r}".format(case.name)
+        )
+        if extract_error:
+            return Response(
+                response.status, response.headers, response.body, error=extract_error
+            )
+        return response
 
     results: List[CaseResult] = []
     for case in cases:
@@ -1071,10 +1555,27 @@ def run(args: argparse.Namespace) -> int:
                 )
                 continue
             reference = load_golden(path, case)
+            extract_error = extract_variables(
+                reference,
+                case.extract,
+                oracle_vars,
+                "golden for {!r}".format(case.name),
+            )
+            if extract_error:
+                reference = Response(
+                    reference.status,
+                    reference.headers,
+                    reference.body,
+                    error=extract_error,
+                )
+        elif case.name in captured:
+            # Reuse the response captured moments ago instead of replaying the
+            # fixtures (stateful setups may not be idempotent).
+            reference = captured[case.name]
         else:
-            reference = perform_request(args.go, case, args.timeout)
+            reference = side_request(case, args.go, oracle_vars)
 
-        candidate = perform_request(args.rust, case, args.timeout)
+        candidate = side_request(case, args.rust, rust_vars)
         diffs, body_diff = compare_responses(case, reference, candidate)
         result = evaluate(case, reference, candidate, diffs, args.allow_xpass)
         if result.diffs:
@@ -1153,6 +1654,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="label stored in captured golden files",
     )
     parser.add_argument(
+        "--superuser-email",
+        default="compat@example.com",
+        help=(
+            "superuser email seeded by scripts/compat/oracle.sh and exposed to "
+            "fixtures as ${su_email} (default: compat@example.com)"
+        ),
+    )
+    parser.add_argument(
+        "--superuser-password",
+        default="compat-pass-123",
+        help=(
+            "superuser password seeded by scripts/compat/oracle.sh and exposed to "
+            "fixtures as ${su_password} (default: compat-pass-123)"
+        ),
+    )
+    parser.add_argument(
         "--only",
         action="append",
         metavar="SUBSTR",
@@ -1188,6 +1705,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--capture-golden requires --go (a live oracle)")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
+    if not args.superuser_email or not args.superuser_password:
+        parser.error("--superuser-email and --superuser-password must not be empty")
 
     try:
         return run(args)
