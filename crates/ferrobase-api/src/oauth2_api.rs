@@ -74,7 +74,9 @@ use ferrobase_schema::{Collection, FieldType, OAuth2ProviderConfig, quote_identi
 use serde_json::{Map, Value, json};
 
 use crate::auth::AuthContext;
-use crate::auth_api::{auth_collection, issue_token, missing_auth_collection};
+use crate::auth_api::{
+    auth_collection, issue_token, missing_auth_collection, missing_auth_collection_context,
+};
 use crate::avatar_download::{DownloadedFile, SafeFileError, SafeFileOptions, safe_file_from_url};
 use crate::error::ApiError;
 use crate::records::{
@@ -855,7 +857,7 @@ pub(crate) async fn with_oauth2(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();

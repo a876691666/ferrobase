@@ -173,7 +173,17 @@ pub fn router(app: Arc<App>) -> Router {
             rate_limit,
             crate::rate_limit::middleware,
         ))
+        // Go's middleware priorities (ascending execution) are
+        // activityLogger -1040, loadAuthToken -1020, securityHeaders -1010,
+        // rateLimit -1000, bodyLimit -990, route middlewares 0,
+        // rejectUnknownToken 9999. `securityHeaders` therefore runs after
+        // `loadAuthToken` (so its superuser-IP 403 has no security headers)
+        // but before the rate limiter and every route/handler 401 (which do
+        // carry them).
         .layer(middleware::from_fn(security_headers))
+        // `request_log` captures the auth id before `next` runs, so it must sit
+        // inside `load_auth` (Go's activityLogger reads `e.Auth` after the
+        // handler; the captured id is the same).
         .layer(middleware::from_fn_with_state(
             request_log,
             crate::request_log::middleware,
@@ -453,10 +463,21 @@ pub(crate) struct ServedFileHeaders;
 async fn security_headers(request: Request, next: Next) -> Response {
     let is_served_file = request.uri().path().starts_with("/api/files/")
         && request.uri().path() != "/api/files/token";
-    let mut response = next.run(request).await;
+    let response = next.run(request).await;
     let served_file = is_served_file && response.extensions().get::<ServedFileHeaders>().is_some();
-    let headers = response.headers_mut();
+    apply_security_headers(response, !served_file)
+}
 
+/// Adds Go's four `securityHeaders` values to a response.
+///
+/// Used by [`security_headers`] and by middlewares that run *outside* that
+/// layer (the auth 401s) but still must produce the headers.
+pub(crate) fn with_security_headers(response: Response) -> Response {
+    apply_security_headers(response, true)
+}
+
+fn apply_security_headers(mut response: Response, frame_options: bool) -> Response {
+    let headers = response.headers_mut();
     headers.insert(
         "x-xss-protection",
         HeaderValue::from_static("1; mode=block"),
@@ -465,14 +486,13 @@ async fn security_headers(request: Request, next: Next) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if !served_file {
+    if frame_options {
         headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     }
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),
     );
-
     response
 }
 

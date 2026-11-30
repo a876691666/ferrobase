@@ -33,7 +33,9 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
-use crate::auth_api::{auth_collection, issue_response, missing_auth_collection};
+use crate::auth_api::{
+    auth_collection, issue_response, missing_auth_collection, missing_auth_collection_context,
+};
 use crate::error::ApiError;
 use crate::record_mails;
 use crate::records::{generate_id, now_timestamp, query_one, query_one_by_id};
@@ -59,7 +61,7 @@ pub(crate) async fn request_otp(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();
@@ -165,7 +167,7 @@ pub(crate) async fn with_otp(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();

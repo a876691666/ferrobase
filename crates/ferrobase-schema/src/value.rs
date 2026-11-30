@@ -9,7 +9,7 @@
 //! separate helpers ([`is_value_unique`], [`relation_ids_exist`]).
 
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::collection::Collection;
 use crate::error::{SchemaError, ValidationError};
@@ -284,6 +284,16 @@ fn string_list(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// Serializes a numeric field limit the way Go's `encoding/json` does: a
+/// whole `float64` is emitted as an integer (`0`, `10`), not `0.0`.
+fn number_param(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
 fn validate_text(field: &Field, value: &Value, path: &str) -> Result<(), ValidationError> {
     let Some(text) = string_value(value, path)? else {
         return Ok(());
@@ -303,6 +313,7 @@ fn validate_text(field: &Field, value: &Value, path: &str) -> Result<(), Validat
             "validation_min_text_constraint",
             format!("Must be at least {} character(s).", options.min),
         )
+        .with_params([("min", json!(options.min))])
         .at(path.to_owned()));
     }
     let max = if options.max > 0 {
@@ -315,6 +326,7 @@ fn validate_text(field: &Field, value: &Value, path: &str) -> Result<(), Validat
             "validation_max_text_constraint",
             format!("Must be no more than {max} character(s)."),
         )
+        .with_params([("max", json!(max))])
         .at(path.to_owned()));
     }
     if !options.pattern.is_empty() {
@@ -387,6 +399,7 @@ fn validate_number(field: &Field, value: &Value, path: &str) -> Result<(), Valid
             "validation_min_number_constraint",
             format!("Must be greater or equal than {min}"),
         )
+        .with_params([("min", number_param(min))])
         .at(path.to_owned()));
     }
     if let Some(max) = options.max
@@ -396,6 +409,7 @@ fn validate_number(field: &Field, value: &Value, path: &str) -> Result<(), Valid
             "validation_max_number_constraint",
             format!("Must be less or equal than {max}"),
         )
+        .with_params([("max", number_param(max))])
         .at(path.to_owned()));
     }
     Ok(())
@@ -433,13 +447,13 @@ fn validate_email(field: &Field, value: &Value, path: &str) -> Result<(), Valida
 
     let Some((local, domain)) = email.split_once('@') else {
         return Err(
-            ValidationError::new("validation_invalid_email", "Invalid email format")
+            ValidationError::new("validation_is_email", "must be a valid email address")
                 .at(path.to_owned()),
         );
     };
     if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
         return Err(
-            ValidationError::new("validation_invalid_email", "Invalid email format")
+            ValidationError::new("validation_is_email", "must be a valid email address")
                 .at(path.to_owned()),
         );
     }
@@ -602,6 +616,7 @@ fn validate_select(field: &Field, value: &Value, path: &str) -> Result<(), Valid
             "validation_too_many_values",
             format!("Select no more than {max_select}"),
         )
+        .with_params([("maxSelect", json!(max_select))])
         .at(path.to_owned()));
     }
     for selected in &values {
@@ -610,6 +625,7 @@ fn validate_select(field: &Field, value: &Value, path: &str) -> Result<(), Valid
                 "validation_invalid_value",
                 format!("Invalid value {selected}"),
             )
+            .with_params([("value", json!(selected))])
             .at(path.to_owned()));
         }
     }
@@ -654,6 +670,7 @@ fn validate_file(field: &Field, value: &Value, path: &str) -> Result<(), Validat
         {
             return Err(
                 ValidationError::new("validation_invalid_file", "Invalid new files")
+                    .with_params([("invalidFiles", json!([file]))])
                     .at(path.to_owned()),
             );
         }
@@ -686,6 +703,7 @@ fn validate_relation(field: &Field, value: &Value, path: &str) -> Result<(), Val
             "validation_not_enough_values",
             format!("Select at least {}", options.min_select),
         )
+        .with_params([("minSelect", json!(options.min_select))])
         .at(path.to_owned()));
     }
     let max_select = options.max_select.max(1);
@@ -694,6 +712,7 @@ fn validate_relation(field: &Field, value: &Value, path: &str) -> Result<(), Val
             "validation_too_many_values",
             format!("Select no more than {max_select}"),
         )
+        .with_params([("maxSelect", json!(max_select))])
         .at(path.to_owned()));
     }
     Ok(())
@@ -707,6 +726,7 @@ fn validate_json(field: &Field, value: &Value, path: &str) -> Result<(), Validat
             "validation_json_size_limit",
             format!("The maximum allowed JSON size is {max_size} bytes"),
         )
+        .with_params([("maxSize", json!(max_size))])
         .at(path.to_owned()));
     }
 
@@ -744,6 +764,7 @@ fn validate_editor(field: &Field, value: &Value, path: &str) -> Result<(), Valid
             "validation_content_size_limit",
             format!("The maximum allowed content size is {max_size} bytes"),
         )
+        .with_params([("maxSize", json!(max_size))])
         .at(path.to_owned()));
     }
     Ok(())

@@ -156,6 +156,9 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
     };
     validation_errors.extend(view_field_errors);
     validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, None) {
+        validation_errors.push(error);
+    }
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to create collection.", validation_errors)
             .into_response();
@@ -212,12 +215,16 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     };
     validation_errors.extend(view_field_errors);
     validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, Some(&old.id)) {
+        validation_errors.push(error);
+    }
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to update collection.", validation_errors)
             .into_response();
     }
 
-    // A rename must not collide with another collection.
+    // A rename must not collide with another collection (defensive: the
+    // validation above already turns it into a `data.name` error).
     if collection.name != old.name && app.collection(&collection.name).is_some() {
         return ApiError::bad_request("Failed to update collection.").into_response();
     }
@@ -481,6 +488,43 @@ fn collection_validation_error(message: &str, errors: Vec<ValidationError>) -> A
         message,
         validation_error_data(&errors),
     )
+}
+
+/// Ports `collectionValidator.checkUniqueName`.
+///
+/// `original_id` is the persisted collection id on updates (Go excludes it
+/// from the name check) and `None` on creates. The name is compared case
+/// insensitively; a name matching an existing collection *id* is a separate
+/// `validation_collection_name_id_duplicate` error.
+fn name_uniqueness_error(
+    app: &App,
+    collection: &Collection,
+    original_id: Option<&str>,
+) -> Option<ValidationError> {
+    let name = collection.name.to_lowercase();
+    let existing = app.collections();
+    if existing
+        .iter()
+        .any(|other| Some(other.id.as_str()) != original_id && other.name.to_lowercase() == name)
+    {
+        return Some(
+            ValidationError::new(
+                "validation_collection_name_exists",
+                "Collection name must be unique (case insensitive).",
+            )
+            .at("name"),
+        );
+    }
+    if existing.iter().any(|other| other.id == collection.name) {
+        return Some(
+            ValidationError::new(
+                "validation_collection_name_id_duplicate",
+                "The name must not match an existing collection id.",
+            )
+            .at("name"),
+        );
+    }
+    None
 }
 
 /// Validates the collection API rules and auth option rules.

@@ -25,7 +25,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
 const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
 const DEFAULT_PER_PAGE: usize = 30;
-const MAX_PER_PAGE: usize = 500;
+/// Go's `search.MaxPerPage`.
+const MAX_PER_PAGE: usize = 1000;
 
 /// Go's `RequestInfoContextDefault`: the `@request.context` value of every
 /// normal API request.
@@ -159,6 +160,18 @@ fn missing_collection_context() -> Response {
     .into_response()
 }
 
+/// Go binds `POST /records` and `PATCH /records/{id}` with
+/// `dynamicCollectionBodyLimit`, which resolves the collection before the
+/// handler and reports `Missing or invalid collection context.`. The other
+/// methods reach the record handler's own `Missing collection context.` error.
+fn missing_collection_context_for(method: &Method) -> Response {
+    if matches!(*method, Method::POST | Method::PATCH) {
+        ApiError::not_found_with("Missing or invalid collection context.").into_response()
+    } else {
+        missing_collection_context()
+    }
+}
+
 /// `/api/collections/{collection}/records`
 pub(crate) async fn root(
     State(app): State<Arc<App>>,
@@ -166,7 +179,7 @@ pub(crate) async fn root(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return missing_collection_context();
+        return missing_collection_context_for(request.method());
     };
 
     match *request.method() {
@@ -184,7 +197,7 @@ pub(crate) async fn item(
     request: Request,
 ) -> Response {
     let Some(collection) = app.collection(&collection) else {
-        return missing_collection_context();
+        return missing_collection_context_for(request.method());
     };
 
     match *request.method() {
@@ -209,14 +222,13 @@ async fn list(
     let query = request.uri().query().unwrap_or_default();
     let params = query_pairs(query);
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
-    let page: usize = param(&params, "page")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
-        .max(1);
-    let per_page: usize = param(&params, "perPage")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PER_PAGE)
-        .clamp(1, MAX_PER_PAGE);
+    // Go's `search.Provider.Parse` uses `strconv.Atoi`: a non-numeric `page`
+    // or `perPage` aborts the whole list request with the generic 400 envelope
+    // instead of silently falling back to the defaults.
+    let (page, per_page) = match parse_paging(&params) {
+        Ok(paging) => paging,
+        Err(error) => return error.into_response(),
+    };
 
     // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
     // not reference the superuser-only request macros.
@@ -300,10 +312,14 @@ async fn list(
     // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
     // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
     // explicitly so joined columns never leak into the serialized record.
+    let order_sql = if sort.order_by.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", sort.order_by)
+    };
     let select_sql = format!(
-        "SELECT {table}.* FROM {table}{}{where_sql} ORDER BY {} LIMIT {per_page} OFFSET {offset}",
+        "SELECT {table}.* FROM {table}{}{where_sql}{order_sql} LIMIT {per_page} OFFSET {offset}",
         sort.join_sql(),
-        sort.order_by,
     );
     // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
     // stable when a multi-value relation sort duplicates rows.
@@ -498,17 +514,20 @@ async fn create(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
-    if collection.create_rule.is_none() && !is_superuser(auth.as_ref()) {
-        return only_superusers().into_response();
-    }
-
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // Go's `recordCreate` calls `e.RequestInfo()` (which binds and therefore
+    // parses the request body) before the nil-rule gate and before the form is
+    // loaded. A malformed body is consequently a generic 400 even for guests
+    // that would otherwise receive the 403 `Only superusers ...` response.
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if collection.create_rule.is_none() && !superuser {
+        return only_superusers().into_response();
+    }
     // Go's `recordCreate` binds the submitted data to `RequestInfo.Body`
     // before evaluating the create rule.
     let request_info = request_info.with_body(raw.clone());
@@ -653,17 +672,18 @@ async fn update(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
-    if collection.update_rule.is_none() && !is_superuser(auth.as_ref()) {
-        return only_superusers().into_response();
-    }
-
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // Go's `recordUpdate` resolves `e.RequestInfo()` (body parse) before the
+    // nil update-rule gate, so malformed bodies win over the 403.
     let (raw, mut uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if collection.update_rule.is_none() && !superuser {
+        return only_superusers().into_response();
+    }
     // Go's `recordUpdate` binds the submitted patch to `RequestInfo.Body`
     // before evaluating the update rule.
     let request_info = request_info.with_body(raw.clone());
@@ -1574,7 +1594,30 @@ pub(crate) fn validate_rule(
     collections: &[Collection],
     rule: &str,
 ) -> Result<(), String> {
-    compile_rule(collection, collections, rule, None, None).map(|_| ())
+    compile_with_options(
+        collection,
+        collections,
+        rule,
+        None,
+        None,
+        REQUEST_CONTEXT_DEFAULT,
+        true,
+    )
+    .map(|_| ())
+    .map_err(|error| go_rule_error(&error))
+}
+
+/// Renders a rule parse/resolve error the way Go's `fexpr` parser does.
+///
+/// Go's parser exposes `ErrEmpty` / `ErrIncomplete` verbatim inside
+/// `collectionValidator.checkRule`'s `Invalid rule. Raw error: ...` message;
+/// Ferrobase's parser reports the same situations with an extra byte offset.
+fn go_rule_error(error: &FilterError) -> String {
+    match error {
+        FilterError::Empty { .. } => "empty filter expression".to_owned(),
+        FilterError::UnexpectedEnd { .. } => "invalid or incomplete filter expression".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// Compiles a rule or `?filter=` expression with the schema-aware resolver.
@@ -1687,8 +1730,8 @@ fn client_sort(
     superuser: bool,
 ) -> Result<ClientSort, ApiError> {
     let Some(raw) = sort.filter(|value| !value.is_empty()) else {
-        // Go's `Provider.Parse` skips empty `sort` params; Ferrobase keeps its
-        // default `created DESC` order.
+        // Go's `Provider.Parse` skips empty `sort` params and leaves the query
+        // without an ORDER BY, so SQLite returns the natural rowid order.
         return Ok(ClientSort {
             order_by: default_record_sort(collection),
             joins: Vec::new(),
@@ -1735,13 +1778,16 @@ fn client_sort(
     })
 }
 
-/// Default record list order when no `sort` is requested (Ferrobase's
-/// pre-existing `created DESC` fallback).
+/// Default record list order when no `sort` is requested.
+///
+/// Go leaves the search query without an `ORDER BY`, so a table scan returns
+/// rows in insertion (`_rowid_`) order. Views have no `_rowid_`; Go's view
+/// query also has no default order, so it is left to SQLite there as well.
 fn default_record_sort(collection: &Collection) -> String {
-    if collection.field("created").is_some() {
-        "created DESC".to_owned()
+    if collection.is_view() {
+        String::new()
     } else {
-        "id DESC".to_owned()
+        "\"_rowid_\" ASC".to_owned()
     }
 }
 
@@ -2213,7 +2259,15 @@ fn coerce_null_values(collection: &Collection, data: &mut Map<String, Value>) {
             | FieldType::Password => json!(""),
             FieldType::Number => json!(0),
             FieldType::Bool => json!(false),
-            FieldType::Select | FieldType::File | FieldType::Relation => json!([]),
+            // Go's single-value select/relation/file fields normalize to `""`
+            // (`Field.DriverValue`), while multi-value ones serialize `[]`.
+            FieldType::Select | FieldType::File | FieldType::Relation => {
+                if field.is_multiple() {
+                    json!([])
+                } else {
+                    json!("")
+                }
+            }
             _ => continue,
         };
     }
@@ -2257,6 +2311,30 @@ fn query_param(request: &Request, name: &str) -> Option<String> {
 
 fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// Parses `?page=` / `?perPage=` exactly like Go's `search.Provider`.
+///
+/// `strconv.Atoi` errors abort the request with the generic 400 envelope. The
+/// provider then normalizes `page <= 0` to 1, `perPage <= 0` to the default 30
+/// and `perPage > 1000` to 1000.
+fn parse_paging(params: &[(String, String)]) -> Result<(usize, usize), ApiError> {
+    let parse = |name: &str| -> Result<Option<i64>, ApiError> {
+        match param(params, name).map(String::as_str) {
+            None | Some("") => Ok(None),
+            Some(raw) => raw
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST)),
+        }
+    };
+
+    let page = parse("page")?.filter(|value| *value > 0).unwrap_or(1) as usize;
+    let per_page = match parse("perPage")? {
+        Some(value) if value > 0 => value.min(MAX_PER_PAGE as i64) as usize,
+        _ => DEFAULT_PER_PAGE,
+    };
+    Ok((page, per_page))
 }
 
 fn query_pairs(query: &str) -> Vec<(String, String)> {
@@ -3282,19 +3360,20 @@ async fn read_record_body(
     let mut uploads = Vec::new();
     let mut json_payload: Option<Map<String, Value>> = None;
 
-    while let Some(field) = multipart.next_field().await.map_err(|_| {
-        ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?
+    {
         let Some(name) = field.name().map(str::to_owned) else {
             continue;
         };
         if let Some(filename) = field.file_name().map(str::to_owned) {
             let content_type = field.content_type().map(str::to_owned);
-            let bytes = field.bytes().await.map_err(|_| {
-                ApiError::bad_request(
-                    "Failed to load the submitted data due to invalid formatting.",
-                )
-            })?;
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
             let upload = ferrobase_files::Upload::new(bytes.to_vec(), filename);
             let upload = if let Some(content_type) = content_type {
                 upload.with_content_type(content_type)
@@ -3307,18 +3386,17 @@ async fn read_record_body(
             });
             continue;
         }
-        let text = field.text().await.map_err(|_| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
+        let text = field
+            .text()
+            .await
+            .map_err(|_| ApiError::bad_request(GENERIC_BAD_REQUEST))?;
         if name == JSON_PAYLOAD_KEY {
             // Go's `router.UnmarshalRequestData` scans a serialized json value
             // under `@jsonPayload` without normalization.
             match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Object(object)) => json_payload = Some(object),
                 _ => {
-                    return Err(ApiError::bad_request(
-                        "Failed to load the submitted data due to invalid formatting.",
-                    ));
+                    return Err(ApiError::bad_request(GENERIC_BAD_REQUEST));
                 }
             }
             continue;
@@ -4098,12 +4176,18 @@ mod realtime_tests {
                 Field::text("title"),
                 Field::number("count"),
                 Field::bool("flag"),
+                Field::select("status", ["a", "b"], 1),
                 Field::select("tags", ["a", "b"], 2),
-                Field::file("files", 1024),
+                Field::relation("owner", "_pb_users_auth_", 1),
+                Field::relation("members", "_pb_users_auth_", 2),
+                Field::file("doc", 1024),
+                Field::file("files", 1024).with_option("maxSelect", json!(2)),
             ],
         );
         let mut data = Map::new();
-        for name in ["title", "count", "flag", "tags", "files"] {
+        for name in [
+            "title", "count", "flag", "status", "tags", "owner", "members", "doc", "files",
+        ] {
             data.insert(name.to_owned(), Value::Null);
         }
         data.insert("unknown".to_owned(), Value::Null);
@@ -4113,7 +4197,13 @@ mod realtime_tests {
         assert_eq!(data["title"], json!(""));
         assert_eq!(data["count"], json!(0));
         assert_eq!(data["flag"], json!(false));
+        // Go-observed: single-value select/relation/file normalize to `""`,
+        // multi-value ones to `[]` (PATCH `{"status":null}` -> `"status":""`).
+        assert_eq!(data["status"], json!(""));
         assert_eq!(data["tags"], json!([]));
+        assert_eq!(data["owner"], json!(""));
+        assert_eq!(data["members"], json!([]));
+        assert_eq!(data["doc"], json!(""));
         assert_eq!(data["files"], json!([]));
         // Unknown/virtual keys (e.g. `passwordConfirm`) are left untouched.
         assert_eq!(data["unknown"], Value::Null);

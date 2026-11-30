@@ -32,7 +32,7 @@ pub(crate) async fn methods(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();
@@ -81,7 +81,7 @@ pub(crate) async fn with_password(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();
@@ -242,8 +242,12 @@ pub(crate) async fn refresh(
         return ApiError::not_found().into_response();
     }
 
-    let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+    // Go binds this route with `collectionPathRateLimit` (unknown collection ->
+    // 404 "Missing or invalid collection context.") followed by
+    // `RequireSameCollectionContextAuth` (missing token -> 401, mismatch ->
+    // 403) and only then `findAuthCollection` (non-auth -> 404 auth context).
+    let Some(collection) = app.collection(&name) else {
+        return ApiError::not_found_with("Missing or invalid collection context.").into_response();
     };
 
     let Some(auth) = request.extensions().get::<AuthContext>().cloned() else {
@@ -253,9 +257,15 @@ pub(crate) async fn refresh(
     if auth.record.collection_id != collection.id {
         return ApiError::forbidden(format!(
             "The request requires auth record from {} collection.",
-            collection.name
+            auth.record.collection_name
         ))
         .into_response();
+    }
+    if !matches!(
+        collection.collection_type,
+        ferrobase_schema::CollectionType::Auth
+    ) {
+        return missing_auth_collection();
     }
 
     let expand_spec = query_param(&request, "expand");
@@ -304,7 +314,7 @@ pub(crate) async fn impersonate(
         return error.into_response();
     }
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection().into_response();
+        return missing_auth_collection_context(&app, &name);
     };
     let Ok(options) = collection.options.as_auth() else {
         return missing_auth_collection();
@@ -450,6 +460,22 @@ pub(crate) fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> 
 pub(crate) fn missing_auth_collection() -> Response {
     ApiError::not_found_with("Missing or invalid auth collection context.").into_response()
 }
+
+/// Resolves an auth collection the way Go's collection-path middleware does.
+///
+/// An *unknown* collection is rejected by `collectionPathRateLimit` /
+/// `dynamicCollectionBodyLimit` with `Missing or invalid collection context.`
+/// before the auth handler runs; only a collection that exists but is not an
+/// auth collection reaches `findAuthCollection`'s
+/// `Missing or invalid auth collection context.`
+pub(crate) fn missing_auth_collection_context(app: &App, name: &str) -> Response {
+    if app.collection(name).is_some() {
+        missing_auth_collection()
+    } else {
+        ApiError::not_found_with("Missing or invalid collection context.").into_response()
+    }
+}
+
 
 pub(crate) fn query_param(request: &Request, name: &str) -> Option<String> {
     request.uri().query()?.split('&').find_map(|pair| {

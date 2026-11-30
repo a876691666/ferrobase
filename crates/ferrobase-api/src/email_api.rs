@@ -65,7 +65,7 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
 use crate::auth::AuthContext;
-use crate::auth_api::{auth_collection, missing_auth_collection};
+use crate::auth_api::{auth_collection, missing_auth_collection_context};
 use crate::error::ApiError;
 use crate::record_mails;
 use crate::records::now_timestamp;
@@ -117,7 +117,7 @@ pub(crate) async fn request_verification(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     if collection.name == SUPERUSERS_COLLECTION {
         return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
@@ -176,7 +176,7 @@ pub(crate) async fn confirm_verification(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     if collection.name == SUPERUSERS_COLLECTION {
         return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
@@ -239,7 +239,7 @@ pub(crate) async fn request_password_reset(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     if !collection
         .options
@@ -300,7 +300,7 @@ pub(crate) async fn confirm_password_reset(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
 
     let body = match read_object(request).await {
@@ -396,7 +396,7 @@ pub(crate) async fn request_email_change(
     };
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     if collection.name == SUPERUSERS_COLLECTION {
         return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();
@@ -465,7 +465,7 @@ pub(crate) async fn confirm_email_change(
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
-        return missing_auth_collection();
+        return missing_auth_collection_context(&app, &name);
     };
     if collection.name == SUPERUSERS_COLLECTION {
         return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();

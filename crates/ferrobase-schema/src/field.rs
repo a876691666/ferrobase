@@ -386,6 +386,25 @@ impl Field {
     }
 
     /// Returns `true` when the field stores multiple values.
+    /// Normalizes a `file` field's `mimeTypes`/`thumbs` options to arrays.
+    ///
+    /// Go leaves a *loaded* legacy row untouched (nil stays `null` when the
+    /// collection is re-serialized to the DB), but every collection saved
+    /// through the API ends up with initialized slices, so this runs from
+    /// [`crate::Collection::prepare_for_save`].
+    pub fn normalize_file_options(&mut self) {
+        if self.field_type != FieldType::File {
+            return;
+        }
+        for key in ["mimeTypes", "thumbs"] {
+            let is_array = self.options.get(key).is_some_and(Value::is_array);
+            if !is_array {
+                self.options
+                    .insert(key.to_owned(), Value::Array(Vec::new()));
+            }
+        }
+    }
+
     pub fn is_multiple(&self) -> bool {
         let max_select = match self.field_type {
             FieldType::Select => self.as_select().map(|o| o.max_select),
@@ -1027,7 +1046,9 @@ fn default_options(field_type: FieldType) -> BTreeMap<String, Value> {
         FieldType::Autodate => json!({ "onCreate": false, "onUpdate": false }),
         FieldType::Select => json!({ "values": [], "maxSelect": 0 }),
         FieldType::File => json!({
-            "maxSize": 0, "maxSelect": 0, "mimeTypes": null, "thumbs": null, "protected": false
+            // Go's `FileField` keeps `MimeTypes`/`Thumbs` as non-nil `[]string`
+            // slices and always serializes them as `[]`, never `null`.
+            "maxSize": 0, "maxSelect": 0, "mimeTypes": [], "thumbs": [], "protected": false
         }),
         FieldType::Relation => json!({
             "collectionId": "", "cascadeDelete": false, "minSelect": 0, "maxSelect": 0
@@ -1319,5 +1340,33 @@ mod tests {
         let relation = Field::relation("author", "", 1);
         let errors = relation.validate_settings(&collection).unwrap_err();
         assert!(errors.iter().any(|error| error.path == "collectionId"));
+    }
+
+    #[test]
+    fn file_field_options_default_to_empty_arrays_like_go() {
+        // Go-observed fixture: a file field created with only `maxSelect`
+        // serializes `"mimeTypes":[]` / `"thumbs":[]` in both the API response
+        // and the `_collections.fields` row.
+        let field: Field =
+            serde_json::from_str(r#"{"name":"doc","type":"file","maxSelect":1}"#).expect("field");
+        let value = serde_json::to_value(&field).unwrap();
+        assert_eq!(value["mimeTypes"], json!([]));
+        assert_eq!(value["thumbs"], json!([]));
+
+        // A legacy DB row keeps `null` in memory (so re-serializing it to the
+        // DB stays lossless), but API responses and saves normalize it. Go
+        // serves `[]` for the same legacy row without rewriting the column.
+        let mut field: Field =
+            serde_json::from_str(r#"{"name":"f","type":"file","mimeTypes":null,"thumbs":null}"#)
+                .expect("field");
+        assert_eq!(
+            serde_json::to_value(&field).unwrap()["mimeTypes"],
+            Value::Null
+        );
+
+        field.normalize_file_options();
+        let value = serde_json::to_value(&field).unwrap();
+        assert_eq!(value["mimeTypes"], json!([]));
+        assert_eq!(value["thumbs"], json!([]));
     }
 }

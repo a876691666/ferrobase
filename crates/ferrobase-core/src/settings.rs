@@ -312,15 +312,24 @@ fn sentenize(value: &str) -> String {
 /// Validation codes/messages shared with PocketBase's `ozzo-validation` rules.
 const VALIDATION_REQUIRED: &str = "validation_required";
 const VALIDATION_IS_URL: &str = "validation_is_url";
+const VALIDATION_IS_EMAIL: &str = "validation_is_email";
+const VALIDATION_IS_HEX_COLOR: &str = "validation_is_hex_color";
+const VALIDATION_LENGTH_INVALID: &str = "validation_length_invalid";
+const VALIDATION_LENGTH_OUT_OF_RANGE: &str = "validation_length_out_of_range";
 const MESSAGE_REQUIRED: &str = "Cannot be blank.";
 const MESSAGE_INVALID_URL: &str = "Must be a valid URL.";
+const MESSAGE_INVALID_EMAIL: &str = "Must be a valid email address.";
+const MESSAGE_INVALID_HEX_COLOR: &str = "Must be a valid hexadecimal color code.";
+const MESSAGE_LENGTH_EXACT_SEVEN: &str = "The length must be exactly 7.";
+const MESSAGE_LENGTH_ONE_TO_255: &str = "The length must be between 1 and 255.";
 
 impl Settings {
     /// Validates the settings the way PocketBase's `Settings.Validate` does.
     ///
     /// Mirrors the rules that a `PATCH /api/settings` can realistically break:
-    /// `backups.cron` and the two S3 configs (`s3` and `backups.s3`). Go
-    /// collects every field error, so the result is a list.
+    /// `meta` (the UI/branding/sender values), `backups.cron` and the two S3
+    /// configs (`s3` and `backups.s3`). Go collects every field error, so the
+    /// result is a list.
     pub fn validate(&self) -> std::result::Result<(), Vec<SettingsValidationError>> {
         let mut errors = Vec::new();
 
@@ -332,6 +341,7 @@ impl Settings {
             });
         }
 
+        self.meta.validate(&mut errors);
         self.s3.validate("s3", &mut errors);
         self.backups.s3.validate("backups.s3", &mut errors);
 
@@ -341,6 +351,92 @@ impl Settings {
             Err(errors)
         }
     }
+}
+
+impl MetaConfig {
+    /// Ports `MetaConfig.Validate`.
+    fn validate(&self, errors: &mut Vec<SettingsValidationError>) {
+        if self.accent_color.chars().count() != 7 {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "accentColor"],
+                code: VALIDATION_LENGTH_INVALID,
+                message: MESSAGE_LENGTH_EXACT_SEVEN.to_owned(),
+            });
+        } else if !is_hex_color(&self.accent_color) {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "accentColor"],
+                code: VALIDATION_IS_HEX_COLOR,
+                message: MESSAGE_INVALID_HEX_COLOR.to_owned(),
+            });
+        }
+
+        for (field, value) in [
+            ("appName", &self.app_name),
+            ("senderName", &self.sender_name),
+        ] {
+            if value.is_empty() {
+                errors.push(SettingsValidationError {
+                    path: vec!["meta", field],
+                    code: VALIDATION_REQUIRED,
+                    message: MESSAGE_REQUIRED.to_owned(),
+                });
+            } else if value.chars().count() > 255 {
+                errors.push(SettingsValidationError {
+                    path: vec!["meta", field],
+                    code: VALIDATION_LENGTH_OUT_OF_RANGE,
+                    message: MESSAGE_LENGTH_ONE_TO_255.to_owned(),
+                });
+            }
+        }
+
+        if self.app_url.is_empty() {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "appURL"],
+                code: VALIDATION_REQUIRED,
+                message: MESSAGE_REQUIRED.to_owned(),
+            });
+        } else if !is_absolute_url(&self.app_url) {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "appURL"],
+                code: VALIDATION_IS_URL,
+                message: MESSAGE_INVALID_URL.to_owned(),
+            });
+        }
+
+        if self.sender_address.is_empty() {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "senderAddress"],
+                code: VALIDATION_REQUIRED,
+                message: MESSAGE_REQUIRED.to_owned(),
+            });
+        } else if !is_email(&self.sender_address) {
+            errors.push(SettingsValidationError {
+                path: vec!["meta", "senderAddress"],
+                code: VALIDATION_IS_EMAIL,
+                message: MESSAGE_INVALID_EMAIL.to_owned(),
+            });
+        }
+    }
+}
+
+/// Approximates Go's `govalidator.IsHexcolor` (the length rule above already
+/// pins the value to seven characters, so `#rrggbb` is the accepted shape).
+fn is_hex_color(value: &str) -> bool {
+    value
+        .strip_prefix('#')
+        .is_some_and(|digits| digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Approximates Go's `govalidator.IsEmail` for the sender address.
+fn is_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !value.chars().any(char::is_whitespace)
 }
 
 impl S3Config {
@@ -1004,6 +1100,53 @@ mod tests {
             error[0].message,
             "Invalid segment value - must be between the min and max of the segment."
         );
+    }
+
+    #[test]
+    fn meta_validation_matches_go() {
+        // Go-observed fixture: PATCH settings `{"meta":{"senderAddress":
+        // "not-an-email"}}` -> data.meta.senderAddress
+        // `{"code":"validation_is_email","message":"Must be a valid email address."}`.
+        let mut settings = Settings::default();
+        assert!(settings.validate().is_ok(), "default meta is valid");
+
+        settings.meta.sender_address = "not-an-email".to_owned();
+        let errors = settings.validate().expect_err("invalid sender address");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, vec!["meta", "senderAddress"]);
+        assert_eq!(errors[0].code, VALIDATION_IS_EMAIL);
+        assert_eq!(errors[0].message, "Must be a valid email address.");
+
+        settings.meta.sender_address = String::new();
+        let errors = settings.validate().expect_err("blank sender address");
+        assert_eq!(errors[0].code, VALIDATION_REQUIRED);
+        assert_eq!(errors[0].message, "Cannot be blank.");
+
+        settings = Settings::default();
+        settings.meta.sender_address = "support@example.com".to_owned();
+        settings.meta.app_url = "nope".to_owned();
+        let errors = settings.validate().expect_err("invalid app url");
+        assert_eq!(errors[0].path, vec!["meta", "appURL"]);
+        assert_eq!(errors[0].code, VALIDATION_IS_URL);
+        assert_eq!(errors[0].message, "Must be a valid URL.");
+
+        settings = Settings::default();
+        settings.meta.sender_address = "support@example.com".to_owned();
+        settings.meta.app_name = String::new();
+        let errors = settings.validate().expect_err("blank app name");
+        assert_eq!(errors[0].path, vec!["meta", "appName"]);
+        assert_eq!(errors[0].code, VALIDATION_REQUIRED);
+
+        settings = Settings::default();
+        settings.meta.sender_address = "support@example.com".to_owned();
+        settings.meta.accent_color = "#12345".to_owned();
+        let errors = settings.validate().expect_err("bad accent color length");
+        assert_eq!(errors[0].path, vec!["meta", "accentColor"]);
+        assert_eq!(errors[0].code, VALIDATION_LENGTH_INVALID);
+
+        settings.meta.accent_color = "#12345g".to_owned();
+        let errors = settings.validate().expect_err("bad accent color");
+        assert_eq!(errors[0].code, VALIDATION_IS_HEX_COLOR);
     }
 
     #[test]
