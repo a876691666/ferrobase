@@ -125,16 +125,36 @@ test.describe('Ferrobase admin settings and backups', () => {
 
       const createResponse = await createResponsePromise;
       const createBody = await createResponse.text();
+      // PocketBase v0.42 returns 204 with no body; the dashboard refreshes the
+      // list afterwards.
       expect(
         createResponse.status(),
         `POST ${createResponse.url()} should create a backup; body: ${createBody}`
-      ).toBe(200);
-      const backup = JSON.parse(createBody);
-      expect(backup.key).toMatch(/\.zip$/);
-      expect(backup.size).toBeGreaterThan(0);
-      createdKey = backup.key;
+      ).toBe(204);
 
       await expect(modal).toBeHidden({ timeout: 15_000 });
+      const headers = await superuserHeaders(page);
+      await expect
+        .poll(
+          async () => {
+            const response = await page.request.get('/api/backups', { headers });
+            if (!response.ok()) {
+              return [];
+            }
+            const body = await response.json();
+            return Array.isArray(body) ? body : [];
+          },
+          { timeout: 15_000 }
+        )
+        .not.toHaveLength(0);
+      const backups = await (
+        await page.request.get('/api/backups', { headers })
+      ).json();
+      const created = backups
+        .filter((item) => String(item?.key || '').endsWith('.zip'))
+        .sort((a, b) => String(b.created).localeCompare(String(a.created)))[0];
+      expect(created, 'the created backup should be listed by the API').toBeTruthy();
+      createdKey = created.key;
       await expect(
         page.locator(`.backup-name[title="${createdKey}"]`)
       ).toBeVisible({ timeout: 15_000 });
