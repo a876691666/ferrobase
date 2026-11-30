@@ -144,15 +144,15 @@ fn transparent_png_keeps_alpha_and_matches_go() {
 }
 
 #[test]
-fn upscaled_thumbnail_stays_within_one_level_of_go() {
+fn upscaled_thumbnail_is_pixel_identical_to_go() {
     let data = thumb(
         include_bytes!("fixtures/sources/landscape-120x80.png"),
         "image/png",
         "160x90",
     );
     let golden = include_bytes!("fixtures/golden/landscape-upscale-160x90.png");
-    assert!(max_abs_diff(&data, golden) <= 1);
-    assert!(psnr(&data, golden) > 60.0);
+    assert_eq!(max_abs_diff(&data, golden), 0);
+    assert_eq!(rgba(&data), rgba(golden));
 }
 
 #[test]
@@ -171,4 +171,214 @@ fn jpeg_source_thumbnail_stays_close_to_go() {
         "PSNR {} dB",
         psnr(&data, golden)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Audit-size matrix
+//
+// The goldens in `fixtures/golden/` were produced by the PocketBase v0.42.3 Go
+// oracle (imaging v1.6.2 with `imaging.Linear`, PNG/GIF/JPEG encodes at the
+// defaults PocketBase uses) for the source fixtures next to them. Every
+// non-JPEG-source case must be pixel-identical, not merely close.
+// ---------------------------------------------------------------------------
+
+/// Asserts decoded dimensions and every RGBA channel match exactly.
+fn assert_pixels_identical(actual: &[u8], expected: &[u8], label: &str) {
+    let (aw, ah, a) = rgba(actual);
+    let (ew, eh, e) = rgba(expected);
+    assert_eq!((aw, ah), (ew, eh), "{label}: thumbnail dimensions");
+    if a != e {
+        let differing = a.iter().zip(&e).filter(|(x, y)| x != y).count();
+        let max = a
+            .iter()
+            .zip(&e)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        panic!("{label}: {differing} channel values differ (max abs {max})");
+    }
+}
+
+#[test]
+fn opaque_png_audit_sizes_are_pixel_identical_to_go() {
+    let source = include_bytes!("fixtures/sources/png-300x200.png");
+    let goldens: [(&str, &[u8]); 9] = [
+        (
+            "50x50",
+            include_bytes!("fixtures/golden/png300x200-50x50.png"),
+        ),
+        (
+            "64x64",
+            include_bytes!("fixtures/golden/png300x200-64x64.png"),
+        ),
+        (
+            "75x75",
+            include_bytes!("fixtures/golden/png300x200-75x75.png"),
+        ),
+        (
+            "100x100",
+            include_bytes!("fixtures/golden/png300x200-100x100.png"),
+        ),
+        (
+            "150x150",
+            include_bytes!("fixtures/golden/png300x200-150x150.png"),
+        ),
+        (
+            "200x200",
+            include_bytes!("fixtures/golden/png300x200-200x200.png"),
+        ),
+        (
+            "300x300",
+            include_bytes!("fixtures/golden/png300x200-300x300.png"),
+        ),
+        (
+            "100x400",
+            include_bytes!("fixtures/golden/png300x200-100x400.png"),
+        ),
+        (
+            "400x200",
+            include_bytes!("fixtures/golden/png300x200-400x200.png"),
+        ),
+    ];
+    for (spec, golden) in goldens {
+        let data = thumb(source, "image/png", spec);
+        // Opaque thumbnails stay colour type 2 like Go's image/png.
+        assert_eq!(data[25], 2, "{spec}: expected an RGB PNG");
+        assert_pixels_identical(&data, golden, spec);
+    }
+}
+
+#[test]
+fn crop_anchors_and_fit_are_pixel_identical_to_go() {
+    let source = include_bytes!("fixtures/sources/png-300x200.png");
+    let goldens: [(&str, &[u8]); 3] = [
+        (
+            "100x100t",
+            include_bytes!("fixtures/golden/png300x200-100x100t.png"),
+        ),
+        (
+            "100x100b",
+            include_bytes!("fixtures/golden/png300x200-100x100b.png"),
+        ),
+        (
+            "100x100f",
+            include_bytes!("fixtures/golden/png300x200-100x100f.png"),
+        ),
+    ];
+    for (spec, golden) in goldens {
+        let data = thumb(source, "image/png", spec);
+        assert_pixels_identical(&data, golden, spec);
+    }
+
+    // `100x100f` fits 300x200 into the box: 100x66 (Go integer truncation).
+    let (width, height, _) = rgba(&thumb(source, "image/png", "100x100f"));
+    assert_eq!((width, height), (100, 66));
+}
+
+#[test]
+fn resize_first_small_source_is_pixel_identical_to_go() {
+    // < 100x100 sources take imaging.Fill's resize-and-crop path, which is not
+    // pixel-equivalent to crop-and-resize.
+    let source = include_bytes!("fixtures/sources/portrait-30x90.png");
+    let golden = include_bytes!("fixtures/golden/portrait30x90-100x100.png");
+    let data = thumb(source, "image/png", "100x100");
+    assert_pixels_identical(&data, golden, "portrait 30x90 -> 100x100 (upscale)");
+}
+
+#[test]
+fn transparent_png_audit_sizes_are_pixel_identical_to_go() {
+    let source = include_bytes!("fixtures/sources/alpha-320x180.png");
+    let goldens: [(&str, &[u8]); 2] = [
+        (
+            "100x100",
+            include_bytes!("fixtures/golden/alpha320x180-100x100.png"),
+        ),
+        (
+            "200x200",
+            include_bytes!("fixtures/golden/alpha320x180-200x200.png"),
+        ),
+    ];
+    for (spec, golden) in goldens {
+        let data = thumb(source, "image/png", spec);
+        // Non-opaque output keeps the alpha channel (colour type 6).
+        assert_eq!(data[25], 6, "{spec}: expected an RGBA PNG");
+        assert_pixels_identical(&data, golden, spec);
+    }
+}
+
+#[test]
+fn gif_source_thumbnails_are_pixel_identical_to_go() {
+    let source = include_bytes!("fixtures/sources/gif-320x240.gif");
+    let goldens: [(&str, &[u8]); 2] = [
+        (
+            "64x64",
+            include_bytes!("fixtures/golden/gif320x240-64x64.gif"),
+        ),
+        (
+            "100x100",
+            include_bytes!("fixtures/golden/gif320x240-100x100.gif"),
+        ),
+    ];
+    for (spec, golden) in goldens {
+        let size = ThumbSize::parse(spec).unwrap();
+        let thumb =
+            generate_thumbnail(source, "image/gif", &size, &ThumbOptions::default()).unwrap();
+        assert_eq!(thumb.content_type, "image/gif");
+        assert_eq!(thumb.data[..3], *b"GIF");
+        assert_pixels_identical(&thumb.data, golden, spec);
+    }
+}
+
+#[test]
+fn jpeg_source_thumbnails_stay_above_the_psnr_floor() {
+    // Go and the Rust JPEG decoder upsample 4:2:0 chroma differently, so a JPEG
+    // source cannot be pixel-identical. The resampler+encoder are exact once
+    // the pixels match, so what remains is pure source-decode drift.
+    let source = include_bytes!("fixtures/sources/photo-400x300.jpg");
+    for (spec, golden, floor) in [
+        (
+            "100x100",
+            include_bytes!("fixtures/golden/photo-100x100.jpg") as &[u8],
+            40.0,
+        ),
+        (
+            "300x300",
+            include_bytes!("fixtures/golden/photo400x300-300x300.jpg") as &[u8],
+            33.0,
+        ),
+    ] {
+        let data = thumb(source, "image/jpeg", spec);
+        let measured = psnr(&data, golden);
+        assert!(
+            measured > floor,
+            "{spec}: PSNR {measured:.2} dB <= {floor} dB floor"
+        );
+        // The encoder itself is exact, so the JPEG structure matches Go's.
+        assert_eq!(&data[..2], &[0xff, 0xd8], "{spec}: JPEG SOI");
+        assert_eq!(&data[data.len() - 2..], &[0xff, 0xd9], "{spec}: JPEG EOI");
+    }
+}
+
+#[test]
+fn aspect_preserving_sizes_are_pixel_identical_to_go() {
+    // `0xH` / `Wx0` go through imaging.Resize only (no Fill crop), so they
+    // exercise a different argument path than the audit sizes.
+    let source = include_bytes!("fixtures/sources/png-300x200.png");
+    for (spec, golden, dims) in [
+        (
+            "0x100",
+            include_bytes!("fixtures/golden/png300x200-0x100.png") as &[u8],
+            (150u32, 100u32),
+        ),
+        (
+            "200x0",
+            include_bytes!("fixtures/golden/png300x200-200x0.png") as &[u8],
+            (200, 133),
+        ),
+    ] {
+        let data = thumb(source, "image/png", spec);
+        let (width, height, _) = rgba(&data);
+        assert_eq!((width, height), dims, "{spec}: geometry");
+        assert_pixels_identical(&data, golden, spec);
+    }
 }

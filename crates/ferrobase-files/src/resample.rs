@@ -10,6 +10,22 @@
 //!
 //! This module is a line-by-line port of `resize.go`, `tools.go` and
 //! `scanner.go` (v1.6.2) operating on straight-alpha RGBA8 buffers.
+//!
+//! Go allows the compiler to contract `x*y + z` into a single fused
+//! multiply-add. On the arm64 Go builds used by the PocketBase oracle the
+//! contraction is observable at byte level, and it is *not* uniform:
+//!
+//! * `fu = (v+0.5)*du - 0.5` becomes `FMSUB`, so the product is not rounded
+//!   before the subtraction ([`precompute_weights`]).
+//! * `r/g/b += channel*aw` becomes `FMADD` against the already-rounded
+//!   `aw = alpha*weight`.
+//! * `a += aw` is re-materialised as `FMADD(alpha, weight, a)`, i.e. the fused
+//!   product of the *unrounded* `alpha*weight` is added to `a`.
+//!
+//! The last point makes the accumulated alpha differ by one ulp from a naive
+//! `a += alpha*weight`, which is enough to flip `clamp` on exact `.5` ties and
+//! produce +/-1 pixel differences. Reproducing the three contractions exactly
+//! is what makes the output pixel-identical; do not "simplify" them.
 
 /// A straight-alpha RGBA8 image, the equivalent of Go's `image.NRGBA`.
 #[derive(Clone, Debug)]
@@ -113,7 +129,9 @@ fn precompute_weights(dst_size: usize, src_size: usize) -> Vec<Vec<IndexWeight>>
 
     let mut out = Vec::with_capacity(dst_size);
     for v in 0..dst_size {
-        let fu = (v as f64 + 0.5) * du - 0.5;
+        // Go on arm64 fuses `(v+0.5)*du - 0.5` into a single FMA, so the
+        // intermediate product is never rounded.
+        let fu = (v as f64 + 0.5).mul_add(du, -0.5);
 
         let mut begin = (fu - ru).ceil() as i64;
         if begin < 0 {
@@ -159,10 +177,14 @@ fn resize_horizontal(src: &Nrgba, width: usize) -> Nrgba {
             for w in row {
                 let s = src.pixel(w.index, y);
                 let aw = f64::from(s[3]) * w.weight;
+                // Go: `r += channel*aw`, contracted to FMADD against the
+                // rounded `aw`.
                 r = f64::from(s[0]).mul_add(aw, r);
                 g = f64::from(s[1]).mul_add(aw, g);
                 b = f64::from(s[2]).mul_add(aw, b);
-                a += aw;
+                // Go: `a += aw`, re-materialised as a fused
+                // `a + alpha*weight` (the product is *not* rounded first).
+                a = f64::from(s[3]).mul_add(w.weight, a);
             }
             if a != 0.0 {
                 let a_inv = 1.0 / a;
@@ -190,10 +212,11 @@ fn resize_vertical(src: &Nrgba, height: usize) -> Nrgba {
             for w in column {
                 let s = src.pixel(x, w.index);
                 let aw = f64::from(s[3]) * w.weight;
+                // Same contractions as `resize_horizontal` (see above).
                 r = f64::from(s[0]).mul_add(aw, r);
                 g = f64::from(s[1]).mul_add(aw, g);
                 b = f64::from(s[2]).mul_add(aw, b);
-                a += aw;
+                a = f64::from(s[3]).mul_add(w.weight, a);
             }
             if a != 0.0 {
                 let a_inv = 1.0 / a;
@@ -359,6 +382,21 @@ mod tests {
             pixels.extend_from_slice(&color);
         }
         Nrgba::from_rgba8(width, height, pixels)
+    }
+
+    /// The Go arm64 compiler fuses `(v+0.5)*du - 0.5`; the fused round-off is
+    /// what the kernel weights (and therefore every pixel) depend on.
+    #[test]
+    fn weights_use_go_fused_interpolation_coordinates() {
+        let weights = precompute_weights(63, 50);
+        let row = &weights[10];
+        assert_eq!(row.len(), 2);
+        assert_eq!(row[0].index, 7);
+        assert_eq!(row[0].weight, 0.16666666666666696);
+        assert_eq!(row[1].index, 8);
+        assert_eq!(row[1].weight, 0.8333333333333330);
+        // A non-fused coordinate would round to ...782/...321 instead.
+        assert_ne!(row[0].weight, 0.16666666666666785);
     }
 
     #[test]
