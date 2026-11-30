@@ -1020,6 +1020,7 @@ name = "ferrobase-ui"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "httpdate",
  "mime_guess",
  "rust-embed",
  "tokio",

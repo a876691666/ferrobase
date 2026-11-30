@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
 use rust_embed::RustEmbed;
 
@@ -19,6 +20,12 @@ struct Embedded;
 /// The bytes are exactly the ones shipped in PocketBase's `ui/dist`: the
 /// server never rewrites, minifies or injects anything into the dashboard
 /// assets.
+///
+/// Every asset also carries the build metadata `rust-embed` emits for it
+/// ([`Asset::etag`], [`Asset::last_modified`]). Both values are baked into the
+/// binary at compile time or computed from the file contents; neither depends
+/// on the process start time, so they stay stable across restarts and are
+/// identical in every request.
 #[derive(Debug, Clone)]
 pub struct Asset {
     /// Path relative to the UI root, with `/` separators
@@ -30,6 +37,12 @@ pub struct Asset {
     /// Complete `Content-Type` header value, including `charset=utf-8` for
     /// textual types (matching Go's `mime` package, which PocketBase uses).
     pub content_type: String,
+    /// SHA-256 of `bytes`, captured from the build metadata.
+    sha256: [u8; 32],
+    /// Last modification time in seconds since the Unix epoch, from the build
+    /// metadata. `SOURCE_DATE_EPOCH` is honored by `rust-embed`, so reproducible
+    /// builds keep a reproducible timestamp.
+    last_modified_secs: Option<u64>,
 }
 
 impl Asset {
@@ -44,6 +57,50 @@ impl Asset {
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
+
+    /// SHA-256 of the file contents.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// Lowercase hex SHA-256 of the file contents.
+    #[must_use]
+    pub fn sha256_hex(&self) -> String {
+        hex_lower(&self.sha256)
+    }
+
+    /// Strong HTTP entity tag for the file, e.g. `"9f86d081..."`.
+    ///
+    /// A strong tag is correct here: the bytes are immutable for a given
+    /// binary and are served byte-for-byte, so identical tags really do mean
+    /// byte-identical representations.
+    #[must_use]
+    pub fn etag(&self) -> String {
+        format!("\"{}\"", self.sha256_hex())
+    }
+
+    /// The file's build-time last modification time.
+    ///
+    /// Returns `None` when the platform/filesystem did not expose a timestamp
+    /// at build time (the HTTP response then omits `Last-Modified` but still
+    /// carries the content-hash `ETag`).
+    #[must_use]
+    pub fn last_modified(&self) -> Option<SystemTime> {
+        self.last_modified_secs
+            .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
+    }
+}
+
+/// Lowercase hexadecimal encoding (no external dependency needed).
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 /// Read-only, zero-copy view over the embedded dashboard files.
@@ -117,6 +174,8 @@ impl Assets {
             path: normalized,
             bytes: file.data,
             content_type,
+            sha256: file.metadata.sha256_hash(),
+            last_modified_secs: file.metadata.last_modified(),
         })
     }
 
@@ -270,5 +329,35 @@ mod tests {
         // Guard against a partial copy of `ui/dist`.
         assert_eq!(Assets::count(), 97);
         assert_eq!(Assets::total_bytes(), 3_038_676);
+    }
+
+    #[test]
+    fn assets_expose_stable_content_validators() {
+        let index = Assets::get("index.html").expect("index.html embedded");
+        assert_eq!(index.etag(), format!("\"{}\"", index.sha256_hex()));
+        assert_eq!(index.sha256_hex().len(), 64);
+        assert!(
+            index
+                .sha256_hex()
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+
+        // Re-reading the asset (a new process, in production) yields the same
+        // metadata: it is baked into the binary, not sampled at runtime.
+        let again = Assets::get("index.html").expect("index.html embedded");
+        assert_eq!(index.sha256(), again.sha256());
+        assert_eq!(index.last_modified(), again.last_modified());
+        assert_eq!(index.etag(), again.etag());
+
+        // Content-derived tags differ between files and ignore the path.
+        let css = Assets::get("assets/index-Cx1HYrDT.css").expect("css embedded");
+        assert_ne!(index.sha256(), css.sha256());
+        assert_ne!(index.etag(), css.etag());
+
+        // Embedded files carry a build timestamp on every supported platform.
+        // (`SOURCE_DATE_EPOCH=0` is legitimate for reproducible builds, so only
+        // the presence of a timestamp is asserted.)
+        assert!(index.last_modified().is_some());
     }
 }

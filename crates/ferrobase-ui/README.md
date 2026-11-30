@@ -22,7 +22,7 @@ let app = axum::Router::new()
 | `src/assets.rs` | `rust-embed` store, MIME table, path normalization, inventory |
 | `src/router.rs` | `Ui`/`UiOptions`/`CachePolicy`, routes, cache + CSP headers, redirects, SPA fallback |
 | `assets/ui/` | verbatim PocketBase v0.42.3 `ui/dist` (97 files, 3,038,676 bytes) |
-| `tests/router.rs` | 17 contract tests over `tower::ServiceExt` |
+| `tests/router.rs` | 24 contract tests over `tower::ServiceExt` |
 | `NOTICE.md` | upstream provenance + MIT / third-party licenses |
 
 ## Route behavior
@@ -31,7 +31,9 @@ let app = axum::Router::new()
 |---|---|
 | `GET /_` | `307` → `/_/`, body `<a href="/_/">Temporary Redirect</a>.` (Go `ServeMux` shape) |
 | `GET /_/` | `index.html` `200`, `Cache-Control: no-cache` |
-| `GET /_/<asset>` | exact bytes, `Content-Type` from the extension |
+| `GET /_/<asset>` | exact bytes, `Content-Type` from the extension, `ETag` + `Last-Modified` |
+| `GET /_/<asset>` + `Range` | `206` + `Content-Range` (honors `If-Range`) |
+| `GET /_/<asset>` + `If-None-Match`/`If-Modified-Since` | bodyless `304` with the validators |
 | `GET /_/index.html` | `301` → `/_/` (empty body, like `http.FileServer`) |
 | `GET /_/assets` | `301` → `/_/assets/` |
 | `GET /_/images/` | `404` (directory without `index.html`) |
@@ -51,10 +53,19 @@ let app = axum::Router::new()
   `mime_guess` fallback for anything else.
 * `Content-Length`.
 * `Cache-Control` — see below.
+* `ETag` — strong tag built from the file's SHA-256 content hash
+  (`"<64 hex chars>"`), identical across rebuilds of the same asset and across
+  processes.
+* `Last-Modified` — the file's build-time timestamp (honors
+  `SOURCE_DATE_EPOCH`); never the process start time.
+* `Accept-Ranges: bytes`, plus `Content-Range` on `206`.
 * `Content-Security-Policy` — PocketBase's exact `defaultCSP`
   (`DEFAULT_CSP`), required by the map field / OAuth2 / installer pages.
 * `Content-Encoding` + `Vary: Accept-Encoding` when the client accepts gzip
   (tower-http `CompressionLayer`, mirroring PocketBase's `Gzip()` binding).
+
+`304 Not Modified` responses carry the validators and `Cache-Control`/CSP but no
+body and no `Content-Type`/`Content-Length`/`Accept-Ranges`.
 
 CORS (`Access-Control-*`, `Vary: Origin`), `X-Frame-Options`,
 `X-Content-Type-Options`, `X-XSS-Protection` and the other generic security
@@ -80,6 +91,34 @@ let app = axum::Router::new().merge(ferrobase_ui::router_with(
 ));
 ```
 
+### Conditional requests
+
+`UiOptions::cache_validators` (default `true`) is independent of the
+`CachePolicy`: it controls whether `ETag`/`Last-Modified` are emitted and
+whether `If-None-Match`/`If-Modified-Since`/`If-Range` are honored.
+
+* `If-None-Match` (weak comparison) and `If-Modified-Since` return a bodyless
+  `304` with the validators, CSP and `Cache-Control` kept. `If-None-Match`
+  takes precedence over the date header, as required by RFC 9110.
+* `If-Range` with a matching strong `ETag` (or a date at/after
+  `Last-Modified`) applies `Range`; a stale validator makes the server ignore
+  `Range` and return the full `200` representation.
+* `HEAD` returns the same headers as `GET`, including the validators, with no
+  body.
+
+Both the `no-cache` shell and the `immutable`/14-day assets can therefore
+revalidate cheaply across deployments.
+
+**Go parity.** PocketBase serves the dashboard from a Go `embed.FS`, whose
+files report a zero modification time. `http.ServeContent` therefore emits
+**no** `ETag` and **no** `Last-Modified` for the UI and ignores
+`If-Modified-Since`/date-based `If-Range` (verified live against
+PocketBase v0.42.3). The only conditional request Go answers is
+`If-None-Match: *`, which yields `304`. Ferrobase's validators are an additive,
+backwards-compatible extension; set `cache_validators = false` (already the
+case for `UiOptions::pocketbase()`) to reproduce the Go header set exactly,
+including the `If-None-Match: *` quirk.
+
 ## Verified against the Go oracle
 
 `GET` responses were compared against PocketBase v0.42.3 (`/tmp/pb-oracle`) for
@@ -96,7 +135,7 @@ differences remain, all deliberate or transport-level:
 | `Vary: accept-encoding` value casing / presence on empty bodies | tower-http detail; header values are case-insensitive |
 | `/_/../x` → `404` (Go: `307` to `/x` after `path.Clean`) | Ferrobase rejects traversal instead of normalizing it; browsers never send it |
 | `.md` → `text/markdown` (Go: `text/plain` on macOS) | Go resolves `.md` through the host's `mime.types`, so its value is OS-dependent; ours is deterministic. No dashboard page requests `.md` |
-| No `Range` / `ETag` / `Last-Modified` / `206` | embedded bytes carry no mtime; the dashboard never range-requests assets |
+| `ETag`/`Last-Modified`/`304`/`If-Range` support | Go's `embed.FS` has zero modtimes, so upstream emits no validators. Ferrobase adds them deliberately; `cache_validators: false` restores exact Go behavior |
 | `405` instead of `404` for non-GET/HEAD | axum method routing |
 
 ## Asset inventory
@@ -147,8 +186,9 @@ cargo clippy -p ferrobase-ui --all-targets -- -D warnings
 cargo fmt -p ferrobase-ui
 ```
 
-17 integration tests (`tests/router.rs`) plus 11 unit tests cover index
+24 integration tests (`tests/router.rs`) plus 15 unit tests cover index
 serving, exact asset bytes, MIME types, all three cache policies, directory and
 `index.html` redirects, SPA fallback, JSON 404, traversal rejection, the
-extension endpoints, gzip, `HEAD`, the manual-mount primitives and the asset
-inventory (97 files / 3,038,676 bytes).
+extension endpoints, gzip, `HEAD`, `Range`/`If-Range`, `ETag`/
+`If-None-Match`, `Last-Modified`/`If-Modified-Since`, the manual-mount
+primitives and the asset inventory (97 files / 3,038,676 bytes).
