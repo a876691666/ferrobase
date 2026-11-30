@@ -5,6 +5,7 @@
 //! singleton, no 198-method interface, and no JavaScript runtime.
 
 pub mod app;
+pub mod collections;
 pub mod config;
 pub mod error;
 pub mod hooks;

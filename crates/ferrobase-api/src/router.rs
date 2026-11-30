@@ -34,6 +34,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/health", any(health_dispatch))
         .route("/api/realtime", any(crate::realtime::dispatch))
         .route("/api/settings", any(crate::settings_api::dispatch))
+        .route("/api/collections", any(crate::collections::root))
+        .route(
+            "/api/collections/{collection}/truncate",
+            any(crate::collections::truncate),
+        )
+        .route(
+            "/api/collections/{collection}",
+            any(crate::collections::item),
+        )
         .fallback(not_found)
         .with_state(app.clone())
         .merge(ui)

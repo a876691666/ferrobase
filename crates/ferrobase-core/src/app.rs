@@ -173,6 +173,29 @@ impl App {
         self.collections.find(name_or_id)
     }
 
+    /// Persists a collection and synchronizes its physical table.
+    pub async fn save_collection(
+        &self,
+        collection: &mut Collection,
+        old: Option<&Collection>,
+    ) -> Result<()> {
+        crate::collections::save(self.db(), collection, old).await?;
+        self.reload_collections().await?;
+        Ok(())
+    }
+
+    /// Deletes a collection and its table.
+    pub async fn delete_collection(&self, collection: &Collection) -> Result<()> {
+        crate::collections::delete(self.db(), collection).await?;
+        self.reload_collections().await?;
+        Ok(())
+    }
+
+    /// Truncates a collection table.
+    pub async fn truncate_collection(&self, collection: &Collection) -> Result<usize> {
+        crate::collections::truncate(self.db(), collection).await
+    }
+
     /// Reloads the collection cache from `_collections`.
     pub async fn reload_collections(&self) -> Result<Arc<Vec<Collection>>> {
         let collections = crate::system::load(self.db()).await?;
