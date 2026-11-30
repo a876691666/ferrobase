@@ -1,0 +1,621 @@
+//! End-to-end tests of the public `Storage` API and PocketBase's on-disk
+//! conventions.
+
+use std::io::Cursor;
+use std::path::Path;
+
+use ferrobase_files::{
+    SaveOptions, Storage, StorageError, ThumbOptions, ThumbSize, Upload, file_key, record_key,
+    storage_root, thumb_key, thumbs_dir_key,
+};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
+const COLLECTION: &str = "collection12345";
+const RECORD: &str = "record123456789";
+
+fn open() -> (tempfile::TempDir, Storage) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::local(dir.path()).unwrap();
+    (dir, storage)
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let image = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([(x % 256) as u8, (y % 256) as u8, 64, 255])
+    });
+    let mut buffer = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut buffer), ImageFormat::Png)
+        .unwrap();
+    buffer
+}
+
+fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let image = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([(x % 256) as u8, (y % 256) as u8, 64, 255])
+    });
+    let mut buffer = Vec::new();
+    JpegEncoder::new_with_quality(&mut buffer, 90)
+        .encode_image(&image)
+        .unwrap();
+    buffer
+}
+
+fn save_text(storage: &Storage, name: &str, body: &str) -> ferrobase_files::StoredFile {
+    storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(body.as_bytes().to_vec(), name),
+            &SaveOptions::unlimited(),
+        )
+        .unwrap()
+}
+
+fn decoded_dimensions(bytes: &[u8]) -> (u32, u32) {
+    let image = image::load_from_memory(bytes).unwrap();
+    (image.width(), image.height())
+}
+
+#[test]
+fn saves_file_using_pocketbase_layout() {
+    let (dir, storage) = open();
+    let stored = save_text(&storage, "Hello World.txt", "hello");
+
+    assert!(stored.name.starts_with("hello_world_"));
+    assert!(stored.name.ends_with(".txt"));
+
+    let expected = dir
+        .path()
+        .join("storage")
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(&stored.name);
+    assert_eq!(
+        expected,
+        storage_root(dir.path())
+            .join(COLLECTION)
+            .join(RECORD)
+            .join(&stored.name)
+    );
+    assert!(expected.is_file(), "missing {}", expected.display());
+    let attrs_path = format!("{}.attrs", expected.display());
+    assert!(Path::new(&attrs_path).is_file());
+
+    // The Go-compatible sidecar carries the content type and original name.
+    let attrs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&attrs_path).unwrap()).unwrap();
+    assert_eq!(attrs["user.content_type"], "text/plain");
+    assert_eq!(
+        attrs["user.metadata"]["original-filename"],
+        "Hello World.txt"
+    );
+}
+
+#[test]
+fn reads_stored_bytes_and_reports_not_found() {
+    let (_dir, storage) = open();
+    let stored = save_text(&storage, "notes.txt", "hello world");
+
+    let read = storage.read(COLLECTION, RECORD, &stored.name).unwrap();
+    assert_eq!(read.data, b"hello world");
+    assert_eq!(read.content_type, "text/plain");
+    assert_eq!(read.size, 11);
+    assert_eq!(read.original_name.as_deref(), Some("notes.txt"));
+    assert!(read.modified.is_some());
+
+    let err = storage
+        .read(COLLECTION, RECORD, "missing_aaaaaaaaaa.txt")
+        .unwrap_err();
+    assert!(err.is_not_found());
+    assert!(matches!(err, StorageError::NotFound(_)));
+}
+
+#[test]
+fn attributes_expose_metadata_without_body() {
+    let (_dir, storage) = open();
+    let stored = save_text(&storage, "notes.txt", "abc");
+    let attributes = storage
+        .attributes(COLLECTION, RECORD, &stored.name)
+        .unwrap();
+    assert_eq!(attributes.name, stored.name);
+    assert_eq!(attributes.key, stored.key);
+    assert_eq!(attributes.size, 3);
+    assert_eq!(attributes.content_type, "text/plain");
+    assert_eq!(attributes.original_name.as_deref(), Some("notes.txt"));
+    assert_eq!(
+        file_key(COLLECTION, RECORD, &stored.name).unwrap(),
+        stored.key
+    );
+    assert_eq!(
+        record_key(COLLECTION, RECORD).unwrap(),
+        format!("{COLLECTION}/{RECORD}")
+    );
+}
+
+#[test]
+fn creates_unique_names_for_identical_uploads() {
+    let (_dir, storage) = open();
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        let stored = save_text(&storage, "same.txt", "same content");
+        names.push(stored.name);
+    }
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 3, "each upload needs its own random suffix");
+    assert_eq!(
+        storage.list_record_files(COLLECTION, RECORD).unwrap().len(),
+        3
+    );
+}
+
+#[test]
+fn rejects_empty_too_large_and_disallowed_uploads() {
+    let (_dir, storage) = open();
+
+    let err = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(Vec::new(), "empty.txt"),
+            &SaveOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::EmptyFile));
+
+    let err = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(b"12345".to_vec(), "big.txt"),
+            &SaveOptions::default().with_max_size(4),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::TooLarge { size: 5, max: 4 }));
+
+    let err = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(b"hello".to_vec(), "hello.txt"),
+            &SaveOptions::default().with_allowed_mime_types(["image/png"]),
+        )
+        .unwrap_err();
+    match err {
+        StorageError::MimeRejected { detected, .. } => assert_eq!(detected, "text/plain"),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // The 5 MiB default limit is applied when no explicit limit is given.
+    let err = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(
+                vec![b'a'; (ferrobase_files::DEFAULT_MAX_FILE_SIZE + 1) as usize],
+                "huge.txt",
+            ),
+            &SaveOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::TooLarge { .. }));
+}
+
+#[test]
+fn rejects_path_traversal_and_unsafe_names() {
+    let (_dir, storage) = open();
+    for filename in [
+        "../secret.txt",
+        "..",
+        ".",
+        "/etc/passwd",
+        "a/b.txt",
+        "a\\b.txt",
+        ".attrs",
+        "data.txt.attrs",
+        "line\nbreak.txt",
+    ] {
+        let err = storage.read(COLLECTION, RECORD, filename).unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidName(_)),
+            "filename {filename:?} was accepted: {err}"
+        );
+    }
+
+    for collection in ["../collection", "collection/child", "", "..", ".hidden"] {
+        assert!(
+            storage.read(collection, RECORD, "file.txt").is_err(),
+            "collection {collection:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn deletes_file_attrs_and_thumbnails() {
+    let (dir, storage) = open();
+    let stored = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(png(200, 100), "photo.png"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    let thumb = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .expect("png files are thumbnailable");
+
+    let original = storage_root(dir.path())
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(&stored.name);
+    let thumbs_dir = storage_root(dir.path())
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(format!("thumbs_{}", stored.name));
+    assert!(thumbs_dir.is_dir());
+    assert!(thumbs_dir.join(thumb.name.clone()).is_file());
+
+    storage.delete(COLLECTION, RECORD, &stored.name).unwrap();
+    assert!(!original.exists());
+    assert!(!Path::new(&format!("{}.attrs", original.display())).exists());
+    assert!(!thumbs_dir.exists());
+
+    assert!(
+        storage
+            .delete(COLLECTION, RECORD, &stored.name)
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[test]
+fn lists_record_files_sorted_and_without_thumbs() {
+    let (_dir, storage) = open();
+    let zebra = save_text(&storage, "zebra.txt", "z");
+    let alpha = save_text(&storage, "alpha.txt", "a");
+    storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &save_image(&storage, "image.png", png(100, 100)).name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap();
+
+    let files = storage.list_record_files(COLLECTION, RECORD).unwrap();
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "thumbnails must be excluded: {names:?}");
+    assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(names.contains(&zebra.name.as_str()));
+    assert!(names.contains(&alpha.name.as_str()));
+    assert!(!names.iter().any(|name| name.starts_with("100x100_")));
+
+    // The flat, Go-compatible listing does include thumbnails.
+    let all = storage.list(&format!("{COLLECTION}/{RECORD}/")).unwrap();
+    assert!(all.len() > files.len(), "flat list = {all:?}");
+}
+
+fn save_image(storage: &Storage, name: &str, bytes: Vec<u8>) -> ferrobase_files::StoredFile {
+    storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(bytes, name),
+            &SaveOptions::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn generates_thumbnails_lazily_with_expected_dimensions() {
+    let (dir, storage) = open();
+    let stored = save_image(&storage, "landscape.png", png(300, 200));
+
+    // Nothing is generated on upload, exactly like PocketBase.
+    assert!(
+        !storage
+            .thumb_exists(COLLECTION, RECORD, &stored.name, &ThumbSize::DEFAULT)
+            .unwrap()
+    );
+    let thumbs_dir = dir
+        .path()
+        .join("storage")
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(format!("thumbs_{}", stored.name));
+    assert!(!thumbs_dir.exists());
+
+    let expected_key = thumb_key(COLLECTION, RECORD, &stored.name, &ThumbSize::DEFAULT).unwrap();
+    assert_eq!(
+        expected_key,
+        format!(
+            "{}/{}/thumbs_{}/100x100_{}",
+            COLLECTION, RECORD, stored.name, stored.name
+        )
+    );
+    assert_eq!(
+        thumbs_dir_key(COLLECTION, RECORD, &stored.name).unwrap(),
+        format!("{COLLECTION}/{RECORD}/thumbs_{}", stored.name)
+    );
+
+    let thumb = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(thumb.name, format!("100x100_{}", stored.name));
+    assert_eq!(thumb.content_type, "image/png");
+
+    let bytes = std::fs::read(thumbs_dir.join(&thumb.name)).unwrap();
+    assert_eq!(decoded_dimensions(&bytes), (100, 100));
+    assert!(
+        storage
+            .thumb_exists(COLLECTION, RECORD, &stored.name, &ThumbSize::DEFAULT)
+            .unwrap()
+    );
+
+    // A second call reuses the existing thumbnail.
+    let again = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.key, thumb.key);
+}
+
+#[test]
+fn generates_aspect_preserving_and_jpeg_thumbnails() {
+    let (dir, storage) = open();
+    let stored = save_image(&storage, "portrait.png", png(300, 200));
+
+    let aspect = ThumbSize::parse("0x100").unwrap();
+    let thumb = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &stored.name,
+            &aspect,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(thumb.name, format!("0x100_{}", stored.name));
+    assert_eq!(thumb.content_type, "image/png");
+    let thumb_bytes = std::fs::read(
+        dir.path()
+            .join("storage")
+            .join(COLLECTION)
+            .join(RECORD)
+            .join(format!("thumbs_{}", stored.name))
+            .join(&thumb.name),
+    )
+    .unwrap();
+    assert_eq!(decoded_dimensions(&thumb_bytes), (150, 100));
+
+    let jpeg_file = save_image(&storage, "photo.jpg", jpeg(300, 200));
+    let thumb = storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &jpeg_file.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(thumb.content_type, "image/jpeg");
+    assert_eq!(
+        &std::fs::read(
+            dir.path()
+                .join("storage")
+                .join(COLLECTION)
+                .join(RECORD)
+                .join(format!("thumbs_{}", jpeg_file.name))
+                .join(&thumb.name)
+        )
+        .unwrap()[..2],
+        &[0xff, 0xd8]
+    );
+}
+
+#[test]
+fn skips_thumbnails_for_non_image_files() {
+    let (_dir, storage) = open();
+    let stored = save_text(&storage, "notes.txt", "hello");
+    assert!(
+        storage
+            .ensure_thumb(
+                COLLECTION,
+                RECORD,
+                &stored.name,
+                &ThumbSize::DEFAULT,
+                &ThumbOptions::default(),
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn detects_content_types_on_save() {
+    let (_dir, storage) = open();
+
+    let image = save_image(&storage, "image.png", png(4, 4));
+    assert_eq!(image.content_type, "image/png");
+
+    let text = save_text(&storage, "readme.txt", "hello");
+    assert_eq!(text.content_type, "text/plain");
+
+    let svg = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+                "logo.svg",
+            ),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(svg.content_type, "image/svg+xml");
+
+    // A client-declared type is used only when detection is inconclusive.
+    let unknown = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(vec![0x00, 0xff, 0x01, 0x02], "blob.dat")
+                .with_content_type("application/x-custom"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(unknown.content_type, "application/x-custom");
+}
+
+#[test]
+fn deletes_record_directories() {
+    let (_dir, storage) = open();
+    save_text(&storage, "one.txt", "1");
+    let image = save_image(&storage, "two.png", png(10, 10));
+    storage
+        .ensure_thumb(
+            COLLECTION,
+            RECORD,
+            &image.name,
+            &ThumbSize::DEFAULT,
+            &ThumbOptions::default(),
+        )
+        .unwrap();
+    assert!(!storage.is_empty_record_dir(COLLECTION, RECORD).unwrap());
+
+    let deleted = storage.delete_record_dir(COLLECTION, RECORD).unwrap();
+    assert!(
+        deleted.len() >= 3,
+        "expected original files + thumb, got {deleted:?}"
+    );
+    assert!(storage.is_empty_record_dir(COLLECTION, RECORD).unwrap());
+    assert!(
+        storage
+            .list_record_files(COLLECTION, RECORD)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting an already empty record dir is a no-op, not an error.
+    assert_eq!(
+        storage.delete_record_dir(COLLECTION, RECORD).unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(!storage.delete_empty_record_dir(COLLECTION, RECORD).unwrap());
+}
+
+#[test]
+fn empty_upload_of_a_record_can_be_cleaned_up() {
+    let (_dir, storage) = open();
+    save_text(&storage, "one.txt", "1");
+    assert!(!storage.delete_empty_record_dir(COLLECTION, RECORD).unwrap());
+
+    // Deleting the remaining files leaves the directory behind; the file field
+    // cleans it up with `delete_empty_record_dir`.
+    for file in storage.list_record_files(COLLECTION, RECORD).unwrap() {
+        storage.delete(COLLECTION, RECORD, &file.name).unwrap();
+    }
+    assert!(storage.delete_empty_record_dir(COLLECTION, RECORD).unwrap());
+    assert!(storage.is_empty_record_dir(COLLECTION, RECORD).unwrap());
+}
+
+#[test]
+fn refuses_symlinked_storage_escapes() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"top secret").unwrap();
+        let storage = Storage::local(dir.path()).unwrap();
+        std::fs::create_dir_all(storage_root(dir.path()).join(COLLECTION)).unwrap();
+        symlink(
+            outside.path(),
+            storage_root(dir.path()).join(COLLECTION).join(RECORD),
+        )
+        .unwrap();
+
+        let err = storage.read(COLLECTION, RECORD, "secret.txt").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidName(_)));
+        assert!(
+            storage
+                .save(
+                    COLLECTION,
+                    RECORD,
+                    Upload::new(b"data".to_vec(), "new.txt"),
+                    &SaveOptions::default(),
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn writes_sidecar_compatible_with_go_fileblob() {
+    let (dir, storage) = open();
+    let stored = save_image(&storage, "photo.png", png(2, 2));
+    let attrs_path = dir
+        .path()
+        .join("storage")
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(format!("{}.attrs", stored.name));
+    let attrs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(attrs_path).unwrap()).unwrap();
+
+    // Exactly the keys Go's fileblob driver reads back.
+    assert_eq!(attrs["user.content_type"], "image/png");
+    assert_eq!(attrs["user.metadata"]["original-filename"], "photo.png");
+    assert!(attrs.get("md5").is_none() || attrs["md5"].is_string());
+}
+
+#[test]
+fn deletes_a_whole_collection_directory() {
+    let (_dir, storage) = open();
+    save_text(&storage, "one.txt", "1");
+    save_image(&storage, "two.png", png(10, 10));
+    storage
+        .save(
+            "othercollection1",
+            RECORD,
+            Upload::new(b"keep me".to_vec(), "other.txt"),
+            &SaveOptions::unlimited(),
+        )
+        .unwrap();
+
+    let deleted = storage.delete_collection_dir(COLLECTION).unwrap();
+    assert_eq!(deleted.len(), 2);
+    assert!(storage.list(&format!("{COLLECTION}/")).unwrap().is_empty());
+    assert_eq!(storage.list("othercollection1/").unwrap().len(), 1);
+
+    // Invalid collection ids are rejected before touching the filesystem.
+    assert!(storage.delete_collection_dir("../escape").is_err());
+    assert!(storage.delete_collection_dir("").is_err());
+}
