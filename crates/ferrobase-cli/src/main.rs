@@ -1,16 +1,22 @@
 //! Ferrobase CLI.
 //!
 //! Flags intentionally mirror PocketBase where they still make sense:
-//! `serve --http=... --dev`, `superuser ...` and `migrate ...`. `--dir` is a
-//! global flag, so it is accepted both before and after the subcommand like
-//! PocketBase's persistent flags. `--hooksDir` is rejected with an explicit
-//! message because Ferrobase has no JavaScript hooks.
+//! `serve --http=... --origins=...`, the global `--dev`, `--queryTimeout`,
+//! `--publicDir`, `--indexFallback` and `--automigrate`, plus `superuser ...`
+//! and `migrate ...`. Global flags are accepted both before and after the
+//! subcommand like PocketBase's persistent flags.
+//!
+//! JavaScript hooks are intentionally unsupported: `--hooksDir` is rejected
+//! with an explicit message, while `--hooksPool`/`--hooksWatch` are accepted
+//! for command-line compatibility and warned about. `--https` is rejected with
+//! a clear message because TLS/ACME is out of scope.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use ferrobase_core::{App, Config, parse_http_addr};
 use tracing_subscriber::EnvFilter;
 
@@ -32,6 +38,75 @@ struct Cli {
     /// the AES-256-GCM key for the stored settings (PocketBase-compatible).
     #[arg(long = "encryptionEnv", global = true, value_name = "ENV")]
     encryption_env: Option<String>,
+
+    /// Development mode (verbose logs, relaxed UI caching).
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = ArgAction::Set
+    )]
+    dev: bool,
+
+    /// Default SELECT query timeout in seconds (PocketBase-compatible).
+    #[arg(
+        long = "queryTimeout",
+        global = true,
+        default_value_t = 30,
+        value_name = "SECONDS"
+    )]
+    query_timeout: u64,
+
+    /// Accepted for PocketBase compatibility. Ferrobase never generates
+    /// migrations from collection changes, so this flag has no effect.
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    automigrate: bool,
+
+    /// Directory to serve static files from (defaults to `<dir>/pb_public`).
+    #[arg(long = "publicDir", global = true, value_name = "DIR")]
+    public_dir: Option<PathBuf>,
+
+    /// Fall back to `index.html` on a missing static path (SPA routes).
+    #[arg(
+        long = "indexFallback",
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    index_fallback: bool,
+
+    /// Rejected: Ferrobase has no JavaScript hooks. Use Rust plugins instead.
+    #[arg(long = "hooksDir", global = true, value_name = "DIR")]
+    hooks_dir: Option<PathBuf>,
+
+    /// Accepted for compatibility but ignored: Ferrobase has no JS hooks.
+    #[arg(long = "hooksPool", global = true, value_name = "N")]
+    hooks_pool: Option<u32>,
+
+    /// Accepted for compatibility but ignored: Ferrobase has no JS hooks.
+    #[arg(
+        long = "hooksWatch",
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    hooks_watch: Option<bool>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -82,67 +157,194 @@ enum SuperuserAction {
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// HTTP listen address, e.g. 127.0.0.1:8090 or :8090.
-    #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
-    http: String,
+    ///
+    /// Defaults to `127.0.0.1:8090`, or `0.0.0.0:80` when domain arguments are
+    /// given (PocketBase's `serve [domain(s)]` behavior).
+    #[arg(long, value_name = "ADDR")]
+    http: Option<String>,
 
-    /// Development mode (verbose logs).
-    #[arg(long)]
-    dev: bool,
+    /// Rejected: TLS/ACME is not supported. Terminate TLS in a reverse proxy.
+    #[arg(long, value_name = "ADDR")]
+    https: Option<String>,
 
-    /// Rejected: Ferrobase has no JavaScript hooks. Use Rust plugins instead.
-    #[arg(long = "hooksDir", value_name = "DIR")]
-    hooks_dir: Option<PathBuf>,
+    /// Comma-separated CORS allowed origins (default `*`).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "*",
+        value_name = "ORIGINS"
+    )]
+    origins: Vec<String>,
+
+    /// Optional certificate domain(s), accepted for PocketBase compatibility.
+    #[arg(value_name = "DOMAIN")]
+    domains: Vec<String>,
 }
 
 impl ServeArgs {
     fn defaults() -> Self {
         Self {
-            http: "127.0.0.1:8090".to_owned(),
-            dev: false,
-            hooks_dir: None,
+            http: None,
+            https: None,
+            origins: vec!["*".to_owned()],
+            domains: Vec::new(),
         }
+    }
+}
+
+/// Global flags shared by every subcommand.
+#[derive(Debug, Clone)]
+struct GlobalOptions {
+    dir: PathBuf,
+    encryption_env: Option<String>,
+    dev: bool,
+    query_timeout: Duration,
+    automigrate: bool,
+    public_dir: Option<PathBuf>,
+    index_fallback: bool,
+    hooks_dir: Option<PathBuf>,
+    hooks_pool: Option<u32>,
+    hooks_watch: Option<bool>,
+}
+
+impl Cli {
+    fn global_options(&self) -> GlobalOptions {
+        GlobalOptions {
+            dir: self.dir.clone(),
+            encryption_env: self.encryption_env.clone(),
+            dev: self.dev,
+            query_timeout: Duration::from_secs(self.query_timeout),
+            automigrate: self.automigrate,
+            public_dir: self.public_dir.clone(),
+            index_fallback: self.index_fallback,
+            hooks_dir: self.hooks_dir.clone(),
+            hooks_pool: self.hooks_pool,
+            hooks_watch: self.hooks_watch,
+        }
+    }
+}
+
+impl GlobalOptions {
+    /// Runtime config shared by commands that bootstrap an [`App`].
+    fn base_config(&self, addr: SocketAddr) -> Config {
+        let mut config = Config::new(&self.dir, addr, self.dev);
+        if let Some(env_name) = &self.encryption_env {
+            config = config.with_encryption_env(env_name);
+        }
+        if let Some(public_dir) = &self.public_dir {
+            config = config.with_public_dir(public_dir);
+        }
+        config
+            .with_index_fallback(self.index_fallback)
+            .with_query_timeout(self.query_timeout)
+    }
+
+    fn serve_config(&self, addr: SocketAddr, args: &ServeArgs) -> Config {
+        self.base_config(addr)
+            .with_allowed_origins(normalize_origins(&args.origins))
     }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let Cli {
-        dir,
-        command,
-        encryption_env,
-    } = Cli::parse();
-    let command = command.unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
+    let cli = Cli::parse();
+    let flags = cli.global_options();
+    let command = cli
+        .command
+        .unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
 
     match command {
-        Command::Serve(args) => serve(args, dir, encryption_env.as_deref()).await,
-        Command::Superuser(args) => superuser(args, dir, encryption_env.as_deref()).await,
-        Command::Migrate(args) => migrate::run(dir, args).await,
+        Command::Serve(args) => serve(args, flags).await,
+        Command::Superuser(args) => superuser(args, &flags).await,
+        Command::Migrate(args) => migrate::run(flags.dir, args).await,
     }
 }
 
-/// Builds the runtime config shared by commands that bootstrap an [`App`].
-fn build_config(dir: &Path, addr: SocketAddr, dev: bool, encryption_env: Option<&str>) -> Config {
-    let mut config = Config::new(dir, addr, dev);
-    if let Some(env_name) = encryption_env {
-        config = config.with_encryption_env(env_name);
-    }
-    config
-}
-
-async fn serve(args: ServeArgs, dir: PathBuf, encryption_env: Option<&str>) -> anyhow::Result<()> {
-    if let Some(dir) = args.hooks_dir {
+/// Resolves `serve`'s listener/config and rejects unsupported flags.
+///
+/// This is kept free of I/O so flag behavior is unit-testable.
+fn resolve_serve(flags: &GlobalOptions, args: &ServeArgs) -> anyhow::Result<(Config, Vec<String>)> {
+    if let Some(hooks_dir) = &flags.hooks_dir
+        && !hooks_dir.as_os_str().is_empty()
+    {
         anyhow::bail!(
             "--hooksDir={} is not supported: Ferrobase has no JavaScript hooks; \
              compile a Rust Plugin into the binary instead",
-            dir.display()
+            hooks_dir.display()
+        );
+    }
+    if let Some(https) = &args.https
+        && !https.trim().is_empty()
+    {
+        anyhow::bail!(
+            "--https={https} is not supported: Ferrobase does not terminate TLS/ACME; \
+             put a reverse proxy (Caddy, nginx, ...) in front of --http"
         );
     }
 
-    init_tracing(args.dev);
+    let domains = normalize_domains(&args.domains);
+    let http = args
+        .http
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if domains.is_empty() {
+                "127.0.0.1:8090".to_owned()
+            } else {
+                "0.0.0.0:80".to_owned()
+            }
+        });
+    let addr = parse_http_addr(&http)?;
 
-    let addr: SocketAddr = parse_http_addr(&args.http)?;
-    let config = build_config(&dir, addr, args.dev, encryption_env);
+    Ok((flags.serve_config(addr, args), domains))
+}
 
+/// Trims entries, splits comma-separated values and restores the `*` default.
+fn normalize_origins(origins: &[String]) -> Vec<String> {
+    let origins: Vec<String> = origins
+        .iter()
+        .flat_map(|origin| origin.split(','))
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if origins.is_empty() {
+        vec!["*".to_owned()]
+    } else {
+        origins
+    }
+}
+
+/// Accepts `serve example.com example.com:443` and the comma-separated form.
+fn normalize_domains(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .flat_map(|domain| domain.split(','))
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
+    let (config, domains) = resolve_serve(&flags, &args)?;
+    init_tracing(flags.dev);
+    warn_ignored_hooks(&flags);
+    if !domains.is_empty() {
+        tracing::warn!(
+            domains = %domains.join(","),
+            "domain arguments configure the HTTP listener default only; \
+             TLS/ACME is not supported, terminate TLS in a reverse proxy"
+        );
+    }
+    tracing::debug!(
+        automigrate = flags.automigrate,
+        "Ferrobase does not generate migrations from collection changes"
+    );
+
+    let addr = config.http_addr;
     let mut app = App::new(config);
     app.bootstrap().await?;
     // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
@@ -174,14 +376,27 @@ async fn serve(args: ServeArgs, dir: PathBuf, encryption_env: Option<&str>) -> a
     Ok(())
 }
 
-async fn superuser(
-    args: SuperuserArgs,
-    dir: PathBuf,
-    encryption_env: Option<&str>,
-) -> anyhow::Result<()> {
-    init_tracing(false);
+/// JS hooks flags are accepted for command-line compatibility but warned about,
+/// never silently ignored.
+fn warn_ignored_hooks(flags: &GlobalOptions) {
+    if flags.hooks_pool.is_some() {
+        tracing::warn!(
+            "--hooksPool is accepted for PocketBase compatibility but ignored: \
+             Ferrobase has no JavaScript hooks"
+        );
+    }
+    if flags.hooks_watch.is_some() {
+        tracing::warn!(
+            "--hooksWatch is accepted for PocketBase compatibility but ignored: \
+             Ferrobase has no JavaScript hooks"
+        );
+    }
+}
+
+async fn superuser(args: SuperuserArgs, flags: &GlobalOptions) -> anyhow::Result<()> {
+    init_tracing(flags.dev);
     let addr: SocketAddr = parse_http_addr("127.0.0.1:0")?;
-    let mut app = App::new(build_config(&dir, addr, false, encryption_env));
+    let mut app = App::new(flags.base_config(addr));
     app.bootstrap().await?;
     let db = app.db();
 
@@ -461,9 +676,21 @@ mod tests {
         Cli::try_parse_from(args).expect("parse")
     }
 
+    fn parse_serve(args: &[&str]) -> (GlobalOptions, ServeArgs) {
+        let cli = parse(args);
+        let flags = cli.global_options();
+        let command = cli
+            .command
+            .unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
+        match command {
+            Command::Serve(serve_args) => (flags, serve_args),
+            other => panic!("expected serve command, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_serve_flags() {
-        let cli = parse(&[
+        let (flags, args) = parse_serve(&[
             "ferrobase",
             "serve",
             "--http",
@@ -473,14 +700,9 @@ mod tests {
             "--dev",
         ]);
 
-        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
-        match cli.command.unwrap() {
-            Command::Serve(args) => {
-                assert_eq!(args.http, ":8090");
-                assert!(args.dev);
-            }
-            other => panic!("expected serve command, got {other:?}"),
-        }
+        assert_eq!(flags.dir, PathBuf::from("/tmp/fb"));
+        assert!(flags.dev);
+        assert_eq!(args.http.as_deref(), Some(":8090"));
     }
 
     #[test]
@@ -627,13 +849,8 @@ mod tests {
 
     #[test]
     fn encryption_env_flag_reaches_config() {
-        let cli = parse(&["ferrobase", "serve", "--encryptionEnv", "PB_ENC_KEY"]);
-        let config = build_config(
-            &cli.dir,
-            "127.0.0.1:0".parse().unwrap(),
-            false,
-            cli.encryption_env.as_deref(),
-        );
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--encryptionEnv", "PB_ENC_KEY"]);
+        let config = flags.base_config("127.0.0.1:0".parse().unwrap());
 
         assert_eq!(config.encryption_env.as_deref(), Some("PB_ENC_KEY"));
         // The name is stored in Config; the value is resolved at load/save.
@@ -642,10 +859,171 @@ mod tests {
 
     #[test]
     fn omitted_encryption_env_keeps_plain_settings() {
-        let cli = parse(&["ferrobase", "serve"]);
-        let config = build_config(&cli.dir, "127.0.0.1:0".parse().unwrap(), false, None);
+        let (flags, _) = parse_serve(&["ferrobase", "serve"]);
+        let config = flags.base_config("127.0.0.1:0".parse().unwrap());
         assert_eq!(config.encryption_env, None);
         assert!(!config.settings_encryption().is_enabled());
+    }
+
+    #[test]
+    fn serve_defaults_match_pocketbase() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve"]);
+        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
+
+        assert!(!flags.dev);
+        assert!(flags.automigrate);
+        assert!(flags.index_fallback);
+        assert_eq!(flags.query_timeout, Duration::from_secs(30));
+        assert_eq!(config.http_addr, "127.0.0.1:8090".parse().unwrap());
+        assert_eq!(config.allowed_origins, vec!["*"]);
+        assert_eq!(config.public_dir, PathBuf::from("pb_data/pb_public"));
+        assert!(config.index_fallback);
+        assert_eq!(config.query_timeout, Duration::from_secs(30));
+        assert!(domains.is_empty());
+    }
+
+    #[test]
+    fn parses_global_serve_flags_and_maps_them_to_config() {
+        let (flags, args) = parse_serve(&[
+            "ferrobase",
+            "serve",
+            "--http",
+            ":9000",
+            "--dir",
+            "/tmp/fb",
+            "--dev",
+            "--queryTimeout",
+            "7",
+            "--publicDir",
+            "/srv/www",
+            "--indexFallback=false",
+            "--origins",
+            "https://a.example, https://b.example",
+            "--encryptionEnv",
+            "PB_ENC_KEY",
+        ]);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+
+        assert!(flags.dev);
+        assert_eq!(flags.query_timeout, Duration::from_secs(7));
+        assert!(!flags.index_fallback);
+        assert_eq!(config.http_addr, "0.0.0.0:9000".parse().unwrap());
+        assert_eq!(config.public_dir, PathBuf::from("/srv/www"));
+        assert!(!config.index_fallback);
+        assert_eq!(config.query_timeout, Duration::from_secs(7));
+        assert_eq!(
+            config.allowed_origins,
+            vec!["https://a.example", "https://b.example"]
+        );
+        assert_eq!(config.encryption_env.as_deref(), Some("PB_ENC_KEY"));
+    }
+
+    #[test]
+    fn dev_and_automigrate_are_global_bool_flags() {
+        // Bare and `=false` forms, before and after the subcommand.
+        let (flags, _) = parse_serve(&["ferrobase", "--dev", "serve"]);
+        assert!(flags.dev);
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--dev=false"]);
+        assert!(!flags.dev);
+
+        let (flags, _) = parse_serve(&["ferrobase", "--automigrate=false", "serve"]);
+        assert!(!flags.automigrate);
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--automigrate"]);
+        assert!(flags.automigrate);
+    }
+
+    #[test]
+    fn index_fallback_defaults_true_and_accepts_false() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve"]);
+        assert!(flags.index_fallback);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        assert!(config.index_fallback);
+
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--indexFallback=false"]);
+        assert!(!flags.index_fallback);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        assert!(!config.index_fallback);
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--indexFallback"]);
+        assert!(flags.index_fallback);
+    }
+
+    #[test]
+    fn query_timeout_zero_falls_back_to_thirty_seconds() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--queryTimeout", "0"]);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(config.query_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn origins_default_comma_split_and_empty_reset() {
+        let (_, args) = parse_serve(&["ferrobase", "serve"]);
+        assert_eq!(normalize_origins(&args.origins), vec!["*"]);
+
+        let (flags, args) = parse_serve(&[
+            "ferrobase",
+            "serve",
+            "--origins",
+            "https://a.example,https://b.example",
+        ]);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(
+            config.allowed_origins,
+            vec!["https://a.example", "https://b.example"]
+        );
+
+        // PocketBase's StringSlice + Serve fall back to `*` when empty.
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--origins", ""]);
+        let (config, _) = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(config.allowed_origins, vec!["*"]);
+    }
+
+    #[test]
+    fn domain_args_change_the_http_default_and_are_accepted() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "example.com"]);
+        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(domains, vec!["example.com"]);
+        assert_eq!(config.http_addr, "0.0.0.0:80".parse().unwrap());
+
+        let (flags, args) = parse_serve(&[
+            "ferrobase",
+            "serve",
+            "example.com,www.example.com",
+            "--http",
+            "127.0.0.1:9543",
+        ]);
+        let (config, domains) = resolve_serve(&flags, &args).expect("resolve");
+        assert_eq!(domains, vec!["example.com", "www.example.com"]);
+        assert_eq!(config.http_addr, "127.0.0.1:9543".parse().unwrap());
+    }
+
+    #[test]
+    fn https_is_rejected_with_a_clear_error() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--https", ":443"]);
+        let err = resolve_serve(&flags, &args).expect_err("https must be rejected");
+        assert!(err.to_string().contains("--https=:443 is not supported"));
+        assert!(err.to_string().contains("does not terminate TLS/ACME"));
+    }
+
+    #[test]
+    fn empty_https_means_no_tls_like_pocketbase() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--https", ""]);
+        assert!(resolve_serve(&flags, &args).is_ok());
+    }
+
+    #[test]
+    fn hooks_flags_are_rejected_or_accepted_explicitly() {
+        let (flags, args) = parse_serve(&["ferrobase", "serve", "--hooksDir", "pb_hooks"]);
+        let err = resolve_serve(&flags, &args).expect_err("hooksDir must be rejected");
+        assert!(err.to_string().contains("no JavaScript hooks"));
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--hooksPool", "4"]);
+        assert_eq!(flags.hooks_pool, Some(4));
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--hooksWatch=false"]);
+        assert_eq!(flags.hooks_watch, Some(false));
     }
 
     #[test]

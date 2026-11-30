@@ -21,6 +21,7 @@ pub mod oauth2_api;
 pub mod ops_api;
 pub mod otp_api;
 mod pick_fields;
+mod public_static;
 pub mod rate_limit;
 pub mod realtime;
 mod record_mails;

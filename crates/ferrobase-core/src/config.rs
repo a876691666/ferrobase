@@ -2,8 +2,12 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::settings::SettingsEncryption;
+
+/// PocketBase's default `--queryTimeout` (`core.DefaultQueryTimeout`).
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runtime configuration.
 #[derive(Debug, Clone)]
@@ -20,17 +24,44 @@ pub struct Config {
     /// (`--encryptionEnv`). `None`/empty means settings are stored as plain
     /// JSON.
     pub encryption_env: Option<String>,
+    /// CORS `Access-Control-Allow-Origin` allow-list (`--origins`).
+    ///
+    /// PocketBase's default is `["*"]`. Entries may contain `*`/`?` wildcards
+    /// in the host segments, exactly like the Go middleware.
+    pub allowed_origins: Vec<String>,
+    /// Directory whose files are served at `/` (`--publicDir`).
+    ///
+    /// Defaults to `<data_dir>/pb_public`. A missing directory behaves like an
+    /// empty one: every lookup 404s (or falls back to `index.html`).
+    pub public_dir: PathBuf,
+    /// Whether missing static files fall back to the public `index.html`
+    /// (`--indexFallback`, default `true`).
+    pub index_fallback: bool,
+    /// Budget for a SELECT to wait on a SQLite lock (`--queryTimeout`).
+    ///
+    /// PocketBase implements this as a retry deadline around SELECT execution
+    /// (`execLockRetry` in `core/db_retry.go`). Ferrobase documents the
+    /// equivalent as the SQLite `busy_timeout` applied to its data.db
+    /// connections, the native mechanism for waiting on a competing writer; it
+    /// does not cancel CPU-bound queries.
+    pub query_timeout: Duration,
 }
 
 impl Config {
     /// Creates a config from explicit values.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, http_addr: SocketAddr, dev: bool) -> Self {
+        let data_dir = data_dir.into();
+        let public_dir = data_dir.join("pb_public");
         Self {
-            data_dir: data_dir.into(),
+            data_dir,
             http_addr,
             dev,
             encryption_env: None,
+            allowed_origins: vec!["*".to_owned()],
+            public_dir,
+            index_fallback: true,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
         }
     }
 
@@ -38,6 +69,52 @@ impl Config {
     #[must_use]
     pub fn with_encryption_env(mut self, env_name: impl Into<String>) -> Self {
         self.encryption_env = Some(env_name.into());
+        self
+    }
+
+    /// Replaces the CORS allow-list (`--origins`).
+    ///
+    /// An empty list is treated as `["*"]`, matching `apis.Serve`.
+    #[must_use]
+    pub fn with_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let origins: Vec<String> = origins.into_iter().map(Into::into).collect();
+        self.allowed_origins = if origins.is_empty() {
+            vec!["*".to_owned()]
+        } else {
+            origins
+        };
+        self
+    }
+
+    /// Sets the directory served at `/` (`--publicDir`).
+    #[must_use]
+    pub fn with_public_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.public_dir = dir.into();
+        self
+    }
+
+    /// Enables or disables the SPA `index.html` fallback (`--indexFallback`).
+    #[must_use]
+    pub fn with_index_fallback(mut self, enabled: bool) -> Self {
+        self.index_fallback = enabled;
+        self
+    }
+
+    /// Sets the SELECT lock budget (`--queryTimeout`).
+    ///
+    /// Zero is normalized to [`DEFAULT_QUERY_TIMEOUT`] like Go's
+    /// `BaseAppConfig` handling.
+    #[must_use]
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = if timeout.is_zero() {
+            DEFAULT_QUERY_TIMEOUT
+        } else {
+            timeout
+        };
         self
     }
 
@@ -133,5 +210,40 @@ mod tests {
         let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false)
             .with_encryption_env("FERROBASE_TEST_UNSET_ENCRYPTION_ENV");
         assert_eq!(config.settings_encryption().key(), None);
+    }
+
+    #[test]
+    fn serve_defaults_match_pocketbase() {
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false);
+        assert_eq!(config.allowed_origins, vec!["*"]);
+        assert_eq!(config.public_dir, PathBuf::from("pb_data/pb_public"));
+        assert!(config.index_fallback);
+        assert_eq!(config.query_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn serve_builders_override_defaults() {
+        let config = Config::new("/tmp/fb", "127.0.0.1:8090".parse().unwrap(), true)
+            .with_allowed_origins(["https://a.example", "https://*.example"])
+            .with_public_dir("/srv/www")
+            .with_index_fallback(false)
+            .with_query_timeout(Duration::from_secs(7));
+
+        assert_eq!(
+            config.allowed_origins,
+            vec!["https://a.example", "https://*.example"]
+        );
+        assert_eq!(config.public_dir, PathBuf::from("/srv/www"));
+        assert!(!config.index_fallback);
+        assert_eq!(config.query_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn empty_origins_and_zero_timeout_fall_back_to_defaults() {
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false)
+            .with_allowed_origins(Vec::<String>::new())
+            .with_query_timeout(Duration::ZERO);
+        assert_eq!(config.allowed_origins, vec!["*"]);
+        assert_eq!(config.query_timeout, DEFAULT_QUERY_TIMEOUT);
     }
 }

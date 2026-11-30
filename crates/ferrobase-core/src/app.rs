@@ -137,7 +137,9 @@ impl App {
         tokio::fs::create_dir_all(&self.config.data_dir).await?;
 
         let db_path = self.config.data_dir.join("data.db");
-        let db = Database::open(db_path).await?;
+        // `--queryTimeout` is PocketBase's SELECT lock budget; Ferrobase maps
+        // it to SQLite's native `busy_timeout` on every data.db connection.
+        let db = Database::open_with_busy_timeout(db_path, self.config.query_timeout).await?;
         db.ping().await?;
         self.db = Some(db);
 
