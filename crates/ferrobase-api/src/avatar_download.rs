@@ -14,6 +14,13 @@
 //!   10 second timeout and the body by a 10 MiB limit;
 //! - the downloaded payload must actually be an image (magic-byte detection).
 //!
+//! The same guarded, redirect-validating transfer is reused by the OIDC
+//! metadata fetches (`jwksURL` and discovery documents) through
+//! [`safe_fetch_bytes`]. Those callers additionally set
+//! [`SafeFileOptions::require_https`] and a much smaller body cap, so a
+//! collection-configured URL cannot be used as an SSRF primitive or to make the
+//! server buffer an unbounded response.
+//!
 //! The filename matches Go's behavior: PocketBase passes `path.Base(url)` of
 //! the **original** URL to `filesystem.NewFileFromBytes`, so the query string
 //! is part of the "name" and the extension is detected from the content when
@@ -48,10 +55,15 @@ pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of redirects followed before giving up.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// Options controlling [`safe_file_from_url`].
+/// Body cap for OIDC metadata documents (JWKS/discovery are small JSON).
+pub const METADATA_MAX_BYTES: usize = 1024 * 1024;
+
+/// Options controlling [`safe_file_from_url`] / [`safe_fetch_bytes`].
 ///
-/// The default is the production-safe configuration. Tests that run against a
-/// loopback mock server set [`SafeFileOptions::allow_private_hosts`] to `true`.
+/// The default is the production-safe avatar configuration. Tests that run
+/// against a loopback mock server set [`SafeFileOptions::allow_private_hosts`]
+/// to `true`; OIDC metadata callers also set
+/// [`SafeFileOptions::require_https`].
 #[derive(Debug, Clone)]
 pub struct SafeFileOptions {
     /// Timeout applied to the whole download.
@@ -65,6 +77,9 @@ pub struct SafeFileOptions {
     /// Production must keep this `false`; only tests (which use a local mock
     /// server) enable it.
     pub allow_private_hosts: bool,
+    /// Whether a plain `http` URL is rejected (except for the explicit
+    /// loopback/test allowance configured by the caller).
+    pub require_https: bool,
 }
 
 impl Default for SafeFileOptions {
@@ -74,6 +89,7 @@ impl Default for SafeFileOptions {
             max_bytes: DEFAULT_MAX_BYTES,
             max_redirects: MAX_REDIRECTS,
             allow_private_hosts: false,
+            require_https: false,
         }
     }
 }
@@ -83,6 +99,14 @@ impl SafeFileOptions {
     #[must_use]
     pub fn with_private_hosts_allowed(mut self, allowed: bool) -> Self {
         self.allow_private_hosts = allowed;
+        self
+    }
+
+    /// Requires `https` for every hop (`http` remains available to the
+    /// explicit loopback/test allowance).
+    #[must_use]
+    pub fn with_https_required(mut self, required: bool) -> Self {
+        self.require_https = required;
         self
     }
 
@@ -174,17 +198,51 @@ pub async fn safe_file_from_url(
 ) -> Result<DownloadedFile, SafeFileError> {
     // `path.Base` of the original URL, exactly like Go (before any redirect).
     let original_name = path_base(url);
-    match tokio::time::timeout(options.timeout, download(url, options, &original_name)).await {
+    let bytes = match tokio::time::timeout(options.timeout, fetch_remote_bytes(url, options)).await
+    {
+        Ok(result) => result?,
+        Err(_) => return Err(SafeFileError::Timeout(options.timeout)),
+    };
+    if bytes.is_empty() {
+        return Err(SafeFileError::Empty);
+    }
+
+    let content_type = mime::detect_content_type_with_name(&bytes, &original_name);
+    if !content_type.starts_with("image/") {
+        return Err(SafeFileError::NotImage(content_type));
+    }
+
+    Ok(DownloadedFile {
+        bytes,
+        original_name,
+        content_type,
+    })
+}
+
+/// Fetches `url` with the same scheme/host/redirect guards as
+/// [`safe_file_from_url`] and returns the raw body, without requiring it to be
+/// an image.
+///
+/// Used by the OIDC metadata fetches (`jwksURL`/discovery), which pass a
+/// smaller [`SafeFileOptions::max_bytes`] and `require_https = true`.
+///
+/// # Errors
+///
+/// See [`SafeFileError`].
+pub(crate) async fn safe_fetch_bytes(
+    url: &str,
+    options: &SafeFileOptions,
+) -> Result<Vec<u8>, SafeFileError> {
+    match tokio::time::timeout(options.timeout, fetch_remote_bytes(url, options)).await {
         Ok(result) => result,
         Err(_) => Err(SafeFileError::Timeout(options.timeout)),
     }
 }
 
-async fn download(
+async fn fetch_remote_bytes(
     url: &str,
     options: &SafeFileOptions,
-    original_name: &str,
-) -> Result<DownloadedFile, SafeFileError> {
+) -> Result<Vec<u8>, SafeFileError> {
     // Redirects are handled manually so that every hop can be validated.
     //
     // The custom DNS resolver validates the addresses at *connect* time. The
@@ -206,7 +264,7 @@ async fn download(
     let mut redirects = 0usize;
 
     loop {
-        validate_target(&current, options.allow_private_hosts).await?;
+        validate_target(&current, options).await?;
 
         let response = client
             .get(current.clone())
@@ -263,20 +321,7 @@ async fn download(
             bytes.extend_from_slice(&chunk);
         }
 
-        if bytes.is_empty() {
-            return Err(SafeFileError::Empty);
-        }
-
-        let content_type = mime::detect_content_type_with_name(&bytes, original_name);
-        if !content_type.starts_with("image/") {
-            return Err(SafeFileError::NotImage(content_type));
-        }
-
-        return Ok(DownloadedFile {
-            bytes,
-            original_name: original_name.to_owned(),
-            content_type,
-        });
+        return Ok(bytes);
     }
 }
 
@@ -330,13 +375,23 @@ fn request_error(error: reqwest::Error) -> SafeFileError {
 }
 
 /// Validates one URL hop (the initial URL or a redirect target).
-async fn validate_target(url: &Url, allow_private_hosts: bool) -> Result<(), SafeFileError> {
+async fn validate_target(url: &Url, options: &SafeFileOptions) -> Result<(), SafeFileError> {
     match url.scheme() {
-        "http" | "https" => {}
+        "https" => {}
+        // Avatar downloads keep Go's `safeFileFromURL` behavior (plain http is
+        // accepted). OIDC metadata callers set `require_https`; they still get
+        // the explicit loopback/test allowance because that option also sets
+        // `allow_private_hosts`.
+        "http" if !options.require_https || options.allow_private_hosts => {}
+        "http" => {
+            return Err(SafeFileError::UnsupportedScheme(
+                "http (https required)".to_owned(),
+            ));
+        }
         other => return Err(SafeFileError::UnsupportedScheme(other.to_owned())),
     }
 
-    if allow_private_hosts {
+    if options.allow_private_hosts {
         return Ok(());
     }
 

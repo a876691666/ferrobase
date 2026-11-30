@@ -28,17 +28,33 @@
 //!
 //! * **User-info mapping is generic, with explicit provider overrides.**
 //!   PocketBase parses every provider's user-info response with a dedicated
-//!   struct; Ferrobase normalizes a common set of keys plus the OIDC
-//!   `id_token` claims (see [`map_user_info`]) and maps the providers whose
-//!   shape differs explicitly: Notion (`bot.owner.user`) and Twitch
-//!   (`data[0]`). GitHub/Bitbucket/Gitea/Gitee re-fetch the verified primary
-//!   address from `/emails`; a transport/JSON failure there fails the login
-//!   like Go's `FetchAuthUser`.
-//! * **Microsoft `idTokenEmailClaim` is hardened.** When a collection sets the
-//!   `idTokenEmailClaim` extra, the `id_token` is verified (signature via
-//!   `jwksURL`/OIDC discovery, `aud`, `iss`, `exp`/`iat`/`nbf`) and the
-//!   selected claim replaces Graph's mutable `mail`; an unverifiable token
-//!   fails closed. Without the extra, Graph `mail` is used like Go.
+//!   struct; Ferrobase normalizes a common set of keys (see [`map_user_info`])
+//!   and maps the providers whose shape differs explicitly: Notion
+//!   (`bot.owner.user`), Twitch (`data[0]`) and Microsoft (Graph `mail` only).
+//!   GitHub/Bitbucket/Gitea/Gitee re-fetch the verified primary address from
+//!   `/emails`; a transport/JSON failure there fails the login like Go's
+//!   `FetchAuthUser`.
+//! * **`id_token` claims are never trusted unverified.** OIDC validates the
+//!   common claims (`aud`, `exp`/`nbf`/`iat` with the 5-minute leeway), the
+//!   optional `issuers` allow-list and the signature via `jwksURL` or the
+//!   issuer's discovery document; Apple validates its fixed issuer/JWKS
+//!   signature; Microsoft's opt-in `idTokenEmailClaim` validates
+//!   audience/azp/issuer(tenant)/signature. Any failure fails the login closed.
+//!   When an OIDC provider has a `userInfoURL`, the id_token is ignored
+//!   entirely (Go's `FetchRawUserInfo` branch).
+//! * **Microsoft `idTokenEmailClaim` is hardened.** The selected claim replaces
+//!   Graph's mutable `mail` only after the token is verified. Without the extra,
+//!   only Graph `mail` is used — never an id_token claim. With the default
+//!   `common` endpoints the issuer check is host-only (any Microsoft tenant),
+//!   which is Go's multi-tenant behavior; set `issuers` (exact match) or a
+//!   concrete GUID tenant in the auth/token URL to bind the token to that
+//!   tenant.
+//!   `azp`, when present, must equal the configured client id; a missing `kid`
+//!   or a JWK without `alg` is rejected.
+//! * **JWKS/discovery fetches are guarded and cached.** They reuse
+//!   [`crate::avatar_download::safe_fetch_bytes`] (https required in release,
+//!   private/link-local hosts rejected, redirects re-validated, 1 MiB cap) and
+//!   cache the decoded document for 5 minutes to avoid a fetch per login.
 //! * **Avatar file download.** When the mapped avatar field is a `file` field,
 //!   the provider image is downloaded through
 //!   [`crate::avatar_download::safe_file_from_url`] (10s / 10MiB, http(s) only,
@@ -88,7 +104,10 @@ use crate::auth::AuthContext;
 use crate::auth_api::{
     auth_collection, issue_token, missing_auth_collection, missing_auth_collection_context,
 };
-use crate::avatar_download::{DownloadedFile, SafeFileError, SafeFileOptions, safe_file_from_url};
+use crate::avatar_download::{
+    DownloadedFile, METADATA_MAX_BYTES, SafeFileError, SafeFileOptions, safe_fetch_bytes,
+    safe_file_from_url,
+};
 use crate::error::ApiError;
 use crate::records::{
     REQUEST_CONTEXT_OAUTH2, RequestInfo, create_record_internal, generate_id, now_timestamp,
@@ -785,7 +804,19 @@ impl OAuth2Client for ReqwestOAuth2Client {
         token: &'a TokenResponse,
     ) -> BoxFuture<'a, Result<OAuth2User, String>> {
         Box::pin(async move {
-            let body = if provider.user_info_url.is_empty() {
+            // Apple has no user-info endpoint: like Go, its identity is read
+            // from a fully verified id_token (signature, `iss`, `aud`, `exp`).
+            // OIDC only reads the id_token when no `userInfoURL` is configured;
+            // when one is set, the id_token is ignored entirely (Go's
+            // `FetchRawUserInfo` branch).
+            let is_apple = provider.name == "apple";
+            let oidc_from_id_token =
+                is_oidc_provider(&provider.name) && provider.user_info_url.is_empty();
+            let body = if is_apple {
+                Value::Object(verify_apple_id_token(provider, token).await?)
+            } else if oidc_from_id_token {
+                Value::Object(verify_oidc_id_token(provider, token).await?)
+            } else if provider.user_info_url.is_empty() {
                 Value::Null
             } else {
                 let mut request = Self::http()
@@ -808,22 +839,15 @@ impl OAuth2Client for ReqwestOAuth2Client {
                 serde_json::from_str::<Value>(&text).map_err(|error| error.to_string())?
             };
 
-            // `tools/auth/bitbucket.go` rejects non-active accounts before any
-            // email lookup (the account_status field is mandatory in practice).
-            if provider.name == "bitbucket"
-                && body.get("account_status").and_then(Value::as_str) != Some("active")
-            {
-                return Err("the Bitbucket user is not active".to_owned());
-            }
-            // `tools/auth/twitch.go` errors when Helix returns no `data` entry.
-            if provider.name == "twitch"
-                && !body
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|data| !data.is_empty())
-            {
-                return Err("failed to fetch AuthUser data".to_owned());
-            }
+            // Provider account-status gates (third-round F1). Go's per-provider
+            // `FetchAuthUser` rejects disabled/suspended accounts before the
+            // record is touched; without these checks a disabled provider
+            // account can still log into (or be linked to) a Ferrobase account.
+            validate_provider_account_status(provider, &body)?;
+            // Go unmarshals these payloads into typed structs; a wrong JSON
+            // type for a boolean trust flag is a fetch error (third-round F7),
+            // not a truthy string/number.
+            validate_typed_provider_flags(&provider.name, &body)?;
 
             let mut user = map_user_info(&provider.name, &body, token);
             // GitHub/Bitbucket/Gitea always re-fetch the verified primary email
@@ -860,7 +884,9 @@ impl OAuth2Client for ReqwestOAuth2Client {
             // the hardened email source, the id_token is verified against the
             // provider's JWKS and the selected claim replaces the mutable Graph
             // `mail` value. An unverifiable token fails the login (fail closed);
-            // it never silently falls back to Graph mail.
+            // it never silently falls back to Graph mail. Without the extra,
+            // `map_user_info` only reads Graph's `mail` (third-round F4) and
+            // never an id_token claim.
             if let Some(claim) = microsoft_email_claim(provider) {
                 let claims = verify_microsoft_id_token(provider, token).await?;
                 user.email = microsoft_claim_email(&claims, claim);
@@ -880,13 +906,15 @@ impl OAuth2Client for ReqwestOAuth2Client {
 
 /// Normalizes a provider user-info response into PocketBase's `auth.AuthUser`.
 ///
-/// The mapping is intentionally generic: it looks for the common RFC/OIDC
-/// claim names first, then falls back to the `id_token` claims. See the module
-/// docs for the documented provider-specific gaps.
+/// The mapping is intentionally generic over the provider payload, with
+/// explicit arms for the providers whose response shape differs. The caller is
+/// responsible for supplying a body it trusts: for OIDC/Apple that is the
+/// **verified** `id_token` claims, for Microsoft it is Graph (never the raw
+/// `id_token` claims), and for every other provider it is the user-info
+/// response. Nothing here decodes or trusts an unverified `id_token`.
 #[must_use]
 pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse) -> OAuth2User {
     let raw_user = body.as_object().cloned().unwrap_or_default();
-    let claims = id_token_claims(token);
 
     // Twitter (v2) wraps the profile in a `data` object; Kakao nests the
     // interesting fields under `kakao_account`.
@@ -932,16 +960,12 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         &kakao_profile,
         &kakao,
         &raw_user,
-        &claims,
     ];
 
     let find = |keys: &[&str]| -> String {
-        for map in &sources {
-            if let Some(value) = string_value(map, keys) {
-                return value;
-            }
-        }
-        String::new()
+        find_sourced(&sources, keys)
+            .map(|(value, _source)| value)
+            .unwrap_or_default()
     };
 
     let mut id = find(&[
@@ -981,7 +1005,13 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         "avatar",
         "picture",
     ]);
-    let mut email = find(&["email", "emailAddress", "account_email", "mail"]);
+    let (mut email, mut email_source) = match find_sourced(
+        &sources,
+        &["email", "emailAddress", "account_email", "mail"],
+    ) {
+        Some((value, source)) => (value, Some(source)),
+        None => (String::new(), None),
+    };
 
     // Providers with a documented nested profile shape (Go's per-provider
     // `FetchAuthUser` structs). The generic finder above would otherwise pick
@@ -997,15 +1027,15 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
             username.clear();
             avatar_url.clear();
             email.clear();
+            email_source = None;
             if let Some(owner_user) = body.pointer("/bot/owner/user").and_then(Value::as_object) {
                 id = string_value(owner_user, &["id"]).unwrap_or_default();
                 name = string_value(owner_user, &["name"]).unwrap_or_default();
                 avatar_url = string_value(owner_user, &["avatar_url"]).unwrap_or_default();
-                email = owner_user
-                    .get("person")
-                    .and_then(Value::as_object)
-                    .and_then(|person| string_value(person, &["email"]))
-                    .unwrap_or_default();
+                if let Some(person) = owner_user.get("person").and_then(Value::as_object) {
+                    email = string_value(person, &["email"]).unwrap_or_default();
+                    email_source = Some(person);
+                }
             }
         }
         // `tools/auth/twitch.go`: Helix wraps the profile in a one-element
@@ -1016,27 +1046,46 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
             username.clear();
             avatar_url.clear();
             email.clear();
+            email_source = None;
             if let Some(profile) = body.pointer("/data/0").and_then(Value::as_object) {
                 id = string_value(profile, &["id"]).unwrap_or_default();
                 name = string_value(profile, &["display_name"]).unwrap_or_default();
                 username = string_value(profile, &["login"]).unwrap_or_default();
                 avatar_url = string_value(profile, &["profile_image_url"]).unwrap_or_default();
                 email = string_value(profile, &["email"]).unwrap_or_default();
+                email_source = Some(profile);
             }
+        }
+        // `tools/auth/microsoft.go` reads only Graph's `id`, `displayName` and
+        // `mail`. The id_token claims are **not** a source here: without the
+        // opt-in `idTokenEmailClaim` extra a forged id_token email must never
+        // win over Graph (third-round F4). With the extra, `fetch_user`
+        // replaces the email using the verified claim.
+        "microsoft" => {
+            id = string_value(&raw_user, &["id"]).unwrap_or_default();
+            name = string_value(&raw_user, &["displayName"]).unwrap_or_default();
+            username.clear();
+            avatar_url.clear();
+            email = string_value(&raw_user, &["mail"]).unwrap_or_default();
+            email_source = raw_user.get("mail").map(|_| &raw_user);
         }
         _ => {}
     }
 
     // Providers whose user-info payload names the email differently.
     if email.is_empty() {
-        match provider {
+        let alt_keys: &[&str] = match provider {
             // Box returns the account email as `login`.
-            "box" => email = find(&["login"]),
+            "box" => &["login"],
             // Yandex returns the primary address as `default_email`.
-            "yandex" => email = find(&["default_email"]),
+            "yandex" => &["default_email"],
             // X/Twitter returns the confirmed address as `confirmed_email`.
-            "twitter" => email = find(&["confirmed_email"]),
-            _ => {}
+            "twitter" => &["confirmed_email"],
+            _ => &[],
+        };
+        if let Some((value, source)) = find_sourced(&sources, alt_keys) {
+            email = value;
+            email_source = Some(source);
         }
     }
     // Provider email trust rules. PocketBase only takes the email from the
@@ -1044,8 +1093,11 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
     // when the provider is known to only return the account's own address);
     // accepting an unverified email from an unknown provider is an
     // account-takeover vector (blocker AUTH-10 / finding F2), so the default
-    // for providers without an explicit rule is **deny**.
-    let email = trusted_provider_email(provider, &email, &sources, body);
+    // for providers without an explicit rule is **deny**. The reported flag is
+    // read from the *same* source object as the address so a `verified` claim in
+    // one part of the payload cannot vouch for an address in another
+    // (third-round F6).
+    let email = trusted_provider_email(provider, &email, email_source, body);
 
     // Facebook and a few other providers return the avatar as
     // `{"picture":{"data":{"url":"..."}}}`.
@@ -1080,6 +1132,34 @@ fn string_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
+/// Like [`string_value`] but also returns the source object the value came
+/// from, so a trust flag can be required in the same object as the email
+/// (third-round F6).
+fn find_sourced<'a>(
+    sources: &[&'a Map<String, Value>],
+    keys: &[&str],
+) -> Option<(String, &'a Map<String, Value>)> {
+    for map in sources {
+        for key in keys {
+            if let Some(value) = string_value(map, &[*key]) {
+                return Some((value, *map));
+            }
+        }
+    }
+    None
+}
+
+/// How a boolean trust flag in a provider payload must be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoolMode {
+    /// `spf13/cast.ToBool` semantics, matching Go providers that decode the
+    /// claim as `any` (OIDC, Apple, Microsoft's `xms_edov`).
+    GoCast,
+    /// Strict JSON `true`, matching Go providers that decode the field into a
+    /// typed `bool` (a string/number is a fetch/unmarshal error there).
+    Strict,
+}
+
 /// How a bundled provider's email may be trusted.
 ///
 /// Every upstream provider is listed explicitly: there is deliberately **no
@@ -1090,13 +1170,15 @@ fn string_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmailTrust {
     /// The provider reports the address as verified under one of these keys
-    /// (`email_verified`, Discord's `verified`, ...).
-    VerifiedFlag(&'static [&'static str]),
-    /// Kakao requires both `is_email_valid` and `is_email_verified`.
+    /// (`email_verified`, Discord's `verified`, ...). The flag must be in the
+    /// same object as the address.
+    VerifiedFlag(&'static [&'static str], BoolMode),
+    /// Kakao requires both `is_email_valid` and `is_email_verified` next to the
+    /// address.
     Kakao,
     /// GitLab only returns the address after the account was confirmed.
     GitLabConfirmed,
-    /// Patreon's `data.attributes.is_email_verified`.
+    /// Patreon's `data.attributes.is_email_verified`, next to the address.
     Patreon,
     /// The provider only returns the account's own address (documented by Go's
     /// provider implementation), so the value is trusted as-is.
@@ -1115,17 +1197,18 @@ enum EmailTrust {
 /// fallback is **deny** (finding F2).
 fn provider_email_trust(provider: &str) -> Option<EmailTrust> {
     Some(match provider {
-        // OIDC-family and every provider whose payload carries a flat
-        // `email_verified` boolean.
-        "oidc" | "oidc2" | "oidc3" | "google" | "apple" | "livechat" => {
-            EmailTrust::VerifiedFlag(&["email_verified"])
+        // OIDC/Apple decode `email_verified` as `any` and use `cast.ToBool`.
+        "oidc" | "oidc2" | "oidc3" | "apple" => {
+            EmailTrust::VerifiedFlag(&["email_verified"], BoolMode::GoCast)
         }
-        // Discord returns a flat `email` + `verified` flag.
-        "discord" => EmailTrust::VerifiedFlag(&["verified"]),
-        // monday.com: `data.me.is_verified`.
-        "monday" => EmailTrust::VerifiedFlag(&["is_verified"]),
-        // WakaTime: `data.is_email_confirmed`.
-        "wakatime" => EmailTrust::VerifiedFlag(&["is_email_confirmed"]),
+        // These providers decode `email_verified` into a typed `bool`.
+        "google" | "livechat" => EmailTrust::VerifiedFlag(&["email_verified"], BoolMode::Strict),
+        // Discord returns a flat `email` + typed `verified` flag.
+        "discord" => EmailTrust::VerifiedFlag(&["verified"], BoolMode::Strict),
+        // monday.com: `data.me.is_verified` (typed bool).
+        "monday" => EmailTrust::VerifiedFlag(&["is_verified"], BoolMode::Strict),
+        // WakaTime: `data.is_email_confirmed` (typed bool).
+        "wakatime" => EmailTrust::VerifiedFlag(&["is_email_confirmed"], BoolMode::Strict),
         "kakao" => EmailTrust::Kakao,
         "gitlab" => EmailTrust::GitLabConfirmed,
         "patreon" => EmailTrust::Patreon,
@@ -1154,36 +1237,37 @@ fn provider_email_trust(provider: &str) -> Option<EmailTrust> {
 /// userinfo email lets an attacker claim someone else's address and take over
 /// the matching local account, so the email is dropped here and the
 /// record-validation step then fails with the regular 400 (exactly like Go).
+///
+/// The verification flag is read from `email_source` — the exact object the
+/// address came from — so `{"email": "victim", "data": {"verified": true}}` (or
+/// a flag in the id_token) cannot vouch for an address in another object
+/// (third-round F6).
 fn trusted_provider_email(
     provider: &str,
     email: &str,
-    sources: &[&Map<String, Value>],
-    body: &Value,
+    email_source: Option<&Map<String, Value>>,
+    _body: &Value,
 ) -> String {
     if email.is_empty() {
         return String::new();
     }
-
-    let verified_flag = |keys: &[&str]| {
-        sources
-            .iter()
-            .any(|source| keys.iter().any(|key| truthy(source.get(*key))))
+    let Some(source) = email_source else {
+        return String::new();
     };
+    let flag = |key: &str, mode: BoolMode| flag_value(source.get(key), mode);
 
     let trusted = match provider_email_trust(provider) {
         None => false,
-        Some(EmailTrust::VerifiedFlag(keys)) => verified_flag(keys),
-        Some(EmailTrust::Kakao) => body.get("kakao_account").is_some_and(|account| {
-            truthy(account.get("is_email_valid")) && truthy(account.get("is_email_verified"))
-        }),
-        Some(EmailTrust::GitLabConfirmed) => body
+        Some(EmailTrust::VerifiedFlag(keys, mode)) => keys.iter().any(|key| flag(key, mode)),
+        Some(EmailTrust::Kakao) => {
+            flag("is_email_valid", BoolMode::Strict) && flag("is_email_verified", BoolMode::Strict)
+        }
+        Some(EmailTrust::GitLabConfirmed) => source
             .get("confirmed_at")
             .and_then(Value::as_str)
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .is_some_and(|value| value.timestamp() != 0),
-        Some(EmailTrust::Patreon) => body
-            .pointer("/data/attributes/is_email_verified")
-            .is_some_and(|value| truthy(Some(value))),
+            .is_some_and(|value| !is_go_zero_time(&value)),
+        Some(EmailTrust::Patreon) => flag("is_email_verified", BoolMode::Strict),
         Some(EmailTrust::ProviderGuaranteed) => true,
         // The userinfo value is discarded; `fetch_user` replaces it with the
         // verified primary address from the provider's `/emails` endpoint.
@@ -1198,6 +1282,21 @@ fn trusted_provider_email(
     }
 }
 
+/// Go's `time.Time.IsZero`: January 1, year 1, 00:00:00 UTC. `time.Parse`
+/// returns such a value for `0001-01-01T00:00:00Z`, and GitLab treats it as
+/// "not confirmed" (third-round F8).
+fn is_go_zero_time(value: &chrono::DateTime<chrono::FixedOffset>) -> bool {
+    use chrono::{Datelike, Timelike};
+    let utc = value.naive_utc();
+    utc.year() == 1
+        && utc.month() == 1
+        && utc.day() == 1
+        && utc.hour() == 0
+        && utc.minute() == 0
+        && utc.second() == 0
+        && utc.nanosecond() == 0
+}
+
 /// Gitee's public-email check: Go validates the value with `is.EmailFormat`
 /// (`govalidator.IsEmail`) before trusting it, otherwise it fetches `/emails`.
 ///
@@ -1206,6 +1305,14 @@ fn trusted_provider_email(
 /// malformed address are rejected instead of only hosting a whitespace check.
 fn looks_like_email(value: &str) -> bool {
     ferrobase_core::settings_validate::is_email(value)
+}
+
+/// Interprets a provider trust flag according to its Go decoding mode.
+fn flag_value(value: Option<&Value>, mode: BoolMode) -> bool {
+    match mode {
+        BoolMode::Strict => matches!(value, Some(Value::Bool(true))),
+        BoolMode::GoCast => truthy(value),
+    }
 }
 
 /// `spf13/cast.ToBool` for JSON values.
@@ -1225,21 +1332,10 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Decodes the (unverified) `id_token` payload claims.
-///
-/// Used only for the generic user mapping (the current provider generation does
-/// not verify the signature for every provider). Microsoft's hardened
-/// `idTokenEmailClaim` path never trusts these claims: it calls
-/// [`verify_microsoft_id_token`] instead.
-fn id_token_claims(token: &TokenResponse) -> Map<String, Value> {
-    token
-        .id_token
-        .as_deref()
-        .and_then(decode_jwt_payload)
-        .unwrap_or_default()
-}
-
 /// Decodes the payload segment of a compact JWS without verifying it.
+///
+/// Only used by the validators below to inspect claims before the signature
+/// check; nothing derived from this helper is trusted on its own.
 fn decode_jwt_payload(token: &str) -> Option<Map<String, Value>> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
@@ -1250,7 +1346,7 @@ fn decode_jwt_payload(token: &str) -> Option<Map<String, Value>> {
 }
 
 // ---------------------------------------------------------------------------
-// Microsoft `idTokenEmailClaim` (H1)
+// id_token validation (OIDC, Apple, Microsoft `idTokenEmailClaim`)
 // ---------------------------------------------------------------------------
 
 /// Go's `extraIdTokenEmailClaim` key of the Microsoft provider extra map.
@@ -1263,6 +1359,13 @@ const MICROSOFT_ISSUER_HOSTS: &[&str] = &[
     "login.windows.net",
     "sts.windows.net",
 ];
+/// Apple's fixed issuer and JWKS (Go's `tools/auth/apple.go`).
+const APPLE_ISSUER: &str = "https://appleid.apple.com";
+const APPLE_JWKS_URL: &str = "https://appleid.apple.com/auth/keys";
+/// How long a fetched JWKS/discovery document is reused (finding F5).
+const OIDC_METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Bound on cached metadata documents (one document per IdP endpoint).
+const OIDC_METADATA_CACHE_LIMIT: usize = 64;
 
 /// Microsoft email extraction modes (Go's `extraIdTokenEmailClaim` switch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1275,6 +1378,10 @@ enum MicrosoftEmailClaim {
     EmailAndXmsEdov,
     /// The raw `email` claim.
     Email,
+}
+
+fn is_oidc_provider(name: &str) -> bool {
+    matches!(name, "oidc" | "oidc2" | "oidc3")
 }
 
 /// Reads Microsoft's `idTokenEmailClaim` extra value.
@@ -1351,166 +1458,112 @@ fn extra_string_list(provider: &OAuth2Provider, key: &str) -> Vec<String> {
     }
 }
 
-/// Verifies a Microsoft id_token and returns its claims.
-///
-/// Go's Microsoft provider parses the token unverified; Ferrobase hardens the
-/// opt-in `idTokenEmailClaim` path and rejects a token it cannot verify (bad
-/// signature, wrong audience/issuer, expired, missing `kid`/JWKS). The check is
-/// all-or-nothing: a failure is a login error, never a silent email downgrade.
-async fn verify_microsoft_id_token(
-    provider: &OAuth2Provider,
-    token: &TokenResponse,
-) -> Result<Map<String, Value>, String> {
-    let id_token = token
-        .id_token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| "microsoft id_token is required by idTokenEmailClaim".to_owned())?;
-
-    let header = jsonwebtoken::decode_header(id_token)
-        .map_err(|error| format!("invalid id_token header: {error}"))?;
-    let algorithm = header.alg;
-    if !matches!(
-        algorithm,
-        jsonwebtoken::Algorithm::RS256
-            | jsonwebtoken::Algorithm::RS384
-            | jsonwebtoken::Algorithm::RS512
-            | jsonwebtoken::Algorithm::ES256
-            | jsonwebtoken::Algorithm::ES384
-    ) {
-        return Err(format!("unsupported id_token algorithm: {algorithm:?}"));
-    }
-
-    let unverified =
-        decode_jwt_payload(id_token).ok_or_else(|| "invalid id_token payload".to_owned())?;
-    let issuer = validate_microsoft_claims(provider, &unverified)?;
-
-    let jwks_url = microsoft_jwks_url(provider, &issuer).await?;
-    let keys = fetch_jwks(&jwks_url).await?;
-
-    let mut validation = jsonwebtoken::Validation::new(algorithm);
-    validation.leeway = ID_TOKEN_LEEWAY_SECS;
-    validation.validate_exp = true;
-    validation.validate_nbf = true;
-    validation.set_audience(&[provider.client_id.as_str()]);
-    validation.set_issuer(&[issuer.as_str()]);
-
-    let mut signing_error = None;
-    for jwk in matching_jwks(&keys, &header, algorithm) {
-        let Ok(key) = decoding_key_from_jwk(jwk) else {
-            continue;
-        };
-        match jsonwebtoken::decode::<Map<String, Value>>(id_token, &key, &validation) {
-            Ok(data) => return Ok(data.claims),
-            Err(error) => signing_error = Some(error),
-        }
-    }
-
-    Err(match signing_error {
-        Some(error) => format!("id_token signature validation failed: {error}"),
-        None => "id_token signature validation failed: no matching JWKS key".to_owned(),
-    })
+/// Cached OIDC metadata document (JWKS or discovery).
+#[derive(Debug, Clone)]
+struct CachedOidcMetadata {
+    fetched: Instant,
+    value: Value,
 }
 
-/// Validates audience, timestamps and issuer and returns the accepted issuer.
-fn validate_microsoft_claims(
-    provider: &OAuth2Provider,
-    claims: &Map<String, Value>,
-) -> Result<String, String> {
-    if provider.client_id.is_empty() {
-        return Err("microsoft provider clientId is required".to_owned());
+fn oidc_metadata_cache() -> &'static Mutex<HashMap<String, CachedOidcMetadata>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedOidcMetadata>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_metadata(url: &str) -> Option<Value> {
+    let mut cache = oidc_metadata_cache().lock().ok()?;
+    let entry = cache.get(url)?;
+    if entry.fetched.elapsed() > OIDC_METADATA_CACHE_TTL {
+        cache.remove(url);
+        return None;
     }
-    let audience_ok = match claims.get("aud") {
-        Some(Value::String(audience)) => audience == &provider.client_id,
-        Some(Value::Array(audiences)) => audiences
+    Some(entry.value.clone())
+}
+
+fn cache_metadata(url: &str, value: &Value) {
+    let Ok(mut cache) = oidc_metadata_cache().lock() else {
+        return;
+    };
+    if cache.len() >= OIDC_METADATA_CACHE_LIMIT
+        && !cache.contains_key(url)
+        && let Some(oldest) = cache
             .iter()
-            .any(|audience| audience.as_str() == Some(provider.client_id.as_str())),
-        _ => false,
-    };
-    if !audience_ok {
-        return Err("id_token audience does not match the OAuth2 client id".to_owned());
-    }
-
-    let now = ferrobase_auth::now_unix();
-    let leeway = i64::try_from(ID_TOKEN_LEEWAY_SECS).unwrap_or(0);
-    let timestamp = |key: &str| claims.get(key).and_then(Value::as_i64);
-
-    let expires = timestamp("exp").ok_or_else(|| "id_token is missing exp".to_owned())?;
-    if expires.saturating_add(leeway) < now {
-        return Err("id_token has expired".to_owned());
-    }
-    if let Some(issued_at) = timestamp("iat")
-        && issued_at > now.saturating_add(leeway)
+            .min_by_key(|(_url, entry)| entry.fetched)
+            .map(|(url, _entry)| url.clone())
     {
-        return Err("id_token was issued in the future".to_owned());
+        cache.remove(&oldest);
     }
-    if let Some(not_before) = timestamp("nbf")
-        && not_before > now.saturating_add(leeway)
-    {
-        return Err("id_token is not valid yet".to_owned());
-    }
-
-    let issuer = claims
-        .get("iss")
-        .and_then(Value::as_str)
-        .filter(|issuer| !issuer.is_empty())
-        .ok_or_else(|| "id_token is missing iss".to_owned())?;
-    let configured = extra_string_list(provider, "issuers");
-    let issuer_ok = if configured.is_empty() {
-        url::Url::parse(issuer).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url
-                    .host_str()
-                    .is_some_and(|host| MICROSOFT_ISSUER_HOSTS.contains(&host))
-        })
-    } else {
-        configured.iter().any(|expected| expected == issuer)
-    };
-    if !issuer_ok {
-        return Err(format!("id_token issuer is not trusted: {issuer}"));
-    }
-
-    Ok(issuer.to_owned())
+    cache.insert(
+        url.to_owned(),
+        CachedOidcMetadata {
+            fetched: Instant::now(),
+            value: value.clone(),
+        },
+    );
 }
 
-/// Resolves the JWKS endpoint: an explicit `jwksURL` extra wins, otherwise the
-/// issuer's OIDC discovery document is used.
-async fn microsoft_jwks_url(provider: &OAuth2Provider, issuer: &str) -> Result<String, String> {
-    if let Some(url) = provider
-        .extra
-        .get("jwksURL")
-        .and_then(Value::as_str)
-        .filter(|url| !url.is_empty())
-    {
-        return Ok(url.to_owned());
+fn url_is_loopback(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost") || domain.ends_with(".localhost")
+        }
+        None => false,
     }
+}
 
-    let discovery_url = microsoft_discovery_url(issuer)?;
-    let response = ReqwestOAuth2Client::http()
-        .get(&discovery_url)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|error| format!("OIDC discovery request failed: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("OIDC discovery returned {}", response.status()));
+/// Options for a JWKS/discovery fetch (finding F5).
+///
+/// Production requires `https` and rejects private/link-local hosts. Debug/test
+/// builds additionally allow a loopback mock IdP over plain `http` so the auth
+/// flow can be tested without network access; a release build never gets that
+/// allowance.
+fn oidc_metadata_options(url: &str) -> SafeFileOptions {
+    let mut options = SafeFileOptions {
+        max_bytes: METADATA_MAX_BYTES,
+        require_https: true,
+        ..SafeFileOptions::default()
+    };
+    if cfg!(debug_assertions) && url_is_loopback(url) {
+        options.allow_private_hosts = true;
     }
-    let document: Value = response
-        .json()
+    options
+}
+
+/// Fetches an OIDC metadata document with the shared SSRF guard and caches it
+/// for [`OIDC_METADATA_CACHE_TTL`].
+async fn fetch_oidc_json(url: &str) -> Result<Value, String> {
+    if let Some(value) = cached_metadata(url) {
+        return Ok(value);
+    }
+    let options = oidc_metadata_options(url);
+    let bytes = safe_fetch_bytes(url, &options)
         .await
-        .map_err(|error| format!("invalid OIDC discovery document: {error}"))?;
+        .map_err(|error| format!("OIDC metadata request failed: {error}"))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid OIDC metadata document: {error}"))?;
+    cache_metadata(url, &value);
+    Ok(value)
+}
+
+/// Fetches and decodes a JWKS document's `keys` array.
+async fn fetch_jwks(url: &str) -> Result<Vec<Value>, String> {
+    let document = fetch_oidc_json(url).await?;
     document
-        .get("jwks_uri")
-        .and_then(Value::as_str)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "OIDC discovery document has no jwks_uri".to_owned())
+        .get("keys")
+        .and_then(Value::as_array)
+        .filter(|keys| !keys.is_empty())
+        .cloned()
+        .ok_or_else(|| "JWKS document has no keys".to_owned())
 }
 
-/// Builds the OIDC discovery URL for a Microsoft issuer.
-fn microsoft_discovery_url(issuer: &str) -> Result<String, String> {
+fn discovery_url(provider: &OAuth2Provider, issuer: &str) -> Result<String, String> {
     let url = url::Url::parse(issuer).map_err(|error| format!("invalid issuer: {error}"))?;
-    if url.host_str() == Some("sts.windows.net") {
+    if provider.name == "microsoft" && url.host_str() == Some("sts.windows.net") {
         // v1 issuers do not host a discovery document; the v2 metadata for the
         // same tenant validates both v1 and v2 signing keys.
         let tenant = url
@@ -1527,55 +1580,364 @@ fn microsoft_discovery_url(issuer: &str) -> Result<String, String> {
     ))
 }
 
-/// Fetches and decodes a JWKS document's `keys` array.
-async fn fetch_jwks(url: &str) -> Result<Vec<Value>, String> {
-    let response = ReqwestOAuth2Client::http()
-        .get(url)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|error| format!("JWKS request failed: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("JWKS endpoint returned {}", response.status()));
+/// Resolves the JWKS endpoint: an explicit `jwksURL` extra wins, otherwise the
+/// issuer's OIDC discovery document is used.
+async fn resolve_jwks_url(
+    provider: &OAuth2Provider,
+    issuer: Option<&str>,
+    extra_key: &str,
+) -> Result<String, String> {
+    if let Some(url) = provider
+        .extra
+        .get(extra_key)
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+    {
+        return Ok(url.to_owned());
     }
-    let document: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("invalid JWKS document: {error}"))?;
+    let issuer = issuer.ok_or_else(|| {
+        "id_token signature cannot be verified: no jwksURL or issuer for discovery".to_owned()
+    })?;
+    let discovery = discovery_url(provider, issuer)?;
+    let document = fetch_oidc_json(&discovery).await?;
     document
-        .get("keys")
-        .and_then(Value::as_array)
-        .filter(|keys| !keys.is_empty())
-        .cloned()
-        .ok_or_else(|| "JWKS document has no keys".to_owned())
+        .get("jwks_uri")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "OIDC discovery document has no jwks_uri".to_owned())
 }
 
-/// Narrows the JWKS to keys usable for the token header (kid/use/alg/kty).
-fn matching_jwks<'a>(
-    keys: &'a [Value],
+fn ensure_allowed_id_token_algorithm(algorithm: jsonwebtoken::Algorithm) -> Result<(), String> {
+    use jsonwebtoken::Algorithm;
+    if matches!(
+        algorithm,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::EdDSA
+    ) {
+        Ok(())
+    } else {
+        Err(format!("unsupported id_token algorithm: {algorithm:?}"))
+    }
+}
+
+fn decode_id_token_unverified(
+    id_token: &str,
+) -> Result<(jsonwebtoken::Header, Map<String, Value>), String> {
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|error| format!("invalid id_token header: {error}"))?;
+    ensure_allowed_id_token_algorithm(header.alg)?;
+    let claims =
+        decode_jwt_payload(id_token).ok_or_else(|| "invalid id_token payload".to_owned())?;
+    Ok((header, claims))
+}
+
+fn validate_id_token_audience(claims: &Map<String, Value>, client_id: &str) -> Result<(), String> {
+    if client_id.is_empty() {
+        return Err("OAuth2 provider clientId is required to validate the id_token".to_owned());
+    }
+    let audience_ok = match claims.get("aud") {
+        Some(Value::String(audience)) => audience == client_id,
+        Some(Value::Array(audiences)) => audiences
+            .iter()
+            .any(|audience| audience.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !audience_ok {
+        return Err("id_token audience does not match the OAuth2 client id".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_id_token_times(
+    claims: &Map<String, Value>,
+    require_expiration: bool,
+) -> Result<(), String> {
+    let now = ferrobase_auth::now_unix();
+    let leeway = i64::try_from(ID_TOKEN_LEEWAY_SECS).unwrap_or(0);
+    let timestamp = |key: &str| claims.get(key).and_then(Value::as_i64);
+
+    match timestamp("exp") {
+        Some(expires) if expires.saturating_add(leeway) >= now => {}
+        Some(_) => return Err("id_token has expired".to_owned()),
+        None if require_expiration => return Err("id_token is missing exp".to_owned()),
+        None => {}
+    }
+    if let Some(issued_at) = timestamp("iat")
+        && issued_at > now.saturating_add(leeway)
+    {
+        return Err("id_token was issued in the future".to_owned());
+    }
+    if let Some(not_before) = timestamp("nbf")
+        && not_before > now.saturating_add(leeway)
+    {
+        return Err("id_token is not valid yet".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_id_token_issuer(
+    claims: &Map<String, Value>,
+    allowed: &[String],
+) -> Result<String, String> {
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .filter(|issuer| !issuer.is_empty())
+        .ok_or_else(|| "id_token is missing iss".to_owned())?;
+    if !allowed.iter().any(|expected| expected == issuer) {
+        return Err(format!("id_token issuer is not trusted: {issuer}"));
+    }
+    Ok(issuer.to_owned())
+}
+
+fn microsoft_issuer_host_ok(issuer: &str) -> bool {
+    url::Url::parse(issuer).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| MICROSOFT_ISSUER_HOSTS.contains(&host))
+    })
+}
+
+fn is_guid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == '-',
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+/// Tenant configured in the provider's auth/token URL, when it is concrete
+/// (i.e. not Entra's `common`/`organizations`/`consumers` multi-tenant slots).
+fn microsoft_configured_tenant(provider: &OAuth2Provider) -> Option<String> {
+    for raw in [&provider.token_url, &provider.auth_url] {
+        let Ok(url) = url::Url::parse(raw) else {
+            continue;
+        };
+        if !microsoft_issuer_host_ok(&format!("https://{}", url.host_str().unwrap_or_default())) {
+            continue;
+        }
+        let Some(segment) = url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .find(|segment| !segment.is_empty())
+        else {
+            continue;
+        };
+        if matches!(
+            segment,
+            "common" | "organizations" | "consumers" | "oauth2" | "v1.0" | "v2.0"
+        ) {
+            continue;
+        }
+        return Some(segment.to_owned());
+    }
+    None
+}
+
+/// Validates the Microsoft issuer and (where it can be derived) the tenant.
+///
+/// With the default `common` endpoints the issuer claim legitimately names the
+/// user's tenant, so a host-only check is the strongest thing that can be
+/// enforced without configuration — the same multi-tenant behavior Go has.
+/// Setting `issuers` (exact match) or a concrete GUID tenant in the
+/// auth/token URL binds the token to that tenant (`tid` claim or issuer path).
+fn validate_microsoft_issuer(
+    provider: &OAuth2Provider,
+    claims: &Map<String, Value>,
+) -> Result<String, String> {
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .filter(|issuer| !issuer.is_empty())
+        .ok_or_else(|| "id_token is missing iss".to_owned())?;
+
+    let configured = extra_string_list(provider, "issuers");
+    if !configured.is_empty() {
+        if !configured.iter().any(|expected| expected == issuer) {
+            return Err(format!("id_token issuer is not trusted: {issuer}"));
+        }
+    } else if !microsoft_issuer_host_ok(issuer) {
+        return Err(format!("id_token issuer is not trusted: {issuer}"));
+    }
+
+    if let Some(expected) = microsoft_configured_tenant(provider)
+        && is_guid(&expected)
+    {
+        let tid_ok = claims.get("tid").and_then(Value::as_str) == Some(expected.as_str());
+        let issuer_tenant = url::Url::parse(issuer).ok().and_then(|url| {
+            url.path_segments()
+                .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
+                .map(str::to_owned)
+        });
+        if !tid_ok && issuer_tenant.as_deref() != Some(expected.as_str()) {
+            return Err(format!(
+                "id_token tenant is not trusted: expected {expected}"
+            ));
+        }
+    }
+
+    Ok(issuer.to_owned())
+}
+
+fn validate_id_token_azp(claims: &Map<String, Value>, client_id: &str) -> Result<(), String> {
+    if let Some(azp) = claims.get("azp")
+        && azp.as_str() != Some(client_id)
+    {
+        return Err("id_token azp does not match the OAuth2 client id".to_owned());
+    }
+    Ok(())
+}
+
+/// Verifies a compact JWS signature against a JWKS.
+///
+/// Both `kid` and the JWK `alg` are mandatory (Go's
+/// `internal/jwk.ValidateTokenSignature` / `Fetch`).
+async fn verify_id_token_signature(
+    id_token: &str,
     header: &jsonwebtoken::Header,
-    algorithm: jsonwebtoken::Algorithm,
-) -> Vec<&'a Value> {
+    jwks_url: &str,
+) -> Result<(), String> {
+    let keys = fetch_jwks(jwks_url).await?;
+    let kid = header
+        .kid
+        .as_deref()
+        .filter(|kid| !kid.is_empty())
+        .ok_or_else(|| "id_token is missing the kid header".to_owned())?;
+    let algorithm = header.alg;
     let algorithm_name = format!("{algorithm:?}");
-    keys.iter()
-        .filter(|jwk| {
-            jwk.get("use")
+
+    let mut matched = false;
+    let mut signing_error = None;
+    for jwk in keys.iter().filter(|jwk| {
+        jwk.get("kid").and_then(Value::as_str) == Some(kid)
+            && jwk.get("alg").and_then(Value::as_str) == Some(algorithm_name.as_str())
+            && jwk
+                .get("use")
                 .and_then(Value::as_str)
                 .is_none_or(|usage| usage == "sig")
-                && jwk
-                    .get("alg")
-                    .and_then(Value::as_str)
-                    .is_none_or(|alg| alg == algorithm_name)
-                && jwk
-                    .get("kid")
-                    .and_then(Value::as_str)
-                    .zip(header.kid.as_deref())
-                    .is_none_or(|(actual, expected)| actual == expected)
-        })
-        .collect()
+    }) {
+        matched = true;
+        let Ok(key) = decoding_key_from_jwk(jwk) else {
+            continue;
+        };
+        let mut validation = jsonwebtoken::Validation::new(algorithm);
+        validation.leeway = 0;
+        validation.validate_aud = false;
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.required_spec_claims.clear();
+        match jsonwebtoken::decode::<Map<String, Value>>(id_token, &key, &validation) {
+            Ok(_) => return Ok(()),
+            Err(error) => signing_error = Some(error),
+        }
+    }
+
+    Err(match signing_error {
+        Some(error) => format!("id_token signature validation failed: {error}"),
+        None if matched => "id_token signature validation failed: invalid signing key".to_owned(),
+        None => "id_token signature validation failed: no matching JWKS key (kid + alg required)"
+            .to_owned(),
+    })
 }
 
-/// Builds a `jsonwebtoken` verification key from a JWK (RSA or EC).
+/// Validates an OIDC id_token (Go `tools/auth/oidc.go`).
+///
+/// Common claims (`aud`, `exp`/`nbf`/`iat` with the 5-minute leeway), the
+/// optional `issuers` allow-list and the signature (explicit `jwksURL` or the
+/// issuer's discovery document) are all required to pass; any failure makes the
+/// login fail closed. No id_token claim is trusted before this check.
+async fn verify_oidc_id_token(
+    provider: &OAuth2Provider,
+    token: &TokenResponse,
+) -> Result<Map<String, Value>, String> {
+    let id_token = token
+        .id_token
+        .as_deref()
+        .filter(|id_token| !id_token.is_empty())
+        .ok_or_else(|| "empty or invalid id_token".to_owned())?;
+    let (header, claims) = decode_id_token_unverified(id_token)?;
+    validate_id_token_audience(&claims, &provider.client_id)?;
+    validate_id_token_times(&claims, false)?;
+
+    let configured_issuers = extra_string_list(provider, "issuers");
+    if !configured_issuers.is_empty() {
+        validate_id_token_issuer(&claims, &configured_issuers)?;
+    }
+    let issuer = claims.get("iss").and_then(Value::as_str);
+    let jwks_url = resolve_jwks_url(provider, issuer, "jwksURL").await?;
+    verify_id_token_signature(id_token, &header, &jwks_url).await?;
+
+    Ok(claims)
+}
+
+/// Validates Apple's id_token. Apple has no user-info endpoint, so like Go the
+/// signature (Apple's fixed JWKS), `iss`, `aud` and `exp` are always verified
+/// before any claim is used (`tools/auth/apple.go`).
+async fn verify_apple_id_token(
+    provider: &OAuth2Provider,
+    token: &TokenResponse,
+) -> Result<Map<String, Value>, String> {
+    let id_token = token
+        .id_token
+        .as_deref()
+        .filter(|id_token| !id_token.is_empty())
+        .ok_or_else(|| "empty id_token".to_owned())?;
+    let (header, claims) = decode_id_token_unverified(id_token)?;
+    validate_id_token_audience(&claims, &provider.client_id)?;
+    validate_id_token_times(&claims, true)?;
+    let _issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .filter(|issuer| *issuer == APPLE_ISSUER)
+        .ok_or_else(|| "id_token issuer is not trusted: expected Apple".to_owned())?;
+    // Apple's fixed JWKS; an explicit `jwksURL` extra is accepted for tests and
+    // self-hosted deployments (Apple itself does not expose an override).
+    let jwks_url = provider
+        .extra
+        .get("jwksURL")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(APPLE_JWKS_URL);
+    verify_id_token_signature(id_token, &header, jwks_url).await?;
+    Ok(claims)
+}
+
+/// Verifies a Microsoft id_token and returns its claims.
+///
+/// This path is opt-in (`idTokenEmailClaim`). Go parses the token unverified;
+/// Ferrobase rejects a token it cannot verify (bad signature, wrong
+/// audience/issuer/tenant, missing `kid`/JWK `alg`, expired) and never silently
+/// downgrades to Graph mail.
+async fn verify_microsoft_id_token(
+    provider: &OAuth2Provider,
+    token: &TokenResponse,
+) -> Result<Map<String, Value>, String> {
+    let id_token = token
+        .id_token
+        .as_deref()
+        .filter(|id_token| !id_token.is_empty())
+        .ok_or_else(|| "microsoft id_token is required by idTokenEmailClaim".to_owned())?;
+    let (header, claims) = decode_id_token_unverified(id_token)?;
+    validate_id_token_audience(&claims, &provider.client_id)?;
+    validate_id_token_times(&claims, true)?;
+    validate_id_token_azp(&claims, &provider.client_id)?;
+    let issuer = validate_microsoft_issuer(provider, &claims)?;
+    let jwks_url = resolve_jwks_url(provider, Some(&issuer), "jwksURL").await?;
+    verify_id_token_signature(id_token, &header, &jwks_url).await?;
+    Ok(claims)
+}
+
+/// Builds a `jsonwebtoken` verification key from a JWK (RSA, EC or Ed25519).
 fn decoding_key_from_jwk(jwk: &Value) -> Result<jsonwebtoken::DecodingKey, String> {
     let field = |name: &str| {
         jwk.get(name)
@@ -1588,8 +1950,137 @@ fn decoding_key_from_jwk(jwk: &Value) -> Result<jsonwebtoken::DecodingKey, Strin
             .map_err(|error| format!("invalid RSA JWK: {error}")),
         Some("EC") => jsonwebtoken::DecodingKey::from_ec_components(field("x")?, field("y")?)
             .map_err(|error| format!("invalid EC JWK: {error}")),
+        Some("OKP") => {
+            if jwk.get("crv").and_then(Value::as_str) != Some("Ed25519") {
+                return Err("unsupported OKP curve (must be Ed25519)".to_owned());
+            }
+            jsonwebtoken::DecodingKey::from_ed_components(field("x")?)
+                .map_err(|error| format!("invalid Ed25519 JWK: {error}"))
+        }
         other => Err(format!("unsupported JWK key type: {other:?}")),
     }
+}
+
+/// Provider account-status gates (third-round F1).
+///
+/// Go's `FetchAuthUser` implementations reject disabled/suspended accounts
+/// inside the provider (before the record upsert). Without the same gates a
+/// disabled provider account can still authenticate and be linked to a local
+/// Ferrobase account. The checks and field types mirror `tools/auth/*.go`
+/// exactly (string status, typed bool, integer `active`).
+fn validate_provider_account_status(provider: &OAuth2Provider, body: &Value) -> Result<(), String> {
+    match provider.name.as_str() {
+        // tools/auth/box.go
+        "box" => {
+            let status = body
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if status != "active" {
+                return Err(format!(
+                    "Box user account is not active (status: {status:?})"
+                ));
+            }
+        }
+        // tools/auth/gitea.go
+        "gitea" => {
+            if body.get("active").and_then(Value::as_bool) != Some(true) {
+                return Err("user account is not active".to_owned());
+            }
+        }
+        // tools/auth/linear.go
+        "linear" => {
+            if body.pointer("/data/viewer/active").and_then(Value::as_bool) != Some(true) {
+                return Err("the Linear user account is not active".to_owned());
+            }
+        }
+        // tools/auth/mailcow.go
+        "mailcow" => {
+            if body.get("active").and_then(Value::as_i64) != Some(1) {
+                return Err("the mailcow user is not active".to_owned());
+            }
+        }
+        // tools/auth/monday.go
+        "monday" => {
+            if body.pointer("/data/me/enabled").and_then(Value::as_bool) != Some(true) {
+                return Err("the monday.com user account is not enabled".to_owned());
+            }
+        }
+        // tools/auth/planningcenter.go
+        "planningcenter" => {
+            if body
+                .pointer("/data/attributes/status")
+                .and_then(Value::as_str)
+                != Some("active")
+            {
+                return Err("the user is not active".to_owned());
+            }
+        }
+        // tools/auth/bitbucket.go
+        "bitbucket" => {
+            if body.get("account_status").and_then(Value::as_str) != Some("active") {
+                return Err("the Bitbucket user is not active".to_owned());
+            }
+        }
+        // tools/auth/twitch.go
+        "twitch"
+            if !body
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|data| !data.is_empty()) =>
+        {
+            return Err("failed to fetch AuthUser data".to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rejects a wrong JSON type for provider fields Go decodes into a typed
+/// `bool` (third-round F7).
+///
+/// Go's `json.Unmarshal` into a `bool` field errors for `"true"`/`1`, and
+/// `FetchAuthUser` then fails the login. Accepting those values through
+/// `cast.ToBool` would turn a malformed/untrusted payload into a trusted
+/// `verified` flag. Missing fields stay valid (Go's zero value).
+fn validate_typed_provider_flags(provider: &str, body: &Value) -> Result<(), String> {
+    let strict_bool = |value: Option<&Value>, field: &str| -> Result<(), String> {
+        match value {
+            None | Some(Value::Bool(_)) => Ok(()),
+            Some(_) => Err(format!("{field} must be a boolean")),
+        }
+    };
+
+    match provider {
+        "google" | "livechat" => strict_bool(body.get("email_verified"), "email_verified")?,
+        "discord" => strict_bool(body.get("verified"), "verified")?,
+        "gitea" => strict_bool(body.get("active"), "active")?,
+        "linear" => strict_bool(body.pointer("/data/viewer/active"), "active")?,
+        "monday" => {
+            strict_bool(body.pointer("/data/me/enabled"), "enabled")?;
+            strict_bool(body.pointer("/data/me/is_verified"), "is_verified")?;
+        }
+        "wakatime" => strict_bool(
+            body.pointer("/data/is_email_confirmed"),
+            "is_email_confirmed",
+        )?,
+        "patreon" => strict_bool(
+            body.pointer("/data/attributes/is_email_verified"),
+            "is_email_verified",
+        )?,
+        "kakao" => {
+            strict_bool(
+                body.pointer("/kakao_account/is_email_valid"),
+                "is_email_valid",
+            )?;
+            strict_bool(
+                body.pointer("/kakao_account/is_email_verified"),
+                "is_email_verified",
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn token_expiry(token: &TokenResponse) -> Option<String> {
@@ -4241,22 +4732,16 @@ mod tests {
 
     #[test]
     fn maps_id_token_claims() {
-        let payload = json!({
+        // The mapper receives the already-verified claims as its body; it must
+        // never pull identity/email out of an arbitrary id_token on its own.
+        let claims = json!({
             "sub": "1234567890",
             "name": "Apple User",
             "email": "apple@example.com",
             "email_verified": true,
             "picture": "https://img.example.com/a.png"
         });
-        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-        let id_token = format!("header.{encoded}.signature");
-        let token = TokenResponse {
-            access_token: "at".to_owned(),
-            id_token: Some(id_token),
-            ..TokenResponse::default()
-        };
-
-        let user = map_user_info("apple", &Value::Null, &token);
+        let user = map_user_info("apple", &claims, &TokenResponse::default());
         assert_eq!(user.id, "1234567890");
         assert_eq!(user.name, "Apple User");
         assert_eq!(user.email, "apple@example.com");
@@ -4264,15 +4749,109 @@ mod tests {
     }
 
     #[test]
-    fn malformed_id_token_is_ignored() {
+    fn map_user_info_never_trusts_a_raw_id_token() {
+        let payload = json!({
+            "sub": "forged-id",
+            "email": "forged@example.com",
+            "email_verified": true,
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let token = TokenResponse {
             access_token: "at".to_owned(),
-            id_token: Some("not-a-jwt".to_owned()),
+            id_token: Some(format!("header.{encoded}.signature")),
             ..TokenResponse::default()
         };
-        let user = map_user_info("apple", &json!({"sub": "9"}), &token);
-        assert_eq!(user.id, "9");
-        assert!(user.email.is_empty());
+        let user = map_user_info("apple", &json!({"sub": "body-id"}), &token);
+        assert_eq!(user.id, "body-id");
+        assert_eq!(user.email, "");
+    }
+
+    /// Apple's identity is only accepted after its id_token signature, issuer,
+    /// audience and expiry were verified (third-round F2: no unverified
+    /// id_token email).
+    #[tokio::test]
+    async fn apple_id_token_is_verified_against_jwks() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new().route("/jwks", get(|| async { axum::Json(microsoft_jwks()) }))
+        })
+        .await;
+        let mut config = github_config();
+        config.name = "apple".to_owned();
+        config.user_info_url = String::new();
+        config.extra = Some(
+            json!({"jwksURL": format!("{base}/jwks")})
+                .as_object()
+                .cloned()
+                .expect("extra object"),
+        );
+        let provider = provider_from_config(&config).expect("apple provider");
+        let token_for = |claims: Value| TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_microsoft_id_token(&claims)),
+            ..TokenResponse::default()
+        };
+        let now = ferrobase_auth::now_unix();
+        let claims = json!({
+            "iss": APPLE_ISSUER,
+            "aud": "client-id",
+            "sub": "apple-sub",
+            "name": "Apple User",
+            "email": "apple@example.com",
+            "email_verified": true,
+            "iat": now,
+            "exp": now + 3600,
+        });
+
+        let user = ReqwestOAuth2Client
+            .fetch_user(&provider, &token_for(claims.clone()))
+            .await
+            .expect("verified Apple id_token");
+        assert_eq!(user.id, "apple-sub");
+        assert_eq!(user.email, "apple@example.com");
+
+        // Tampered signature.
+        let mut tampered = token_for(claims.clone());
+        let id_token = tampered.id_token.clone().expect("id_token");
+        let (body, signature) = id_token.rsplit_once('.').expect("jwt segments");
+        let flipped = if signature.starts_with('A') { 'B' } else { 'A' };
+        tampered.id_token = Some(format!("{body}.{flipped}{}", &signature[1..]));
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &tampered)
+                .await
+                .is_err()
+        );
+
+        // Wrong audience.
+        let mut wrong_aud = claims.clone();
+        wrong_aud["aud"] = json!("someone-else");
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &token_for(wrong_aud))
+                .await
+                .is_err()
+        );
+
+        // Wrong issuer.
+        let mut wrong_iss = claims.clone();
+        wrong_iss["iss"] = json!("https://evil.example.com");
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &token_for(wrong_iss))
+                .await
+                .is_err()
+        );
+
+        // Expired.
+        let mut expired = claims;
+        expired["exp"] = json!(1);
+        expired["iat"] = json!(1);
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &token_for(expired))
+                .await
+                .is_err()
+        );
     }
 
     // -- Apple name forwarding -------------------------------------------
@@ -4594,6 +5173,7 @@ mod tests {
                             "id": 7,
                             "login": "gitea-user",
                             "email": "victim@example.com",
+                            "active": true,
                         }))
                     }),
                 )
@@ -4609,7 +5189,7 @@ mod tests {
                 .route(
                     "/gitea-unverified/user",
                     get(|| async {
-                        axum::Json(json!({"id": 8, "login": "u", "email": "victim@example.com"}))
+                        axum::Json(json!({"id": 8, "login": "u", "email": "victim@example.com", "active": true}))
                     }),
                 )
                 .route(
@@ -5422,6 +6002,612 @@ xBIxbnKQPneuNsgnbv68Jhc=
         .await
         .expect_err("network failure");
         assert!(!error.is_empty());
+    }
+
+    // -- third-round findings: provider status + OIDC/id_token hardening --
+
+    /// F1: every provider whose Go implementation gates a disabled/suspended
+    /// account must reject it before the record upsert, and must still accept
+    /// the active variant.
+    #[tokio::test]
+    async fn provider_account_status_gates_match_go() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/box/inactive",
+                    get(|| async {
+                        axum::Json(json!({"id": "b1", "login": "box@example.com", "status": "inactive"}))
+                    }),
+                )
+                .route(
+                    "/box/active",
+                    get(|| async {
+                        axum::Json(json!({"id": "b2", "login": "box@example.com", "status": "active"}))
+                    }),
+                )
+                .route(
+                    "/gitea/inactive",
+                    get(|| async {
+                        axum::Json(json!({"id": 1, "login": "g", "active": false}))
+                    }),
+                )
+                .route(
+                    "/gitea/active",
+                    get(|| async {
+                        axum::Json(json!({"id": 2, "login": "g", "active": true}))
+                    }),
+                )
+                .route(
+                    "/gitea/active/emails",
+                    get(|| async {
+                        axum::Json(json!([{"email": "g@example.com", "verified": true, "primary": true}]))
+                    }),
+                )
+                .route(
+                    "/linear/inactive",
+                    get(|| async {
+                        axum::Json(json!({"data": {"viewer": {"id": "l1", "active": false}}}))
+                    }),
+                )
+                .route(
+                    "/linear/active",
+                    get(|| async {
+                        axum::Json(json!({"data": {"viewer": {"id": "l2", "active": true, "email": "l@example.com"}}}))
+                    }),
+                )
+                .route(
+                    "/mailcow/inactive",
+                    get(|| async {
+                        axum::Json(json!({"id": "m1", "email": "mc@example.com", "active": 0}))
+                    }),
+                )
+                .route(
+                    "/mailcow/active",
+                    get(|| async {
+                        axum::Json(json!({"id": "m2", "email": "mc@example.com", "active": 1}))
+                    }),
+                )
+                .route(
+                    "/monday/inactive",
+                    get(|| async {
+                        axum::Json(json!({"data": {"me": {"id": "mo1", "enabled": false}}}))
+                    }),
+                )
+                .route(
+                    "/monday/active",
+                    get(|| async {
+                        axum::Json(json!({"data": {"me": {"id": "mo2", "enabled": true, "is_verified": true, "email": "mo@example.com"}}}))
+                    }),
+                )
+                .route(
+                    "/planning/inactive",
+                    get(|| async {
+                        axum::Json(json!({"data": {"id": "p1", "attributes": {"status": "inactive"}}}))
+                    }),
+                )
+                .route(
+                    "/planning/active",
+                    get(|| async {
+                        axum::Json(json!({"data": {"id": "p2", "attributes": {"status": "active"}}}))
+                    }),
+                )
+        })
+        .await;
+
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            ..TokenResponse::default()
+        };
+        let fetch = |name: &str, path: &str| {
+            let provider = mock_provider(name, format!("{base}{path}"));
+            let token = token.clone();
+            async move { ReqwestOAuth2Client.fetch_user(&provider, &token).await }
+        };
+
+        // Each disabled/inactive account is a fetch error, exactly like Go.
+        for (name, path, needle) in [
+            ("box", "/box/inactive", "not active"),
+            ("gitea", "/gitea/inactive", "not active"),
+            ("linear", "/linear/inactive", "not active"),
+            ("mailcow", "/mailcow/inactive", "not active"),
+            ("monday", "/monday/inactive", "not enabled"),
+            ("planningcenter", "/planning/inactive", "not active"),
+        ] {
+            let error = fetch(name, path).await.expect_err(name);
+            assert!(error.contains(needle), "{name}: {error}");
+        }
+
+        for (name, path) in [
+            ("box", "/box/active"),
+            ("gitea", "/gitea/active"),
+            ("linear", "/linear/active"),
+            ("mailcow", "/mailcow/active"),
+            ("monday", "/monday/active"),
+            ("planningcenter", "/planning/active"),
+        ] {
+            fetch(name, path)
+                .await
+                .unwrap_or_else(|error| panic!("{name} active variant must pass: {error}"));
+        }
+    }
+
+    /// F7: Go decodes these trust flags into a typed `bool`; a string/number is
+    /// an unmarshal error, not a truthy value.
+    #[tokio::test]
+    async fn typed_bool_flags_reject_coercion() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/discord/string",
+                    get(|| async {
+                        axum::Json(
+                            json!({"id": "d1", "email": "d@example.com", "verified": "true"}),
+                        )
+                    }),
+                )
+                .route(
+                    "/discord/bool",
+                    get(|| async {
+                        axum::Json(json!({"id": "d2", "email": "d@example.com", "verified": true}))
+                    }),
+                )
+                .route(
+                    "/google/number",
+                    get(|| async {
+                        axum::Json(
+                            json!({"sub": "g1", "email": "g@example.com", "email_verified": 1}),
+                        )
+                    }),
+                )
+                .route(
+                    "/google/bool",
+                    get(|| async {
+                        axum::Json(
+                            json!({"sub": "g2", "email": "g@example.com", "email_verified": true}),
+                        )
+                    }),
+                )
+        })
+        .await;
+
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            ..TokenResponse::default()
+        };
+        for (name, path) in [("discord", "/discord/string"), ("google", "/google/number")] {
+            let provider = mock_provider(name, format!("{base}{path}"));
+            let error = ReqwestOAuth2Client
+                .fetch_user(&provider, &token)
+                .await
+                .expect_err("wrong JSON type must fail like Go's unmarshal");
+            assert!(error.contains("boolean"), "{name}: {error}");
+        }
+        for (name, path) in [("discord", "/discord/bool"), ("google", "/google/bool")] {
+            let provider = mock_provider(name, format!("{base}{path}"));
+            let user = ReqwestOAuth2Client
+                .fetch_user(&provider, &token)
+                .await
+                .expect("typed bool");
+            assert_eq!(user.email, format!("{}@example.com", &name[..1]));
+        }
+    }
+
+    /// F8: GitLab's `confirmed_at == 0001-01-01T00:00:00Z` is Go's zero time
+    /// and must not confirm the email.
+    #[test]
+    fn gitlab_zero_confirmed_at_is_untrusted() {
+        for value in ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00+00:00"] {
+            let email = map_user_info(
+                "gitlab",
+                &json!({"id": 1, "email": "a@example.com", "confirmed_at": value}),
+                &TokenResponse::default(),
+            )
+            .email;
+            assert_eq!(email, "", "{value} must be treated as Go's zero time");
+        }
+        let email = map_user_info(
+            "gitlab",
+            &json!({"id": 1, "email": "a@example.com", "confirmed_at": "2024-01-01T00:00:00Z"}),
+            &TokenResponse::default(),
+        )
+        .email;
+        assert_eq!(email, "a@example.com");
+    }
+
+    /// F6: a verified flag in one object must not vouch for an email in another
+    /// source (previously an unverified id_token `email_verified` could validate
+    /// a userinfo email).
+    #[tokio::test]
+    async fn cross_source_verified_flag_is_not_trusted() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new().route(
+                "/oidc/userinfo",
+                get(|| async {
+                    axum::Json(json!({"sub": "oidc-cross", "email": "victim@example.com"}))
+                }),
+            )
+        })
+        .await;
+        let mut config = github_config();
+        config.name = "oidc".to_owned();
+        config.user_info_url = format!("{base}/oidc/userinfo");
+        let provider = provider_from_config(&config).expect("oidc provider");
+
+        // Forged claims: `email_verified: true` plus an attacker email. The
+        // user-info response has the attacker-controlled email but no flag.
+        let now = ferrobase_auth::now_unix();
+        let claims = json!({
+            "iss": "https://issuer.example.com",
+            "aud": "client-id",
+            "sub": "oidc-cross",
+            "email": "attacker@example.com",
+            "email_verified": true,
+            "iat": now,
+            "exp": now + 3600,
+        });
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_microsoft_id_token(&claims)),
+            ..TokenResponse::default()
+        };
+        let user = ReqwestOAuth2Client
+            .fetch_user(&provider, &token)
+            .await
+            .expect("userinfo fetch");
+        assert_eq!(user.email, "");
+    }
+
+    fn oidc_test_provider(base: &str, extra: Value) -> OAuth2Provider {
+        let mut config = github_config();
+        config.name = "oidc".to_owned();
+        config.user_info_url = String::new();
+        config.extra = extra.as_object().cloned();
+        let _ = base;
+        provider_from_config(&config).expect("oidc provider")
+    }
+
+    fn sign_rs256_with_kid(claims: &Value, kid: Option<&str>) -> String {
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(MICROSOFT_TEST_PRIVATE_KEY.as_bytes())
+            .expect("test RSA key");
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = kid.map(str::to_owned);
+        jsonwebtoken::encode(&header, claims, &key).expect("sign id_token")
+    }
+
+    #[test]
+    fn oidc_time_and_audience_validation_uses_five_minute_leeway() {
+        let now = ferrobase_auth::now_unix();
+        let claims = |value: Value| value.as_object().cloned().expect("object");
+        assert!(validate_id_token_times(&claims(json!({"exp": now + 60})), false).is_ok());
+        assert!(validate_id_token_times(&claims(json!({"exp": now - 301})), false).is_err());
+        // Within the 300s leeway an almost-expired/almost-issued token is fine.
+        assert!(validate_id_token_times(&claims(json!({"exp": now - 60})), false).is_ok());
+        assert!(validate_id_token_times(&claims(json!({"iat": now + 60})), false).is_ok());
+        assert!(validate_id_token_times(&claims(json!({"iat": now + 301})), false).is_err());
+        assert!(validate_id_token_times(&claims(json!({"nbf": now + 301})), false).is_err());
+        // `exp` is optional for OIDC (Go's validator) but required for Apple.
+        assert!(validate_id_token_times(&claims(json!({})), false).is_ok());
+        assert!(validate_id_token_times(&claims(json!({})), true).is_err());
+
+        let audience = claims(json!({"aud": "client-id"}));
+        assert!(validate_id_token_audience(&audience, "client-id").is_ok());
+        assert!(validate_id_token_audience(&audience, "other").is_err());
+        let audience = claims(json!({"aud": ["client-id", "other"]}));
+        assert!(validate_id_token_audience(&audience, "client-id").is_ok());
+        assert!(validate_id_token_audience(&claims(json!({})), "client-id").is_err());
+    }
+
+    /// F2: OIDC id_token validation (aud/time/issuers/signature) and fail-closed
+    /// behavior. This is the test that proves a forged token is rejected.
+    #[tokio::test]
+    async fn oidc_id_token_validation_fails_closed() {
+        let base = spawn_mock_provider(|base| {
+            let jwks_url = format!("{base}/jwks");
+            axum::Router::new()
+                .route("/jwks", get(|| async { axum::Json(microsoft_jwks()) }))
+                .route(
+                    "/oidc/.well-known/openid-configuration",
+                    get(move || {
+                        let jwks_url = jwks_url.clone();
+                        async move { axum::Json(json!({"jwks_uri": jwks_url})) }
+                    }),
+                )
+        })
+        .await;
+        let jwks_url = format!("{base}/jwks");
+        let issuer = format!("{base}/oidc");
+        let provider = oidc_test_provider(&base, json!({"jwksURL": jwks_url}));
+        let now = ferrobase_auth::now_unix();
+        let valid_claims = json!({
+            "iss": "https://issuer.example.com",
+            "aud": "client-id",
+            "sub": "oidc-sub",
+            "email": "oidc@example.com",
+            "email_verified": true,
+            "iat": now,
+            "exp": now + 3600,
+        });
+        let token_for = |claims: Value| TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_microsoft_id_token(&claims)),
+            ..TokenResponse::default()
+        };
+
+        let user = ReqwestOAuth2Client
+            .fetch_user(&provider, &token_for(valid_claims.clone()))
+            .await
+            .expect("valid OIDC id_token");
+        assert_eq!(user.email, "oidc@example.com");
+
+        // Wrong audience.
+        let mut claims = valid_claims.clone();
+        claims["aud"] = json!("someone-else");
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &token_for(claims))
+                .await
+                .is_err()
+        );
+        // Expired.
+        let mut claims = valid_claims.clone();
+        claims["exp"] = json!(1);
+        claims["iat"] = json!(1);
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &token_for(claims))
+                .await
+                .is_err()
+        );
+        // Tampered signature.
+        let mut tampered = token_for(valid_claims.clone());
+        let id_token = tampered.id_token.clone().expect("id_token");
+        let (body, signature) = id_token.rsplit_once('.').expect("segments");
+        let flipped = if signature.starts_with('A') { 'B' } else { 'A' };
+        tampered.id_token = Some(format!("{body}.{flipped}{}", &signature[1..]));
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&provider, &tampered)
+                .await
+                .is_err()
+        );
+
+        // HS256 is never accepted.
+        let mut hs256 = token_for(valid_claims.clone());
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&valid_claims).unwrap());
+        hs256.id_token = Some(format!("{header}.{payload}.c2ln"));
+        let error = ReqwestOAuth2Client
+            .fetch_user(&provider, &hs256)
+            .await
+            .expect_err("HS256 must be rejected");
+        assert!(error.contains("algorithm"), "{error}");
+
+        // Missing kid.
+        let no_kid = TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_rs256_with_kid(&valid_claims, None)),
+            ..TokenResponse::default()
+        };
+        let error = ReqwestOAuth2Client
+            .fetch_user(&provider, &no_kid)
+            .await
+            .expect_err("missing kid must be rejected");
+        assert!(error.contains("kid"), "{error}");
+
+        // `issuers` allow-list.
+        let provider_with_issuers = oidc_test_provider(
+            &base,
+            json!({"jwksURL": jwks_url, "issuers": ["https://trusted.example.com"]}),
+        );
+        let mut claims = valid_claims.clone();
+        claims["iss"] = json!("https://evil.example.com");
+        let error = ReqwestOAuth2Client
+            .fetch_user(&provider_with_issuers, &token_for(claims))
+            .await
+            .expect_err("untrusted issuer must be rejected");
+        assert!(error.contains("issuer"), "{error}");
+
+        // Discovery when no `jwksURL` is configured.
+        let discovery_provider = oidc_test_provider(&base, json!({}));
+        let mut claims = valid_claims.clone();
+        claims["iss"] = json!(issuer);
+        let user = ReqwestOAuth2Client
+            .fetch_user(&discovery_provider, &token_for(claims))
+            .await
+            .expect("discovery-verified id_token");
+        assert_eq!(user.email, "oidc@example.com");
+
+        // Fail closed when neither `jwksURL` nor an issuer is available.
+        let no_metadata = oidc_test_provider(&base, json!({}));
+        let mut claims = valid_claims;
+        claims.as_object_mut().expect("claims").remove("iss");
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(&no_metadata, &token_for(claims))
+                .await
+                .is_err()
+        );
+    }
+
+    /// F3: Microsoft hardened path requires `kid`, enforces `azp`, and binds a
+    /// concrete tenant (GUID) when the configured endpoints name one.
+    #[tokio::test]
+    async fn microsoft_id_token_requires_kid_azp_and_tenant() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/graph/me",
+                    get(|| async { axum::Json(json!({"id": "graph-id"})) }),
+                )
+                .route("/jwks", get(|| async { axum::Json(microsoft_jwks()) }))
+        })
+        .await;
+        let issuer = "https://login.microsoftonline.com/tenant-id/v2.0";
+        let extra = json!({
+            "idTokenEmailClaim": "email",
+            "jwksURL": format!("{base}/jwks"),
+        });
+        let provider = provider_from_config(&microsoft_config(&base, extra)).expect("provider");
+        let token_for = |claims: Value, kid: Option<&str>| TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_rs256_with_kid(&claims, kid)),
+            ..TokenResponse::default()
+        };
+
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "user@contoso.com", "azp": "client-id"}),
+        );
+        assert!(
+            ReqwestOAuth2Client
+                .fetch_user(
+                    &provider,
+                    &token_for(claims.clone(), Some(MICROSOFT_TEST_KID))
+                )
+                .await
+                .is_ok()
+        );
+
+        // Missing kid.
+        let error = ReqwestOAuth2Client
+            .fetch_user(&provider, &token_for(claims.clone(), None))
+            .await
+            .expect_err("missing kid must fail");
+        assert!(error.contains("kid"), "{error}");
+
+        // azp mismatch.
+        let mut claims = claims.clone();
+        claims["azp"] = json!("another-client");
+        let error = ReqwestOAuth2Client
+            .fetch_user(&provider, &token_for(claims, Some(MICROSOFT_TEST_KID)))
+            .await
+            .expect_err("azp mismatch must fail");
+        assert!(error.contains("azp"), "{error}");
+
+        // A concrete tenant in the token URL binds the `tid` claim.
+        let mut config = microsoft_config(
+            &base,
+            json!({
+                "idTokenEmailClaim": "email",
+                "jwksURL": format!("{base}/jwks"),
+            }),
+        );
+        let tenant = "11111111-1111-1111-1111-111111111111";
+        config.token_url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+        let tenant_provider = provider_from_config(&config).expect("tenant provider");
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "user@contoso.com", "tid": "22222222-2222-2222-2222-222222222222"}),
+        );
+        let error = ReqwestOAuth2Client
+            .fetch_user(
+                &tenant_provider,
+                &token_for(claims, Some(MICROSOFT_TEST_KID)),
+            )
+            .await
+            .expect_err("other tenant must fail");
+        assert!(error.contains("tenant"), "{error}");
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "user@contoso.com", "tid": tenant}),
+        );
+        ReqwestOAuth2Client
+            .fetch_user(
+                &tenant_provider,
+                &token_for(claims, Some(MICROSOFT_TEST_KID)),
+            )
+            .await
+            .expect("matching tenant");
+    }
+
+    /// F2: a JWK without `alg` (or with a different one) never verifies a
+    /// token, even when the `kid` matches.
+    #[tokio::test]
+    async fn jwks_without_alg_is_rejected() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new().route(
+                "/jwks",
+                get(|| async {
+                    let mut jwks = microsoft_jwks();
+                    for key in jwks["keys"].as_array_mut().expect("keys") {
+                        key.as_object_mut().expect("jwk").remove("alg");
+                    }
+                    axum::Json(jwks)
+                }),
+            )
+        })
+        .await;
+        let now = ferrobase_auth::now_unix();
+        let claims = json!({"sub": "s", "aud": "client-id", "iat": now, "exp": now + 60});
+        let id_token = sign_rs256_with_kid(&claims, Some(MICROSOFT_TEST_KID));
+        let header = jsonwebtoken::decode_header(&id_token).expect("header");
+        let error = verify_id_token_signature(&id_token, &header, &format!("{base}/jwks"))
+            .await
+            .expect_err("a JWK without alg must not be used");
+        assert!(error.contains("no matching JWKS key"), "{error}");
+    }
+
+    /// F5: OIDC metadata fetches are SSRF-guarded, capped and cached.
+    #[tokio::test]
+    async fn oidc_metadata_fetch_is_guarded_capped_and_cached() {
+        // Non-http(s) and private/link-local targets are rejected before any
+        // connection is attempted.
+        for url in [
+            "file:///etc/passwd",
+            "http://10.0.0.1/jwks",
+            "https://10.0.0.1/jwks",
+            "http://192.168.1.1/jwks",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            assert!(
+                fetch_oidc_json(url).await.is_err(),
+                "{url} must be rejected"
+            );
+        }
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let base = spawn_mock_provider(move |_base| {
+            let counter = Arc::clone(&counter);
+            axum::Router::new()
+                .route(
+                    "/jwks",
+                    get(move || {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async move { axum::Json(microsoft_jwks()) }
+                    }),
+                )
+                .route(
+                    "/large",
+                    get(|| async {
+                        (
+                            [(header::CONTENT_TYPE, "application/json")],
+                            vec![b'a'; METADATA_MAX_BYTES + 1],
+                        )
+                    }),
+                )
+        })
+        .await;
+
+        let jwks_url = format!("{base}/jwks");
+        assert!(fetch_oidc_json(&jwks_url).await.is_ok());
+        assert!(fetch_oidc_json(&jwks_url).await.is_ok());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cached JWKS must not be fetched twice"
+        );
+
+        let error = fetch_oidc_json(&format!("{base}/large"))
+            .await
+            .expect_err("oversized metadata must be rejected");
+        assert!(
+            error.contains("larger") || error.contains("limit"),
+            "{error}"
+        );
     }
 
     // -- H4: MFA rule request context/headers ----------------------------
