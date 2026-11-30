@@ -16,6 +16,7 @@ pub mod restore;
 pub mod settings;
 pub mod store;
 pub mod system;
+pub mod types_decl;
 
 pub use app::{App, AppHooks, Plugin};
 pub use backup::backups_manager;

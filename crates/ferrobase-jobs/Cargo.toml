@@ -8,6 +8,7 @@ description = "Ferrobase operational primitives: cron scheduler, backups, mailer
 
 [dependencies]
 async-trait = "0.1"
+base64.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
 ferrobase-files.workspace = true
@@ -17,6 +18,7 @@ lettre = { version = "0.11", default-features = false, features = [
     "smtp-transport",
     "tokio1-rustls-tls",
 ] }
+md-5 = "0.11"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -7,12 +7,16 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+use base64::Engine;
+use chrono::{Datelike, Timelike};
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::backup::{
     AUTO_BACKUP_NAME_PREFIX, BackupActivity, BackupManager, RestoreOptions, create_zip_from_dir,
     validate_backup_name,
 };
+use md5::{Digest, Md5};
 use tempfile::TempDir;
+use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -538,4 +542,169 @@ fn archive_helper_is_usable_standalone() {
     let mut names = zip_entry_names(&zip_path);
     names.sort();
     assert_eq!(names, vec!["a.txt", "nested/b.txt"]);
+}
+
+/// Reads one extra field (`header id` + length + payload) from a zip entry.
+fn extra_field<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>, id: u16) -> Option<Vec<u8>> {
+    let data = entry.extra_data()?;
+    let mut offset = 0usize;
+    while offset + 4 <= data.len() {
+        let header = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let length = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        offset += 4;
+        if offset + length > data.len() {
+            return None;
+        }
+        if header == id {
+            return Some(data[offset..offset + length].to_vec());
+        }
+        offset += length;
+    }
+    None
+}
+
+#[test]
+fn create_archives_types_declaration_and_storage_attrs_in_walk_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    fs::create_dir_all(data.join("storage/abc123")).unwrap();
+    fs::create_dir_all(data.join("backups")).unwrap();
+
+    // Real SQLite databases: `create_with_snapshot` is the API path and, like
+    // Go, writes them first (data.db, then auxiliary.db) before walking the
+    // rest of the tree.
+    let data_db = rusqlite::Connection::open(data.join("data.db")).unwrap();
+    let aux_db = rusqlite::Connection::open(data.join("auxiliary.db")).unwrap();
+    fs::write(data.join("settings.json"), br#"{"meta":{}}"#).unwrap();
+    fs::write(data.join("storage/abc123/photo.png"), b"png-bytes").unwrap();
+    // Storage blobs carry a `.attrs` sidecar, which is archived next to them.
+    fs::write(
+        data.join("storage/abc123/photo.png.attrs"),
+        br#"{"user.content_type":"image/png"}"#,
+    )
+    .unwrap();
+    // PocketBase's jsvm plugin writes this on bootstrap, so it is part of
+    // `pb_data` and of every backup.
+    fs::write(
+        data.join("types.d.ts"),
+        b"// 1795832344\n// GENERATED CODE - DO NOT MODIFY BY HAND\n",
+    )
+    .unwrap();
+
+    let manager = BackupManager::new(data);
+    manager
+        .create_with_snapshot(Some("walk.zip"), &data_db, Some(&aux_db))
+        .unwrap();
+
+    let names = zip_entry_names(&manager.path("walk.zip").unwrap());
+    assert_eq!(
+        names,
+        vec![
+            "data.db",
+            "auxiliary.db",
+            "settings.json",
+            "storage/abc123/photo.png",
+            "storage/abc123/photo.png.attrs",
+            "types.d.ts",
+        ],
+        "entries follow Go's walk order: snapshots first, then the sorted tree"
+    );
+}
+
+#[test]
+fn local_backups_write_a_go_compatible_attrs_sidecar() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("data.db"), b"database").unwrap();
+    let manager = BackupManager::new(temp.path());
+    manager.create(Some("manual.zip")).unwrap();
+
+    let zip = fs::read(manager.path("manual.zip").unwrap()).unwrap();
+    let digest = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&zip));
+    let expected = format!(
+        "{{\"user.cache_control\":\"\",\
+         \"user.content_disposition\":\"\",\
+         \"user.content_encoding\":\"\",\
+         \"user.content_language\":\"\",\
+         \"user.content_type\":\"application/zip\",\
+         \"user.metadata\":{{\"original-filename\":\"manual.zip\"}},\
+         \"md5\":\"{digest}\"}}"
+    );
+    let attrs = temp.path().join("backups/manual.zip.attrs");
+    assert_eq!(fs::read_to_string(&attrs).unwrap(), expected);
+
+    // The sidecar never shows up as a separate backup.
+    let keys: Vec<String> = manager
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|info| info.key)
+        .collect();
+    assert_eq!(keys, vec!["manual.zip"]);
+
+    // Deleting the archive removes its sidecar too.
+    manager.delete("manual.zip").unwrap();
+    assert!(!attrs.exists());
+
+    // Uploaded (in-memory) archives get the same treatment.
+    manager.upload("uploaded.zip", b"PK\x03\x04").unwrap();
+    assert!(temp.path().join("backups/uploaded.zip.attrs").is_file());
+    let keys: Vec<String> = manager
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|info| info.key)
+        .collect();
+    assert_eq!(keys, vec!["uploaded.zip"]);
+}
+
+#[test]
+fn zip_entries_use_utc_dos_time_and_extended_timestamp_extra() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("data.db"), vec![b'x'; 16 * 1024]).unwrap();
+
+    let expected: chrono::DateTime<chrono::Utc> = fs::metadata(temp.path().join("data.db"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .into();
+
+    let manager = BackupManager::new(temp.path());
+    manager.create(Some("time.zip")).unwrap();
+
+    let file = File::open(manager.path("time.zip").unwrap()).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    let entry = archive.by_name("data.db").unwrap();
+
+    assert_eq!(entry.compression(), CompressionMethod::Deflated);
+    assert!(
+        entry.compressed_size() < entry.size(),
+        "deflate must actually compress the entry"
+    );
+
+    // Go writes the DOS fields in UTC (its writer normalizes `Modified`), so a
+    // backup made in Asia/Shanghai still stores 12:xx, not 20:xx.
+    let dos = entry.last_modified().expect("DOS timestamp");
+    assert_eq!(
+        (dos.year(), dos.month(), dos.day(), dos.hour(), dos.minute()),
+        (
+            expected.year() as u16,
+            expected.month() as u8,
+            expected.day() as u8,
+            expected.hour() as u8,
+            expected.minute() as u8,
+        ),
+        "DOS date/time must use the UTC wall clock"
+    );
+    assert!(
+        dos.second().abs_diff(expected.second() as u8) <= 1,
+        "DOS time has 2-second granularity"
+    );
+
+    // The Info-ZIP extended-timestamp field carries the same instant, which is
+    // what makes `unzip`/`zipinfo` render local time for Go and Rust alike.
+    let extra = extra_field(&entry, 0x5455).expect("0x5455 extended timestamp field");
+    assert_eq!(extra.len(), 5);
+    assert_eq!(extra[0], 0x01, "only the modification time is present");
+    let unix = u32::from_le_bytes([extra[1], extra[2], extra[3], extra[4]]);
+    assert_eq!(i64::from(unix), expected.timestamp());
 }

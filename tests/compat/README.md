@@ -13,7 +13,7 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **140 cases / 140 exact matches / 0 tracked differences**.
+Current coverage: **145 cases / 145 exact matches / 0 tracked differences**.
 The stateful cases (auth, relation expansion/joins, multipart upload, batch,
 file serving, backups, hidden fields, request macros, logs) seed their own
 fixtures twice — once per server — and do not depend on manually created data.

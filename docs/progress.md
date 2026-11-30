@@ -1152,3 +1152,41 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (not applied as an extra constraint) for client filters/sorts;
   `@collection.*`-style superuser sort keys remain rejected; Go's sort/filter
   expression-length limits are not enforced.
+
+## 2026-11-30 — backup download auth and archive parity
+
+- Verified live against the Go oracle that the admin-UI download path already
+  works on current HEAD: `GET/HEAD /api/backups/{key}?token=<superuser file
+  token>` returns `200 application/zip`, an invalid/absent token returns Go's
+  `403 {"message":"Insufficient permissions to access the resource."}`, and a
+  superuser `Authorization` header alone is **not** a download credential
+  (`403`, same as Go). No auth change was needed.
+- Unknown backup key now answers Go's generic 404 envelope
+  `{"message":"The requested resource wasn't found."}` instead of Ferrobase's
+  `"Not Found."`.
+- `pb_data/types.d.ts`: bootstrap now writes PocketBase's embedded, pregenerated
+  declaration file (`ferrobase-core/assets/types.d.ts`, byte-identical to
+  `plugins/jsvm/internal/types/generated/types.d.ts` at v0.42.3 / `022d53e`,
+  including its `// <timestamp>` line) exactly like `jsvm.refreshTypesFile`:
+  the file is rewritten only when the 13-byte timestamp prefix differs. The
+  declaration is part of `pb_data`, so backups now contain it.
+- Local backups write Go's `<key>.attrs` sidecar next to the archive
+  (all `user.*` fields, `original-filename` metadata and the base64 MD5, same
+  key order). Sidecars are hidden from list/retention and removed with the
+  archive.
+- Zip entries are deflated at level 1 (`flate.BestSpeed`), store the DOS
+  date/time in UTC and carry the Info-ZIP `0x5455` extended-timestamp field,
+  so `unzip`/`zipinfo` render the same instant for Go and Ferrobase archives.
+  Entry order is `data.db`, `auxiliary.db`, then the sorted `pb_data` tree
+  (`storage/**` including `.attrs`, `types.d.ts`), matching Go's `fs.WalkDir`.
+- Tests: API (token 200/HEAD, header-only 403, bad token 403, unknown-key 404
+  body, `.attrs` hidden from `GET /api/backups`), jobs (types.d.ts + storage
+  `.attrs` entry list/order, sidecar bytes + delete, UTC DOS + `0x5455`
+  timestamp), core (`types_decl` write/skip/stale). Differential suite extended
+  to **145/145** with five backup-download cases.
+- Gaps: Go streams entries with a data descriptor and a byte-different deflate
+  implementation, so archive bytes/compressed sizes are not identifiable
+  (ordering, entry set, timestamps, permissions and compression level are);
+  record-file `.attrs` sidecars are already archived but store Ferrobase's
+  trimmed shape (`user.content_type` without `charset`, no MD5), unlike Go's
+  `fileblob.xattrs` — outside this lane.

@@ -364,9 +364,9 @@ pub(crate) async fn backup_item(
                 Ok(Ok(data)) => data,
                 Ok(Err(JobsError::BackupNotFound(_))) => {
                     // Go's `fsys.Serve` surfaces `fs.ErrNotExist`, which the
-                    // router converts into the default 404 envelope.
-                    return ApiError::new(StatusCode::NOT_FOUND, "Not Found.", json!({}))
-                        .into_response();
+                    // router converts into its default "requested resource
+                    // wasn't found" 404 envelope.
+                    return ApiError::not_found().into_response();
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "download backup failed");
@@ -664,6 +664,9 @@ mod tests {
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+    /// Token key seeded for the fabricated superuser record.
+    const SUPERUSER_TOKEN_KEY: &str = "cronstokenkey";
+
     fn next_id() -> u64 {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
@@ -691,7 +694,7 @@ mod tests {
     }
 
     async fn superuser_token(app: &App) -> String {
-        const TOKEN_KEY: &str = "cronstokenkey";
+        const TOKEN_KEY: &str = SUPERUSER_TOKEN_KEY;
         app.db()
             .with_write(|conn| {
                 conn.execute(
@@ -744,6 +747,58 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, value)
+    }
+
+    /// Sends a request and returns the raw response (needed for downloads).
+    async fn send_raw(router: &Router, method: Method, uri: &str, token: Option<&str>) -> Response {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, token);
+        }
+        router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn read_body(response: Response) -> Vec<u8> {
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// Signs a superuser `file` token, the credential the dashboard sends as
+    /// `?token=` when downloading a backup.
+    async fn superuser_file_token(app: &App) -> String {
+        let collection = app.collection("_superusers").expect("superusers");
+        let secret = collection
+            .options
+            .as_auth()
+            .expect("auth options")
+            .file_token
+            .secret
+            .clone();
+        ferrobase_auth::file_token::sign_file_token(
+            "su_crons",
+            &collection.id,
+            SUPERUSER_TOKEN_KEY,
+            &secret,
+            Duration::from_secs(180),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign file token")
+    }
+
+    /// Writes a backup archive into the manager's local backups directory.
+    fn seed_backup(app: &App, key: &str, data: &[u8]) {
+        let dir = app.config().data_dir.join("backups");
+        std::fs::create_dir_all(&dir).expect("create backups dir");
+        std::fs::write(dir.join(key), data).expect("write backup");
     }
 
     async fn seed_expired_otp(app: &App) {
@@ -1402,7 +1457,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).expect("json body");
-        assert_eq!(body["message"], "Not Found.");
+        assert_eq!(body["message"], "The requested resource wasn't found.");
         assert_eq!(body["data"], serde_json::json!({}));
     }
 
@@ -1845,6 +1900,129 @@ mod tests {
 
         drop(guard);
         assert!(app.backups().active_operation().is_none());
+    }
+
+    #[tokio::test]
+    async fn backup_download_accepts_the_query_file_token_and_rejects_headers() {
+        let (app, router) = test_app().await;
+        let superuser = superuser_token(&app).await;
+        let file_token = superuser_file_token(&app).await;
+        let payload = b"PK\x03\x04backup-archive".to_vec();
+        seed_backup(&app, "manual_probe.zip", &payload);
+
+        // The dashboard's credential: `?token=<superuser file token>`, no header.
+        let response = send_raw(
+            &router,
+            Method::GET,
+            &format!("/api/backups/manual_probe.zip?token={file_token}"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"manual_probe.zip\""
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string()
+        );
+        assert_eq!(read_body(response).await, payload);
+
+        // HEAD mirrors the status/headers without a body.
+        let response = send_raw(
+            &router,
+            Method::HEAD,
+            &format!("/api/backups/manual_probe.zip?token={file_token}"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string()
+        );
+        assert!(read_body(response).await.is_empty());
+
+        // A superuser Authorization header alone is NOT a download credential
+        // in PocketBase; only the file token is (`apis/backup.go`).
+        let response = send_raw(
+            &router,
+            Method::GET,
+            "/api/backups/manual_probe.zip",
+            Some(&superuser),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&read_body(response).await).unwrap(),
+            serde_json::json!({
+                "status": 403,
+                "message": "Insufficient permissions to access the resource.",
+                "data": {},
+            })
+        );
+
+        // Invalid or non-file tokens are rejected the same way.
+        for token in ["bogus", superuser.as_str()] {
+            let response = send_raw(
+                &router,
+                Method::GET,
+                &format!("/api/backups/manual_probe.zip?token={token}"),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "token {token}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_download_unknown_key_uses_the_generic_404() {
+        let (app, router) = test_app().await;
+        let _superuser = superuser_token(&app).await;
+        let file_token = superuser_file_token(&app).await;
+
+        let response = send_raw(
+            &router,
+            Method::GET,
+            &format!("/api/backups/nope.zip?token={file_token}"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&read_body(response).await).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 404,
+                "message": "The requested resource wasn't found.",
+                "data": {},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_list_hides_attrs_sidecars() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        seed_backup(&app, "manual_probe.zip", b"zip");
+        std::fs::write(
+            app.config().data_dir.join("backups/manual_probe.zip.attrs"),
+            b"{}",
+        )
+        .unwrap();
+
+        let (status, body) = send(&router, Method::GET, "/api/backups", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let keys: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["manual_probe.zip"]);
     }
 }
 
