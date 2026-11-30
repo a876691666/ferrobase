@@ -271,6 +271,9 @@ pub(crate) async fn with_password(
         ferrobase_auth::mfa::MFA_METHOD_PASSWORD,
         mfa_id.as_deref(),
         auth.as_ref(),
+        // Go's `checkMFA` evaluates the rule through `e.RequestInfo()`, so the
+        // `password` context plus the real headers/query/body are visible.
+        Some(&request_info),
     )
     .await
     {

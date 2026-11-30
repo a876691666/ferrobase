@@ -934,8 +934,33 @@ impl OAuth2ProviderConfig {
         if !self.extra.is_empty() {
             provider.extra = self.extra.clone();
         }
+        apply_provider_extra_scopes(&mut provider);
 
         provider
+    }
+}
+
+/// Go's provider-specific `SetExtra` side effects.
+///
+/// Microsoft's `SetExtra` adds `openid` to the default scopes whenever the
+/// `idTokenEmailClaim` extra is set, because the email is read from the
+/// `id_token` (`tools/auth/microsoft.go`). The other providers have no
+/// `SetExtra` override.
+///
+/// Public so the integration layer can apply the same override when it builds a
+/// provider from a collection config itself.
+pub fn apply_provider_extra_scopes(provider: &mut OAuth2Provider) {
+    if provider.name != "microsoft" {
+        return;
+    }
+    let claim_is_set = match provider.extra.get("idTokenEmailClaim") {
+        // `cast.ToString` yields "" for nil, booleans, slices and maps.
+        Some(Value::String(value)) => !value.is_empty(),
+        Some(Value::Number(_)) => true,
+        None | Some(Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => false,
+    };
+    if claim_is_set && !provider.scopes.iter().any(|scope| scope == "openid") {
+        provider.scopes.push("openid".to_owned());
     }
 }
 
@@ -1293,5 +1318,34 @@ mod tests {
         let provider = OAuth2Provider::new("oidc").unwrap();
         let error = provider.build_auth_url("state", None).unwrap_err();
         assert!(matches!(error, AuthError::OAuth2(_)));
+    }
+
+    /// Go's `Microsoft.SetExtra` adds `openid` whenever `idTokenEmailClaim` is
+    /// set, so the token response contains the id_token the hardened path reads.
+    #[test]
+    fn microsoft_id_token_email_claim_adds_openid_scope() {
+        let config = OAuth2ProviderConfig {
+            name: "microsoft".into(),
+            client_id: "client-id".into(),
+            extra: serde_json::from_value(serde_json::json!({
+                "idTokenEmailClaim": "verified_primary_email",
+            }))
+            .unwrap(),
+            ..OAuth2ProviderConfig::default()
+        };
+        let provider = config.provider().unwrap();
+        assert!(provider.scopes.iter().any(|scope| scope == "openid"));
+        assert!(provider.scopes.iter().any(|scope| scope == "User.Read"));
+        let url = provider.build_auth_methods_url("state", None).unwrap();
+        assert!(url.contains("openid"), "{url}");
+
+        // Unset/unknown values do not add the scope.
+        let config = OAuth2ProviderConfig {
+            name: "microsoft".into(),
+            client_id: "client-id".into(),
+            ..OAuth2ProviderConfig::default()
+        };
+        let provider = config.provider().unwrap();
+        assert!(!provider.scopes.iter().any(|scope| scope == "openid"));
     }
 }

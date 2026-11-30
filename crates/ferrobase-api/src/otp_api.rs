@@ -381,6 +381,8 @@ pub(crate) async fn with_otp(
         ferrobase_auth::mfa::MFA_METHOD_OTP,
         mfa_id.as_deref(),
         auth.as_ref(),
+        // Go's `checkMFA` consumes `e.RequestInfo()` (the `otp` context).
+        Some(&request_info),
     )
     .await
     {

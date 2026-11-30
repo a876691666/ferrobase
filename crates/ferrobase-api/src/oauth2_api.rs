@@ -21,18 +21,24 @@
 //!    `redirectURL`. The token exchange and user-info fetch happen through the
 //!    [`OAuth2Client`] trait (the production implementation is
 //!    [`ReqwestOAuth2Client`]; tests inject a mock through the
-//!    [`OAuth2ClientHandle`] request extension, so no test touches the network).
+//!    [`OAuth2ClientHandle`] request extension, so no test touches the public
+//!    network).
 //!
 //! # Deliberate differences / unimplemented parts
 //!
-//! * **User-info mapping is generic.** PocketBase parses every provider's
-//!   user-info response with a dedicated struct and, for some providers, an
-//!   extra email request. Ferrobase normalizes a common set of keys plus the
-//!   OIDC `id_token` claims (see [`map_user_info`]); GitHub's
-//!   `GET /user/emails` fallback is the only provider-specific request and it
-//!   lives in [`ReqwestOAuth2Client::fetch_user`]. Documented gap: providers
-//!   with deeply nested profiles (for example Kakao's `kakao_account`) are only
-//!   partially mapped.
+//! * **User-info mapping is generic, with explicit provider overrides.**
+//!   PocketBase parses every provider's user-info response with a dedicated
+//!   struct; Ferrobase normalizes a common set of keys plus the OIDC
+//!   `id_token` claims (see [`map_user_info`]) and maps the providers whose
+//!   shape differs explicitly: Notion (`bot.owner.user`) and Twitch
+//!   (`data[0]`). GitHub/Bitbucket/Gitea/Gitee re-fetch the verified primary
+//!   address from `/emails`; a transport/JSON failure there fails the login
+//!   like Go's `FetchAuthUser`.
+//! * **Microsoft `idTokenEmailClaim` is hardened.** When a collection sets the
+//!   `idTokenEmailClaim` extra, the `id_token` is verified (signature via
+//!   `jwksURL`/OIDC discovery, `aud`, `iss`, `exp`/`iat`/`nbf`) and the
+//!   selected claim replaces Graph's mutable `mail`; an unverifiable token
+//!   fails closed. Without the extra, Graph `mail` is used like Go.
 //! * **Avatar file download.** When the mapped avatar field is a `file` field,
 //!   the provider image is downloaded through
 //!   [`crate::avatar_download::safe_file_from_url`] (10s / 10MiB, http(s) only,
@@ -212,6 +218,9 @@ fn provider_from_config(config: &OAuth2ProviderConfig) -> Result<OAuth2Provider,
     if let Some(extra) = &config.extra {
         provider.extra = extra.clone();
     }
+    // Go's `SetExtra` side effects (Microsoft's `openid` scope) must apply to
+    // the auth flow, not just to `/auth-methods`.
+    ferrobase_auth::oauth2::apply_provider_extra_scopes(&mut provider);
 
     Ok(provider)
 }
@@ -495,7 +504,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// Production uses [`ReqwestOAuth2Client`]; embedders and tests can inject
 /// another implementation through the [`OAuth2ClientHandle`] request extension
-/// so no test touches the network.
+/// so no test touches the public network.
 pub trait OAuth2Client: Send + Sync + 'static {
     /// Exchanges the authorization `code` for a token.
     fn exchange_token<'a>(
@@ -599,66 +608,103 @@ fn email_endpoint(provider: &OAuth2Provider) -> Option<(String, EmailListStyle)>
 
 /// Fetches the verified **primary** account email.
 ///
-/// Mirrors Go's `fetchVerifiedPrimaryEmail` / `fetchPrimaryEmail` helpers: an
-/// accessible endpoint that returns no matching address yields `None` (the
-/// email is optional), and non-success responses are ignored.
+/// Mirrors Go's `fetchVerifiedPrimaryEmail` / `fetchPrimaryEmail` helpers:
+/// transport failures and malformed JSON are login errors (Go returns them to
+/// `FetchAuthUser`), while the statuses Go explicitly treats as "insufficient
+/// scope permissions" yield `None` (the email is optional). The exact ignored
+/// statuses differ per provider and are reproduced below.
 async fn fetch_verified_primary_email(
     client: &reqwest::Client,
     endpoint: &str,
     access_token: &str,
     style: EmailListStyle,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let response = client
         .get(endpoint)
         .bearer_auth(access_token)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let payload: Value = response.json().await.ok()?;
+        .map_err(|error| error.to_string())?;
 
+    let status = response.status().as_u16();
+    let ignored = match style {
+        // Bitbucket ignores *every* HTTP error ("the email field is optional").
+        EmailListStyle::BitbucketValues => status >= 400,
+        // GitHub/Gitea/Gitee only ignore the common insufficient-scope codes.
+        EmailListStyle::VerifiedPrimaryArray | EmailListStyle::GiteeConfirmedPrimary => {
+            matches!(status, 401 | 403 | 404)
+        }
+    };
+    if ignored {
+        return Ok(None);
+    }
+
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    let payload: Value = match serde_json::from_str(&text) {
+        Ok(payload) => payload,
+        // Gitee ignores the unmarshal error too: "Keep my email address
+        // private" answers with an object instead of the email list.
+        Err(_) if style == EmailListStyle::GiteeConfirmedPrimary => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+
+    extract_primary_email(style, &payload)
+}
+
+/// Applies the per-provider `/emails` payload shape.
+fn extract_primary_email(style: EmailListStyle, payload: &Value) -> Result<Option<String>, String> {
     match style {
-        EmailListStyle::VerifiedPrimaryArray => payload
-            .as_array()?
-            .iter()
-            .find(|email| {
-                email
-                    .get("verified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    && email
-                        .get("primary")
+        EmailListStyle::VerifiedPrimaryArray => {
+            let Some(entries) = payload.as_array() else {
+                // Go unmarshals into `[]struct`; an object/string is an error.
+                return Err("invalid email list payload".to_owned());
+            };
+            Ok(entries
+                .iter()
+                .find(|email| {
+                    email
+                        .get("verified")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
-            })
-            .and_then(|email| email.get("email"))
-            .and_then(Value::as_str)
-            .filter(|email| !email.is_empty())
-            .map(str::to_owned),
-        EmailListStyle::BitbucketValues => payload
-            .get("values")?
-            .as_array()?
-            .iter()
-            .find(|email| {
-                email
-                    .get("is_confirmed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    && email
-                        .get("is_primary")
+                        && email
+                            .get("primary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                })
+                .and_then(|email| email.get("email"))
+                .and_then(Value::as_str)
+                .filter(|email| !email.is_empty())
+                .map(str::to_owned))
+        }
+        EmailListStyle::BitbucketValues => {
+            let Some(object) = payload.as_object() else {
+                return Err("invalid email list payload".to_owned());
+            };
+            Ok(object
+                .get("values")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|email| {
+                    email
+                        .get("is_confirmed")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
-            })
-            .and_then(|email| email.get("email"))
-            .and_then(Value::as_str)
-            .filter(|email| !email.is_empty())
-            .map(str::to_owned),
-        EmailListStyle::GiteeConfirmedPrimary => payload
-            .as_array()?
-            .iter()
+                        && email
+                            .get("is_primary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                })
+                .and_then(|email| email.get("email"))
+                .and_then(Value::as_str)
+                .filter(|email| !email.is_empty())
+                .map(str::to_owned))
+        }
+        EmailListStyle::GiteeConfirmedPrimary => Ok(payload
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|entry| {
                 let confirmed = entry.get("state").and_then(Value::as_str) == Some("confirmed");
                 let primary = entry
@@ -675,7 +721,7 @@ async fn fetch_verified_primary_email(
             })
             .and_then(|entry| entry.get("email"))
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(str::to_owned)),
     }
 }
 
@@ -742,13 +788,18 @@ impl OAuth2Client for ReqwestOAuth2Client {
             let body = if provider.user_info_url.is_empty() {
                 Value::Null
             } else {
-                let response = Self::http()
+                let mut request = Self::http()
                     .get(&provider.user_info_url)
                     .bearer_auth(&token.access_token)
-                    .header(header::ACCEPT, "application/json")
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .header(header::ACCEPT, "application/json");
+                // Go's Notion/Twitch providers override `FetchRawUserInfo` to
+                // send a mandatory version/client header.
+                if provider.name == "notion" {
+                    request = request.header("Notion-Version", "2022-06-28");
+                } else if provider.name == "twitch" {
+                    request = request.header("Client-Id", provider.client_id.as_str());
+                }
+                let response = request.send().await.map_err(|error| error.to_string())?;
                 let status = response.status();
                 let text = response.text().await.map_err(|error| error.to_string())?;
                 if !status.is_success() {
@@ -757,10 +808,28 @@ impl OAuth2Client for ReqwestOAuth2Client {
                 serde_json::from_str::<Value>(&text).map_err(|error| error.to_string())?
             };
 
+            // `tools/auth/bitbucket.go` rejects non-active accounts before any
+            // email lookup (the account_status field is mandatory in practice).
+            if provider.name == "bitbucket"
+                && body.get("account_status").and_then(Value::as_str) != Some("active")
+            {
+                return Err("the Bitbucket user is not active".to_owned());
+            }
+            // `tools/auth/twitch.go` errors when Helix returns no `data` entry.
+            if provider.name == "twitch"
+                && !body
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .is_some_and(|data| !data.is_empty())
+            {
+                return Err("failed to fetch AuthUser data".to_owned());
+            }
+
             let mut user = map_user_info(&provider.name, &body, token);
             // GitHub/Bitbucket/Gitea always re-fetch the verified primary email
             // (the userinfo email is untrusted); Gitee only does so when its
-            // public primary email is missing/invalid.
+            // public primary email is missing/invalid. Transport/JSON failures
+            // are login errors, exactly like Go's `FetchAuthUser`.
             if let Some((endpoint, style)) = email_endpoint(provider) {
                 match provider_email_trust(&provider.name) {
                     Some(EmailTrust::FetchedVerifiedPrimary) => {
@@ -770,7 +839,7 @@ impl OAuth2Client for ReqwestOAuth2Client {
                             &token.access_token,
                             style,
                         )
-                        .await
+                        .await?
                         .unwrap_or_default();
                     }
                     Some(EmailTrust::GiteePublic) if user.email.is_empty() => {
@@ -780,12 +849,23 @@ impl OAuth2Client for ReqwestOAuth2Client {
                             &token.access_token,
                             style,
                         )
-                        .await
+                        .await?
                         .unwrap_or_default();
                     }
                     _ => {}
                 }
             }
+
+            // Microsoft `idTokenEmailClaim` (H1): when the collection opts into
+            // the hardened email source, the id_token is verified against the
+            // provider's JWKS and the selected claim replaces the mutable Graph
+            // `mail` value. An unverifiable token fails the login (fail closed);
+            // it never silently falls back to Graph mail.
+            if let Some(claim) = microsoft_email_claim(provider) {
+                let claims = verify_microsoft_id_token(provider, token).await?;
+                user.email = microsoft_claim_email(&claims, claim);
+            }
+
             if user.id.is_empty() {
                 return Err("missing OAuth2 user id".to_owned());
             }
@@ -864,7 +944,7 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         String::new()
     };
 
-    let id = find(&[
+    let mut id = find(&[
         "id",
         "sub",
         "user_id",
@@ -873,7 +953,7 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         "uuid",
         "openid",
     ]);
-    let name = find(&[
+    let mut name = find(&[
         "name",
         "displayName",
         "display_name",
@@ -883,7 +963,7 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         "username",
         "preferred_username",
     ]);
-    let username = find(&[
+    let mut username = find(&[
         "login",
         "username",
         "screen_name",
@@ -902,6 +982,51 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
         "picture",
     ]);
     let mut email = find(&["email", "emailAddress", "account_email", "mail"]);
+
+    // Providers with a documented nested profile shape (Go's per-provider
+    // `FetchAuthUser` structs). The generic finder above would otherwise pick
+    // the wrong field — Notion's top-level `id` is the *bot* id, not the
+    // authenticated user — so these providers are mapped explicitly and never
+    // fall back to the generic result.
+    match provider {
+        // `tools/auth/notion.go`: `/v1/users/me` returns a bot object; the
+        // external account is `bot.owner.user`.
+        "notion" => {
+            id.clear();
+            name.clear();
+            username.clear();
+            avatar_url.clear();
+            email.clear();
+            if let Some(owner_user) = body.pointer("/bot/owner/user").and_then(Value::as_object) {
+                id = string_value(owner_user, &["id"]).unwrap_or_default();
+                name = string_value(owner_user, &["name"]).unwrap_or_default();
+                avatar_url = string_value(owner_user, &["avatar_url"]).unwrap_or_default();
+                email = owner_user
+                    .get("person")
+                    .and_then(Value::as_object)
+                    .and_then(|person| string_value(person, &["email"]))
+                    .unwrap_or_default();
+            }
+        }
+        // `tools/auth/twitch.go`: Helix wraps the profile in a one-element
+        // `data` array, and every mapped field is read from `data[0]`.
+        "twitch" => {
+            id.clear();
+            name.clear();
+            username.clear();
+            avatar_url.clear();
+            email.clear();
+            if let Some(profile) = body.pointer("/data/0").and_then(Value::as_object) {
+                id = string_value(profile, &["id"]).unwrap_or_default();
+                name = string_value(profile, &["display_name"]).unwrap_or_default();
+                username = string_value(profile, &["login"]).unwrap_or_default();
+                avatar_url = string_value(profile, &["profile_image_url"]).unwrap_or_default();
+                email = string_value(profile, &["email"]).unwrap_or_default();
+            }
+        }
+        _ => {}
+    }
+
     // Providers whose user-info payload names the email differently.
     if email.is_empty() {
         match provider {
@@ -911,22 +1036,6 @@ pub(crate) fn map_user_info(provider: &str, body: &Value, token: &TokenResponse)
             "yandex" => email = find(&["default_email"]),
             // X/Twitter returns the confirmed address as `confirmed_email`.
             "twitter" => email = find(&["confirmed_email"]),
-            // Twitch wraps the profile in a one-element `data` array.
-            "twitch" => {
-                if let Some(value) = body.pointer("/data/0/email").and_then(Value::as_str) {
-                    email = value.to_owned();
-                }
-            }
-            // Notion exposes it on the bot owner person object.
-            "notion" => {
-                if let Some(value) = body
-                    .pointer("/bot/owner/user/person/email")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                {
-                    email = value.to_owned();
-                }
-            }
             _ => {}
         }
     }
@@ -1089,19 +1198,22 @@ fn trusted_provider_email(
     }
 }
 
-/// Minimal email-shape check used for Gitee's public email (Go validates it
-/// with `is.EmailFormat` before trusting it, otherwise it fetches `/emails`).
+/// Gitee's public-email check: Go validates the value with `is.EmailFormat`
+/// (`govalidator.IsEmail`) before trusting it, otherwise it fetches `/emails`.
+///
+/// Delegating to the shared validator keeps this byte-compatible with Go:
+/// consecutive dots (`a@b..c`), embedded commas (`a,b@c.d`) and every other
+/// malformed address are rejected instead of only hosting a whitespace check.
 fn looks_like_email(value: &str) -> bool {
-    let Some((local, domain)) = value.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && domain.contains('.')
-        && !value.chars().any(char::is_whitespace)
+    ferrobase_core::settings_validate::is_email(value)
 }
 
 /// `spf13/cast.ToBool` for JSON values.
+///
+/// Go's `ToBool` only understands boolean and numeric scalars plus its string
+/// spellings; slices and maps are not truthy (they fall through to `false`).
+/// Treating a non-empty array/object as `true` would let an unverified payload
+/// such as `{"email_verified": [0]}` pass the provider email trust gate.
 fn truthy(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(value)) => *value,
@@ -1109,32 +1221,375 @@ fn truthy(value: Option<&Value>) -> bool {
         Some(Value::String(value)) => {
             matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True")
         }
-        Some(Value::Array(values)) => !values.is_empty(),
-        Some(Value::Object(values)) => !values.is_empty(),
         _ => false,
     }
 }
 
 /// Decodes the (unverified) `id_token` payload claims.
 ///
-/// PocketBase delegates the verification to `golang.org/x/oauth2` providers;
-/// Ferrobase only reads the claims for the user mapping. The signature is NOT
-/// verified — the token was received over the TLS-protected back channel.
+/// Used only for the generic user mapping (the current provider generation does
+/// not verify the signature for every provider). Microsoft's hardened
+/// `idTokenEmailClaim` path never trusts these claims: it calls
+/// [`verify_microsoft_id_token`] instead.
 fn id_token_claims(token: &TokenResponse) -> Map<String, Value> {
-    let Some(id_token) = token.id_token.as_deref() else {
-        return Map::new();
-    };
-    let mut parts = id_token.split('.');
-    let Some(payload) = parts.nth(1) else {
-        return Map::new();
-    };
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(payload) else {
-        return Map::new();
-    };
-    serde_json::from_slice::<Value>(&decoded)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
+    token
+        .id_token
+        .as_deref()
+        .and_then(decode_jwt_payload)
         .unwrap_or_default()
+}
+
+/// Decodes the payload segment of a compact JWS without verifying it.
+fn decode_jwt_payload(token: &str) -> Option<Map<String, Value>> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Value>(&decoded)
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft `idTokenEmailClaim` (H1)
+// ---------------------------------------------------------------------------
+
+/// Go's `extraIdTokenEmailClaim` key of the Microsoft provider extra map.
+const MICROSOFT_ID_TOKEN_EMAIL_CLAIM: &str = "idTokenEmailClaim";
+/// Go's default `idTokenLeeway` (`tools/auth/oidc.go`): 5 minutes.
+const ID_TOKEN_LEEWAY_SECS: u64 = 300;
+/// Microsoft Entra issuer hosts (v2 and v1 tokens).
+const MICROSOFT_ISSUER_HOSTS: &[&str] = &[
+    "login.microsoftonline.com",
+    "login.windows.net",
+    "sts.windows.net",
+];
+
+/// Microsoft email extraction modes (Go's `extraIdTokenEmailClaim` switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicrosoftEmailClaim {
+    /// `verified_primary_email`, falling back to `email` when `xms_edov` is set.
+    AnyVerified,
+    /// Only the `verified_primary_email` claim.
+    VerifiedPrimaryEmail,
+    /// `email` only when `xms_edov` is truthy.
+    EmailAndXmsEdov,
+    /// The raw `email` claim.
+    Email,
+}
+
+/// Reads Microsoft's `idTokenEmailClaim` extra value.
+///
+/// Returns `None` for an unset or unknown value: Go's `switch` then falls
+/// through to its `default` arm, which reads Graph's mutable `mail` field
+/// (`tools/auth/microsoft.go`).
+fn microsoft_email_claim(provider: &OAuth2Provider) -> Option<MicrosoftEmailClaim> {
+    if provider.name != "microsoft" {
+        return None;
+    }
+    match provider
+        .extra
+        .get(MICROSOFT_ID_TOKEN_EMAIL_CLAIM)?
+        .as_str()?
+    {
+        "any_verified" => Some(MicrosoftEmailClaim::AnyVerified),
+        "verified_primary_email" => Some(MicrosoftEmailClaim::VerifiedPrimaryEmail),
+        "email_and_xms_edov" => Some(MicrosoftEmailClaim::EmailAndXmsEdov),
+        "email" => Some(MicrosoftEmailClaim::Email),
+        _ => None,
+    }
+}
+
+/// Applies the selected Microsoft claim to the verified id_token claims.
+///
+/// Go uses plain `claims[key].(string)` type assertions, so only string values
+/// are accepted (`xms_edov` is additionally passed through `cast.ToBool`).
+fn microsoft_claim_email(claims: &Map<String, Value>, claim: MicrosoftEmailClaim) -> String {
+    let string_claim = |key: &str| {
+        claims
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    match claim {
+        MicrosoftEmailClaim::AnyVerified => {
+            let primary = string_claim("verified_primary_email");
+            if primary.is_empty() {
+                if truthy(claims.get("xms_edov")) {
+                    string_claim("email")
+                } else {
+                    String::new()
+                }
+            } else {
+                primary
+            }
+        }
+        MicrosoftEmailClaim::VerifiedPrimaryEmail => string_claim("verified_primary_email"),
+        MicrosoftEmailClaim::EmailAndXmsEdov => {
+            if truthy(claims.get("xms_edov")) {
+                string_claim("email")
+            } else {
+                String::new()
+            }
+        }
+        MicrosoftEmailClaim::Email => string_claim("email"),
+    }
+}
+
+/// Reads a Go `cast.ToStringSlice`-style extra value (string or array).
+fn extra_string_list(provider: &OAuth2Provider, key: &str) -> Vec<String> {
+    match provider.extra.get(key) {
+        Some(Value::String(value)) if !value.is_empty() => vec![value.clone()],
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Verifies a Microsoft id_token and returns its claims.
+///
+/// Go's Microsoft provider parses the token unverified; Ferrobase hardens the
+/// opt-in `idTokenEmailClaim` path and rejects a token it cannot verify (bad
+/// signature, wrong audience/issuer, expired, missing `kid`/JWKS). The check is
+/// all-or-nothing: a failure is a login error, never a silent email downgrade.
+async fn verify_microsoft_id_token(
+    provider: &OAuth2Provider,
+    token: &TokenResponse,
+) -> Result<Map<String, Value>, String> {
+    let id_token = token
+        .id_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| "microsoft id_token is required by idTokenEmailClaim".to_owned())?;
+
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|error| format!("invalid id_token header: {error}"))?;
+    let algorithm = header.alg;
+    if !matches!(
+        algorithm,
+        jsonwebtoken::Algorithm::RS256
+            | jsonwebtoken::Algorithm::RS384
+            | jsonwebtoken::Algorithm::RS512
+            | jsonwebtoken::Algorithm::ES256
+            | jsonwebtoken::Algorithm::ES384
+    ) {
+        return Err(format!("unsupported id_token algorithm: {algorithm:?}"));
+    }
+
+    let unverified =
+        decode_jwt_payload(id_token).ok_or_else(|| "invalid id_token payload".to_owned())?;
+    let issuer = validate_microsoft_claims(provider, &unverified)?;
+
+    let jwks_url = microsoft_jwks_url(provider, &issuer).await?;
+    let keys = fetch_jwks(&jwks_url).await?;
+
+    let mut validation = jsonwebtoken::Validation::new(algorithm);
+    validation.leeway = ID_TOKEN_LEEWAY_SECS;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.set_audience(&[provider.client_id.as_str()]);
+    validation.set_issuer(&[issuer.as_str()]);
+
+    let mut signing_error = None;
+    for jwk in matching_jwks(&keys, &header, algorithm) {
+        let Ok(key) = decoding_key_from_jwk(jwk) else {
+            continue;
+        };
+        match jsonwebtoken::decode::<Map<String, Value>>(id_token, &key, &validation) {
+            Ok(data) => return Ok(data.claims),
+            Err(error) => signing_error = Some(error),
+        }
+    }
+
+    Err(match signing_error {
+        Some(error) => format!("id_token signature validation failed: {error}"),
+        None => "id_token signature validation failed: no matching JWKS key".to_owned(),
+    })
+}
+
+/// Validates audience, timestamps and issuer and returns the accepted issuer.
+fn validate_microsoft_claims(
+    provider: &OAuth2Provider,
+    claims: &Map<String, Value>,
+) -> Result<String, String> {
+    if provider.client_id.is_empty() {
+        return Err("microsoft provider clientId is required".to_owned());
+    }
+    let audience_ok = match claims.get("aud") {
+        Some(Value::String(audience)) => audience == &provider.client_id,
+        Some(Value::Array(audiences)) => audiences
+            .iter()
+            .any(|audience| audience.as_str() == Some(provider.client_id.as_str())),
+        _ => false,
+    };
+    if !audience_ok {
+        return Err("id_token audience does not match the OAuth2 client id".to_owned());
+    }
+
+    let now = ferrobase_auth::now_unix();
+    let leeway = i64::try_from(ID_TOKEN_LEEWAY_SECS).unwrap_or(0);
+    let timestamp = |key: &str| claims.get(key).and_then(Value::as_i64);
+
+    let expires = timestamp("exp").ok_or_else(|| "id_token is missing exp".to_owned())?;
+    if expires.saturating_add(leeway) < now {
+        return Err("id_token has expired".to_owned());
+    }
+    if let Some(issued_at) = timestamp("iat")
+        && issued_at > now.saturating_add(leeway)
+    {
+        return Err("id_token was issued in the future".to_owned());
+    }
+    if let Some(not_before) = timestamp("nbf")
+        && not_before > now.saturating_add(leeway)
+    {
+        return Err("id_token is not valid yet".to_owned());
+    }
+
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .filter(|issuer| !issuer.is_empty())
+        .ok_or_else(|| "id_token is missing iss".to_owned())?;
+    let configured = extra_string_list(provider, "issuers");
+    let issuer_ok = if configured.is_empty() {
+        url::Url::parse(issuer).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| MICROSOFT_ISSUER_HOSTS.contains(&host))
+        })
+    } else {
+        configured.iter().any(|expected| expected == issuer)
+    };
+    if !issuer_ok {
+        return Err(format!("id_token issuer is not trusted: {issuer}"));
+    }
+
+    Ok(issuer.to_owned())
+}
+
+/// Resolves the JWKS endpoint: an explicit `jwksURL` extra wins, otherwise the
+/// issuer's OIDC discovery document is used.
+async fn microsoft_jwks_url(provider: &OAuth2Provider, issuer: &str) -> Result<String, String> {
+    if let Some(url) = provider
+        .extra
+        .get("jwksURL")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+    {
+        return Ok(url.to_owned());
+    }
+
+    let discovery_url = microsoft_discovery_url(issuer)?;
+    let response = ReqwestOAuth2Client::http()
+        .get(&discovery_url)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| format!("OIDC discovery request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("OIDC discovery returned {}", response.status()));
+    }
+    let document: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("invalid OIDC discovery document: {error}"))?;
+    document
+        .get("jwks_uri")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "OIDC discovery document has no jwks_uri".to_owned())
+}
+
+/// Builds the OIDC discovery URL for a Microsoft issuer.
+fn microsoft_discovery_url(issuer: &str) -> Result<String, String> {
+    let url = url::Url::parse(issuer).map_err(|error| format!("invalid issuer: {error}"))?;
+    if url.host_str() == Some("sts.windows.net") {
+        // v1 issuers do not host a discovery document; the v2 metadata for the
+        // same tenant validates both v1 and v2 signing keys.
+        let tenant = url
+            .path_segments()
+            .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
+            .unwrap_or("common");
+        return Ok(format!(
+            "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration"
+        ));
+    }
+    Ok(format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    ))
+}
+
+/// Fetches and decodes a JWKS document's `keys` array.
+async fn fetch_jwks(url: &str) -> Result<Vec<Value>, String> {
+    let response = ReqwestOAuth2Client::http()
+        .get(url)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| format!("JWKS request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("JWKS endpoint returned {}", response.status()));
+    }
+    let document: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("invalid JWKS document: {error}"))?;
+    document
+        .get("keys")
+        .and_then(Value::as_array)
+        .filter(|keys| !keys.is_empty())
+        .cloned()
+        .ok_or_else(|| "JWKS document has no keys".to_owned())
+}
+
+/// Narrows the JWKS to keys usable for the token header (kid/use/alg/kty).
+fn matching_jwks<'a>(
+    keys: &'a [Value],
+    header: &jsonwebtoken::Header,
+    algorithm: jsonwebtoken::Algorithm,
+) -> Vec<&'a Value> {
+    let algorithm_name = format!("{algorithm:?}");
+    keys.iter()
+        .filter(|jwk| {
+            jwk.get("use")
+                .and_then(Value::as_str)
+                .is_none_or(|usage| usage == "sig")
+                && jwk
+                    .get("alg")
+                    .and_then(Value::as_str)
+                    .is_none_or(|alg| alg == algorithm_name)
+                && jwk
+                    .get("kid")
+                    .and_then(Value::as_str)
+                    .zip(header.kid.as_deref())
+                    .is_none_or(|(actual, expected)| actual == expected)
+        })
+        .collect()
+}
+
+/// Builds a `jsonwebtoken` verification key from a JWK (RSA or EC).
+fn decoding_key_from_jwk(jwk: &Value) -> Result<jsonwebtoken::DecodingKey, String> {
+    let field = |name: &str| {
+        jwk.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("JWK is missing {name}"))
+    };
+    match jwk.get("kty").and_then(Value::as_str) {
+        Some("RSA") => jsonwebtoken::DecodingKey::from_rsa_components(field("n")?, field("e")?)
+            .map_err(|error| format!("invalid RSA JWK: {error}")),
+        Some("EC") => jsonwebtoken::DecodingKey::from_ec_components(field("x")?, field("y")?)
+            .map_err(|error| format!("invalid EC JWK: {error}")),
+        other => Err(format!("unsupported JWK key type: {other:?}")),
+    }
 }
 
 fn token_expiry(token: &TokenResponse) -> Option<String> {
@@ -1428,6 +1883,9 @@ pub(crate) async fn with_oauth2(
         ferrobase_auth::mfa::MFA_METHOD_OAUTH2,
         mfa_id.as_deref(),
         internal_auth.as_ref(),
+        // Go's `checkMFA` reads `e.RequestInfo()`: the `oauth2` context and the
+        // request body/headers/query must be visible to the MFA rule.
+        Some(&request_info),
     )
     .await
     {
@@ -2178,12 +2636,40 @@ mod tests {
         client: Option<OAuth2ClientHandle>,
         avatar_options: Option<SafeFileOptions>,
     ) -> (StatusCode, Option<Value>, Option<String>) {
-        let mut request = HttpRequest::builder()
+        send_ext_headers(
+            router,
+            method,
+            uri,
+            content_type,
+            body,
+            client,
+            avatar_options,
+            &[],
+        )
+        .await
+    }
+
+    /// Like [`send_ext`], with additional request headers (for `@request.headers`
+    /// MFA-rule tests).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_ext_headers(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        content_type: &str,
+        body: &str,
+        client: Option<OAuth2ClientHandle>,
+        avatar_options: Option<SafeFileOptions>,
+        extra_headers: &[(&str, &str)],
+    ) -> (StatusCode, Option<Value>, Option<String>) {
+        let mut builder = HttpRequest::builder()
             .method(method)
             .uri(uri)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::from(body.to_owned()))
-            .unwrap();
+            .header(header::CONTENT_TYPE, content_type);
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = builder.body(Body::from(body.to_owned())).unwrap();
         if let Some(client) = client {
             request.extensions_mut().insert(client);
         }
@@ -2228,17 +2714,22 @@ mod tests {
     /// Enables MFA on the `users` collection (password + OAuth2 are already
     /// enabled, satisfying PocketBase's ">= 2 auth methods" rule).
     async fn enable_users_mfa(app: &App) {
+        set_users_mfa_rule(app, "").await;
+    }
+
+    /// Enables MFA with an explicit `mfa.rule` (Go evaluates it with the real
+    /// `RequestInfo`, so `@request.context`/`@request.headers.*` work).
+    async fn set_users_mfa_rule(app: &App, rule: &str) {
         let mut collection = (*app.collection("users").expect("users")).clone();
         let old = collection.clone();
-        collection
-            .options
-            .as_auth_mut()
-            .expect("auth options")
-            .mfa
-            .enabled = true;
+        {
+            let options = collection.options.as_auth_mut().expect("auth options");
+            options.mfa.enabled = true;
+            options.mfa.rule = rule.to_owned();
+        }
         app.save_collection(&mut collection, Some(&old))
             .await
-            .expect("enable mfa");
+            .expect("set mfa rule");
     }
 
     /// Seeds an auth record with a known password (bypassing the create API,
@@ -4160,6 +4651,927 @@ mod tests {
         assert_eq!(
             user.email, "",
             "an unverified Gitea primary email must not be trusted"
+        );
+    }
+
+    // -- second-round findings: provider identity + hardened id_token ----
+
+    /// Test RSA key (RS256) used only to sign mock Microsoft id_tokens.
+    const MICROSOFT_TEST_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCg3+8MWUjEpWTi
+bMxHuHFEj8X5suwA1681lKQc+BmpmB0AV8o8Dtd/8qpFoVH8D6H8Zp9ymorsdMpa
+MkEz+PDpebwcbSRLQrGBmha7N//7pdSwLQyxNa+IMC8rzQieGAT14XIFlEBTBcei
+l3fwfONZvHwKnlY1iTfF8JdgcXq1dgAvA8hAWlcpz8azhfkjRxINjv+ILVtJSz7T
+7E5cA4NetvnSNsaRN17lJse440pRb+zO9vQEeQqulq8OUxEY11a7a4uqTRPwM+yz
+lH+Mvgo3yOzC1/mbIziRITBQWihZ/dG+FVU6VsytyRzQgE5E9PeaOjvdme4x4HmR
+CF+NRdkbAgMBAAECggEAGwWCIZDdqCofx+h+Z42TePCtUEO9YGbaByXwau1BYjsq
+o+QbE/tqNxOLhiaSnsQBcWPLZHSQ4Sa81mmaiiBGVvEbp6qtbfbF2f8H0mqVlK9G
+ClGG0D00PqvZQIIv8F4YdzRm8oj0RP2zipvmiX5wsaH3M9FkqZlixNykkI5/Dft/
+z0ACEmL4gZx3H1CHOKIsOMlv7v3tB+mA0hUtrtDBJ3fMKdp8ZpojG6hhRM8K96I6
+sXqxjBDDu2pUfjc/SKxZoEYy5IkmJYdpetzSXFLzWN6fjBKVLo97FUUbCxXb3upO
+ylj1nFkMnf0y6ngjiFdm44MkqAGMN5jXZtUnNxPYAQKBgQDT8erRvFWEkPsIN64D
+s/KkmR4JAETZnjm1Y8fGGEm+MU/BmHBiZJSnqJbuSoiJQ1M0LTYmAQtPLaE3585A
+c5WcugOvxQJCr4/7nlORgc3B42tc1RBN1k7udmJopKET9rkq7Kvnbt3dAWUO/iJJ
+NpC2ppcJT9VtuHTjvMp9A/OarQKBgQDCUHNZzxB57qs9F/Habl39MzGBICTgycze
+YL9UFCJUPfBwAFFonTpNzKq2JcoD4GjyOFNWyVQQDsV3sicbEOSmXPHU8seXm9wm
+nIyHgSQC2GmlQvCScKC3Y6vLwmZQLwgNx46jn/f7ye4UV1HJgpo5oMyuktUl19By
+HZ/KcCJD5wKBgQCFw37iVCzc9+uXahzHdYDEZWbRY3wQpI3jb1AcNCQGh3TAyIbV
+colnrz1is2OszfLrUUWFgs8yb6f6crB3ePuJ6NR+0KX2lHsY4Pn5MaU8o12VP1uE
+5Kb4VXsSdCS9Rs/iyXBNJmmcHE89wSK+dlOrE0TruZkIIIyVVwetExtiGQKBgEGj
+X3PE6HHn11xJzF7WzVUMh/pwW0S7pkKwN7E1I+uFCMUstlM6WUmSi1AAL99jXNAF
+itFULNtHwhiOy3rvF+3Ck8Y1RIrIEXPRif7z9rAnXnh+xjkRZpjMSGoJ/vmzCWtu
+L5bCIMijC5M/c9c4ENTKppmJ7ApefoEt1J5Thp+dAoGAIHuLwv0lTs8UaKM+KUIC
+n1uYUZwb5wYLM9aJB617XQCHwvV7KHePDI3dQCxdRY65JVORnr1VMxa0o3/iGBQl
+CU6BcuuUskg1r3hGWozGbtq8PlXdHeDGNeSFLNgMKhT7eQ3+dz5JvmYa2jRX7cYt
+xBIxbnKQPneuNsgnbv68Jhc=
+-----END PRIVATE KEY-----"#;
+
+    const MICROSOFT_TEST_JWK_N: &str = "AKDf7wxZSMSlZOJszEe4cUSPxfmy7ADXrzWUpBz4GamYHQBXyjwO13_yqkWhUfwPofxmn3Kaiux0yloyQTP48Ol5vBxtJEtCsYGaFrs3__ul1LAtDLE1r4gwLyvNCJ4YBPXhcgWUQFMFx6KXd_B841m8fAqeVjWJN8Xwl2BxerV2AC8DyEBaVynPxrOF-SNHEg2O_4gtW0lLPtPsTlwDg162-dI2xpE3XuUmx7jjSlFv7M729AR5Cq6Wrw5TERjXVrtri6pNE_Az7LOUf4y-CjfI7MLX-ZsjOJEhMFBaKFn90b4VVTpWzK3JHNCATkT095o6O92Z7jHgeZEIX41F2Rs";
+    const MICROSOFT_TEST_JWK_E: &str = "AQAB";
+    const MICROSOFT_TEST_KID: &str = "test-key-1";
+
+    /// Spawns a local mock provider server, exposing its base URL to the route
+    /// builders (the JWKS/discovery documents reference it).
+    async fn spawn_mock_provider<F>(build: F) -> String
+    where
+        F: FnOnce(String) -> axum::Router,
+    {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock provider");
+        let address = listener.local_addr().expect("mock provider address");
+        let base = format!("http://{address}");
+        let router = build(base.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        base
+    }
+
+    fn microsoft_jwks() -> Value {
+        json!({
+            "keys": [{
+                "kty": "RSA",
+                "use": "sig",
+                "alg": "RS256",
+                "kid": MICROSOFT_TEST_KID,
+                "n": MICROSOFT_TEST_JWK_N,
+                "e": MICROSOFT_TEST_JWK_E,
+            }]
+        })
+    }
+
+    fn sign_microsoft_id_token(claims: &Value) -> String {
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(MICROSOFT_TEST_PRIVATE_KEY.as_bytes())
+            .expect("test RSA key");
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(MICROSOFT_TEST_KID.to_owned());
+        jsonwebtoken::encode(&header, claims, &key).expect("sign id_token")
+    }
+
+    fn microsoft_claims(client_id: &str, issuer: &str, extra: Value) -> Value {
+        let now = ferrobase_auth::now_unix();
+        let mut claims = json!({
+            "iss": issuer,
+            "aud": client_id,
+            "sub": "microsoft-sub-1",
+            "exp": now + 3600,
+            "iat": now,
+        });
+        if let (Some(claims), Value::Object(extra)) = (claims.as_object_mut(), extra) {
+            for (key, value) in extra {
+                claims.insert(key, value);
+            }
+        }
+        claims
+    }
+
+    fn microsoft_config(base: &str, extra: Value) -> OAuth2ProviderConfig {
+        OAuth2ProviderConfig {
+            pkce: None,
+            name: "microsoft".to_owned(),
+            client_id: "client-id".to_owned(),
+            client_secret: "client-secret".to_owned(),
+            auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".to_owned(),
+            token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_owned(),
+            user_info_url: format!("{base}/graph/me"),
+            display_name: String::new(),
+            extra: extra.as_object().cloned(),
+        }
+    }
+
+    /// H1: every `idTokenEmailClaim` enum value selects the documented claim,
+    /// and no value ever falls back to Graph's mutable `mail`.
+    #[tokio::test]
+    async fn microsoft_id_token_email_claim_modes_use_verified_claims() {
+        let issuer = "https://login.microsoftonline.com/tenant-id/v2.0";
+        let base = spawn_mock_provider(|base| {
+            let jwks_url = format!("{base}/jwks");
+            axum::Router::new()
+                .route(
+                    "/graph/me",
+                    get(|| async {
+                        axum::Json(json!({
+                            "id": "graph-id",
+                            "displayName": "Graph User",
+                            // Graph's mutable mail: must never be used when hardened.
+                            "mail": "graph@contoso.com",
+                        }))
+                    }),
+                )
+                .route("/jwks", get(|| async { axum::Json(microsoft_jwks()) }))
+                .route(
+                    "/discovery/.well-known/openid-configuration",
+                    get(move || {
+                        let jwks_url = jwks_url.clone();
+                        async move { axum::Json(json!({ "jwks_uri": jwks_url })) }
+                    }),
+                )
+        })
+        .await;
+
+        let client = ReqwestOAuth2Client;
+        let token_for = |claims: Value| TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_microsoft_id_token(&claims)),
+            ..TokenResponse::default()
+        };
+
+        // verified_primary_email wins over the raw email claim.
+        let provider = provider_from_config(&microsoft_config(
+            &base,
+            json!({
+                "idTokenEmailClaim": "verified_primary_email",
+                "jwksURL": format!("{base}/jwks"),
+            }),
+        ))
+        .expect("microsoft provider");
+        assert!(
+            provider.scopes.iter().any(|scope| scope == "openid"),
+            "idTokenEmailClaim must request the openid scope (Go SetExtra)"
+        );
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({
+                "verified_primary_email": "primary@contoso.com",
+                "email": "other@contoso.com",
+            }),
+        );
+        let user = client
+            .fetch_user(&provider, &token_for(claims))
+            .await
+            .expect("verified_primary_email");
+        assert_eq!(user.id, "graph-id");
+        assert_eq!(user.email, "primary@contoso.com");
+        assert_ne!(user.email, "graph@contoso.com");
+
+        // `email` uses the raw claim, not Graph mail.
+        let provider = provider_from_config(&microsoft_config(
+            &base,
+            json!({"idTokenEmailClaim": "email", "jwksURL": format!("{base}/jwks")}),
+        ))
+        .expect("microsoft provider");
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({
+                "verified_primary_email": "primary@contoso.com",
+                "email": "claim@contoso.com",
+            }),
+        );
+        let user = client
+            .fetch_user(&provider, &token_for(claims))
+            .await
+            .expect("email");
+        assert_eq!(user.email, "claim@contoso.com");
+
+        // `email_and_xms_edov` requires a truthy `xms_edov`.
+        let provider = provider_from_config(&microsoft_config(
+            &base,
+            json!({
+                "idTokenEmailClaim": "email_and_xms_edov",
+                "jwksURL": format!("{base}/jwks"),
+            }),
+        ))
+        .expect("microsoft provider");
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "edov@contoso.com", "xms_edov": false}),
+        );
+        let user = client
+            .fetch_user(&provider, &token_for(claims))
+            .await
+            .expect("email_and_xms_edov false");
+        assert_eq!(
+            user.email, "",
+            "xms_edov=false must not expose the email claim"
+        );
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "edov@contoso.com", "xms_edov": true}),
+        );
+        let user = client
+            .fetch_user(&provider, &token_for(claims))
+            .await
+            .expect("email_and_xms_edov true");
+        assert_eq!(user.email, "edov@contoso.com");
+
+        // `any_verified` prefers verified_primary_email and falls back to a
+        // verified `email` claim.
+        let provider = provider_from_config(&microsoft_config(
+            &base,
+            json!({
+                "idTokenEmailClaim": "any_verified",
+                "jwksURL": format!("{base}/jwks"),
+            }),
+        ))
+        .expect("microsoft provider");
+        let claims = microsoft_claims(
+            "client-id",
+            issuer,
+            json!({"email": "fallback@contoso.com", "xms_edov": true}),
+        );
+        let user = client
+            .fetch_user(&provider, &token_for(claims))
+            .await
+            .expect("any_verified fallback");
+        assert_eq!(user.email, "fallback@contoso.com");
+
+        // Default/unknown values keep Go's behavior: Graph `mail`.
+        for extra in [json!({}), json!({"idTokenEmailClaim": "typo_value"})] {
+            let provider = provider_from_config(&microsoft_config(&base, extra)).expect("provider");
+            let user = client
+                .fetch_user(
+                    &provider,
+                    &TokenResponse {
+                        access_token: "access".to_owned(),
+                        ..TokenResponse::default()
+                    },
+                )
+                .await
+                .expect("graph default");
+            assert_eq!(
+                user.email, "graph@contoso.com",
+                "the Go default arm reads Graph mail"
+            );
+        }
+    }
+
+    /// H1: a hardened login fails closed on an unverifiable id_token and never
+    /// downgrades to Graph mail. Also exercises issuer/OIDC discovery.
+    #[tokio::test]
+    async fn microsoft_hardened_login_fails_closed() {
+        let base = spawn_mock_provider(|base| {
+            let jwks_url = format!("{base}/jwks");
+            axum::Router::new()
+                .route(
+                    "/graph/me",
+                    get(|| async {
+                        axum::Json(json!({
+                            "id": "graph-id",
+                            "mail": "graph@contoso.com",
+                        }))
+                    }),
+                )
+                .route("/jwks", get(|| async { axum::Json(microsoft_jwks()) }))
+                .route(
+                    "/tenant/v2.0/.well-known/openid-configuration",
+                    get(move || {
+                        let jwks_url = jwks_url.clone();
+                        async move { axum::Json(json!({ "jwks_uri": jwks_url })) }
+                    }),
+                )
+        })
+        .await;
+
+        let client = ReqwestOAuth2Client;
+        let issuer = format!("{base}/tenant/v2.0");
+        let make_provider = || {
+            provider_from_config(&microsoft_config(
+                &base,
+                json!({
+                    "idTokenEmailClaim": "verified_primary_email",
+                    "issuers": [issuer.clone()],
+                }),
+            ))
+            .expect("microsoft provider")
+        };
+
+        // Valid token via OIDC discovery.
+        let claims = microsoft_claims(
+            "client-id",
+            &issuer,
+            json!({"verified_primary_email": "primary@contoso.com"}),
+        );
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            id_token: Some(sign_microsoft_id_token(&claims)),
+            ..TokenResponse::default()
+        };
+        let user = client
+            .fetch_user(&make_provider(), &token)
+            .await
+            .expect("discovery verification");
+        assert_eq!(user.email, "primary@contoso.com");
+
+        // Missing id_token.
+        let error = client
+            .fetch_user(&make_provider(), &TokenResponse::default())
+            .await
+            .expect_err("missing id_token must fail");
+        assert!(error.contains("id_token"), "{error}");
+
+        // Tampered signature.
+        let mut tampered = token.clone();
+        let id_token = tampered.id_token.clone().expect("id_token");
+        let (body, signature) = id_token.rsplit_once('.').expect("jwt segments");
+        let flipped = if signature.starts_with('A') { 'B' } else { 'A' };
+        tampered.id_token = Some(format!("{body}.{flipped}{}", &signature[1..]));
+        let error = client
+            .fetch_user(&make_provider(), &tampered)
+            .await
+            .expect_err("tampered signature must fail");
+        assert!(error.contains("signature"), "{error}");
+
+        // Wrong audience.
+        let claims = microsoft_claims(
+            "someone-else",
+            &issuer,
+            json!({"verified_primary_email": "primary@contoso.com"}),
+        );
+        let error = client
+            .fetch_user(
+                &make_provider(),
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    id_token: Some(sign_microsoft_id_token(&claims)),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect_err("wrong audience must fail");
+        assert!(error.contains("audience"), "{error}");
+
+        // Expired token.
+        let mut claims = microsoft_claims(
+            "client-id",
+            &issuer,
+            json!({"verified_primary_email": "primary@contoso.com"}),
+        );
+        claims["exp"] = json!(1);
+        claims["iat"] = json!(1);
+        let error = client
+            .fetch_user(
+                &make_provider(),
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    id_token: Some(sign_microsoft_id_token(&claims)),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect_err("expired token must fail");
+        assert!(error.contains("expired"), "{error}");
+
+        // Untrusted issuer (no `issuers` override and a non-Microsoft host).
+        let provider = provider_from_config(&microsoft_config(
+            &base,
+            json!({
+                "idTokenEmailClaim": "verified_primary_email",
+                "jwksURL": format!("{base}/jwks"),
+            }),
+        ))
+        .expect("provider");
+        let claims = microsoft_claims(
+            "client-id",
+            "https://evil.example.com/v2.0",
+            json!({"verified_primary_email": "primary@contoso.com"}),
+        );
+        let error = client
+            .fetch_user(
+                &provider,
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    id_token: Some(sign_microsoft_id_token(&claims)),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect_err("untrusted issuer must fail");
+        assert!(error.contains("issuer"), "{error}");
+
+        // A verified token without the selected claim yields *no* email rather
+        // than falling back to Graph mail.
+        let claims = microsoft_claims(
+            "client-id",
+            &issuer,
+            json!({"email": "unverified@contoso.com"}),
+        );
+        let user = client
+            .fetch_user(
+                &make_provider(),
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    id_token: Some(sign_microsoft_id_token(&claims)),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect("verified token");
+        assert_eq!(
+            user.email, "",
+            "a hardened provider must never use Graph mail as a fallback"
+        );
+    }
+
+    /// H2: Notion's external id is `bot.owner.user.id`, not the top-level bot
+    /// id, and the name/avatar/email come from the same nested object.
+    #[tokio::test]
+    async fn notion_maps_bot_owner_user_identity() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new().route(
+                "/users/me",
+                get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("notion-version")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("2022-06-28"),
+                        "the Notion-Version header is mandatory"
+                    );
+                    axum::Json(json!({
+                        "object": "user",
+                        // The bot's own id: wrong identity for the external auth.
+                        "id": "bot-id-0001",
+                        "name": "Bot Name",
+                        "avatar_url": "https://img.example.com/bot.png",
+                        "type": "bot",
+                        "person": {"email": "bot@example.com"},
+                        "bot": {
+                            "owner": {
+                                "type": "user",
+                                "user": {
+                                    "object": "user",
+                                    "id": "owner-id-9999",
+                                    "name": "Owner Name",
+                                    "avatar_url": "https://img.example.com/owner.png",
+                                    "type": "person",
+                                    "person": {"email": "owner@example.com"},
+                                }
+                            },
+                            "workspace_name": "Test Workspace",
+                        },
+                        "request_id": "req-1",
+                    }))
+                }),
+            )
+        })
+        .await;
+
+        let mut config = github_config();
+        config.name = "notion".to_owned();
+        config.user_info_url = format!("{base}/users/me");
+        let provider = provider_from_config(&config).expect("notion provider");
+        let user = ReqwestOAuth2Client
+            .fetch_user(
+                &provider,
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect("notion fetch_user");
+
+        assert_eq!(user.id, "owner-id-9999");
+        assert_ne!(user.id, "bot-id-0001");
+        assert_eq!(user.name, "Owner Name");
+        assert_eq!(user.email, "owner@example.com");
+        assert_eq!(user.avatar_url, "https://img.example.com/owner.png");
+        assert_eq!(user.raw_user["id"], json!("bot-id-0001"));
+    }
+
+    /// H3: Twitch's Helix payload is `{"data":[{...}]}`; `fetch_user` must map
+    /// `data[0]` (id/email/...) and error on an empty `data` array.
+    #[tokio::test]
+    async fn twitch_fetch_user_reads_data_array() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/helix/users",
+                    get(|headers: axum::http::HeaderMap| async move {
+                        assert_eq!(
+                            headers
+                                .get("client-id")
+                                .and_then(|value| value.to_str().ok()),
+                            Some("client-id"),
+                            "the Twitch Client-Id header is mandatory"
+                        );
+                        axum::Json(json!({
+                            "data": [{
+                                "id": "44322889",
+                                "login": "dallas",
+                                "display_name": "Dallas",
+                                "type": "",
+                                "broadcaster_type": "partner",
+                                "description": "Welcome to Dallas' channel",
+                                "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/dallas.png",
+                                "offline_image_url": "",
+                                "view_count": 100,
+                                "created_at": "2013-06-03T19:12:02Z",
+                                "email": "dallas@example.com",
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/helix/empty",
+                    get(|| async { axum::Json(json!({"data": []})) }),
+                )
+        })
+        .await;
+
+        let mut config = github_config();
+        config.name = "twitch".to_owned();
+        config.user_info_url = format!("{base}/helix/users");
+        let provider = provider_from_config(&config).expect("twitch provider");
+        let user = ReqwestOAuth2Client
+            .fetch_user(
+                &provider,
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect("twitch fetch_user");
+
+        assert_eq!(user.id, "44322889");
+        assert_eq!(user.name, "Dallas");
+        assert_eq!(user.username, "dallas");
+        assert_eq!(user.email, "dallas@example.com");
+        assert_eq!(
+            user.avatar_url,
+            "https://static-cdn.jtvnw.net/jtv_user_pictures/dallas.png"
+        );
+
+        config.user_info_url = format!("{base}/helix/empty");
+        let provider = provider_from_config(&config).expect("twitch provider");
+        let error = ReqwestOAuth2Client
+            .fetch_user(
+                &provider,
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect_err("empty Twitch data must fail");
+        assert!(error.contains("AuthUser data"), "{error}");
+    }
+
+    /// L5: `spf13/cast.ToBool` does not treat arrays/objects as truthy.
+    #[test]
+    fn truthy_only_accepts_scalars() {
+        assert!(truthy(Some(&json!(true))));
+        assert!(truthy(Some(&json!(1))));
+        assert!(truthy(Some(&json!("1"))));
+        assert!(truthy(Some(&json!("true"))));
+        assert!(!truthy(Some(&json!(false))));
+        assert!(!truthy(Some(&json!(0))));
+        assert!(!truthy(Some(&json!("0"))));
+        assert!(!truthy(Some(&json!([]))));
+        assert!(!truthy(Some(&json!([true]))));
+        assert!(!truthy(Some(&json!({}))));
+        assert!(!truthy(Some(&json!({"a": true}))));
+        assert!(!truthy(None));
+
+        // The trust gate must not accept `{"email_verified": [true]}`.
+        let body = json!({"sub": "1", "email": "a@example.com", "email_verified": [true]});
+        assert_eq!(
+            map_user_info("oidc", &body, &TokenResponse::default()).email,
+            ""
+        );
+    }
+
+    /// L6: Gitee's public email uses Go's `is.EmailFormat` validator.
+    #[test]
+    fn gitee_email_format_matches_go() {
+        for invalid in ["a@b..c", "a,b@c.d", "a@b", "@b.c", "a@.c", "a b@c.d"] {
+            assert!(!looks_like_email(invalid), "{invalid} must be rejected");
+            assert_eq!(
+                map_user_info(
+                    "gitee",
+                    &json!({"id": 1, "email": invalid}),
+                    &TokenResponse::default()
+                )
+                .email,
+                "",
+                "{invalid} must not be trusted"
+            );
+        }
+        assert!(looks_like_email("a@b.c"));
+        assert_eq!(
+            map_user_info(
+                "gitee",
+                &json!({"id": 1, "email": "a@b.c"}),
+                &TokenResponse::default()
+            )
+            .email,
+            "a@b.c"
+        );
+    }
+
+    /// L7: `/emails` transport/JSON failures fail the login like Go's
+    /// `FetchAuthUser`; the explicitly ignored statuses stay optional. Bitbucket
+    /// also rejects non-active accounts before any email request.
+    #[tokio::test]
+    async fn provider_email_endpoint_failures_match_go() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/github/user",
+                    get(|| async { axum::Json(json!({"id": 1, "login": "u"})) }),
+                )
+                .route(
+                    "/github/user/emails",
+                    get(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(header::CONTENT_TYPE, "text/html")],
+                            "<html>500</html>",
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/github-scope/user",
+                    get(|| async { axum::Json(json!({"id": 1, "login": "u"})) }),
+                )
+                .route(
+                    "/github-scope/user/emails",
+                    get(|| async { StatusCode::NOT_FOUND.into_response() }),
+                )
+                .route(
+                    "/github-empty-500/user",
+                    get(|| async { axum::Json(json!({"id": 1, "login": "u"})) }),
+                )
+                .route(
+                    "/github-empty-500/user/emails",
+                    get(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            "[]",
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/bitbucket/user",
+                    get(|| async {
+                        axum::Json(json!({
+                            "uuid": "{uuid}",
+                            "username": "bb",
+                            "account_status": "active",
+                        }))
+                    }),
+                )
+                .route(
+                    "/bitbucket/user/emails",
+                    get(|| async { StatusCode::INTERNAL_SERVER_ERROR.into_response() }),
+                )
+                .route(
+                    "/bitbucket-inactive/user",
+                    get(|| async {
+                        axum::Json(json!({
+                            "uuid": "{uuid}",
+                            "username": "bb",
+                            "account_status": "disabled",
+                        }))
+                    }),
+                )
+                .route(
+                    "/gitee/user",
+                    get(|| async { axum::Json(json!({"id": 1, "login": "g", "email": "a@b..c"})) }),
+                )
+                .route(
+                    "/gitee/user/emails",
+                    get(|| async {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"email":"private@user.noreply.gitee.com"}"#,
+                        )
+                            .into_response()
+                    }),
+                )
+        })
+        .await;
+
+        let token = TokenResponse {
+            access_token: "access".to_owned(),
+            ..TokenResponse::default()
+        };
+        let fetch = |name: &str, path: &str| {
+            let mut config = github_config();
+            config.name = name.to_owned();
+            config.user_info_url = format!("{base}{path}");
+            let provider = provider_from_config(&config).expect("provider");
+            let token = token.clone();
+            async move { ReqwestOAuth2Client.fetch_user(&provider, &token).await }
+        };
+
+        // GitHub: 500 HTML is a JSON failure -> login error.
+        assert!(fetch("github", "/github/user").await.is_err());
+        // GitHub: the ignored insufficient-scope status stays optional.
+        let user = fetch("github", "/github-scope/user")
+            .await
+            .expect("404 is ignored");
+        assert_eq!(user.email, "");
+        // GitHub: a 500 that still parses as an empty array yields no email.
+        let user = fetch("github", "/github-empty-500/user")
+            .await
+            .expect("parseable 500");
+        assert_eq!(user.email, "");
+        // Bitbucket: >=400 is ignored, and an active account proceeds.
+        let user = fetch("bitbucket", "/bitbucket/user")
+            .await
+            .expect("bitbucket active");
+        assert_eq!(user.email, "");
+        // Bitbucket: non-active accounts are rejected before `/emails`.
+        let error = fetch("bitbucket", "/bitbucket-inactive/user")
+            .await
+            .expect_err("inactive bitbucket account");
+        assert!(error.contains("not active"), "{error}");
+        // Gitee: the invalid public email is rejected and a non-JSON `/emails`
+        // body is ignored (Go's "keep email private" branch).
+        let user = fetch("gitee", "/gitee/user").await.expect("gitee");
+        assert_eq!(user.email, "");
+
+        // A transport failure on `/emails` is a login error (Go returns it).
+        let error = fetch_verified_primary_email(
+            ReqwestOAuth2Client::http(),
+            "http://127.0.0.1:1/emails",
+            "access",
+            EmailListStyle::VerifiedPrimaryArray,
+        )
+        .await
+        .expect_err("network failure");
+        assert!(!error.is_empty());
+    }
+
+    // -- H4: MFA rule request context/headers ----------------------------
+
+    /// H4: `@request.context` must resolve during MFA rule evaluation. A rule
+    /// that matches only `oauth2` requires MFA for the OAuth2 flow and must not
+    /// require it for password auth (Go's `wantsMFA` uses `e.RequestInfo()`).
+    #[tokio::test]
+    async fn mfa_rule_sees_request_context() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        set_users_mfa_rule(&app, r#"@request.context = "oauth2""#).await;
+        seed_user(&app, "mfa-context-01", "ctx@example.com", "secret1234").await;
+
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("provider-ctx", "ctx@example.com", "Ctx User")),
+            ..MockState::default()
+        });
+
+        // OAuth2 request context -> rule matches -> second factor required.
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-ctx"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        let body = body.expect("mfa body");
+        assert!(
+            body["mfaId"].as_str().is_some_and(|id| !id.is_empty()),
+            "{body:?}"
+        );
+
+        // Password request context -> rule does not match -> no MFA.
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &json!({"identity": "ctx@example.com", "password": "secret1234"}).to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert!(
+            body.expect("auth body")["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+    }
+
+    /// H4: `@request.headers.*` must resolve during MFA rule evaluation. The
+    /// header only forces MFA when the client actually sends it.
+    #[tokio::test]
+    async fn mfa_rule_sees_request_headers() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        set_users_mfa_rule(&app, r#"@request.headers.x_mfa = "required""#).await;
+        seed_user(&app, "mfa-header-01", "hdr@example.com", "secret1234").await;
+        let credentials =
+            json!({"identity": "hdr@example.com", "password": "secret1234"}).to_string();
+
+        // No header -> rule false -> login succeeds without MFA.
+        let (status, body, _) = send_ext_headers(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &credentials,
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        // X-MFA header -> normalized to `x_mfa` -> rule true -> 401 mfaId.
+        let (status, body, _) = send_ext_headers(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &credentials,
+            None,
+            None,
+            &[("X-MFA", "required")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        assert!(
+            body.expect("mfa body")["mfaId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+
+        // The same rule must also gate the OAuth2 login when the header is set.
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("provider-hdr", "hdr@example.com", "Hdr User")),
+            ..MockState::default()
+        });
+        let (status, body, _) = send_ext_headers(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-hdr"),
+            Some(mock_client(&state)),
+            None,
+            &[("X-MFA", "required")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        assert!(
+            body.expect("mfa body")["mfaId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+    }
+
+    /// H4 regression: an MFA rule that references the body/query still works for
+    /// the password flow (the request body is bound before the rule runs).
+    #[tokio::test]
+    async fn mfa_rule_sees_request_body() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        set_users_mfa_rule(&app, r#"@request.body.identity != """#).await;
+        seed_user(&app, "mfa-body-01", "body@example.com", "secret1234").await;
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-password",
+            "application/json",
+            &json!({"identity": "body@example.com", "password": "secret1234"}).to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        assert!(
+            body.expect("mfa body")["mfaId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
         );
     }
 }
