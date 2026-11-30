@@ -649,6 +649,28 @@ pub(crate) async fn update_record_internal(
     }
 }
 
+/// Reports whether a record exists, used by the batch `PUT .../records` upsert
+/// action to mirror PocketBase's `FindRecordById` probe.
+///
+/// Database errors are reported as "not found" because Go treats any lookup
+/// error as the create branch.
+pub(crate) async fn record_exists(app: &App, collection: &Collection, id: &str) -> bool {
+    let table = quote_identifier(&collection.name);
+    let sql = format!("SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1");
+    let id = id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(&sql, [id], |_| Ok(()))
+                .map(|_| true)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    other => Err(other),
+                })
+        })
+        .await
+        .unwrap_or(false)
+}
+
 async fn delete(
     State(app): State<Arc<App>>,
     collection: Arc<Collection>,

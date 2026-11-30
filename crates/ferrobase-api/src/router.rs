@@ -146,6 +146,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/collections/{collection}/records/{id}",
             any(crate::records::item),
         )
+        .route("/api/batch", any(crate::batch::dispatch))
         .fallback(not_found)
         .with_state(app.clone())
         .merge(ui)

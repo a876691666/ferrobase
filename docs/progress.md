@@ -402,3 +402,27 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verification: `cargo test -p ferrobase-api` (125 tests),
   `cargo test --workspace`, `cargo check -p ferrobase-cli`,
   `cargo fmt --all --check`.
+
+## 2026-11-30 — batch API
+
+- Implemented `POST /api/batch` (`ferrobase-api::batch`) against
+  `apis/batch.go`: superuser-or-guest route (no auth middleware), the four
+  record actions (`POST`/`PUT .../records`, `PATCH`/`DELETE .../records/{id}`),
+  upsert probing, per-item `headers` (item `Authorization` ignored; base auth
+  is inherited), `maxRequests`/`enabled` enforcement with Go's 403, body limit
+  (413), indexed per-item validation errors (including ozzo length `params`),
+  and the `data.requests.<index>.response` failure envelope.
+- Items run sequentially inside one SQLite transaction via a new
+  `ferrobase-db::TransactionScope` that routes `with_conn`/`with_write` through
+  a dedicated `BEGIN IMMEDIATE` connection (task-local), then commits or rolls
+  back; the first failure discards earlier creates/updates/deletes.
+- Verified with a live Go v0.42.3 oracle: **22/22 differential scenarios
+  match**, including disabled, max exceeded, invalid items, success arrays
+  (200/204 + null body), rollback, guest/superuser rules, ignored item auth,
+  upsert, body limit, missing collections and method-mismatch 404s.
+- Boundaries: JSON request encoding only (Go also accepts
+  `multipart/form-data` with `@jsonPayload` and `requests.N.file` uploads);
+  no `OnBatchRequest` hook; per-item realtime broadcasts/file writes happen
+  before the commit, so a rollback cannot retract them.
+- Tests: 14 new batch tests, 122 `ferrobase-api` tests and 4 `ferrobase-db`
+  tests green.
