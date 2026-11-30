@@ -290,9 +290,17 @@ pub(crate) async fn backup_item(
     Path(key): Path<String>,
     request: Request,
 ) -> Response {
-    if let Err(error) = crate::auth::require_superuser(&request) {
+    // `GET /api/backups/{key}` is intentionally exempt from the superuser auth
+    // middleware: the dashboard downloads backups through a short-lived file
+    // token (`?token=...`) instead of the Authorization header, exactly like
+    // PocketBase's `backupDownload` (`apis/backup.go`).
+    if !matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Err(error) = crate::auth::require_superuser(&request)
+    {
         return error.into_response();
     }
+    let download_token = crate::auth_api::query_param(&request, "token").unwrap_or_default();
+    let download_ip_allowed = crate::auth::superuser_ip_allowed(&app, &request);
 
     match *request.method() {
         Method::DELETE => {
@@ -326,6 +334,11 @@ pub(crate) async fn backup_item(
             }
         }
         Method::GET | Method::HEAD => {
+            if !backup_download_authorized(&app, &download_token, download_ip_allowed).await {
+                return ApiError::forbidden("Insufficient permissions to access the resource.")
+                    .into_response();
+            }
+
             let manager = match manager_or_error(&app, StatusCode::INTERNAL_SERVER_ERROR) {
                 Ok(manager) => manager,
                 Err(error) => return error.into_response(),
@@ -379,6 +392,51 @@ pub(crate) async fn backup_item(
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
+}
+
+/// Authorizes a backup download.
+///
+/// Mirrors PocketBase's `backupDownload` (`apis/backup.go`): the request must
+/// carry a `token` query parameter holding a valid **file** token whose record
+/// is a `_superusers` record (and passes the `settings.superuserIPs` check).
+async fn backup_download_authorized(app: &App, token: &str, ip_allowed: bool) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let now = ferrobase_auth::now_unix();
+    let Ok(claims) = ferrobase_auth::jwt::verify_unverified(token, now) else {
+        return false;
+    };
+    if claims.token_type() != Ok(ferrobase_auth::jwt::TokenType::File) {
+        return false;
+    }
+    let Some(collection_id) = claims.collection_id.as_deref() else {
+        return false;
+    };
+    let Some(collection) = app.collection(collection_id) else {
+        return false;
+    };
+    if collection.name != "_superusers" {
+        return false;
+    }
+    let Ok(options) = collection.options.as_auth() else {
+        return false;
+    };
+    let Ok(token_key) = crate::auth::load_token_key(app, &collection, &claims.id).await else {
+        return false;
+    };
+    let Ok(verified) = ferrobase_auth::file_token::verify_file_token(
+        token,
+        &token_key,
+        &options.file_token.secret,
+        now,
+    ) else {
+        return false;
+    };
+    if !ferrobase_auth::file_token::file_token_authorizes(&verified, &claims.id, &collection.id) {
+        return false;
+    }
+    ip_allowed
 }
 
 const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
@@ -1228,11 +1286,32 @@ mod tests {
         assert_eq!(body[0]["size"], 22);
         assert!(body[0]["modified"].as_str().unwrap().ends_with('Z'));
 
-        // Download streams the S3 object with Go's headers.
+        // Download streams the S3 object with Go's headers. Like PocketBase's
+        // `backupDownload`, the endpoint ignores the Authorization header and
+        // authorizes through a short-lived file token instead.
+        let (status, body) = send(&router, Method::POST, "/api/files/token", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let file_token = body["token"].as_str().expect("file token").to_owned();
+
+        // A superuser Authorization header without the file-token query
+        // parameter is not enough (Go returns InsufficientPermissionsError).
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/backups/uploaded.zip",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["message"],
+            "Insufficient permissions to access the resource."
+        );
+        assert_eq!(body["data"], serde_json::json!({}));
+
         let request = HttpRequest::builder()
             .method(Method::GET)
-            .uri("/api/backups/uploaded.zip")
-            .header(header::AUTHORIZATION, &token)
+            .uri(format!("/api/backups/uploaded.zip?token={file_token}"))
             .body(Body::empty())
             .unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
@@ -1261,14 +1340,15 @@ mod tests {
         assert!(server.keys().is_empty());
         assert!(backup_keys(&router, &token).await.is_empty());
 
-        let (status, body) = send(
-            &router,
-            Method::GET,
-            "/api/backups/uploaded.zip",
-            Some(&token),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(format!("/api/backups/uploaded.zip?token={file_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
         assert_eq!(body["message"], "Not Found.");
         assert_eq!(body["data"], serde_json::json!({}));
     }

@@ -297,6 +297,29 @@ impl Collection {
         collection
     }
 
+    /// Creates an auth collection whose default index names use `id` rather
+    /// than the deterministic checksum of the (empty) collection name.
+    ///
+    /// The dashboard's `meta/scaffolds` endpoint returns a template auth
+    /// collection with an empty name: its `tokenKey`/`email` indexes are named
+    /// after a temporary id. PocketBase generates a random temporary id per
+    /// scaffold request; using the empty-name checksum here would make every
+    /// scaffold share the same index names and the second auth collection
+    /// creation would fail with "index already exists".
+    pub fn new_auth_with_id(name: impl Into<String>, id: impl Into<String>) -> Self {
+        let mut collection = Self::new_auth(name);
+        let id = id.into();
+        if !id.is_empty() {
+            let old_id = std::mem::replace(&mut collection.id, id);
+            for index in &mut collection.indexes {
+                if index.contains(&old_id) {
+                    *index = index.replace(&old_id, &collection.id);
+                }
+            }
+        }
+        collection
+    }
+
     /// Returns `true` for a base collection.
     pub fn is_base(&self) -> bool {
         self.collection_type == CollectionType::Base
@@ -1120,12 +1143,22 @@ impl Collection {
                 "collection JSON must be an object".to_owned(),
             ));
         };
-        Self::from_map(map)
+        Self::from_map(map, true)
     }
 
     /// Parses a collection from its `_collections` row representation.
+    ///
+    /// DB rows always carry the complete auth options (including token
+    /// secrets), so unlike the API shape they must not be overlaid with the
+    /// factory defaults: a row with an intentionally empty option would
+    /// otherwise change on every load.
     pub fn from_db_value(value: Value) -> Result<Self, SchemaError> {
-        Self::from_api_value(value)
+        let Value::Object(map) = value else {
+            return Err(SchemaError::InvalidCollection(
+                "collection JSON must be an object".to_owned(),
+            ));
+        };
+        Self::from_map(map, false)
     }
 
     /// Parses a collection from a JSON string (accepts both shapes).
@@ -1144,7 +1177,10 @@ impl Collection {
         self.to_db_value().to_string()
     }
 
-    fn from_map(mut map: Map<String, Value>) -> Result<Self, SchemaError> {
+    fn from_map(
+        mut map: Map<String, Value>,
+        merge_auth_defaults: bool,
+    ) -> Result<Self, SchemaError> {
         let type_name = map
             .remove("type")
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -1237,6 +1273,20 @@ impl Collection {
             CollectionType::Base => CollectionOptions::Base(
                 serde_json::from_value(Value::Object(options_map)).unwrap_or_default(),
             ),
+            // PocketBase merges a submitted auth collection onto a factory
+            // instance (`NewAuthCollection`), so keys that are absent from the
+            // request keep their defaults. That matters most for the five
+            // token secrets: the dashboard never receives them (they are
+            // redacted from API responses) and therefore never sends them
+            // back, while a plain `serde_json::from_value` would replace the
+            // generated defaults with empty strings and fail validation with
+            // `validation_required` on `options.<token>.secret`.
+            CollectionType::Auth if merge_auth_defaults => {
+                let defaults = serde_json::to_value(AuthOptions::default())
+                    .unwrap_or_else(|_| Value::Object(Map::new()));
+                let merged = merge_option_defaults(defaults, Value::Object(options_map));
+                CollectionOptions::Auth(serde_json::from_value(merged).unwrap_or_default())
+            }
             CollectionType::Auth => CollectionOptions::Auth(
                 serde_json::from_value(Value::Object(options_map)).unwrap_or_default(),
             ),
@@ -1274,7 +1324,11 @@ impl Serialize for Collection {
 impl<'de> Deserialize<'de> for Collection {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let map = Map::<String, Value>::deserialize(deserializer)?;
-        Self::from_map(map).map_err(de::Error::custom)
+        // Serde is used for both API-shaped fixtures and persisted DB rows;
+        // applying the factory defaults here would make a lossless DB row
+        // round-trip add random token secrets. The API handlers call
+        // `from_api_value` explicitly when they need the overlay.
+        Self::from_map(map, false).map_err(de::Error::custom)
     }
 }
 
@@ -1285,6 +1339,27 @@ fn take_rule(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>, 
         Some(other) => Err(SchemaError::InvalidCollection(format!(
             "collection {key} must be a string or null, got {other}"
         ))),
+    }
+}
+
+/// Recursively overlays `incoming` on top of `defaults`.
+///
+/// Used for auth collection options so missing nested keys (notably the
+/// redacted token secrets) keep the factory defaults, mirroring Go's
+/// unmarshal-a-submitted-collection-onto-`NewAuthCollection` behavior.
+fn merge_option_defaults(defaults: Value, incoming: Value) -> Value {
+    match (defaults, incoming) {
+        (Value::Object(mut defaults), Value::Object(incoming)) => {
+            for (key, value) in incoming {
+                let merged = match defaults.remove(&key) {
+                    Some(existing) => merge_option_defaults(existing, value),
+                    None => value,
+                };
+                defaults.insert(key, merged);
+            }
+            Value::Object(defaults)
+        }
+        (_, incoming) => incoming,
     }
 }
 
@@ -1575,6 +1650,68 @@ mod tests {
             api["passwordAuth"]["identityFields"],
             serde_json::json!(["email"])
         );
+    }
+
+    #[test]
+    fn auth_collection_api_round_trip_keeps_generated_token_secrets() {
+        let original = Collection::new_auth("members_roundtrip");
+        let original = original.auth_options().unwrap().clone();
+
+        // The dashboard never receives the token secrets (they are redacted by
+        // `to_api_value`) and therefore submits the collection back without
+        // them. Parsing must overlay the submitted fields on the factory
+        // defaults, exactly like Go unmarshalling onto NewAuthCollection.
+        let api = Collection::new_auth("members_roundtrip").to_api_value();
+        assert!(api["authToken"].get("secret").is_none());
+
+        let parsed = Collection::from_api_value(api).unwrap();
+        let options = parsed.auth_options().unwrap();
+        for (parsed_token, default_token) in [
+            (&options.auth_token, &original.auth_token),
+            (
+                &options.password_reset_token,
+                &original.password_reset_token,
+            ),
+            (&options.email_change_token, &original.email_change_token),
+            (&options.verification_token, &original.verification_token),
+            (&options.file_token, &original.file_token),
+        ] {
+            assert_eq!(parsed_token.secret.len(), 50);
+            assert_eq!(parsed_token.duration, default_token.duration);
+        }
+
+        // An explicitly submitted empty secret is still a validation error and
+        // must not be silently replaced with a default.
+        let mut api = Collection::new_auth("members_roundtrip").to_api_value();
+        api["authToken"]["secret"] = json!("");
+        let parsed = Collection::from_api_value(api).unwrap();
+        let errors = parsed.validate().unwrap_err().validation_errors();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.path == "options.authToken.secret"),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn auth_scaffold_index_names_use_the_supplied_temporary_id() {
+        let collection = Collection::new_auth_with_id("", "scaffoldid");
+        assert_eq!(collection.id, "scaffoldid");
+        assert_eq!(collection.indexes.len(), 2);
+        assert!(
+            collection
+                .indexes
+                .iter()
+                .all(|index| index.contains("scaffoldid")),
+            "{:?}",
+            collection.indexes
+        );
+
+        // Two scaffold requests must never share index names, otherwise the
+        // second created auth collection collides with the first one's indexes.
+        let other = Collection::new_auth_with_id("", "otherid123");
+        assert_ne!(collection.indexes, other.indexes);
     }
 
     #[test]
