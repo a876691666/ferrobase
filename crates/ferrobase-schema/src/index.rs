@@ -42,7 +42,10 @@ impl IndexExpr {
     /// [`IndexExpr::is_valid`] returns `false` (matching PocketBase's
     /// `dbutils.ParseIndex`).
     pub fn parse(raw: &str) -> Self {
-        let source = raw.trim();
+        // Keep trailing whitespace: Go's `indexRegex` treats
+        // `... WHERE<space>` as a partial index with an empty predicate and
+        // normalizes it away when rebuilding the expression.
+        let source = raw.trim_start();
         let bytes = source.as_bytes();
         let mut cursor = 0usize;
 
@@ -99,10 +102,10 @@ impl IndexExpr {
         {
             cursor += 1;
         }
+        // Go's `ParseIndex` ignores the table name (it always resets it to a
+        // placeholder before validating), so an empty/wrong table name still
+        // yields a valid expression.
         result.table_name = unquote(&source[table_start..cursor]);
-        if result.table_name.is_empty() {
-            return Self::default();
-        }
 
         skip_ws(bytes, &mut cursor);
         if cursor >= bytes.len() || bytes[cursor] != b'(' {
@@ -156,16 +159,28 @@ impl IndexExpr {
         result.columns = columns;
 
         skip_ws(bytes, &mut cursor);
-        if read_keyword(bytes, &mut cursor, "where") {
-            result.where_clause = source[cursor..].trim().to_owned();
+        if cursor >= bytes.len() {
+            return result;
         }
+        // Go's `indexRegex` is anchored with `\s*$` and only accepts a
+        // trailing ` WHERE <expr>`; any other trailing token makes the whole
+        // expression invalid instead of being silently ignored.
+        if !read_keyword(bytes, &mut cursor, "where") {
+            return Self::default();
+        }
+        // The regex requires at least one whitespace character after WHERE
+        // (`\s+where\s+`), so a bare trailing `WHERE` is invalid.
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
+            return Self::default();
+        }
+        result.where_clause = source[cursor..].trim().to_owned();
 
         result
     }
 
     /// Returns `true` when the expression has enough parts to build valid SQL.
     pub fn is_valid(&self) -> bool {
-        !self.index_name.is_empty() && !self.table_name.is_empty() && !self.columns.is_empty()
+        !self.index_name.is_empty() && !self.columns.is_empty()
     }
 
     /// Builds the `CREATE INDEX` SQL expression.

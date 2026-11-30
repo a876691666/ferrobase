@@ -935,9 +935,10 @@ async fn update(
     let saved_files = outcome.saved;
 
     let mut schema_errors = collection.validate_record_values(&merged).err();
-    // Go's `TextField.ValidateValue` rejects a primary key change for an
-    // existing record (the submitted `id` reaches the model through
-    // `Record.Load`).
+    // Go's `TextField.ValidateValue` rejects any PK change on an existing
+    // record (`validation_pk_change`), including an empty/numeric/`null` id
+    // (`PrepareValue` casts the raw value to string first; the submitted `id`
+    // reaches the model through `Record.Load`).
     if let Some(submitted_id) = submitted_id.as_ref()
         && cast_to_string(submitted_id) != id
     {
@@ -1341,6 +1342,7 @@ pub(crate) async fn update_record_internal(
     }
 
     let mut patch = patch;
+    let submitted_id = patch.get("id").map(cast_string);
     prepare_record_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
     let submitted_passwords = submitted_password_fields(collection, &patch);
@@ -1360,6 +1362,22 @@ pub(crate) async fn update_record_internal(
         .validate_record_values(&merged)
         .err()
         .unwrap_or_default();
+    // Go's `TextField.ValidateValue` rejects a primary key change for an
+    // existing record (the submitted `id` reaches the model through
+    // `Record.Load`).
+    if submitted_id
+        .as_deref()
+        .is_some_and(|submitted| submitted != id)
+    {
+        errors.insert(
+            0,
+            ferrobase_schema::ValidationError::new(
+                "validation_pk_change",
+                "The record primary key cannot be changed.",
+            )
+            .at("id"),
+        );
+    }
     errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
     if !errors.is_empty() {
         return Err(validation_errors(errors, "Failed to update record."));

@@ -352,6 +352,46 @@ impl Default for AuthOptions {
 }
 
 impl AuthOptions {
+    /// The Go zero value of the auth options struct: empty rules/templates,
+    /// disabled providers and empty token secrets. Used when an import
+    /// unmarshals an auth payload over an existing non-auth collection (Go
+    /// keeps the leftover zero option fields instead of the factory defaults).
+    pub fn zeroed() -> Self {
+        Self {
+            auth_rule: None,
+            manage_rule: None,
+            auth_alert: AuthAlertConfig::default(),
+            oauth2: OAuth2Config::default(),
+            password_auth: PasswordAuthConfig::default(),
+            mfa: MfaConfig::default(),
+            otp: OtpConfig::default(),
+            auth_token: TokenConfig {
+                secret: String::new(),
+                duration: 0,
+            },
+            password_reset_token: TokenConfig {
+                secret: String::new(),
+                duration: 0,
+            },
+            email_change_token: TokenConfig {
+                secret: String::new(),
+                duration: 0,
+            },
+            verification_token: TokenConfig {
+                secret: String::new(),
+                duration: 0,
+            },
+            file_token: TokenConfig {
+                secret: String::new(),
+                duration: 0,
+            },
+            verification_template: EmailTemplate::default(),
+            reset_password_template: EmailTemplate::default(),
+            confirm_email_change_template: EmailTemplate::default(),
+            extra: BTreeMap::new(),
+        }
+    }
+
     /// Regenerates all token secrets with random 50 character values.
     pub fn generate_secrets(&mut self) {
         self.auth_token.secret = random_secret(50);
