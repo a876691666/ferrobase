@@ -1292,3 +1292,49 @@ oracle.
 - Remaining partial: S3 evidence is a local SigV4 mock (no real AWS/MinIO);
   multipart part ordering/upload order across fields differs from Go's
   concurrent uploader (same request set, non-observable order).
+
+## 2026-11-30 — file content type and S3 retry parity
+
+- **F2 content-type fallback**: `ferrobase-files::mime` now mirrors Go
+  `mimetype` v1.4.16 instead of only classifying valid UTF-8 text:
+  - the binary detector rejects exactly `0x00..=0x08`, `0x0B`,
+    `0x0E..=0x1A`, `0x1C..=0x1F` in the first 4096 bytes (a BOM always
+    counts as text), so high-byte/invalid-UTF-8 payloads are text;
+  - `text/plain`/`text/html`/`text/xml` carry Go's charset decision
+    (`charset=utf-8`, `utf-16le/be`, `utf-32le/be`, `iso-8859-1`, or
+    `windows-1252`; omitted for non-ISO extended-ASCII bytes), and a
+    `.txt`/`.html` extension no longer forces a bogus `charset=utf-8`;
+  - the Zipflinger "empty local header" quirk reports
+    `application/vnd.android.package-archive` like Go, while real
+    zips/apks/docx keep their real types;
+  - `detect_extension` returns Go's extension for text (`txt`/`html`/
+    `xml`/`json`) instead of always `.txt`.
+  This fixes `.attrs user.content_type`, the served `Content-Type` and
+  the S3 object/part `Content-Type` for the audit's opaque-blob cases.
+- **F1 S3 retry policy**: `S3RetryPolicy::default()` is now a single
+  attempt, matching PocketBase's custom S3 client (which never retries).
+  Idempotent retries stay opt-in via `S3Client::with_retry_policy` or
+  `FERROBASE_S3_MAX_ATTEMPTS=N`. Exhausted multipart uploads still abort
+  with no orphaned parts. A failed file save now returns Go's generic
+  `400 "Failed to create record."`/`"Failed to update record."` envelope
+  instead of the Ferrobase-only `"Failed to upload file."`.
+- **Multipart part Content-Type**: already repeated the object
+  Content-Type on every part/complete request like Go's `reqOptions`; a
+  regression assertion now locks it (a 0xAB blob is
+  `text/plain; charset=iso-8859-1` on the wire and on the served object).
+- Tests: content-type matrix (mime unit + storage integration) and retry
+  policy (default one attempt, first-503 abort path, part Content-Type).
+- Verification: `cargo test -p ferrobase-files -p ferrobase-api` green
+  (85 + 21 files, 419 API), `cargo check --workspace`, `cargo fmt --all
+  --check`; full differential **257/257** on dedicated ports. Live
+  Go-vs-Rust probes: `[0xAB;64]` under declared `application/octet-stream`
+  and `text/plain` both `text/plain; charset=iso-8859-1`; `hello world\n`
+  `text/plain; charset=utf-8`; PNG-as-txt, PDF, gzip, zip, docx, mp4,
+  malformed Zipflinger blob all identical; S3 two-500 single PUT and
+  one-500 multipart part both `400 "Failed to create record."` with one
+  PUT attempt (Go adds a cleanup list/delete loop, final state identical).
+- Remaining S3 mock-only gaps: Go issues an extra failed-upload
+  `ListObjectsV2` + DELETE cleanup loop (Ferrobase cleans only the files
+  it knows it wrote; same final bucket/record state), Go uploads
+  multipart parts concurrently while Ferrobase is sequential (same
+  request set), and thumbnail S3 read counts/bytes remain out of scope.

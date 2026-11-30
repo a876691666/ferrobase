@@ -1093,10 +1093,9 @@ mod tests {
             "{message}"
         );
         assert_eq!(value["data"], json!({}));
-        // A 500 is transient, so the default retry policy (4 attempts with
-        // exponential backoff) sends the upload four times before reporting
-        // the last error.
-        assert_eq!(server.requests.lock().unwrap().len(), 4);
+        // PocketBase's S3 client has no retry loop: the default policy is a
+        // single attempt, so the transient 500 reaches the upload exactly once.
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
