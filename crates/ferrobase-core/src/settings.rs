@@ -165,6 +165,25 @@ pub struct S3Config {
     pub force_path_style: bool,
 }
 
+impl S3Config {
+    /// Builds the S3 credentials consumed by the backups filesystem
+    /// (`ferrobase_jobs::backup::BackupManager::with_s3`).
+    ///
+    /// Both `settings.s3` and `settings.backups.s3` use this type; the backup
+    /// manager only reads the latter when `enabled` is set.
+    #[must_use]
+    pub fn to_backup_s3_config(&self) -> ferrobase_jobs::backup::S3BackupConfig {
+        ferrobase_jobs::backup::S3BackupConfig {
+            bucket: self.bucket.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            access_key: self.access_key.clone(),
+            secret: self.secret.clone(),
+            force_path_style: self.force_path_style,
+        }
+    }
+}
+
 /// Backup configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

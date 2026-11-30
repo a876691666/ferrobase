@@ -10,7 +10,9 @@
 //!
 //! - [`cron`] — 5-field crontab parser plus a tokio-driven [`cron::Scheduler`].
 //! - [`backup`] — zip creation, listing, deletion and restore of a `pb_data`
-//!   directory, matching PocketBase's archive layout and exclusions.
+//!   directory, matching PocketBase's archive layout and exclusions; the
+//!   backups filesystem is local by default and S3-backed when configured
+//!   (`settings.backups.s3.enabled`).
 //! - [`mailer`] — message builder, SMTP configuration, the [`mailer::Mailer`]
 //!   trait, a [`mailer::SmtpMailer`] and an in-memory [`mailer::MemoryMailer`].
 //! - [`logs`] — the `_logs` model, levels and rusqlite helpers over
