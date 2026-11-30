@@ -166,7 +166,7 @@ async fn list(
             if let Some(spec) = expand_spec.as_deref() {
                 for item in &mut items {
                     if let Value::Object(map) = item {
-                        expand_record(&app, &collection, map, spec).await;
+                        expand_record(&app, &collection, map, spec, auth.as_ref()).await;
                     }
                 }
             }
@@ -245,7 +245,7 @@ async fn view(
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec).await;
+                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
             }
             if let Some(spec) = fields_spec.as_deref() {
                 match pick_fields(&Value::Object(record.clone()), spec) {
@@ -345,7 +345,7 @@ async fn create(
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec).await;
+                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
             }
             broadcast_record(
                 &app,
@@ -464,7 +464,7 @@ async fn update(
             record.insert("collectionName".to_owned(), json!(collection.name));
             cleanup_replaced_files(&app, &collection, &id, &existing_files, &record).await;
             if let Some(spec) = expand_spec.as_deref() {
-                expand_record(&app, &collection, &mut record, spec).await;
+                expand_record(&app, &collection, &mut record, spec, auth.as_ref()).await;
             }
             broadcast_record(
                 &app,
@@ -873,6 +873,21 @@ fn compile_expression(
     expression: &str,
     auth: Option<&AuthContext>,
 ) -> Result<(String, Vec<SqlValue>), String> {
+    compile_expression_with_context(collection, expression, auth, "")
+}
+
+/// Compiles a filter/rule expression, binding `@request.context` to the
+/// supplied value.
+///
+/// PocketBase evaluates collection rules against a request info whose
+/// `Context` is empty for normal API requests and `"expand"` for relation
+/// expansion (see `expandFetch` in `apis/record_helpers.go`).
+fn compile_expression_with_context(
+    collection: &Collection,
+    expression: &str,
+    auth: Option<&AuthContext>,
+    request_context: &str,
+) -> Result<(String, Vec<SqlValue>), String> {
     let expr = parse(expression).map_err(|err| err.to_string())?;
     let mut resolver = SimpleResolver::new();
     for field in &collection.fields {
@@ -898,6 +913,7 @@ fn compile_expression(
             auth.map(|a| a.record.collection_id.as_str())
                 .unwrap_or_default(),
         )
+        .bind_macro("@request.context", request_context)
         .bind_macro("@now", now_timestamp());
 
     let (sql, params) = expr.to_sql(&mut resolver).map_err(|err| err.to_string())?;
@@ -1536,7 +1552,9 @@ async fn prepare_record_broadcast(
                     continue;
                 }
 
-                let data = subscription_record_data(app, collection, record, &options).await;
+                let data =
+                    subscription_record_data(app, collection, record, &options, auth.as_ref())
+                        .await;
                 let Ok(message) =
                     ferrobase_realtime::Message::record(subscription.as_str(), action, data)
                 else {
@@ -1663,12 +1681,15 @@ async fn subscription_record_data(
     collection: &Collection,
     record: &Map<String, Value>,
     options: &ferrobase_realtime::SubscriptionOptions,
+    auth: Option<&AuthContext>,
 ) -> Value {
     let mut record = record.clone();
     record.remove("expand");
 
     if let Some(expand) = options.query.get("expand").filter(|spec| !spec.is_empty()) {
-        expand_record(app, collection, &mut record, expand).await;
+        // Subscription expansion enforces the target view rule against the
+        // subscription client's auth, exactly like HTTP request expansion.
+        expand_record(app, collection, &mut record, expand, auth).await;
     }
 
     let value = Value::Object(record);
@@ -1680,101 +1701,270 @@ async fn subscription_record_data(
     }
 }
 
+/// Go's `maxNestedRels` (`core/record_field_resolver_runner.go`): the maximum
+/// expansion depth; deeper path segments are silently ignored.
+const MAX_NESTED_RELS: usize = 6;
+
 pub(crate) async fn expand_record(
     app: &App,
     collection: &Collection,
     record: &mut Map<String, Value>,
     spec: &str,
+    auth: Option<&AuthContext>,
 ) {
-    let mut expanded = Map::new();
-    for item in spec.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
+    for path in normalize_expands(spec) {
+        if let Err(error) = expand_path(app, collection, record, &path, auth, 1).await {
+            // Go records the failed expand and leaves the relation out of the
+            // `expand` payload (a failed view-rule check must never leak the
+            // target records).
+            tracing::warn!(%error, path = %path, "failed to expand relation");
         }
-        let mut parts = item.split('.');
-        let Some(field_name) = parts.next() else {
-            continue;
-        };
-        let Some(field) = collection.field(field_name) else {
-            continue;
-        };
-        if field.field_type != FieldType::Relation {
-            continue;
-        }
-        let Ok(options) = field.as_relation() else {
-            continue;
-        };
-        let Some(target) = app.collection(&options.collection_id) else {
-            continue;
-        };
-        let multiple = options.max_select > 1;
-        let value = record.get(field_name).cloned().unwrap_or(Value::Null);
-        let ids: Vec<String> = match value {
-            Value::String(id) if !id.is_empty() => vec![id],
-            Value::Array(values) => values
-                .into_iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .filter(|id| !id.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        };
-        if ids.is_empty() {
-            continue;
-        }
+    }
+}
 
+/// Go's `normalizeExpands`: strips spaces and edge dots, drops empty segments,
+/// merges self-containing paths (`a.b.c` wins over `a.b`) and de-duplicates.
+fn normalize_expands(spec: &str) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for candidate in spec.split(',') {
+        let candidate = candidate.replace(' ', "");
+        let candidate = candidate.trim_matches('.');
+        if !candidate.is_empty() {
+            normalized.push(candidate.to_owned());
+        }
+    }
+
+    let mut result: Vec<String> = Vec::new();
+    for (index, path) in normalized.iter().enumerate() {
+        let contained = normalized
+            .iter()
+            .enumerate()
+            .any(|(other, candidate)| other != index && candidate.starts_with(&format!("{path}.")));
+        if !contained && !result.contains(path) {
+            result.push(path.clone());
+        }
+    }
+    result
+}
+
+/// Expands one normalized relation path, recursing into the remaining path.
+async fn expand_path(
+    app: &App,
+    collection: &Collection,
+    record: &mut Map<String, Value>,
+    path: &str,
+    auth: Option<&AuthContext>,
+    recursion_level: usize,
+) -> Result<(), String> {
+    if path.is_empty() || recursion_level > MAX_NESTED_RELS {
+        return Ok(());
+    }
+
+    let (field_name, nested) = match path.split_once('.') {
+        Some((field, rest)) => (field, Some(rest)),
+        None => (path, None),
+    };
+
+    let field = collection.field(field_name).ok_or_else(|| {
+        format!(
+            "couldn't find relation field {field_name:?} in collection {:?}",
+            collection.name
+        )
+    })?;
+    if field.field_type != FieldType::Relation {
+        return Err(format!(
+            "field {field_name:?} in collection {:?} is not a relation",
+            collection.name
+        ));
+    }
+    let options = field
+        .as_relation()
+        .map_err(|_| format!("invalid relation field {field_name:?}"))?;
+    let target = app.collection(&options.collection_id).ok_or_else(|| {
+        format!(
+            "couldn't find related collection {:?} for field {field_name:?}",
+            options.collection_id
+        )
+    })?;
+
+    // Go's `expandFetch`: superusers bypass the target view rule; a nil rule
+    // denies everyone else; an empty rule is public; otherwise the rule is
+    // AND-ed into the target query.
+    let view_rule = expand_view_rule(&target, auth)?;
+
+    let value = record.get(field_name).cloned().unwrap_or(Value::Null);
+    let relation_ids: Vec<String> = match value {
+        Value::String(id) if !id.is_empty() => vec![id],
+        Value::Array(values) => values
+            .into_iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    // Preserve the relation order while fetching every id once.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = relation_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+
+    let mut rows: Vec<Map<String, Value>> = Vec::new();
+    if !ids.is_empty() {
         let target_for_query = Arc::clone(&target);
         let ids_for_query = ids.clone();
-        let rows = app
+        rows = app
             .db()
             .with_conn(move |conn| -> rusqlite::Result<Vec<Map<String, Value>>> {
-                let placeholders = (1..=ids_for_query.len())
-                    .map(|index| format!("?{index}"))
+                let (rule_sql, mut values) = match view_rule {
+                    Some((sql, params)) => (format!("({sql}) AND "), params),
+                    None => (String::new(), Vec::new()),
+                };
+                // The rule predicates use bare `?` placeholders, so start the
+                // explicit id placeholders after them.
+                let first = values.len() + 1;
+                let placeholders = (0..ids_for_query.len())
+                    .map(|index| format!("?{}", first + index))
                     .collect::<Vec<_>>()
                     .join(", ");
+                values.extend(ids_for_query.into_iter().map(SqlValue::Text));
                 let sql = format!(
-                    "SELECT * FROM {} WHERE id IN ({placeholders})",
+                    "SELECT * FROM {} WHERE {rule_sql}id IN ({placeholders})",
                     quote_identifier(&target_for_query.name)
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(ids_for_query.iter()), |row| {
+                let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
                     row_to_record(&target_for_query, row)
                 })?;
                 rows.collect()
             })
             .await
-            .unwrap_or_default();
+            .map_err(|error| error.to_string())?;
+    }
 
-        let mut by_id: std::collections::HashMap<String, Map<String, Value>> = rows
-            .into_iter()
-            .filter_map(|mut row| {
-                let id = row.get("id").and_then(Value::as_str).map(str::to_owned)?;
-                row.insert("collectionId".to_owned(), json!(target.id));
-                row.insert("collectionName".to_owned(), json!(target.name));
-                Some((id, row))
-            })
-            .collect();
-
-        let nested = parts.collect::<Vec<_>>().join(".");
-        let mut children = Vec::new();
-        for id in &ids {
-            if let Some(mut child) = by_id.remove(id) {
-                if !nested.is_empty() {
-                    let target_arc = Arc::clone(&target);
-                    Box::pin(expand_record(app, &target_arc, &mut child, &nested)).await;
-                }
-                children.push(Value::Object(child));
-            }
-        }
-
-        if multiple {
-            expanded.insert(field_name.to_owned(), Value::Array(children));
-        } else if let Some(child) = children.into_iter().next() {
-            expanded.insert(field_name.to_owned(), child);
+    // Go expands the remaining path on the fetched records before attaching
+    // them, so a nested failure omits the whole top-level expansion.
+    if let Some(nested) = nested {
+        for row in &mut rows {
+            Box::pin(expand_path(
+                app,
+                &target,
+                row,
+                nested,
+                auth,
+                recursion_level + 1,
+            ))
+            .await?;
         }
     }
-    if !expanded.is_empty() {
-        record.insert("expand".to_owned(), Value::Object(expanded));
+
+    let mut by_id: std::collections::HashMap<String, Map<String, Value>> = rows
+        .into_iter()
+        .filter_map(|mut row| {
+            let id = row.get("id").and_then(Value::as_str).map(str::to_owned)?;
+            row.insert("collectionId".to_owned(), json!(target.id));
+            row.insert("collectionName".to_owned(), json!(target.name));
+            Some((id, row))
+        })
+        .collect();
+
+    let multiple = options.max_select > 1;
+    let mut children = Vec::new();
+    for id in &ids {
+        if let Some(child) = by_id.remove(id) {
+            children.push(Value::Object(child));
+        }
+    }
+    if children.is_empty() {
+        return Ok(());
+    }
+
+    let incoming = if multiple {
+        Value::Array(children)
+    } else {
+        children.into_iter().next().unwrap_or(Value::Null)
+    };
+    merge_record_expand(record, field_name, incoming);
+    Ok(())
+}
+
+/// Applies the target collection view rule to an expansion fetch.
+fn expand_view_rule(
+    target: &Collection,
+    auth: Option<&AuthContext>,
+) -> Result<Option<(String, Vec<SqlValue>)>, String> {
+    if auth.is_some_and(|auth| auth.record.is_superuser()) {
+        return Ok(None);
+    }
+    match target.view_rule.as_deref() {
+        None => Err(format!(
+            "only superusers can view collection {:?} records",
+            target.name
+        )),
+        Some("") => Ok(None),
+        Some(rule) => compile_expression_with_context(target, rule, auth, "expand").map(Some),
+    }
+}
+
+/// Inserts an expansion while preserving previously expanded branches.
+///
+/// Expanding `a.b` and `a.c` runs two passes; the second pass must keep `b`
+/// (Go's `Record.MergeExpand`).
+fn merge_record_expand(record: &mut Map<String, Value>, field: &str, incoming: Value) {
+    let expand = record
+        .entry("expand".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(expanded) = expand.as_object_mut() else {
+        return;
+    };
+    let merged = match expanded.get(field) {
+        Some(existing) => merge_expand_value(existing, &incoming),
+        None => incoming,
+    };
+    expanded.insert(field.to_owned(), merged);
+}
+
+fn merge_expand_value(existing: &Value, incoming: &Value) -> Value {
+    match (existing, incoming) {
+        (Value::Object(old), Value::Object(new)) => match (old.get("id"), new.get("id")) {
+            (Some(old_id), Some(new_id)) if old_id == new_id => {
+                let mut merged = new.clone();
+                if let Some(old_expand) = old.get("expand").and_then(Value::as_object) {
+                    let entry = merged
+                        .entry("expand")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(new_expand) = entry.as_object_mut() {
+                        for (key, value) in old_expand {
+                            let merged_value = match new_expand.get(key) {
+                                Some(current) => merge_expand_value(value, current),
+                                None => value.clone(),
+                            };
+                            new_expand.insert(key.clone(), merged_value);
+                        }
+                    }
+                }
+                Value::Object(merged)
+            }
+            _ => incoming.clone(),
+        },
+        (Value::Array(old), Value::Array(new)) => {
+            let mut merged = new.clone();
+            for old_item in old {
+                let Some(old_id) = old_item.get("id") else {
+                    merged.push(old_item.clone());
+                    continue;
+                };
+                match merged
+                    .iter_mut()
+                    .find(|item| item.get("id").is_some() && item.get("id") == Some(old_id))
+                {
+                    Some(new_item) => *new_item = merge_expand_value(old_item, new_item),
+                    None => merged.push(old_item.clone()),
+                }
+            }
+            Value::Array(merged)
+        }
+        _ => incoming.clone(),
     }
 }
 
@@ -2574,5 +2764,748 @@ mod realtime_tests {
         assert_eq!(record["expand"]["author"]["id"], "author_record_01");
         assert_eq!(record["expand"]["author"]["name"], "Alice");
         assert_eq!(record["expand"]["author"]["collectionName"], "authors");
+    }
+
+    fn test_auth(collection: &Collection, id: &str) -> AuthContext {
+        AuthContext {
+            record: crate::auth::AuthRecord {
+                id: id.to_owned(),
+                collection_id: collection.id.clone(),
+                collection_name: collection.name.clone(),
+            },
+            token: String::new(),
+        }
+    }
+
+    fn superuser_auth() -> AuthContext {
+        AuthContext {
+            record: crate::auth::AuthRecord {
+                id: "superuser_record".to_owned(),
+                collection_id: "_superusers".to_owned(),
+                collection_name: "_superusers".to_owned(),
+            },
+            token: String::new(),
+        }
+    }
+
+    fn expanded_author<'a>(record: &'a Map<String, Value>) -> Option<&'a Value> {
+        record.get("expand").and_then(|expand| expand.get("author"))
+    }
+
+    #[tokio::test]
+    async fn expand_enforces_target_view_rule() {
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("expand_rule_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some("name = 'Alice'".to_owned());
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_rule_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "expand_alice_01", "name": "Alice"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "expand_bob_0001", "name": "Bob"}),
+        )
+        .await;
+
+        let mut allowed = insert_record(
+            &app,
+            &articles,
+            json!({"id": "expand_art_ok_1", "title": "visible", "author": "expand_alice_01"}),
+        )
+        .await;
+        let mut denied = insert_record(
+            &app,
+            &articles,
+            json!({"id": "expand_art_no_1", "title": "hidden", "author": "expand_bob_0001"}),
+        )
+        .await;
+
+        expand_record(&app, &articles, &mut allowed, "author", None).await;
+        assert_eq!(allowed["author"], "expand_alice_01", "the raw id is kept");
+        let author = expanded_author(&allowed).expect("allowed author expansion");
+        assert_eq!(author["id"], "expand_alice_01");
+        assert_eq!(author["name"], "Alice");
+        assert_eq!(author["collectionName"], "expand_rule_authors");
+
+        expand_record(&app, &articles, &mut denied, "author", None).await;
+        assert!(
+            expanded_author(&denied).is_none(),
+            "a record the target view rule rejects must not be expanded: {denied:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_view_rule_runs_in_expand_context() {
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("expand_ctx_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some("@request.context = 'expand'".to_owned());
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_ctx_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "expand_ctx_auth1", "name": "Context"}),
+        )
+        .await;
+        let mut article = insert_record(
+            &app,
+            &articles,
+            json!({"id": "expand_ctx_art1", "title": "Context", "author": "expand_ctx_auth1"}),
+        )
+        .await;
+
+        expand_record(&app, &articles, &mut article, "author", None).await;
+        assert_eq!(article["expand"]["author"]["name"], "Context");
+
+        // The same rule evaluated outside expansion sees an empty context.
+        let allowed = record_satisfies_rule(
+            &app,
+            &authors,
+            "expand_ctx_auth1",
+            "@request.context = 'expand'",
+            None,
+        )
+        .await
+        .expect("evaluate rule");
+        assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn expand_view_rules_follow_auth_and_superuser_bypass() {
+        let app = test_app().await;
+
+        let members = save_collection(&app, {
+            let mut collection = base_collection("expand_members", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let gated = save_collection(&app, {
+            let mut collection = base_collection("expand_gated", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some("@request.auth.id != ''".to_owned());
+            collection
+        })
+        .await;
+        let private = save_collection(&app, {
+            let mut collection = base_collection("expand_private", vec![Field::text("name")]);
+            // nil view rule: only superusers may read it.
+            collection.list_rule = Some(String::new());
+            collection.view_rule = None;
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_auth_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("gated_author", gated.id.clone(), 1),
+                    Field::relation("private_author", private.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &gated,
+            json!({"id": "expand_gated_001", "name": "Gated"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &private,
+            json!({"id": "expand_priv_001", "name": "Secret"}),
+        )
+        .await;
+        let article = insert_record(
+            &app,
+            &articles,
+            json!({
+                "id": "expand_auth_art1",
+                "title": "Hello",
+                "gated_author": "expand_gated_001",
+                "private_author": "expand_priv_001"
+            }),
+        )
+        .await;
+        let member = test_auth(&members, "expand_member_01");
+
+        let mut guest = article.clone();
+        expand_record(
+            &app,
+            &articles,
+            &mut guest,
+            "gated_author,private_author",
+            None,
+        )
+        .await;
+        assert!(
+            guest
+                .get("expand")
+                .and_then(|expand| expand.get("gated_author"))
+                .is_none(),
+            "a rule depending on @request.auth must deny guests: {guest:?}"
+        );
+        assert!(
+            guest
+                .get("expand")
+                .and_then(|expand| expand.get("private_author"))
+                .is_none(),
+            "a nil rule must deny guests: {guest:?}"
+        );
+
+        let mut user = article.clone();
+        expand_record(
+            &app,
+            &articles,
+            &mut user,
+            "gated_author,private_author",
+            Some(&member),
+        )
+        .await;
+        assert_eq!(user["expand"]["gated_author"]["name"], "Gated");
+        assert!(
+            user["expand"].get("private_author").is_none(),
+            "a nil rule still denies non-superusers: {user:?}"
+        );
+
+        let mut superuser = article.clone();
+        expand_record(
+            &app,
+            &articles,
+            &mut superuser,
+            "gated_author,private_author",
+            Some(&superuser_auth()),
+        )
+        .await;
+        assert_eq!(superuser["expand"]["gated_author"]["name"], "Gated");
+        assert_eq!(superuser["expand"]["private_author"]["name"], "Secret");
+    }
+
+    #[tokio::test]
+    async fn expand_supports_nested_and_multi_level_paths() {
+        let app = test_app().await;
+
+        let profiles = save_collection(&app, {
+            let mut collection = base_collection("expand_profiles", vec![Field::text("bio")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let members = save_collection(&app, {
+            let mut collection = base_collection("expand_comment_users", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let authors = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_nested_authors",
+                vec![
+                    Field::text("name"),
+                    Field::relation("profile", profiles.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_comments",
+                vec![
+                    Field::text("text"),
+                    Field::relation("user", members.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "expand_nested_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                    Field::relation("comments", comments.id.clone(), 20),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &profiles,
+            json!({"id": "expand_profile_1", "bio": "Rustacean"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &members,
+            json!({"id": "expand_comment_u1", "name": "Bob"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &authors,
+            json!({
+                "id": "expand_nested_au1",
+                "name": "Alice",
+                "profile": "expand_profile_1"
+            }),
+        )
+        .await;
+        insert_record(
+            &app,
+            &comments,
+            json!({
+                "id": "expand_comment_01",
+                "text": "first",
+                "user": "expand_comment_u1"
+            }),
+        )
+        .await;
+        insert_record(
+            &app,
+            &comments,
+            json!({
+                "id": "expand_comment_02",
+                "text": "second",
+                "user": "expand_comment_u1"
+            }),
+        )
+        .await;
+        let article = insert_record(
+            &app,
+            &articles,
+            json!({
+                "id": "expand_nested_art1",
+                "title": "Nested",
+                "author": "expand_nested_au1",
+                "comments": ["expand_comment_01", "expand_comment_02"]
+            }),
+        )
+        .await;
+
+        let mut record = article.clone();
+        expand_record(
+            &app,
+            &articles,
+            &mut record,
+            "author.profile,comments.user",
+            None,
+        )
+        .await;
+
+        assert_eq!(record["expand"]["author"]["name"], "Alice");
+        assert_eq!(
+            record["expand"]["author"]["expand"]["profile"]["bio"],
+            "Rustacean"
+        );
+        let comments = record["expand"]["comments"]
+            .as_array()
+            .expect("expanded comments array");
+        assert_eq!(comments.len(), 2);
+        for comment in comments {
+            assert_eq!(comment["expand"]["user"]["name"], "Bob");
+            assert_eq!(comment["collectionName"], "expand_comments");
+        }
+
+        // Go's normalizeExpands merges `author` into `author.profile`, so the
+        // less specific path must not wipe the nested branch.
+        let mut merged = article.clone();
+        expand_record(&app, &articles, &mut merged, "author,author.profile", None).await;
+        assert_eq!(
+            merged["expand"]["author"]["expand"]["profile"]["bio"],
+            "Rustacean"
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_depth_is_capped_and_cycles_terminate() {
+        let app = test_app().await;
+
+        let mut categories = base_collection("expand_categories", vec![Field::text("title")]);
+        categories.list_rule = Some(String::new());
+        categories.view_rule = Some(String::new());
+        let categories_id = categories.id.clone();
+        categories.add_field(Field::relation("parent", categories_id, 1));
+        let categories = save_collection(&app, categories).await;
+
+        let root = insert_record(
+            &app,
+            &categories,
+            json!({"id": "expand_cat_00", "title": "0", "parent": "expand_cat_01"}),
+        )
+        .await;
+        for number in 1..=8 {
+            let mut data = json!({
+                "id": format!("expand_cat_{number:02}"),
+                "title": number.to_string()
+            });
+            if number < 8 {
+                data["parent"] = json!(format!("expand_cat_{:02}", number + 1));
+            }
+            insert_record(&app, &categories, data).await;
+        }
+
+        // A self-relation expanded far past Go's max depth must not recurse
+        // forever (the 50-segment spec is truncated at depth 6).
+        let spec = vec!["parent"; 50].join(".");
+        let mut record = root;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            expand_record(&app, &categories, &mut record, &spec, None),
+        )
+        .await
+        .expect("a cyclic expand spec must terminate");
+
+        let mut node = record
+            .get("expand")
+            .and_then(|expand| expand.get("parent"))
+            .expect("first parent");
+        for depth in 1..=6 {
+            assert_eq!(node["id"], json!(format!("expand_cat_{depth:02}")));
+            if depth < 6 {
+                node = node
+                    .get("expand")
+                    .and_then(|expand| expand.get("parent"))
+                    .expect("nested parent");
+            }
+        }
+        assert!(
+            node.get("expand").is_none(),
+            "expansion must stop at maxNestedRels (6): {node:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_expand_respects_target_view_rule() {
+        let app = test_app().await;
+
+        let authors = save_collection(&app, {
+            let mut collection =
+                base_collection("realtime_rule_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some("name = 'Alice'".to_owned());
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "realtime_rule_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let private_authors = save_collection(&app, {
+            let mut collection =
+                base_collection("realtime_private_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = None;
+            collection
+        })
+        .await;
+        let private_articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "realtime_private_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", private_authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "rt_alice_record", "name": "Alice"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "rt_bob_record_1", "name": "Bob"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &private_authors,
+            json!({"id": "rt_secret_author", "name": "Secret"}),
+        )
+        .await;
+
+        let allowed = insert_record(
+            &app,
+            &articles,
+            json!({"id": "rt_article_ok_1", "title": "visible", "author": "rt_alice_record"}),
+        )
+        .await;
+        let denied = insert_record(
+            &app,
+            &articles,
+            json!({"id": "rt_article_no_1", "title": "hidden", "author": "rt_bob_record_1"}),
+        )
+        .await;
+        let private = insert_record(
+            &app,
+            &private_articles,
+            json!({"id": "rt_private_art1", "title": "secret", "author": "rt_secret_author"}),
+        )
+        .await;
+
+        let subscription =
+            options_subscription("realtime_rule_articles/*", json!({"expand": "author"}));
+        let private_subscription =
+            options_subscription("realtime_private_articles/*", json!({"expand": "author"}));
+
+        let mut guest = register_client(&app, std::slice::from_ref(&subscription));
+        let mut superuser = register_client(&app, std::slice::from_ref(&private_subscription));
+        superuser
+            .client
+            .set_auth_id(Some("superuser_record".to_owned()));
+        superuser
+            .client
+            .set_metadata("fbAuthCollection", json!("_superusers"));
+        superuser.client.set_metadata("fbSuperuser", json!(true));
+
+        broadcast_record(&app, &articles, &allowed, RecordAction::Create).await;
+        let messages = guest.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["record"]["expand"]["author"]["name"], "Alice");
+
+        broadcast_record(&app, &articles, &denied, RecordAction::Create).await;
+        let messages = guest.drain();
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].1["record"]["expand"].get("author").is_none(),
+            "realtime expansion must omit records rejected by the view rule"
+        );
+
+        // Guest: the target collection has a nil view rule, so only
+        // superusers may see it.
+        let mut private_guest = register_client(&app, std::slice::from_ref(&private_subscription));
+        broadcast_record(&app, &private_articles, &private, RecordAction::Create).await;
+        let messages = private_guest.drain();
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].1["record"]["expand"].get("author").is_none(),
+            "nil target view rule must not leak to a guest subscription"
+        );
+
+        // The superuser client subscribed to the same broadcast: it bypasses
+        // the target view rule and receives the expansion.
+        let messages = superuser.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].1["record"]["expand"]["author"]["name"],
+            "Secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_expand_enforces_target_view_rule() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let app = test_app().await;
+
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('su_expand', '', 'tokenkey_expand', 'su@example.com', 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed superuser");
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        let secret = superusers
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims("su_expand", superusers.id.clone());
+        let token = ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("tokenkey_expand{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign superuser token");
+
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("http_expand_authors", vec![Field::text("name")]);
+            collection.list_rule = Some(String::new());
+            // nil view rule: only superusers may view the expanded records.
+            collection.view_rule = None;
+            collection
+        })
+        .await;
+        let articles = save_collection(&app, {
+            let mut collection = base_collection(
+                "http_expand_articles",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", authors.id.clone(), 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "http_expand_auth", "name": "Secret"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &articles,
+            json!({"id": "http_expand_art1", "title": "Hello", "author": "http_expand_auth"}),
+        )
+        .await;
+
+        let router = crate::router(std::sync::Arc::new(app));
+
+        let get = |uri: String, authorization: Option<&str>| {
+            let mut builder = axum::http::Request::builder().uri(uri);
+            if let Some(token) = authorization {
+                builder = builder.header(axum::http::header::AUTHORIZATION, token);
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+
+        // Guest single-record view: the record itself is public but the
+        // expanded author must be omitted.
+        let response = router
+            .clone()
+            .oneshot(get(
+                "/api/collections/http_expand_articles/records/http_expand_art1?expand=author"
+                    .to_owned(),
+                None,
+            ))
+            .await
+            .expect("guest view request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("guest body");
+        let guest: Value = serde_json::from_slice(&body).expect("guest json");
+        assert!(
+            guest["expand"].get("author").is_none(),
+            "guest response must not leak the expanded record: {guest:?}"
+        );
+
+        // Superuser sees the expansion.
+        let response = router
+            .clone()
+            .oneshot(get(
+                "/api/collections/http_expand_articles/records/http_expand_art1?expand=author"
+                    .to_owned(),
+                Some(&token),
+            ))
+            .await
+            .expect("superuser view request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("superuser body");
+        let superuser: Value = serde_json::from_slice(&body).expect("superuser json");
+        assert_eq!(superuser["expand"]["author"]["name"], "Secret");
+
+        // The list endpoint uses the same enforcement.
+        let response = router
+            .oneshot(get(
+                "/api/collections/http_expand_articles/records?expand=author&perPage=1".to_owned(),
+                None,
+            ))
+            .await
+            .expect("guest list request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("guest list body");
+        let list: Value = serde_json::from_slice(&body).expect("guest list json");
+        assert!(
+            list["items"][0]["expand"].get("author").is_none(),
+            "guest list must not leak the expanded record: {list:?}"
+        );
     }
 }

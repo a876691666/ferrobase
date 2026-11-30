@@ -137,7 +137,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `expand`, with `collectionId`/`collectionName` on each child.
 - Verified with `authors` ← `posts2.author`: view and list both return the
   PocketBase-shaped `expand.author` object while keeping the raw relation id.
-- Known gap: expanded records are not yet filtered by their view rules.
+- Known gap at the time: expanded records were not yet filtered by their view rules (fixed in the "expand view rules and nesting" entry below).
 
 ## 2026-11-30 — collections meta scaffolds
 
@@ -640,3 +640,32 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   every PUT is a single request. CopyObject does not inspect the 200 response
   body for embedded `<Error>` (rare provider behaviour), and there are no
   automatic retries/backoff.
+
+## 2026-11-30 — relations: expand view rules and nesting
+
+- Record `?expand=` now enforces the target collection's `viewRule` before
+  returning expanded records, matching Go's `expandFetch`
+  (`apis/record_helpers.go`): superusers bypass; a `nil` rule omits the
+  expansion unless the auth record is a superuser; an empty rule is public;
+  a filter rule is compiled with the target collection and AND-ed into the id
+  lookup. Rules run with `@request.context = "expand"`.
+- Expansion specs are normalized like Go's `normalizeExpands` (strip spaces and
+  edge dots, merge self-containing paths, de-duplicate) and support nested
+  `author.profile` / `comments.user` paths up to Go's `maxNestedRels` (6),
+  which also bounds self-referencing relation chains. Re-expanding the same
+  relation from different paths merges nested branches (`a.b` + `a.c`) instead
+  of overwriting them.
+- Realtime subscription `?expand=` uses the same enforcement with the
+  subscription client's auth, so a non-superuser is never sent an expanded
+  record they could not view (nil rules included); the HTTP record endpoints
+  and the auth response expansions pass the request/authenticated record.
+- Tests: view-rule allow/deny, auth-dependent rule, nil-rule superuser-only,
+  superuser bypass, `@request.context`, two-level single/multi expansion,
+  `a,a.b` normalization, depth cap/cycle termination, realtime allow/deny plus
+  superuser bypass, and end-to-end guest/superuser HTTP list+view.
+- Known gaps: target rules that need relation joins
+  (`@request.collection...` / dotted relation paths) and auth fields beyond
+  `id`/`collectionId` are not resolvable by the current filter resolver, so
+  such expansions are omitted (fail-closed); indirect `_via_` expands and
+  Go's `autoResolveRecordsFlags` (hidden fields/email visibility for
+  superusers) are still unimplemented.
