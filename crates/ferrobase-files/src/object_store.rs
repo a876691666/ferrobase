@@ -11,18 +11,24 @@
 //! is checked by [`crate::name::validate_component`], symlinks anywhere along
 //! the key are refused, and the resolved parent directory must stay inside the
 //! store root.
+//!
+//! [`S3ObjectStore`] provides the same abstraction on top of an S3-compatible
+//! bucket; see [`crate::s3`] for the SigV4 client it is built on.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use tokio::runtime::{Builder, Runtime};
 
 use crate::ATTRS_EXT;
 use crate::error::{Result, StorageError};
 use crate::name;
+use crate::s3::{S3Client, S3Error, S3PutOptions};
 
 /// Metadata key holding the original upload filename (Go's
 /// `filesystem.MetadataOriginalName`).
@@ -119,8 +125,8 @@ pub struct ObjectInfo {
 /// - never follow symlinks outside the store root;
 /// - return [`StorageError::NotFound`] for missing objects.
 ///
-/// The only production implementation is [`LocalObjectStore`]; [`S3ObjectStore`]
-/// is an explicit skeleton that returns [`StorageError::NotImplemented`].
+/// Production implementations are [`LocalObjectStore`] (the default) and
+/// [`S3ObjectStore`] (used when `settings.s3.enabled` is set).
 pub trait ObjectStore: Send + Sync {
     /// Returns `true` when `key` exists and is a regular object.
     fn exists(&self, key: &str) -> Result<bool>;
@@ -570,82 +576,254 @@ struct BlobAttrs {
     md5: Option<String>,
 }
 
-/// Configuration for the (unimplemented) S3 backend.
-#[derive(Debug, Clone, Default)]
+/// Configuration for the S3 backend.
+#[derive(Clone, Default)]
 pub struct S3Config {
     /// Bucket name.
     pub bucket: String,
     /// AWS region.
     pub region: String,
-    /// Custom endpoint (empty for AWS).
+    /// Custom endpoint (with or without a scheme; empty for the AWS regional
+    /// host).
     pub endpoint: String,
     /// Access key id.
     pub access_key: String,
     /// Secret access key.
     pub secret_key: String,
-    /// Whether to use path-style requests.
+    /// Whether to use path-style requests (`/bucket/key`) instead of
+    /// virtual-hosted requests (`bucket.host/key`).
     pub force_path_style: bool,
 }
 
-/// S3 object store skeleton.
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the secret: this type is embedded in settings snapshots
+        // that are occasionally logged.
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"<redacted>")
+            .field("force_path_style", &self.force_path_style)
+            .finish()
+    }
+}
+
+/// S3-compatible object store.
 ///
-/// Construction succeeds so configuration can be validated and wired up, but
-/// every operation returns [`StorageError::NotImplemented`]. No request is
-/// ever silently swallowed and no partial behavior is faked; implement the
-/// four HTTP verbs (PUT/GET/DELETE/LIST) with SigV4 signing to complete it.
+/// Operations are performed with the async [`crate::s3::S3Client`]; the
+/// blocking [`ObjectStore`] methods hand the future to a dedicated Tokio
+/// runtime (one shared worker per process) and wait for the result. That keeps
+/// the calls safe from synchronous code as well as from inside an async axum
+/// handler, where creating or blocking on a new runtime would panic.
+///
+/// Semantics worth knowing:
+///
+/// - `attributes`/`read` return [`StorageError::NotFound`] for `404` /
+///   `NoSuchKey` responses;
+/// - `delete` follows S3's idempotent `DELETE`: a key that does not exist is
+///   not an error (unlike [`LocalObjectStore`]);
+/// - `delete_prefix` lists the bucket and deletes every returned key, matching
+///   `filesystem.System.DeletePrefix`;
+/// - user metadata is escaped on write and unescaped on read exactly like
+///   PocketBase's `s3blob` driver, so a bucket shared with PocketBase keeps its
+///   `original-filename` metadata;
+/// - multipart uploads and server-side paging optimization are not implemented
+///   yet (see the crate docs for the remaining wiring).
+#[derive(Debug)]
 pub struct S3ObjectStore {
-    config: S3Config,
+    client: Arc<S3Client>,
 }
 
 impl S3ObjectStore {
-    /// Creates the skeleton with the given configuration.
-    pub fn new(config: S3Config) -> Self {
-        S3ObjectStore { config }
+    /// Creates a store from S3 credentials.
+    pub fn new(config: S3Config) -> Result<Self> {
+        let client =
+            S3Client::new(config).map_err(|error| StorageError::Backend(error.to_string()))?;
+        Ok(S3ObjectStore {
+            client: Arc::new(client),
+        })
     }
 
-    /// Returns the configuration the store was created with.
-    pub fn config(&self) -> &S3Config {
-        &self.config
+    /// Creates a store from an already constructed client (used by the API
+    /// layer to share the connection pool and by tests).
+    pub fn from_client(client: Arc<S3Client>) -> Self {
+        S3ObjectStore { client }
     }
 
-    fn unavailable<T>(&self) -> Result<T> {
-        Err(StorageError::NotImplemented(
-            "S3 storage is not implemented yet (local storage is the only backend)",
-        ))
+    /// Returns the underlying client.
+    pub fn client(&self) -> &S3Client {
+        self.client.as_ref()
+    }
+
+    fn run<T, F>(future: F) -> std::result::Result<T, S3Error>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = std::result::Result<T, S3Error>> + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        s3_runtime().spawn(async move {
+            let _ = sender.send(future.await);
+        });
+        receiver.recv().map_err(|_| {
+            S3Error::Internal("the S3 worker thread stopped unexpectedly".to_owned())
+        })?
+    }
+}
+
+fn s3_runtime() -> &'static Runtime {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ferrobase-s3")
+            .enable_all()
+            .build()
+            .expect("failed to build the S3 runtime")
+    })
+}
+
+fn backend_error(error: S3Error) -> StorageError {
+    StorageError::Backend(error.to_string())
+}
+
+fn effective_content_type(content_type: &str) -> String {
+    if content_type.trim().is_empty() {
+        crate::mime::OCTET_STREAM.to_string()
+    } else {
+        content_type.to_owned()
     }
 }
 
 impl ObjectStore for S3ObjectStore {
-    fn exists(&self, _key: &str) -> Result<bool> {
-        self.unavailable()
+    fn exists(&self, key: &str) -> Result<bool> {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        match Self::run(async move { client.head_object(&key).await }) {
+            Ok(object) => Ok(object.is_some()),
+            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) => Err(backend_error(error)),
+        }
     }
 
-    fn attributes(&self, _key: &str) -> Result<ObjectAttributes> {
-        self.unavailable()
+    fn attributes(&self, key: &str) -> Result<ObjectAttributes> {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let request_key = key.to_owned();
+        match Self::run(async move { client.head_object(&request_key).await }) {
+            Ok(Some(head)) => Ok(ObjectAttributes {
+                content_type: effective_content_type(&head.content_type),
+                key: key.to_owned(),
+                size: head.size,
+                modified: head.modified,
+                metadata: head.metadata,
+            }),
+            Ok(None) => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) => Err(backend_error(error)),
+        }
     }
 
-    fn read(&self, _key: &str) -> Result<ObjectData> {
-        self.unavailable()
+    fn read(&self, key: &str) -> Result<ObjectData> {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let request_key = key.to_owned();
+        match Self::run(async move { client.get_object(&request_key).await }) {
+            Ok(Some(object)) => Ok(ObjectData {
+                data: object.data,
+                attributes: ObjectAttributes {
+                    content_type: effective_content_type(&object.attributes.content_type),
+                    key: key.to_owned(),
+                    size: object.attributes.size,
+                    modified: object.attributes.modified,
+                    metadata: object.attributes.metadata,
+                },
+            }),
+            Ok(None) => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) => Err(backend_error(error)),
+        }
     }
 
-    fn write(&self, _key: &str, _data: &[u8], _options: &WriteOptions) -> Result<()> {
-        self.unavailable()
+    fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()> {
+        name::validate_key(key)?;
+        let metadata = options
+            .metadata
+            .iter()
+            .map(|(key, value)| {
+                (
+                    crate::s3::escape_metadata_key(key),
+                    crate::s3::escape_metadata_value(value),
+                )
+            })
+            .collect();
+        let put_options = S3PutOptions {
+            content_type: effective_content_type(&options.content_type),
+            metadata,
+            checksum_sha256: false,
+            content_md5: None,
+        };
+
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        let data = data.to_vec();
+        Self::run(async move { client.put_object(&key, &data, &put_options).await })
+            .map_err(backend_error)
     }
 
-    fn delete(&self, _key: &str) -> Result<()> {
-        self.unavailable()
+    fn delete(&self, key: &str) -> Result<()> {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        match Self::run(async move { client.delete_object(&key).await }) {
+            Ok(()) => Ok(()),
+            // S3 DELETE is idempotent; providers that return 404 for a missing
+            // key still leave the caller with the desired state.
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(backend_error(error)),
+        }
     }
 
-    fn delete_prefix(&self, _prefix: &str) -> Result<Vec<String>> {
-        self.unavailable()
+    fn delete_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        if prefix.is_empty() {
+            return Err(StorageError::InvalidName(
+                "delete prefix must not be empty".into(),
+            ));
+        }
+        name::validate_key(prefix.trim_end_matches('/'))?;
+
+        let client = Arc::clone(&self.client);
+        let prefix = prefix.to_owned();
+        Self::run(async move { client.delete_prefix(&prefix).await }).map_err(backend_error)
     }
 
-    fn list(&self, _prefix: &str) -> Result<Vec<ObjectInfo>> {
-        self.unavailable()
+    fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
+        let client = Arc::clone(&self.client);
+        let prefix = prefix.to_owned();
+        let mut objects: Vec<ObjectInfo> =
+            Self::run(async move { client.list_objects(&prefix).await })
+                .map_err(backend_error)?
+                .into_iter()
+                .map(|object| ObjectInfo {
+                    key: object.key,
+                    size: object.size,
+                    modified: object.modified,
+                })
+                .collect();
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(objects)
     }
 
-    fn copy(&self, _source_key: &str, _dest_key: &str) -> Result<()> {
-        self.unavailable()
+    fn copy(&self, source_key: &str, dest_key: &str) -> Result<()> {
+        name::validate_key(source_key)?;
+        name::validate_key(dest_key)?;
+        let client = Arc::clone(&self.client);
+        let source_key = source_key.to_owned();
+        let dest_key = dest_key.to_owned();
+        Self::run(async move { client.copy_object(&source_key, &dest_key).await })
+            .map_err(backend_error)
     }
 }
 
@@ -782,11 +960,10 @@ mod tests {
     }
 
     #[test]
-    fn s3_skeleton_is_explicitly_unimplemented() {
-        let store = S3ObjectStore::new(S3Config::default());
-        let err = store.exists("a/b").unwrap_err();
-        assert!(matches!(err, StorageError::NotImplemented(_)));
-        assert!(err.to_string().contains("not implemented"));
+    fn s3_store_requires_complete_configuration() {
+        let err = S3ObjectStore::new(S3Config::default()).unwrap_err();
+        assert!(matches!(err, StorageError::Backend(_)));
+        assert!(err.to_string().contains("missing bucket name"));
     }
 
     #[test]

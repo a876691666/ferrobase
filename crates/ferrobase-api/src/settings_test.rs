@@ -8,10 +8,11 @@
 //! collection's template and sends it through the configured transport
 //! (`sendmail` when SMTP is disabled, exactly like `App.NewMailClient`).
 //!
-//! The S3 test covers the form validation and the "not enabled" path, then
-//! performs a bounded TCP reachability probe of the configured endpoint. It
-//! does **not** perform a signed upload/delete yet (documented gap): no S3
-//! client is linked in this build.
+//! The S3 test performs PocketBase's real probe: a SigV4-signed `PUT Object`
+//! of `test.txt` under a random `pb_settings_test_<5>` prefix, followed by
+//! `DeletePrefix` (a signed `ListObjectsV2` + one signed `DELETE` per key).
+//! Success is `204 No Content`; failures use Go's raw-error envelope
+//! (`"Failed to test the S3 filesystem. Raw error: \n..."`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,12 +23,11 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_auth::jwt;
 use ferrobase_core::App;
+use ferrobase_files::{S3Client, S3Config, S3PutOptions};
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::mailer::Message;
 use ferrobase_schema::Collection;
 use serde_json::{Map, Value, json};
-use tokio::net::TcpStream;
-use url::Url;
 
 use crate::auth::require_superuser;
 use crate::error::ApiError;
@@ -38,7 +38,8 @@ const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 const TEST_EMAIL_ERROR: &str = "Failed to send the test email.";
 const TEST_S3_ERROR: &str = "Failed to test the S3 filesystem.";
 const SUPERUSERS_COLLECTION: &str = "_superusers";
-const S3_TIMEOUT: Duration = Duration::from_secs(3);
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const TEMPLATE_VERIFICATION: &str = "verification";
 const TEMPLATE_PASSWORD_RESET: &str = "password-reset";
@@ -341,57 +342,52 @@ async fn test_s3_filesystem(app: &App, object: Map<String, Value>) -> Response {
         );
     }
 
-    match probe_s3_endpoint(config).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => raw_error(TEST_S3_ERROR, error),
-    }
-}
-
-/// Bounded TCP reachability probe (`endpoint` -> host:port).
-///
-/// PocketBase uploads and deletes a test object; without an S3 client we only
-/// prove that the endpoint is resolvable and accepting connections. The short
-/// timeout guarantees the settings endpoint never hangs on a bad host.
-async fn probe_s3_endpoint(config: &ferrobase_core::S3Config) -> Result<(), String> {
-    let (host, port) = s3_host_port(config)?;
-    let connect = TcpStream::connect((host.as_str(), port));
-    match tokio::time::timeout(S3_TIMEOUT, connect).await {
-        Ok(Ok(_stream)) => Ok(()),
-        Ok(Err(error)) => Err(format!("failed to upload a test file: {error}")),
-        Err(_) => Err("failed to upload a test file: connection timed out".to_owned()),
-    }
-}
-
-fn s3_host_port(config: &ferrobase_core::S3Config) -> Result<(String, u16), String> {
-    if config.endpoint.trim().is_empty() {
-        let host = if config.region.trim().is_empty() {
-            "s3.amazonaws.com".to_owned()
-        } else {
-            format!(
-                "{}.s3.{}.amazonaws.com",
-                config.bucket.trim(),
-                config.region.trim()
-            )
-        };
-        return Ok((host, 443));
-    }
-
-    let raw = config.endpoint.trim();
-    let with_scheme = if raw.contains("://") {
-        raw.to_owned()
-    } else {
-        format!("https://{raw}")
+    let client = match S3Client::with_timeouts(
+        S3Config {
+            bucket: config.bucket.trim().to_owned(),
+            region: config.region.trim().to_owned(),
+            endpoint: config.endpoint.trim().to_owned(),
+            access_key: config.access_key.trim().to_owned(),
+            secret_key: config.secret.clone(),
+            force_path_style: config.force_path_style,
+        },
+        S3_CONNECT_TIMEOUT,
+        S3_REQUEST_TIMEOUT,
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            return raw_error(
+                TEST_S3_ERROR,
+                format!("failed to initialize the S3 filesystem: {error}"),
+            );
+        }
     };
-    let url = Url::parse(&with_scheme)
-        .map_err(|error| format!("failed to initialize the S3 filesystem: {error}"))?;
-    let host = url
-        .host_str()
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| "failed to initialize the S3 filesystem: invalid endpoint".to_owned())?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "failed to initialize the S3 filesystem: invalid endpoint".to_owned())?;
-    Ok((host.to_owned(), port))
+
+    // Go: "pb_settings_test_" + security.PseudorandomString(5), then a
+    // "<prefix>/test.txt" key and a "test" body with the detected text mime.
+    let test_prefix = format!(
+        "pb_settings_test_{}",
+        ferrobase_files::name::random_string(5)
+    );
+    let test_key = format!("{test_prefix}/test.txt");
+    let upload_options = S3PutOptions::new("text/plain; charset=utf-8");
+    if let Err(error) = client.put_object(&test_key, b"test", &upload_options).await {
+        return raw_error(
+            TEST_S3_ERROR,
+            format!("failed to upload a test file: {error}"),
+        );
+    }
+
+    // Go tests prefix deletion (not only a single DELETE) because it exercises
+    // both the bucket list and the delete permissions.
+    if let Err(error) = client.delete_prefix(&test_prefix).await {
+        return raw_error(
+            TEST_S3_ERROR,
+            format!("failed to delete a test file: {error}"),
+        );
+    }
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -863,26 +859,175 @@ mod tests {
         assert_eq!(value["data"], json!({}));
     }
 
-    #[tokio::test]
-    async fn s3_reachable_endpoint_returns_204() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = listener.accept().await;
+    // -----------------------------------------------------------------
+    // Mock S3 server (signature-shape assertions live in ferrobase-files)
+    // -----------------------------------------------------------------
+
+    #[derive(Debug, Clone)]
+    struct S3MockRequest {
+        method: String,
+        target: String,
+        headers: std::collections::BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl S3MockRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn path(&self) -> &str {
+            self.target.split('?').next().unwrap_or("")
+        }
+
+        fn query(&self) -> &str {
+            self.target
+                .split_once('?')
+                .map(|(_, query)| query)
+                .unwrap_or("")
+        }
+    }
+
+    type S3MockHandler = Arc<dyn Fn(&S3MockRequest) -> (u16, String) + Send + Sync>;
+
+    struct S3Mock {
+        endpoint: String,
+        requests: Arc<std::sync::Mutex<Vec<S3MockRequest>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for S3Mock {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_s3_mock(handler: S3MockHandler) -> S3Mock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buffer[..read]);
+                        if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break position;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+                    let method = request_line.next().unwrap_or_default().to_owned();
+                    let target = request_line.next().unwrap_or_default().to_owned();
+                    let mut headers = std::collections::BTreeMap::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            headers
+                                .insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                        }
+                    }
+                    let content_length: usize = headers
+                        .get("content-length")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = raw[header_end + 4..].to_vec();
+                    while body.len() < content_length {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&buffer[..read]);
+                    }
+                    body.truncate(content_length);
+
+                    let request = S3MockRequest {
+                        method,
+                        target,
+                        headers,
+                        body,
+                    };
+                    recorded.lock().unwrap().push(request.clone());
+                    let (status, body) = handler(&request);
+                    let mut response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    response.push_str(&body);
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
         });
 
-        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        S3Mock {
+            endpoint,
+            requests,
+            handle,
+        }
+    }
+
+    async fn enable_s3(test: &TestApp, endpoint: String) {
         let mut settings = test.app.settings().as_ref().clone();
         settings.s3 = ferrobase_core::S3Config {
             enabled: true,
             bucket: "test-bucket".to_owned(),
             region: "us-east-1".to_owned(),
-            endpoint: format!("http://127.0.0.1:{port}"),
+            endpoint,
             access_key: "key".to_owned(),
             secret: "secret".to_owned(),
             force_path_style: true,
         };
         test.app.save_settings(settings).await.unwrap();
+    }
+
+    fn list_response(prefix: &str) -> String {
+        format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>{prefix}/test.txt</Key><Size>4</Size></Contents>\
+             </ListBucketResult>"
+        )
+    }
+
+    #[tokio::test]
+    async fn s3_probe_does_signed_put_list_and_delete() {
+        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
+            "PUT" => (200, String::new()),
+            "GET" => {
+                let prefix = request
+                    .query()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("prefix="))
+                    .unwrap_or_default()
+                    .to_owned();
+                (200, list_response(&prefix))
+            }
+            "DELETE" => (204, String::new()),
+            other => panic!("unexpected method {other}"),
+        }))
+        .await;
+
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        enable_s3(&test, server.endpoint.clone()).await;
 
         let response = test
             .router
@@ -895,22 +1040,143 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+
+        let put = &requests[0];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.body, b"test");
+        assert_eq!(
+            put.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(put.header("x-amz-content-sha256"), Some("UNSIGNED-PAYLOAD"));
+        assert!(
+            put.header("authorization")
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 Credential=key/")
+        );
+        let prefix = put
+            .path()
+            .strip_prefix("/test-bucket/pb_settings_test_")
+            .and_then(|rest| rest.strip_suffix("/test.txt"))
+            .expect("test key path");
+        assert_eq!(prefix.len(), 5, "Go uses 5 random characters");
+        assert!(put.path().contains("/test.txt"));
+
+        let list = &requests[1];
+        assert_eq!(list.method, "GET");
+        assert_eq!(list.path(), "/test-bucket/");
+        assert!(list.query().contains("list-type=2"), "{}", list.query());
+        assert!(list.query().contains("max-keys=1000"), "{}", list.query());
+        assert!(
+            list.query()
+                .contains(&format!("prefix=pb_settings_test_{prefix}")),
+            "{}",
+            list.query()
+        );
+        assert!(
+            list.header("authorization")
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 Credential=key/")
+        );
+
+        let delete = &requests[2];
+        assert_eq!(delete.method, "DELETE");
+        assert_eq!(
+            delete.path(),
+            format!("/test-bucket/pb_settings_test_{prefix}/test.txt")
+        );
+        assert!(
+            delete
+                .header("authorization")
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 Credential=key/")
+        );
     }
 
     #[tokio::test]
-    async fn s3_unreachable_endpoint_fails_without_hanging() {
+    async fn s3_backups_filesystem_uses_the_backups_config() {
         let test = test_app(Arc::new(MemoryMailer::new())).await;
+
+        // Disabled backups S3 uses the same Go error as storage.
         let mut settings = test.app.settings().as_ref().clone();
-        settings.s3 = ferrobase_core::S3Config {
+        settings.backups.s3.enabled = false;
+        test.app.save_settings(settings).await.unwrap();
+        let response = test
+            .router
+            .clone()
+            .oneshot(post(
+                "/api/settings/test/s3",
+                &test.token,
+                r#"{"filesystem":"backups"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert_eq!(
+            value["message"],
+            "Failed to test the S3 filesystem. Raw error: \nS3 storage filesystem is not enabled"
+        );
+
+        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
+            "PUT" => (200, String::new()),
+            "GET" => (200, list_response("")),
+            _ => (204, String::new()),
+        }))
+        .await;
+        let mut settings = test.app.settings().as_ref().clone();
+        settings.backups.s3 = ferrobase_core::S3Config {
             enabled: true,
-            bucket: "test-bucket".to_owned(),
-            region: "us-east-1".to_owned(),
-            endpoint: "http://127.0.0.1:1".to_owned(),
-            access_key: "key".to_owned(),
-            secret: "secret".to_owned(),
+            bucket: "backups-bucket".to_owned(),
+            region: "eu-central-1".to_owned(),
+            endpoint: server.endpoint.clone(),
+            access_key: "backup-key".to_owned(),
+            secret: "backup-secret".to_owned(),
             force_path_style: true,
         };
         test.app.save_settings(settings).await.unwrap();
+
+        let response = test
+            .router
+            .clone()
+            .oneshot(post(
+                "/api/settings/test/s3",
+                &test.token,
+                r#"{"filesystem":"backups"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let requests = server.requests.lock().unwrap();
+        let put = &requests[0];
+        assert_eq!(put.method, "PUT");
+        assert!(
+            put.path().starts_with("/backups-bucket/pb_settings_test_"),
+            "{}",
+            put.path()
+        );
+        assert!(
+            put.header("authorization")
+                .unwrap()
+                .contains("/eu-central-1/s3/aws4_request")
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_upload_failure_returns_go_raw_error_envelope() {
+        let server = spawn_s3_mock(Arc::new(|_request| {
+            (
+                500,
+                "<Error><Code>InternalError</Code><Message>boom</Message></Error>".to_owned(),
+            )
+        }))
+        .await;
+
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        enable_s3(&test, server.endpoint.clone()).await;
 
         let response = test
             .router
@@ -924,11 +1190,85 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
+        assert_eq!(
+            value["message"],
+            "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: 500 InternalError: boom\n(RAW: <Error><Code>InternalError</Code><Message>boom</Message></Error>)"
+        );
+        assert_eq!(value["data"], json!({}));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn s3_delete_failure_returns_go_raw_error_envelope() {
+        let server = spawn_s3_mock(Arc::new(|request| match request.method.as_str() {
+            "PUT" => (200, String::new()),
+            "GET" => {
+                let prefix = request
+                    .query()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("prefix="))
+                    .unwrap_or_default()
+                    .to_owned();
+                (200, list_response(&prefix))
+            }
+            _ => (
+                403,
+                "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                    .to_owned(),
+            ),
+        }))
+        .await;
+
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        enable_s3(&test, server.endpoint.clone()).await;
+
+        let response = test
+            .router
+            .clone()
+            .oneshot(post(
+                "/api/settings/test/s3",
+                &test.token,
+                r#"{"filesystem":"storage"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        let message = value["message"].as_str().unwrap();
         assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Failed to test the S3 filesystem. Raw error: \n")
+            message.starts_with(
+                "Failed to test the S3 filesystem. Raw error: \nfailed to delete a test file: 403 AccessDenied: Access Denied"
+            ),
+            "{message}"
+        );
+        assert_eq!(value["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn s3_unreachable_endpoint_fails_without_hanging() {
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        enable_s3(&test, "http://127.0.0.1:1".to_owned()).await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            test.router.clone().oneshot(post(
+                "/api/settings/test/s3",
+                &test.token,
+                r#"{"filesystem":"storage"}"#.to_owned(),
+            )),
+        )
+        .await
+        .expect("the S3 probe must respect its timeout")
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        let message = value["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(
+                "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: "
+            ),
+            "{message}"
         );
     }
 }

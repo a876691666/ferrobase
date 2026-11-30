@@ -512,3 +512,63 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   which previously broke `Settings::load`; Ferrobase now boots against a copy
   of a Go v0.42.3 `pb_data` (health 200). `ferrobase-api` is at **218 tests**;
   workspace green; differential **16/16**.
+
+## 2026-11-30 — M5 S3 object storage and signed test
+
+- `ferrobase-files::s3`: new S3-compatible client written from scratch (no AWS
+  SDK), using `hmac` + `sha2` for AWS Signature V4. It ports Go's
+  `tools/filesystem/internal/s3blob/s3` behaviour: AWS `UriEncode` for paths and
+  query values, `host` + `content-type` + `x-amz-*` as the only signed headers,
+  `x-amz-content-sha256: UNSIGNED-PAYLOAD`, `Accept-Encoding: identity`, and
+  Go's `ResponseError` text (`"<status> <Code>: <Message>\n(RAW: ...)"`).
+  Supported requests: `PUT Object`, `GET Object`, `HEAD Object`,
+  `DELETE Object`, `CopyObject`, paginated `ListObjectsV2`, and the
+  list-then-delete `DeletePrefix`. Endpoints can be path-style
+  (`forcePathStyle`) or virtual-hosted, with or without a scheme, and an empty
+  endpoint falls back to `https://s3.<region>.amazonaws.com`. Optional
+  `x-amz-checksum-sha256` / `Content-MD5` headers are supported on PUT.
+- `S3ObjectStore` is no longer a skeleton: it implements every `ObjectStore`
+  method (exists/attributes/read/write/delete/delete_prefix/list/copy) with the
+  same key validation as the local store. It escapes/unescapes `x-amz-meta-*`
+  exactly like Go's `s3blob` driver (`HexEscape(url.PathEscape(...))` for keys,
+  `url.PathEscape` for values), so `original-filename` metadata is readable in
+  both directions. The blocking trait methods drive the async client on a
+  dedicated shared Tokio runtime, which is safe from plain threads and from
+  inside an axum handler (no nested `block_on`/runtime drop). S3 `DELETE` is
+  treated as idempotent, unlike the local store.
+- `POST /api/settings/test/s3` now performs Go's real probe for both
+  `filesystem: "storage"` and `"backups"`: a signed `PUT` of `test` to
+  `pb_settings_test_<5>/test.txt` (`text/plain; charset=utf-8`) followed by
+  `DeletePrefix` (signed list + delete). Success is `204`; failures keep Go's
+  envelope (`400`, `"Failed to test the S3 filesystem. Raw error: \n..."`) with
+  `"failed to initialize the S3 filesystem: ..."`, `"failed to upload a test
+  file: ..."` or `"failed to delete a test file: ..."` prefixes. The
+  disabled/validation paths are unchanged.
+- Tests (no network/AWS required): a local mock S3 HTTP server verifies the
+  independently recomputed SigV4 signature, signed-header set, AWS-encoded
+  path/query, body, content type, `x-amz-meta-*`, checksum header, pagination
+  continuation token, 404 normalization and Go-style error text; a stateful
+  in-memory mock exercises the full `ObjectStore` round trip through the
+  blocking bridge. Two fixed reference vectors pin the signer: the AWS
+  `get-vanilla` example and a request captured from PocketBase/Go's own
+  `s3.S3.SignAndSend` (`20150830T123600Z`, `us-east-1`, service `s3`).
+- Verification: `cargo test -p ferrobase-files` (63 unit + 17 integration),
+  `cargo test -p ferrobase-api` (221), `cargo check -p ferrobase-cli`,
+  `cargo fmt --all --check`.
+- Remaining wiring (exact, not yet done): the API still opens local storage
+  unconditionally at `crates/ferrobase-api/src/records.rs:1232,1249,1901,1960`,
+  `crates/ferrobase-api/src/files.rs:141` and
+  `crates/ferrobase-api/src/collections.rs:236`. To enable
+  `settings.s3.enabled` for record files: build
+  `ferrobase_files::S3ObjectStore::new(config)` (map
+  `ferrobase_core::S3Config` → `ferrobase_files::S3Config`) and wrap it with
+  `Storage::with_object_store(Arc::new(store))` in one helper, cache that
+  `Storage` per settings snapshot (a new client per request would recreate the
+  connection pool), invalidate the cache from `App::save_settings`, run the
+  synchronous calls through `AsyncStorage`/`spawn_blocking` in the handlers,
+  and keep the local store as the fallback when `enabled == false`. The backups
+  S3 target is only exercised by the test endpoint; the backup writer is not
+  wired. Multipart uploads (>5MB in Go switches at ~6MB) are not implemented —
+  every PUT is a single request. CopyObject does not inspect the 200 response
+  body for embedded `<Error>` (rare provider behaviour), and there are no
+  automatic retries/backoff.

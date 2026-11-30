@@ -13,7 +13,7 @@
 /// | [`StorageError::MimeRejected`] | `validation_invalid_mime_type` |
 /// | [`StorageError::EmptyFile`] | `400` "cannot create an empty file" |
 /// | [`StorageError::InvalidThumbSize`] | `400` invalid `thumb` query value |
-/// | [`StorageError::NotImplemented`] | `500` (S3 skeleton) |
+/// | [`StorageError::Backend`] | `500` (upstream object-store failure) |
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     /// The requested file does not exist.
@@ -55,12 +55,14 @@ pub enum StorageError {
     #[error("thumbnail generation failed: {0}")]
     Thumbnail(String),
 
-    /// A backend exists as an API skeleton but has not been implemented yet.
+    /// A remote/object-store backend request failed.
     ///
-    /// This is used by the S3 object store and must never be used to fake a
-    /// successful operation.
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
+    /// The message is already shaped like the backend's own error (for S3 it
+    /// mirrors Go's `s3.ResponseError`, e.g.
+    /// `"403 AccessDenied: ...\n(RAW: ...)"`), so API handlers can surface it
+    /// without rewriting it.
+    #[error("{0}")]
+    Backend(String),
 
     /// An underlying filesystem operation failed.
     ///
