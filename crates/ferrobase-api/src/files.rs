@@ -205,19 +205,28 @@ pub(crate) async fn serve(
     // PocketBase resolves the original attributes first and only generates a
     // thumbnail for the image types it knows how to re-encode. A valid but
     // unservable/undecodable thumb silently falls back to the original file.
-    let original = match storage
-        .attributes(
-            files_collection_id.clone(),
-            files_record_id.clone(),
-            filename.clone(),
-        )
-        .await
-    {
-        Ok(attributes) => attributes,
-        Err(_) => return ApiError::not_found().into_response(),
+    //
+    // The attributes lookup is a `HEAD` for S3, so it is only performed when a
+    // thumb was requested (`apis/file.go` does the same); a plain download is a
+    // single `GET` request, exactly like Go.
+    let original = if thumb_size.is_some() {
+        match storage
+            .attributes(
+                files_collection_id.clone(),
+                files_record_id.clone(),
+                filename.clone(),
+            )
+            .await
+        {
+            Ok(attributes) => Some(attributes),
+            Err(_) => return ApiError::not_found().into_response(),
+        }
+    } else {
+        None
     };
     let mut thumb_file = None;
     if let Some(size) = &thumb_size
+        && let Some(original) = &original
         && mime::is_image_content_type(&original.content_type)
         && matches!(
             storage
@@ -384,9 +393,12 @@ pub(crate) async fn serve(
 /// Authorization for a file field marked `protected` (`apis/file.go:download`).
 ///
 /// Go treats the `?token=` file token as the request identity: it loads the
+/// record and checks the collection's `viewRule`.
+///
 /// An always-empty body whose size hint is unknown, so axum does not infer a
-/// `Content-Length` for a `304 Not Modified` response.
-struct EmptyUnboundedBody;
+/// `Content-Length` for a `304 Not Modified` response. Shared with the static
+/// handler, whose `http.ServeContent` semantics are the same.
+pub(crate) struct EmptyUnboundedBody;
 
 impl HttpBody for EmptyUnboundedBody {
     type Data = Bytes;
@@ -401,7 +413,7 @@ impl HttpBody for EmptyUnboundedBody {
 }
 
 /// Outcome of the RFC 7232 precondition checks that `http.ServeContent` runs.
-enum Precondition {
+pub(crate) enum Precondition {
     /// Continue serving; the value is the `Range` header to honor, when any.
     Proceed(Option<String>),
     NotModified,
@@ -410,21 +422,39 @@ enum Precondition {
 
 /// Implements Go's `checkPreconditions` (`net/http/fs.go`) for a response that
 /// never has an `ETag`.
-fn check_preconditions(request: &Request, modified: Option<DateTime<Utc>>) -> Precondition {
+///
+/// Shared by the `/api/files` download handler and the static handler: both
+/// serve through Go's `http.ServeContent`, so `If-Match`,
+/// `If-Unmodified-Since`, `If-None-Match` and `If-Modified-Since` must behave
+/// exactly the same way.
+pub(crate) fn check_preconditions(
+    request: &Request,
+    modified: Option<DateTime<Utc>>,
+) -> Precondition {
+    check_preconditions_for_headers(request.headers(), modified)
+}
+
+/// [`check_preconditions`] for callers that only have the request headers (the
+/// static handler, where holding a `&Request` across an `await` would make the
+/// handler future non-`Send`).
+pub(crate) fn check_preconditions_for_headers(
+    headers: &HeaderMap,
+    modified: Option<DateTime<Utc>>,
+) -> Precondition {
     let modified = modified.map(truncate_to_second);
 
     // Go's `Header.Get` returns "" for a missing header and treats an empty
     // value as absent for If-Match/If-None-Match/If-Range.
-    let if_match = header_str(request, header::IF_MATCH).filter(|value| !value.is_empty());
+    let if_match = header_str(headers, header::IF_MATCH).filter(|value| !value.is_empty());
     let if_none_match =
-        header_str(request, header::IF_NONE_MATCH).filter(|value| !value.is_empty());
+        header_str(headers, header::IF_NONE_MATCH).filter(|value| !value.is_empty());
 
     // checkIfMatch / checkIfUnmodifiedSince
     if let Some(value) = if_match {
         if !if_match_proceeds(value) {
             return Precondition::Failed;
         }
-    } else if let Some(value) = header_str(request, header::IF_UNMODIFIED_SINCE)
+    } else if let Some(value) = header_str(headers, header::IF_UNMODIFIED_SINCE)
         && let (Some(modified), Some(date)) = (modified, parse_http_date(value))
         && modified > date
     {
@@ -437,16 +467,16 @@ fn check_preconditions(request: &Request, modified: Option<DateTime<Utc>>) -> Pr
         if if_none_match_matches(value) {
             return Precondition::NotModified;
         }
-    } else if let Some(value) = header_str(request, header::IF_MODIFIED_SINCE)
+    } else if let Some(value) = header_str(headers, header::IF_MODIFIED_SINCE)
         && let (Some(modified), Some(date)) = (modified, parse_http_date(value))
         && modified <= date
     {
         return Precondition::NotModified;
     }
 
-    let range = header_str(request, header::RANGE).filter(|value| !value.is_empty());
+    let range = header_str(headers, header::RANGE).filter(|value| !value.is_empty());
     let range = match range {
-        Some(value) => match header_str(request, header::IF_RANGE) {
+        Some(value) => match header_str(headers, header::IF_RANGE) {
             Some(if_range) if !if_range.is_empty() && !if_range_allows(if_range, modified) => None,
             _ => Some(value.to_owned()),
         },
@@ -563,11 +593,8 @@ fn truncate_to_second(value: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(value.timestamp(), 0).unwrap_or(value)
 }
 
-fn header_str(request: &Request, name: HeaderName) -> Option<&str> {
-    request
-        .headers()
-        .get(&name)
-        .and_then(|value| value.to_str().ok())
+fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    headers.get(&name).and_then(|value| value.to_str().ok())
 }
 
 /// A satisfiable byte range, in Go's `httpRange` shape (`start` + `length`).

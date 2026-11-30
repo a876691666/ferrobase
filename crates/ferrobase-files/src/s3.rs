@@ -532,11 +532,22 @@ impl S3Client {
             .create_multipart_upload(&path, &self.object_headers(options))
             .await?;
 
+        // Go's `s3blob` writer passes the object headers as `reqOptions`, which
+        // its uploader applies to *every* multipart request. Only the
+        // `Content-Type` is observable on the wire (metadata is set exclusively
+        // on the init request and the other header options are empty for
+        // record files), so parts/complete repeat it too.
+        let content_type = if options.content_type.is_empty() {
+            Vec::new()
+        } else {
+            vec![("content-type".to_owned(), options.content_type.clone())]
+        };
+
         let outcome = async {
             let parts = self
-                .upload_multipart_parts(&path, &upload_id, data, part_size)
+                .upload_multipart_parts(&path, &upload_id, data, part_size, &content_type)
                 .await?;
-            self.complete_multipart_upload(&path, &upload_id, &parts)
+            self.complete_multipart_upload(&path, &upload_id, &parts, &content_type)
                 .await
         }
         .await;
@@ -584,6 +595,7 @@ impl S3Client {
         upload_id: &str,
         data: &[u8],
         part_size: usize,
+        headers: &[(String, String)],
     ) -> Result<Vec<MultipartPart>, S3Error> {
         let mut parts = Vec::with_capacity(data.len().div_ceil(part_size));
         for (index, chunk) in data.chunks(part_size).enumerate() {
@@ -593,7 +605,7 @@ impl S3Client {
                 ("uploadId".to_owned(), upload_id.to_owned()),
             ];
             let response = self
-                .execute(Method::PUT, path, &query, &[], chunk.to_vec())
+                .execute(Method::PUT, path, &query, headers, chunk.to_vec())
                 .await?;
             let etag = header_string(&response.headers, "etag");
             if etag.is_empty() {
@@ -617,11 +629,12 @@ impl S3Client {
         path: &str,
         upload_id: &str,
         parts: &[MultipartPart],
+        headers: &[(String, String)],
     ) -> Result<(), S3Error> {
         let query = vec![("uploadId".to_owned(), upload_id.to_owned())];
         let body = complete_multipart_body(parts);
         let response = self
-            .execute_no_retry(Method::POST, path, &query, &[], body.into_bytes())
+            .execute_no_retry(Method::POST, path, &query, headers, body.into_bytes())
             .await?;
         match response.embedded_error() {
             Some(error) => Err(S3Error::Response(error)),
@@ -855,16 +868,39 @@ impl S3Client {
     ///
     /// This mirrors `filesystem.System.DeletePrefix` and is the second half of
     /// PocketBase's settings probe (it proves both bucket list and delete work).
+    ///
+    /// Like Go, it also issues a `DELETE` for the prefix directory itself (when
+    /// the prefix ends with `/`) and for every parent directory of a deleted
+    /// object, deepest first. S3 has no real directories, so these are
+    /// best-effort deletes of directory-marker keys; skipping them would make
+    /// the request sequence diverge from PocketBase.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<Vec<String>, S3Error> {
         if prefix.is_empty() {
             return Err(S3Error::Config("prefix mustn't be empty".into()));
         }
 
+        let is_prefix_dir = prefix.ends_with('/');
+        let mut dirs = std::collections::BTreeSet::new();
+        if is_prefix_dir {
+            dirs.insert(prefix.trim_end_matches('/').to_owned());
+        }
+
         let mut deleted = Vec::new();
         for object in self.list_objects(prefix).await? {
             self.delete_object(&object.key).await?;
+            if is_prefix_dir && let Some(index) = object.key.rfind('/') {
+                dirs.insert(object.key[..index].to_owned());
+            }
             deleted.push(object.key);
         }
+
+        // Deepest child first, exactly like Go's stable length sort.
+        let mut dirs: Vec<String> = dirs.into_iter().filter(|dir| !dir.is_empty()).collect();
+        dirs.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
+        for dir in dirs {
+            let _ = self.delete_object(&dir).await;
+        }
+
         Ok(deleted)
     }
 
@@ -1005,13 +1041,28 @@ impl S3Client {
     ) -> Result<reqwest::Response, S3Error> {
         let mut ordered_query = query.to_vec();
         ordered_query.sort_by(|a, b| a.0.cmp(&b.0));
-        let encoded_query = ordered_query
+        // SigV4 canonicalizes every pair as `name=value` (so `?uploads` and
+        // `?uploads=` sign identically), but Go's client sends a bare
+        // `?uploads` on the wire. Keep that shape so captured/signed requests
+        // match PocketBase byte-for-byte.
+        let canonical_query = ordered_query
             .iter()
             .map(|(key, value)| format!("{}={}", uri_encode(key), uri_encode(value)))
             .collect::<Vec<_>>()
             .join("&");
+        let wire_query = ordered_query
+            .iter()
+            .map(|(key, value)| {
+                if value.is_empty() {
+                    uri_encode(key)
+                } else {
+                    format!("{}={}", uri_encode(key), uri_encode(value))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
 
-        let url_string = self.build_url(decoded_path, &encoded_query)?;
+        let url_string = self.build_url(decoded_path, &wire_query)?;
         let url = Url::parse(&url_string)
             .map_err(|error| S3Error::Config(format!("invalid S3 URL {url_string:?}: {error}")))?;
 
@@ -1042,7 +1093,7 @@ impl S3Client {
         let signed = sign_v4(&SignV4 {
             method: method.as_str(),
             canonical_uri: &encoded_path,
-            canonical_query: &encoded_query,
+            canonical_query: &canonical_query,
             headers: &signed_header_values,
             payload_hash: UNSIGNED_PAYLOAD,
             datetime,
@@ -2994,7 +3045,7 @@ mod tests {
 
             let create = state.create_request.as_ref().expect("create request");
             assert_eq!(create.method, "POST");
-            assert_eq!(create.query(), "uploads=");
+            assert_eq!(create.query(), "uploads");
             assert_eq!(create.body, b"");
             assert_eq!(
                 create.header("content-type"),
@@ -3021,7 +3072,7 @@ mod tests {
             .map(|request| request.method.as_str())
             .collect();
         assert_eq!(methods, vec!["POST", "PUT", "PUT", "POST"]);
-        assert!(requests[0].query() == "uploads=");
+        assert!(requests[0].query() == "uploads");
         assert!(requests[1].query().contains("partNumber=1"));
         assert!(requests[2].query().contains("partNumber=2"));
         assert!(requests[3].query().contains("uploadId=upload-1"));

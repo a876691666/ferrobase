@@ -13,9 +13,10 @@
 //!   the public directory contains a matching path.
 //!
 //! Responses follow Go's `http.ServeContent`: extension/sniffed `Content-Type`,
-//! `Last-Modified`, `Accept-Ranges: bytes`, `If-Modified-Since`/`If-None-Match: *`
-//! validation and single `Range` requests. No `Cache-Control` is emitted,
-//! exactly like the upstream static route.
+//! `Last-Modified`, `Accept-Ranges: bytes`, RFC 7232 preconditions
+//! (`If-Match`/`If-Unmodified-Since` -> `412`, `If-Modified-Since`/
+//! `If-None-Match: *` -> `304`) and single `Range` requests. No `Cache-Control`
+//! is emitted, exactly like the upstream static route.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -24,9 +25,11 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
 
 use crate::error::ApiError;
+use crate::files::{EmptyUnboundedBody, Precondition, check_preconditions_for_headers};
 
 /// Serves the request from the configured public directory, or returns the
 /// PocketBase 404 envelope.
@@ -193,8 +196,13 @@ async fn serve_file(
     let modified = metadata.modified().ok();
     let len = bytes.len();
 
-    if is_not_modified(headers, modified) {
-        return not_modified(modified);
+    // Go's `http.ServeContent` runs the RFC 7232 checks before anything else:
+    // `If-Match`/`If-Unmodified-Since` yield `412`, then
+    // `If-None-Match`/`If-Modified-Since` yield `304`.
+    match check_preconditions_for_headers(headers, modified.map(DateTime::<Utc>::from)) {
+        Precondition::Failed => return precondition_failed(modified),
+        Precondition::NotModified => return not_modified(modified),
+        Precondition::Proceed(_) => {}
     }
 
     let range = parse_range(headers, modified, len);
@@ -256,30 +264,34 @@ fn is_text_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\r') || (0x20..=0x7e).contains(&byte) || byte >= 0x80
 }
 
-fn is_not_modified(headers: &HeaderMap, modified: Option<SystemTime>) -> bool {
-    if let Some(if_none_match) = header_str(headers, header::IF_NONE_MATCH)
-        && if_none_match.trim() == "*"
-    {
-        return true;
-    }
-
-    let Some(modified) = modified else {
-        return false;
-    };
-    header_str(headers, header::IF_MODIFIED_SINCE)
-        .and_then(|value| httpdate::parse_http_date(value.trim()).ok())
-        .is_some_and(|since| modified <= since + Duration::from_secs(1))
-}
-
-fn not_modified(modified: Option<SystemTime>) -> Response {
+/// Go's `http.ServeContent` `412 Precondition Failed` reply: an empty body with
+/// `Content-Length: 0` and the `Last-Modified` header the static handler set
+/// before serving.
+fn precondition_failed(modified: Option<SystemTime>) -> Response {
     let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header(header::ACCEPT_RANGES, "bytes");
+        .status(StatusCode::PRECONDITION_FAILED)
+        .header(header::CONTENT_LENGTH, 0);
     if let Some(modified) = modified {
         builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified));
     }
     builder
         .body(Body::empty())
+        .expect("static 412 response is valid")
+}
+
+/// Go's `writeNotModified`: no `Content-Type`, `Content-Length`,
+/// `Content-Encoding` or `Accept-Ranges` (the latter is only set once
+/// `ServeContent` starts writing the representation). `Last-Modified` stays
+/// because static responses carry no `ETag`.
+fn not_modified(modified: Option<SystemTime>) -> Response {
+    let mut builder = Response::builder().status(StatusCode::NOT_MODIFIED);
+    if let Some(modified) = modified {
+        builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified));
+    }
+    // `Body::empty()` has an exact size hint of 0, which makes axum re-add
+    // `content-length: 0`; use an empty body with an unknown size hint instead.
+    builder
+        .body(Body::new(EmptyUnboundedBody))
         .expect("static 304 response is valid")
 }
 

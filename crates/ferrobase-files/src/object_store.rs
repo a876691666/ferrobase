@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
+use base64::Engine as _;
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Runtime};
 
@@ -309,6 +311,7 @@ impl LocalObjectStore {
                 } else {
                     Some(options.metadata.clone())
                 },
+                md5: base64::engine::general_purpose::STANDARD.encode(Md5::digest(data)),
                 ..BlobAttrs::default()
             };
             {
@@ -536,44 +539,44 @@ fn remove_empty_dirs(directory: &Path, root: &Path) {
 ///
 /// The JSON shape (including the `user.` field prefixes and the base64 `md5`
 /// field) is the one written by Go's
-/// `tools/filesystem/internal/fileblob/attrs.go`. Ferrobase does not compute
-/// MD5 digests, so the field is omitted; Go tolerates a missing `md5`.
+/// `tools/filesystem/internal/fileblob/attrs.go`: every field is serialized,
+/// empty `user.*` strings included, and `user.metadata` is `{}` (not `null`)
+/// when the write carried no metadata.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct BlobAttrs {
-    #[serde(
-        rename = "user.cache_control",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "user.cache_control", default)]
     cache_control: String,
-    #[serde(
-        rename = "user.content_disposition",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "user.content_disposition", default)]
     content_disposition: String,
-    #[serde(
-        rename = "user.content_encoding",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "user.content_encoding", default)]
     content_encoding: String,
-    #[serde(
-        rename = "user.content_language",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "user.content_language", default)]
     content_language: String,
     #[serde(rename = "user.content_type", default)]
     content_type: String,
     #[serde(
         rename = "user.metadata",
         default,
-        skip_serializing_if = "Option::is_none"
+        serialize_with = "serialize_attrs_metadata"
     )]
     metadata: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    md5: Option<String>,
+    #[serde(default)]
+    md5: String,
+}
+
+/// Serializes missing metadata as an empty JSON object, like Go's
+/// `encoding/json/v2` does for a nil `map[string]string` in `fileblob.xattrs`.
+fn serialize_attrs_metadata<S>(
+    metadata: &Option<BTreeMap<String, String>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match metadata {
+        Some(metadata) => metadata.serialize(serializer),
+        None => BTreeMap::<String, String>::new().serialize(serializer),
+    }
 }
 
 /// Configuration for the S3 backend.
@@ -896,13 +899,55 @@ mod tests {
         // The sidecar is written but never listed.
         let attrs_path = store.root().join("coll/rec/hello_ab12cd34ef.txt.attrs");
         assert!(attrs_path.exists());
-        let attrs: serde_json::Value =
-            serde_json::from_slice(&fs::read(&attrs_path).unwrap()).unwrap();
-        assert_eq!(attrs["user.content_type"], "text/plain");
+        // Byte-for-byte the JSON Go's `fileblob.xattrs` writes: every `user.*`
+        // key (even the empty ones), `{}` metadata and the base64 MD5 digest.
         assert_eq!(
-            attrs["user.metadata"]["original-filename"],
-            "hello world.txt"
+            fs::read_to_string(&attrs_path).unwrap(),
+            concat!(
+                r#"{"user.cache_control":"","user.content_disposition":"","#,
+                r#""user.content_encoding":"","user.content_language":"","#,
+                r#""user.content_type":"text/plain","#,
+                r#""user.metadata":{"original-filename":"hello world.txt"},"#,
+                r#""md5":"XUFAKrxLKna5cZ2REBfFkg=="}"#
+            )
         );
+    }
+
+    #[test]
+    fn writes_empty_metadata_as_an_object_and_hashes_the_bytes() {
+        let (_dir, store) = store();
+        store
+            .write("c/r/thumb.png", b"", &WriteOptions::new("image/png"))
+            .unwrap();
+
+        let attrs: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.root().join("c/r/thumb.png.attrs")).unwrap())
+                .unwrap();
+        // Go writes `"user.metadata":{}` (never `null`) when the upload carried
+        // no metadata, e.g. server-generated thumbnails.
+        assert_eq!(attrs["user.metadata"], serde_json::json!({}));
+        assert_eq!(attrs["md5"], "1B2M2Y8AsgTpgAmY7PhCfg==");
+        assert_eq!(attrs["user.cache_control"], "");
+        assert_eq!(attrs["user.content_disposition"], "");
+        assert_eq!(attrs["user.content_encoding"], "");
+        assert_eq!(attrs["user.content_language"], "");
+    }
+
+    #[test]
+    fn reads_attrs_written_by_pocketbase_with_null_metadata() {
+        let (_dir, store) = store();
+        let path = store.path_for_key("c/r/legacy.txt").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"legacy").unwrap();
+        fs::write(
+            store.root().join("c/r/legacy.txt.attrs"),
+            r#"{"user.cache_control":"","user.content_disposition":"","user.content_encoding":"","user.content_language":"","user.content_type":"text/plain; charset=utf-8","user.metadata":null}"#,
+        )
+        .unwrap();
+
+        let attributes = store.attributes("c/r/legacy.txt").unwrap();
+        assert_eq!(attributes.content_type, "text/plain; charset=utf-8");
+        assert!(attributes.metadata.is_empty());
     }
 
     #[test]

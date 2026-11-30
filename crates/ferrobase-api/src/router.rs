@@ -1049,6 +1049,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_static_honors_if_match_and_if_unmodified_since() {
+        let (router, _) = static_router(true).await;
+        let baseline = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(baseline.status(), StatusCode::OK);
+        let last_modified = baseline
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // Go sets no ETag for static files, so any `If-Match` (except `*`)
+        // can never match: `http.ServeContent` answers `412` with the
+        // `Last-Modified` header, `Content-Length: 0` and no `Accept-Ranges`.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::IF_MATCH, "\"does-not-match\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+        assert_eq!(
+            response.headers().get(header::LAST_MODIFIED).unwrap(),
+            last_modified.as_str()
+        );
+        assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
+        assert_eq!(body_text(response).await, "");
+
+        // `If-Match: *` always proceeds.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::IF_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "hello static");
+
+        // An `If-Unmodified-Since` older than the file mtime fails with 412.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::IF_UNMODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:00 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "0");
+
+        // The file's own (second-truncated) Last-Modified is not "modified
+        // since", so it proceeds.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/app.txt")
+                    .header(header::IF_UNMODIFIED_SINCE, last_modified.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_static_304_has_no_content_length_or_accept_ranges() {
+        let (router, _) = static_router(true).await;
+
+        for method in [Method::GET, Method::HEAD] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri("/app.txt")
+                        .header(header::IF_NONE_MATCH, "*")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{method}");
+            // Go's `writeNotModified` deletes Content-Type and Content-Length
+            // and leaves `Accept-Ranges` unset; Last-Modified survives.
+            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+            assert!(!response.headers().contains_key(header::CONTENT_TYPE));
+            assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
+            assert!(response.headers().contains_key(header::LAST_MODIFIED));
+        }
+    }
+
+    #[tokio::test]
     async fn public_dir_index_fallback_serves_spa_routes() {
         let (router, _) = static_router(true).await;
 

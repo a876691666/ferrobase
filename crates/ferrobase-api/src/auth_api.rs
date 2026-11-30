@@ -611,7 +611,6 @@ pub(crate) fn missing_auth_collection_context(app: &App, name: &str) -> Response
     }
 }
 
-
 pub(crate) fn query_param(request: &Request, name: &str) -> Option<String> {
     request.uri().query()?.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;

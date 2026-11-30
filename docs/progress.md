@@ -1238,6 +1238,57 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   auth login/invalid, zero-byte upload + serve, ghost create/update, MIME/size/
   too-many error shapes) with live Go side-by-side probes for existing-file
   allow-listing, on-disk orphan absence and the default/explicit public dirs.
-- Known gaps left out of this lane: urlencoded `POST /api/batch` bodies; `.attrs` still omits Go's `md5` and empty
-  `user.*` keys (m1); static-file `If-Match`/`If-Unmodified-Since` remain
-  unimplemented (m6).
+- Known gaps left out of this lane: urlencoded `POST /api/batch` bodies. The
+  `.attrs` MD5/empty-`user.*` keys (m1) and static-file
+  `If-Match`/`If-Unmodified-Since` (m6) gaps were closed by `lane/fixfiles2`.
+## 2026-11-30 — file attrs and static conditionals (`lane/fixfiles2`)
+
+Fixes the confirmed minor file/storage findings from the adversarial audit
+(`/tmp/fb-audit-files/audit-report.md`, m1–m8), verified live against the Go
+oracle.
+
+- **m1 `.attrs` parity**: local sidecars now serialize Go's `fileblob.xattrs`
+  byte-for-byte: all five `user.*` keys (empty `cache_control`,
+  `content_disposition`, `content_encoding`, `content_language` included),
+  `user.metadata` as `{}` (never `null`/omitted) when a write carries no
+  metadata (thumbnails), and the base64 MD5 of the stored bytes. Field order
+  matches Go's struct. Text uploads keep the uploads lane's
+  `text/plain; charset=utf-8`; zero-byte uploads stay plain `text/plain`.
+  Readers accept the legacy `null` metadata form.
+- **m6 static conditionals**: the static handler now runs Go's
+  `http.ServeContent` precondition pass before serving: a non-matching
+  `If-Match` (no ETag is emitted) and an older `If-Unmodified-Since` answer
+  `412` with `Content-Length: 0` and `Last-Modified`; `If-Match: *` proceeds.
+  `304` responses (GET and HEAD) no longer carry `Content-Length: 0` or
+  `Accept-Ranges`, matching `writeNotModified`. `/api/files` was already
+  correct and is unchanged semantically (its precondition logic is now shared
+  with the static handler through `check_preconditions_for_headers`).
+- **m2 empty record dir**: verified Rust already matches Go — clearing a
+  record's last file leaves the empty `storage/<cid>/<rid>/` directory, while
+  deleting the record removes the directory (Go's prefix cleanup does the
+  same). No code change was needed.
+- **m4/m5 S3 metadata and wire**: text objects keep the charset `Content-Type`;
+  multipart requests now send Go's `?uploads` (bare key) instead of
+  `?uploads=`, repeat the object `Content-Type` on part/complete requests like
+  Go's `reqOptions`, delete the prefix directory-marker keys after a prefix
+  deletion, and the S3 settings probe prefixes upload failures with Go's
+  `[key: <key>]`. Plain `/api/files` downloads no longer issue a redundant S3
+  `HEAD` (Go only resolves attributes when a `thumb` is requested), and uploads
+  no longer pre-flight `HEAD` for a name collision (Go's random suffix is
+  authoritative). Retries remain an intentional Ferrobase extension.
+- **m7 thumbnails**: not byte-identical (Go `imaging` + `image/png` vs Rust
+  `image`); pixels are visually equivalent and byte parity would require
+  porting Go's resampler and PNG encoder, so this is documented rather than
+  changed.
+- Tests: new `ferrobase-files` assertions for the exact sidecar JSON (uploads,
+  empty metadata, legacy `null` metadata, thumbnails), plus API tests for static
+  `If-Match`/`If-Unmodified-Since` 412 and the GET/HEAD 304 header set.
+- Verification: `cargo test -p ferrobase-files -p ferrobase-api` green
+  (79 + 19 files, 383 API), `cargo check --workspace`, `cargo fmt --all
+  --check`; differential suite **206/206**; live Go side-by-side probes for
+  attrs bytes/MD5/charset (upload, zero-byte, thumbnail, backup archive),
+  static 412/304 headers, empty record dirs, and local-mock-S3 request shape,
+  metadata, dir-marker deletes and error text (S3 evidence is mock-only).
+- Remaining partial: S3 evidence is a local SigV4 mock (no real AWS/MinIO);
+  multipart part ordering/upload order across fields differs from Go's
+  concurrent uploader (same request set, non-observable order).
