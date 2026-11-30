@@ -421,6 +421,379 @@ async fn ui_primitives_support_custom_mounts() {
 }
 
 #[tokio::test]
+async fn asset_responses_carry_stable_validators() {
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+
+    let first = call(router(), &uri).await;
+    assert_eq!(first.status, StatusCode::OK);
+
+    let etag = first.header("etag").expect("assets must carry an ETag");
+    assert_eq!(
+        etag,
+        asset.etag(),
+        "ETag must be the content-derived tag, not a per-process value"
+    );
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    let opaque = &etag[1..etag.len() - 1];
+    assert_eq!(opaque.len(), 64, "ETag must be a full SHA-256");
+    assert!(
+        opaque.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "ETag must be hex, got {etag}"
+    );
+    assert_eq!(
+        asset.sha256_hex(),
+        opaque,
+        "the exposed hash must match the tag"
+    );
+
+    let last_modified = first
+        .header("last-modified")
+        .expect("embedded files must expose their build time");
+    let parsed = httpdate::parse_http_date(last_modified).expect("valid HTTP-date");
+    assert_eq!(
+        asset.last_modified(),
+        Some(parsed),
+        "Last-Modified must come from the build metadata"
+    );
+
+    // A second request (and a process restart in production) must produce the
+    // exact same validators: nothing derives from process state.
+    let second = call(router(), &uri).await;
+    assert_eq!(second.header("etag"), Some(etag));
+    assert_eq!(second.header("last-modified"), Some(last_modified));
+
+    // The shell carries validators too, so the `no-cache` index can revalidate.
+    let index = call(router(), "/_/").await;
+    assert!(index.header("etag").is_some());
+    assert!(index.header("last-modified").is_some());
+}
+
+#[tokio::test]
+async fn if_none_match_returns_304_without_a_body() {
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+
+    let full = call(router(), &uri).await;
+    let etag = full.header("etag").expect("ETag").to_owned();
+    let last_modified = full
+        .header("last-modified")
+        .expect("Last-Modified")
+        .to_owned();
+    let cache_control = full
+        .header("cache-control")
+        .expect("Cache-Control")
+        .to_owned();
+
+    // Strong tag, weak form (weak comparison) and the wildcard all match.
+    for candidate in [etag.clone(), format!("W/{etag}"), "*".to_owned()] {
+        let reply = call_with(
+            router(),
+            "GET",
+            &uri,
+            &[("if-none-match", candidate.as_str())],
+        )
+        .await;
+
+        assert_eq!(reply.status, StatusCode::NOT_MODIFIED, "{candidate}");
+        assert!(reply.body.is_empty(), "304 must not carry a body");
+        assert_eq!(reply.header("etag"), Some(etag.as_str()), "{candidate}");
+        assert_eq!(
+            reply.header("last-modified"),
+            Some(last_modified.as_str()),
+            "{candidate}"
+        );
+        assert_eq!(
+            reply.header("cache-control"),
+            Some(cache_control.as_str()),
+            "{candidate}"
+        );
+        assert_eq!(
+            reply.header("content-security-policy"),
+            Some(DEFAULT_CSP),
+            "{candidate}"
+        );
+        // `writeNotModified` strips the representation headers. `content-length`
+        // may be re-added as `0` by axum's route wrapper (hyper omits it on
+        // the wire for 304); the response builder itself is checked below.
+        assert_eq!(reply.header("content-type"), None, "{candidate}");
+        assert_eq!(reply.header("content-range"), None, "{candidate}");
+        assert_eq!(reply.header("accept-ranges"), None, "{candidate}");
+    }
+
+    // Compression must not turn a 304 into a compressed (or 200) response.
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[
+            ("accept-encoding", "gzip"),
+            ("if-none-match", etag.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+    assert!(reply.body.is_empty());
+    assert_eq!(reply.header("content-encoding"), None);
+    assert_eq!(reply.header("etag"), Some(etag.as_str()));
+
+    // The builder (used by non-axum embedders) omits Content-Length entirely.
+    let mut conditional = HeaderMap::new();
+    conditional.insert("if-none-match", etag.parse().expect("valid header value"));
+    let response = Ui::default().response_with_headers(path, &conditional);
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(response.headers().get("content-length").is_none());
+    assert!(response.headers().get("content-type").is_none());
+    assert_eq!(
+        response.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+
+    // A stale tag is a cache miss: full 200 with the original bytes.
+    let reply = call_with(router(), "GET", &uri, &[("if-none-match", "\"stale-tag\"")]).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, asset.bytes.to_vec());
+    assert_eq!(reply.header("etag"), Some(etag.as_str()));
+
+    // If-None-Match takes precedence over If-Modified-Since (RFC 9110).
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[
+            ("if-none-match", "\"stale-tag\""),
+            ("if-modified-since", last_modified.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "a non-matching If-None-Match must suppress If-Modified-Since"
+    );
+}
+
+#[tokio::test]
+async fn if_modified_since_returns_304() {
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+    let full = call(router(), &uri).await;
+    let last_modified = full
+        .header("last-modified")
+        .expect("Last-Modified")
+        .to_owned();
+
+    // Echoing the served date means "not modified since then".
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[("if-modified-since", last_modified.as_str())],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+    assert!(reply.body.is_empty());
+    assert_eq!(reply.header("etag"), full.header("etag"));
+    assert_eq!(reply.header("last-modified"), Some(last_modified.as_str()));
+
+    // Any later date matches too.
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[("if-modified-since", "Fri, 31 Dec 2100 23:59:59 GMT")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+
+    // An earlier date (and a malformed one) is a cache miss.
+    for since in ["Thu, 01 Jan 1970 00:00:00 GMT", "not-a-date"] {
+        let reply = call_with(router(), "GET", &uri, &[("if-modified-since", since)]).await;
+        assert_eq!(reply.status, StatusCode::OK, "{since}");
+        assert_eq!(reply.body, asset.bytes.to_vec(), "{since}");
+    }
+
+    // The index shell revalidates the same way despite `Cache-Control: no-cache`.
+    let index = call(router(), "/_/").await;
+    let reply = call_with(
+        router(),
+        "GET",
+        "/_/",
+        &[(
+            "if-modified-since",
+            index.header("last-modified").expect("Last-Modified"),
+        )],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(reply.header("cache-control"), Some("no-cache"));
+}
+
+#[tokio::test]
+async fn head_requests_carry_validators_without_a_body() {
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+    let get = call(router(), &uri).await;
+    let etag = get.header("etag").expect("ETag").to_owned();
+
+    let head = call_with(router(), "HEAD", &uri, &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty(), "HEAD responses must not carry a body");
+    assert_eq!(head.content_length(), Some(asset.len()));
+    assert_eq!(head.header("etag"), Some(etag.as_str()));
+    assert_eq!(head.header("last-modified"), get.header("last-modified"));
+    assert_eq!(head.header("accept-ranges"), Some("bytes"));
+
+    // A conditional HEAD must return 304 with the validators and no body.
+    let head = call_with(router(), "HEAD", &uri, &[("if-none-match", etag.as_str())]).await;
+    assert_eq!(head.status, StatusCode::NOT_MODIFIED);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("etag"), Some(etag.as_str()));
+    assert_eq!(head.header("content-type"), None);
+}
+
+#[tokio::test]
+async fn if_range_selects_partial_or_full_content() {
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+    let full = call(router(), &uri).await;
+    let etag = full.header("etag").expect("ETag").to_owned();
+    let last_modified = full
+        .header("last-modified")
+        .expect("Last-Modified")
+        .to_owned();
+
+    // Matching strong validator: serve the range.
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[("range", "bytes=0-3"), ("if-range", etag.as_str())],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(reply.body, asset.bytes[..4].to_vec());
+    assert_eq!(reply.content_length(), Some(4));
+    assert_eq!(
+        reply.header("content-range"),
+        Some(format!("bytes 0-3/{}", asset.len()).as_str())
+    );
+    assert_eq!(reply.header("etag"), Some(etag.as_str()));
+    assert_eq!(reply.header("last-modified"), Some(last_modified.as_str()));
+
+    // Stale validators: ignore the Range and return the full representation.
+    for if_range in ["\"stale-tag\"", "Thu, 01 Jan 1970 00:00:00 GMT"] {
+        let reply = call_with(
+            router(),
+            "GET",
+            &uri,
+            &[("range", "bytes=0-3"), ("if-range", if_range)],
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{if_range}");
+        assert_eq!(reply.body, asset.bytes.to_vec(), "{if_range}");
+        assert_eq!(reply.content_length(), Some(asset.len()), "{if_range}");
+        assert_eq!(reply.header("content-range"), None, "{if_range}");
+        assert_eq!(reply.header("accept-ranges"), Some("bytes"), "{if_range}");
+    }
+
+    // Date validators use <= (the representation is older than the date).
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[("range", "bytes=0-3"), ("if-range", last_modified.as_str())],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+
+    // Weak tags never satisfy If-Range (strong comparison required).
+    let weak = format!("W/{etag}");
+    let reply = call_with(
+        router(),
+        "GET",
+        &uri,
+        &[("range", "bytes=0-3"), ("if-range", weak.as_str())],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn conditional_headers_do_not_change_404s() {
+    for (name, value) in [
+        ("if-none-match", "*"),
+        ("if-modified-since", "Fri, 31 Dec 2100 23:59:59 GMT"),
+        ("if-range", "\"stale-tag\""),
+    ] {
+        let reply = call_with(
+            router(),
+            "GET",
+            "/_/nope.js",
+            &[(name, value), ("range", "bytes=0-3")],
+        )
+        .await;
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(reply.body, NOT_FOUND_JSON.as_bytes(), "{name}");
+        assert_eq!(reply.header("etag"), None, "{name}");
+        assert_eq!(reply.header("last-modified"), None, "{name}");
+        assert_eq!(reply.header("content-range"), None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn pocketbase_policy_matches_go_without_validators() {
+    let app = router_with(UiOptions::pocketbase());
+    let path = asset_path("assets/", ".js");
+    let asset = Assets::get(path).expect("asset embedded");
+    let uri = format!("/_/{path}");
+
+    // Go serves the dashboard from a zero-modtime embed.FS, so
+    // http.ServeContent emits no Last-Modified and no ETag.
+    let reply = call(app.clone(), &uri).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("etag"), None);
+    assert_eq!(reply.header("last-modified"), None);
+    assert_eq!(reply.header("accept-ranges"), Some("bytes"));
+
+    // ... but `If-None-Match: *` still short-circuits (Go's wildcard check).
+    let reply = call_with(app.clone(), "GET", &uri, &[("if-none-match", "*")]).await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+    assert!(reply.body.is_empty());
+    assert_eq!(reply.header("etag"), None);
+    assert_eq!(reply.header("content-type"), None);
+    assert_eq!(reply.header("cache-control"), Some(UPSTREAM_CACHE));
+
+    // No validator means If-Modified-Since can never match.
+    let reply = call_with(
+        app.clone(),
+        "GET",
+        &uri,
+        &[("if-modified-since", "Fri, 31 Dec 2100 23:59:59 GMT")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, asset.bytes.to_vec());
+
+    // Without validators, If-Range never matches: Range is ignored (Go parity).
+    let reply = call_with(
+        app,
+        "GET",
+        &uri,
+        &[("range", "bytes=0-3"), ("if-range", "*")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, asset.bytes.to_vec());
+}
+
+#[tokio::test]
 async fn asset_inventory_is_the_full_pocketbase_build() {
     assert_eq!(Assets::count(), 97);
     assert_eq!(Assets::total_bytes(), 3_038_676);

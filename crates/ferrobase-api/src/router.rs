@@ -29,6 +29,12 @@ pub fn router(app: Arc<App>) -> Router {
     if dev {
         ui_options.cache = ferrobase_ui::CachePolicy::Development;
     }
+    // Upstream's `embed.FS` has zero modtimes, so Go's `http.ServeContent`
+    // emits neither `ETag` nor `Last-Modified` for the dashboard. Always
+    // emitting our content-hash/build-time validators is a deliberate,
+    // backwards-compatible improvement: browsers can revalidate the
+    // `no-cache` shell and the 14-day assets with a bodyless `304`.
+    ui_options.cache_validators = true;
     let ui = ferrobase_ui::router_with(ui_options);
     // PocketBase's `activityLogger` runs after CORS (preflights are not
     // counted) and before the auth token loader.

@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -74,6 +75,18 @@ pub enum CachePolicy {
 pub struct UiOptions {
     /// Cache header policy (see [`CachePolicy`]).
     pub cache: CachePolicy,
+    /// Emit `ETag`/`Last-Modified` validators for embedded files and honor the
+    /// conditional request headers (`If-None-Match`, `If-Modified-Since`,
+    /// `If-Range`) with `304 Not Modified` / `206 Partial Content`.
+    ///
+    /// Enabled by default. [`UiOptions::pocketbase`] disables it because
+    /// PocketBase serves the dashboard from a Go `embed.FS`, whose files have a
+    /// zero modification time: Go's `http.ServeContent` therefore emits
+    /// **neither** `ETag` nor `Last-Modified` for the UI and cannot answer
+    /// `If-Modified-Since`. Ferrobase adds both as standard, backwards
+    /// compatible caching improvements; turn this off for byte-identical
+    /// differential runs against the Go oracle.
+    pub cache_validators: bool,
     /// Serve `index.html` for unknown, extension-less paths below `/_/`
     /// (deep-link friendly). Files with an extension and misses below a static
     /// root still return 404.
@@ -96,6 +109,7 @@ impl Default for UiOptions {
     fn default() -> Self {
         Self {
             cache: CachePolicy::default(),
+            cache_validators: true,
             spa_fallback: true,
             content_security_policy: Some(DEFAULT_CSP.to_owned()),
             compression: true,
@@ -105,11 +119,14 @@ impl Default for UiOptions {
 
 impl UiOptions {
     /// Options that reproduce PocketBase v0.42.3 exactly: no SPA fallback,
-    /// upstream cache lifetimes, the upstream CSP.
+    /// upstream cache lifetimes, the upstream CSP and no cache validators
+    /// (Go's embedded `dist` files have no modtime, so upstream sends neither
+    /// `ETag` nor `Last-Modified`).
     #[must_use]
     pub fn pocketbase() -> Self {
         Self {
             cache: CachePolicy::PocketBase,
+            cache_validators: false,
             spa_fallback: false,
             ..Self::default()
         }
@@ -182,7 +199,8 @@ impl Ui {
         self.response_with_headers(path, &HeaderMap::new())
     }
 
-    /// Like [`Ui::response`], but honors a single HTTP `Range` request.
+    /// Like [`Ui::response`], but honors HTTP conditional requests (`Range`,
+    /// `If-Range`, `If-None-Match`, `If-Modified-Since`).
     #[must_use]
     pub fn response_with_headers(&self, path: &str, headers: &HeaderMap) -> Response {
         let raw = path.trim_start_matches('/');
@@ -193,7 +211,7 @@ impl Ui {
 
         // `/_/` (and any spelling of the root) serves the shell.
         if normalized.is_empty() {
-            return self.index_response();
+            return self.index_response_with_headers(headers);
         }
 
         // There is no JS runtime, so the extension endpoints are inert. With
@@ -215,9 +233,9 @@ impl Ui {
             // Only directories that actually contain an index.html are
             // servable (PocketBase's dist has one, at the root only).
             if let Some(asset) = Assets::get(&format!("{normalized}/{INDEX_FILE}")) {
-                return self.asset_response_range(&asset, header_str(headers, "range"));
+                return self.asset_response_range(&asset, headers);
             }
-            return self.fallback_or_not_found(&normalized);
+            return self.fallback_or_not_found(&normalized, headers);
         }
 
         if let Some(asset) = Assets::get(&normalized) {
@@ -229,10 +247,10 @@ impl Ui {
             if let Some(dir) = normalized.strip_suffix(INDEX_FILE) {
                 return self.redirect_permanent(&format!("{MOUNT_PATH}/{dir}"), &normalized);
             }
-            return self.asset_response_range(&asset, header_str(headers, "range"));
+            return self.asset_response_range(&asset, headers);
         }
 
-        self.fallback_or_not_found(&normalized)
+        self.fallback_or_not_found(&normalized, headers)
     }
 
     /// Look up a file by its UI-relative path (no redirect or fallback logic).
@@ -247,9 +265,14 @@ impl Ui {
     /// The `index.html` shell response (`Cache-Control: no-cache` by default).
     #[must_use]
     pub fn index_response(&self) -> Response {
+        self.index_response_with_headers(&HeaderMap::new())
+    }
+
+    /// `index.html` responding to the request's conditional headers.
+    fn index_response_with_headers(&self, headers: &HeaderMap) -> Response {
         let asset =
             Assets::get(INDEX_FILE).expect("ferrobase-ui: index.html is embedded at build time");
-        self.asset_response(&asset)
+        self.asset_response_range(&asset, headers)
     }
 
     /// The 404 response used for unknown dashboard files: PocketBase's JSON
@@ -312,12 +335,38 @@ impl Ui {
     /// Serve one embedded file with its `Content-Type` and cache headers.
     #[must_use]
     pub fn asset_response(&self, asset: &Asset) -> Response {
-        self.asset_response_range(asset, None)
+        self.asset_response_range(asset, &HeaderMap::new())
     }
 
-    fn asset_response_range(&self, asset: &Asset, range: Option<&str>) -> Response {
+    /// Serve one embedded file, honoring `Range` and conditional requests.
+    ///
+    /// Validation uses the embedded build metadata, never the process start
+    /// time:
+    ///
+    /// * `ETag` is the strong SHA-256 content tag (`"<hex>"`).
+    /// * `Last-Modified` is the file's build-time timestamp (`SOURCE_DATE_EPOCH`
+    ///   aware), when the build recorded one.
+    ///
+    /// When [`UiOptions::cache_validators`] is off (the `pocketbase` policy) no
+    /// validators are emitted and no `If-Modified-Since`/`If-Range` date can
+    /// match; only Go's `If-None-Match: *` wildcard still yields `304`, exactly
+    /// like `http.ServeContent` on a zero-modtime `embed.FS` file.
+    fn asset_response_range(&self, asset: &Asset, headers: &HeaderMap) -> Response {
         let is_index = asset.path == INDEX_FILE;
+        let etag = self.options.cache_validators.then(|| asset.etag());
+        let last_modified = if self.options.cache_validators {
+            asset.last_modified()
+        } else {
+            None
+        };
+
+        if self.is_not_modified(headers, etag.as_deref(), last_modified) {
+            return self.not_modified_response(asset, is_index, etag.as_deref(), last_modified);
+        }
+
         let len = asset.bytes.len();
+        let range = header_str(headers, header::RANGE.as_str())
+            .filter(|_| if_range_allows(headers, etag.as_deref(), last_modified));
         let slice = match range.and_then(|value| parse_range(value, len)) {
             Some((start, end)) => {
                 let bytes = asset.bytes[start..=end].to_vec();
@@ -357,6 +406,13 @@ impl Ui {
             builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
         }
 
+        if let Some(etag) = etag {
+            builder = builder.header(header::ETAG, etag);
+        }
+        if let Some(modified) = last_modified.map(format_http_date) {
+            builder = builder.header(header::LAST_MODIFIED, modified);
+        }
+
         if let Some(cache) = self.cache_control(&asset.path, is_index) {
             builder = builder.header(header::CACHE_CONTROL, cache);
         }
@@ -364,6 +420,60 @@ impl Ui {
         builder
             .body(body)
             .expect("ferrobase-ui: static asset response is valid")
+    }
+
+    /// Whether the request's preconditions select `304 Not Modified`.
+    ///
+    /// `If-None-Match` takes precedence over `If-Modified-Since` (RFC 9110
+    /// §13.2.2): when the tag list does not match, the date header is ignored.
+    /// Only `GET`/`HEAD` reach this router, so a matching tag always means
+    /// `304`, never `412`.
+    fn is_not_modified(
+        &self,
+        headers: &HeaderMap,
+        etag: Option<&str>,
+        last_modified: Option<SystemTime>,
+    ) -> bool {
+        if let Some(if_none_match) = header_str(headers, header::IF_NONE_MATCH.as_str())
+            .filter(|value| !value.trim().is_empty())
+        {
+            return etag_list_matches(if_none_match, etag);
+        }
+
+        let Some(modified) = last_modified else {
+            return false;
+        };
+        header_str(headers, header::IF_MODIFIED_SINCE.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|value| httpdate::parse_http_date(value.trim()).ok())
+            .is_some_and(|since| modified <= since)
+    }
+
+    /// A `304 Not Modified` response: validators + cache headers, no body, no
+    /// `Content-Type`/`Content-Length`/`Accept-Ranges` (matching
+    /// `http.ServeContent`'s `writeNotModified`).
+    fn not_modified_response(
+        &self,
+        asset: &Asset,
+        is_index: bool,
+        etag: Option<&str>,
+        last_modified: Option<SystemTime>,
+    ) -> Response {
+        let mut builder = self.base(StatusCode::NOT_MODIFIED);
+
+        if let Some(etag) = etag {
+            builder = builder.header(header::ETAG, etag);
+        }
+        if let Some(modified) = last_modified.map(format_http_date) {
+            builder = builder.header(header::LAST_MODIFIED, modified);
+        }
+        if let Some(cache) = self.cache_control(&asset.path, is_index) {
+            builder = builder.header(header::CACHE_CONTROL, cache);
+        }
+
+        builder
+            .body(Body::empty())
+            .expect("ferrobase-ui: static 304 response is valid")
     }
 
     /// Response builder pre-populated with the configured security headers.
@@ -429,9 +539,9 @@ impl Ui {
     }
 
     /// SPA fallback decision for paths that did not resolve to an asset.
-    fn fallback_or_not_found(&self, normalized: &str) -> Response {
+    fn fallback_or_not_found(&self, normalized: &str, headers: &HeaderMap) -> Response {
         if self.options.spa_fallback && is_spa_route(normalized) {
-            self.index_response()
+            self.index_response_with_headers(headers)
         } else {
             self.not_found_response()
         }
@@ -487,8 +597,8 @@ async fn handle_bare_mount(State(ui): State<Ui>) -> Response {
     ui.mount_redirect_response()
 }
 
-async fn handle_mount_root(State(ui): State<Ui>) -> Response {
-    ui.response("")
+async fn handle_mount_root(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    ui.response_with_headers("", &headers)
 }
 
 async fn handle_asset(
@@ -501,6 +611,96 @@ async fn handle_asset(
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// Formats a timestamp as an RFC 9110 `HTTP-date` (IMF-fixdate).
+fn format_http_date(time: SystemTime) -> String {
+    httpdate::fmt_http_date(time)
+}
+
+/// Whether a `Range` request may be honored given its `If-Range` validator.
+///
+/// `If-Range` carries either a single strong entity-tag or an `HTTP-date`. A
+/// mismatch (or any `If-Range` when no validators exist, which is Go's
+/// zero-modtime `embed.FS` behavior) means the range must be ignored and the
+/// full `200` representation returned.
+fn if_range_allows(
+    headers: &HeaderMap,
+    etag: Option<&str>,
+    last_modified: Option<SystemTime>,
+) -> bool {
+    let Some(if_range) =
+        header_str(headers, header::IF_RANGE.as_str()).filter(|value| !value.trim().is_empty())
+    else {
+        return true;
+    };
+    let if_range = if_range.trim();
+
+    // An entity-tag must match strongly (weak tags are never valid here).
+    if if_range.starts_with('"') || if_range.starts_with("W/") {
+        return match (etag, parse_etag(if_range)) {
+            (Some(current), Some((candidate, _))) => {
+                !candidate.weak
+                    && parse_etag(current).is_some_and(|(current, _)| {
+                        !current.weak && current.opaque == candidate.opaque
+                    })
+            }
+            _ => false,
+        };
+    }
+
+    // A date validator matches when the representation has not been modified
+    // since that date (RFC 9110 §13.1.5).
+    match (last_modified, httpdate::parse_http_date(if_range).ok()) {
+        (Some(modified), Some(date)) => modified <= date,
+        _ => false,
+    }
+}
+
+/// One parsed HTTP entity-tag.
+struct EntityTag<'a> {
+    /// `true` for the `W/`-prefixed weak form.
+    weak: bool,
+    /// The opaque tag without the surrounding double quotes.
+    opaque: &'a str,
+}
+
+/// Parses one entity-tag from the start of `input`, returning it and the rest.
+fn parse_etag(input: &str) -> Option<(EntityTag<'_>, &str)> {
+    let input = input.trim_start();
+    let (weak, rest) = match input.strip_prefix("W/") {
+        Some(rest) => (true, rest),
+        None => (false, input),
+    };
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let (opaque, rest) = rest.split_at(end);
+    Some((EntityTag { weak, opaque }, &rest[1..]))
+}
+
+/// Weak comparison of an `If-None-Match` list against the current entity-tag.
+///
+/// `*` matches any existing representation, even one without an `ETag` (Go's
+/// `http.ServeContent` behaves the same way for `embed.FS`). This is a
+/// deliberately small scanner: it accepts commas inside quoted tags and skips
+/// unknown list members, but does not try to recover from malformed syntax.
+fn etag_list_matches(if_none_match: &str, current: Option<&str>) -> bool {
+    let mut rest = if_none_match.trim();
+    while !rest.is_empty() {
+        if rest.starts_with('*') {
+            return true;
+        }
+        let Some((candidate, after)) = parse_etag(rest) else {
+            return false;
+        };
+        if current.is_some_and(|current| {
+            parse_etag(current).is_some_and(|(current, _)| current.opaque == candidate.opaque)
+        }) {
+            return true;
+        }
+        rest = after.trim_start_matches(|ch: char| ch == ',' || ch.is_ascii_whitespace());
+    }
+    false
 }
 
 /// Parses `bytes=start-end` / `bytes=start-` / `bytes=-suffix`.
@@ -568,11 +768,39 @@ mod tests {
     fn pocketbase_options_are_upstream() {
         let options = UiOptions::pocketbase();
         assert_eq!(options.cache, CachePolicy::PocketBase);
+        assert!(!options.cache_validators);
         assert!(!options.spa_fallback);
         assert_eq!(
             options.content_security_policy.as_deref(),
             Some(DEFAULT_CSP)
         );
+    }
+
+    #[test]
+    fn entity_tag_lists_use_weak_comparison() {
+        assert!(etag_list_matches("\"abc\"", Some("\"abc\"")));
+        assert!(etag_list_matches("W/\"abc\"", Some("\"abc\"")));
+        assert!(etag_list_matches("\"abc\", W/\"def\"", Some("\"def\"")));
+        assert!(etag_list_matches("*", Some("\"abc\"")));
+        assert!(etag_list_matches("*", None));
+        assert!(!etag_list_matches("\"abc\"", Some("\"def\"")));
+        assert!(!etag_list_matches("\"abc\"", None));
+        assert!(!etag_list_matches("garbage", Some("\"abc\"")));
+    }
+
+    #[test]
+    fn parse_etag_distinguishes_weak_and_strong() {
+        let (tag, rest) = parse_etag("W/\"abc\", \"def\"").expect("first tag");
+        assert!(tag.weak);
+        assert_eq!(tag.opaque, "abc");
+        assert_eq!(rest.trim(), ", \"def\"");
+
+        let (tag, _) = parse_etag("\"abc\"").expect("strong tag");
+        assert!(!tag.weak);
+        assert_eq!(tag.opaque, "abc");
+
+        assert!(parse_etag("abc").is_none());
+        assert!(parse_etag("\"unterminated").is_none());
     }
 
     #[test]
@@ -590,6 +818,7 @@ mod tests {
     fn default_options_are_immutable_with_fallback() {
         let options = UiOptions::default();
         assert_eq!(options.cache, CachePolicy::Immutable);
+        assert!(options.cache_validators);
         assert!(options.spa_fallback);
         assert!(options.compression);
     }

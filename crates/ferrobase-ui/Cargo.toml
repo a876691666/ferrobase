@@ -8,6 +8,7 @@ description = "Embedded PocketBase admin UI (dashboard) served at /_/."
 
 [dependencies]
 axum = { workspace = true }
+httpdate = "1"
 mime_guess = "2"
 # `debug-embed` keeps debug builds byte-for-byte identical to release builds
 # (assets are baked into the binary in both profiles instead of being read from
