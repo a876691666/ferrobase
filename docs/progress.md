@@ -146,3 +146,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Compared to Go: all keys and fields match; auth default indexes differ only
   by their random suffix (functional parity). Email field defaults now use `[]`
   for `exceptDomains`/`onlyDomains`, matching PocketBase's scaffolds.
+
+## 2026-11-30 — auth collection record create/update
+
+- Creating/updating records in `auth` collections now generates a 50-char
+  `tokenKey` and bcrypt-hashes `password` (empty update keeps the old hash);
+  `passwordConfirm` is discarded. `password`/`tokenKey` stay hidden in JSON.
+- Live Go/Rust comparison: create `users` record → `200` with same visible
+  fields; `auth-with-password` login for the newly created user succeeds on both.

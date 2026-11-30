@@ -259,6 +259,7 @@ async fn create(
     };
 
     sanitize_input(&mut data);
+    prepare_auth_values(&collection, &mut data, true);
     if !data.contains_key("id") {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
     }
@@ -375,6 +376,7 @@ async fn update(
         merged.insert(key, value);
     }
     sanitize_input(&mut merged);
+    prepare_auth_values(&collection, &mut merged, false);
     merged.insert("id".to_owned(), json!(id));
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
@@ -748,6 +750,48 @@ fn json_to_sql(value: Value) -> SqlValue {
         Value::String(value) => SqlValue::Text(value),
         Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
     }
+}
+
+fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {
+    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
+        data.remove("passwordConfirm");
+        return;
+    }
+    data.remove("passwordConfirm");
+
+    if creating
+        && data
+            .get("tokenKey")
+            .and_then(Value::as_str)
+            .map(str::is_empty)
+            .unwrap_or(true)
+    {
+        data.insert("tokenKey".to_owned(), json!(random_auth_token()));
+    }
+
+    let password = data
+        .get("password")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match password {
+        Some(password) if !password.is_empty() => {
+            if let Ok(hash) = ferrobase_auth::password::hash_password(&password) {
+                data.insert("password".to_owned(), Value::String(hash));
+            }
+        }
+        Some(_) => {
+            data.remove("password");
+        }
+        None => {}
+    }
+}
+
+fn random_auth_token() -> String {
+    ferrobase_auth::random::random_string_with_alphabet(
+        50,
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    )
+    .unwrap_or_default()
 }
 
 fn sanitize_input(data: &mut Map<String, Value>) {
