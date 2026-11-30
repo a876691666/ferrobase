@@ -1167,11 +1167,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
         let message = value["message"].as_str().unwrap();
-        assert!(
-            message.starts_with(
-                "Failed to test the S3 filesystem. Raw error: \nfailed to upload a test file: "
-            ),
-            "{message}"
+        let key_start = message.find("[key: ").expect("Go key prefix") + "[key: ".len();
+        let key_end = key_start + message[key_start..].find(']').expect("Go key suffix");
+        let key = &message[key_start..key_end];
+        assert_eq!(
+            message,
+            format!(
+                "Failed to test the S3 filesystem. Raw error: \n\
+                 failed to upload a test file: [key: {key}] \
+                 Put \"http://127.0.0.1:1/test-bucket/{key}\": \
+                 dial tcp 127.0.0.1:1: connect: connection refused."
+            )
         );
+        assert_eq!(value["status"], 400);
+        assert_eq!(value["data"], json!({}));
     }
 }

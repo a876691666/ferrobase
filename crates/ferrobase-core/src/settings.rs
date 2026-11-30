@@ -533,14 +533,19 @@ impl Settings {
     /// When [`SettingsEncryption`] carries a non-empty key the JSON is stored
     /// as a Go-compatible AES-GCM base64 string (AES-128, AES-192 or AES-256
     /// according to the key length); otherwise it is stored as plain JSON.
+    ///
+    /// The value is always bound as a BLOB, matching Go's `types.JSONRaw`
+    /// (`[]byte`) column value: PocketBase v0.42 writes `typeof(value)='blob'`
+    /// while Ferrobase previously wrote TEXT. Both storage classes are
+    /// readable (see [`Settings::load`]); rewriting an old TEXT row normalizes
+    /// it to BLOB without changing the JSON payload.
     pub async fn save(&self, db: &Database, encryption: &SettingsEncryption) -> Result<()> {
         let json = serde_json::to_vec(self)
             .map_err(|err| Error::Settings(format!("failed to serialize settings: {err}")))?;
 
-        let value = match encryption.key() {
-            Some(key) => crate::crypto::encrypt(&json, key)?,
-            None => String::from_utf8(json)
-                .map_err(|err| Error::Settings(format!("settings JSON is not UTF-8: {err}")))?,
+        let value: Vec<u8> = match encryption.key() {
+            Some(key) => crate::crypto::encrypt(&json, key)?.into_bytes(),
+            None => json,
         };
 
         db.with_write(|conn| {
@@ -852,6 +857,93 @@ mod tests {
             .unwrap()
             .expect("blob settings");
         assert_eq!(loaded.meta.app_name, "Acme");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn raw_value_type(db: &Database) -> String {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT typeof(value) FROM `_params` WHERE id = 'settings'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_stores_params_value_as_go_blob() {
+        let (dir, db) = open_db("blob-save").await;
+
+        let mut settings = Settings::default();
+        settings.meta.app_name = "Blob App".to_owned();
+        settings.s3.secret = "s3-secret".to_owned();
+        settings
+            .save(&db, &SettingsEncryption::default())
+            .await
+            .unwrap();
+
+        // PocketBase's `types.JSONRaw` is a []byte, so the SQLite driver
+        // stores it in the BLOB storage class.
+        assert_eq!(raw_value_type(&db).await, "blob");
+        assert!(raw_value(&db).await.starts_with('{'));
+
+        let loaded = Settings::load(&db, &SettingsEncryption::default())
+            .await
+            .unwrap()
+            .expect("settings row");
+        assert_eq!(loaded.meta.app_name, "Blob App");
+        assert_eq!(loaded.s3.secret, "s3-secret");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn encrypted_save_also_stores_a_blob() {
+        let (dir, db) = open_db("blob-save-encrypted").await;
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+
+        Settings::default().save(&db, &encryption).await.unwrap();
+
+        assert_eq!(raw_value_type(&db).await, "blob");
+        let loaded = Settings::load(&db, &encryption)
+            .await
+            .unwrap()
+            .expect("encrypted settings row");
+        assert_eq!(loaded.meta.app_name, "Acme");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_text_params_row_is_readable_and_normalized_to_blob() {
+        let (dir, db) = open_db("blob-legacy-text").await;
+
+        // Older Ferrobase versions wrote TEXT; keep reading those rows.
+        write_raw_value(&db, &serde_json::to_string(&Settings::default()).unwrap()).await;
+        assert_eq!(raw_value_type(&db).await, "text");
+
+        let loaded = Settings::load(&db, &SettingsEncryption::default())
+            .await
+            .unwrap()
+            .expect("text settings row");
+        loaded
+            .save(&db, &SettingsEncryption::default())
+            .await
+            .unwrap();
+
+        assert_eq!(raw_value_type(&db).await, "blob");
+        assert_eq!(
+            Settings::load(&db, &SettingsEncryption::default())
+                .await
+                .unwrap()
+                .expect("rewritten settings row")
+                .meta
+                .app_name,
+            "Acme"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

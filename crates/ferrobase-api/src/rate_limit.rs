@@ -41,6 +41,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,20 +54,34 @@ use ferrobase_core::settings::{RateLimitRule, RateLimitsConfig, Settings};
 use crate::auth::AuthContext;
 use crate::error::ApiError;
 
-/// How often stale counters are pruned, in seconds.
+/// Cron job id PocketBase registers from `initRateLimitersStore`
+/// (`apis/middlewares_rate_limit.go`).
+pub const RATE_LIMITERS_CLEANUP_JOB: &str = "__pbRateLimitersCleanup__";
+
+/// Cron expression of [`RATE_LIMITERS_CLEANUP_JOB`].
 ///
-/// Upstream runs the cleanup cron hourly and deletes clients that have been
-/// idle for more than 30 minutes after their window ended.
-const CLEANUP_INTERVAL_SECS: i64 = 3600;
+/// Go deliberately offsets it from the top of the hour: "offset a little since
+/// too many cleanup tasks execute at 00".
+pub const RATE_LIMITERS_CLEANUP_EXPRESSION: &str = "2 * * * *";
 
 /// Idle time after the end of the last window before a client is pruned.
 const MIN_DELETE_INTERVAL_SECS: i64 = 1800;
+
+/// Go rebuilds (`shrink`s) the client map once this many clients were deleted
+/// since the last rebuild (`rateLimiter.totalDeleted >= 300`).
+const SHRINK_AFTER_DELETIONS: u64 = 300;
 
 /// Shared rate-limiter state for one application router.
 #[derive(Clone)]
 pub struct RateLimitState {
     app: Arc<App>,
     store: Arc<Mutex<Store>>,
+    /// Whether [`RATE_LIMITERS_CLEANUP_JOB`] is currently in the scheduler.
+    ///
+    /// Go registers the job lazily from `initRateLimitersStore`, i.e. the first
+    /// time a request actually matches a rate-limit rule, and removes it again
+    /// from the `OnSettingsReload` hook.
+    cron_registered: Arc<AtomicBool>,
 }
 
 impl RateLimitState {
@@ -76,7 +91,43 @@ impl RateLimitState {
         Self {
             app,
             store: Arc::new(Mutex::new(Store::default())),
+            cron_registered: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Registers [`RATE_LIMITERS_CLEANUP_JOB`] on first use.
+    ///
+    /// Mirrors Go's lazy `initRateLimitersStore`: with rate limits disabled (or
+    /// no rule matching) the job is absent from `/api/crons`, exactly like a
+    /// fresh PocketBase instance.
+    fn ensure_cleanup_job(&self) {
+        if self.cron_registered.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let state = self.clone();
+        let result = self.app.cron().add(
+            RATE_LIMITERS_CLEANUP_JOB,
+            RATE_LIMITERS_CLEANUP_EXPRESSION,
+            move || {
+                let state = state.clone();
+                async move { state.cleanup() }
+            },
+        );
+
+        if let Err(error) = result {
+            self.cron_registered.store(false, Ordering::SeqCst);
+            tracing::warn!(%error, "Failed to register the rate limiters cleanup cron job");
+        }
+    }
+
+    /// `__pbRateLimitersCleanup__`: prunes stale fixed-window counters.
+    ///
+    /// Go logs nothing on success. It deletes every client that has been idle
+    /// for more than 30 minutes after its window ended and rebuilds the map
+    /// once at least 300 clients were removed since the previous rebuild.
+    pub(crate) fn cleanup(&self) {
+        lock(&self.store).clean(now_unix());
     }
 }
 
@@ -85,15 +136,22 @@ struct Store {
     /// Settings snapshot the counters were built for. Go clears the whole
     /// limiters store on `OnSettingsReload`.
     settings: Option<Arc<Settings>>,
-    last_cleanup: i64,
+    /// Deletions since the last map rebuild (Go's `totalDeleted`).
+    total_deleted: u64,
     clients: HashMap<String, RateClient>,
 }
 
 impl Store {
     fn clean(&mut self, now: i64) {
+        let before = self.clients.len();
         self.clients
             .retain(|_, client| !client.has_expired(now, MIN_DELETE_INTERVAL_SECS));
-        self.last_cleanup = now;
+        self.total_deleted += (before - self.clients.len()) as u64;
+
+        if self.total_deleted >= SHRINK_AFTER_DELETIONS {
+            self.clients.shrink_to_fit();
+            self.total_deleted = 0;
+        }
     }
 }
 
@@ -301,21 +359,26 @@ impl RateLimitState {
     ) -> bool {
         let mut store = lock(&self.store);
 
-        // Go's `OnSettingsReload` destroys the limiters store.
+        // Go's `OnSettingsReload` destroys the limiters store *and* unbinds the
+        // cleanup cron; the next check re-creates both.
         if store
             .settings
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, settings))
         {
             store.clients.clear();
+            store.total_deleted = 0;
             store.settings = Some(Arc::clone(settings));
-            store.last_cleanup = 0;
+            self.app.cron().remove(RATE_LIMITERS_CLEANUP_JOB);
+            self.cron_registered.store(false, Ordering::SeqCst);
         }
+        drop(store);
 
-        if now - store.last_cleanup >= CLEANUP_INTERVAL_SECS {
-            store.clean(now);
-        }
+        // PocketBase registers the cleanup cron from `initRateLimitersStore`,
+        // which only runs for a request that matched a rule (or an OTP attempt).
+        self.ensure_cleanup_job();
 
+        let mut store = lock(&self.store);
         let key = format!("{limiter_id}\u{0}{client_ip}");
         store
             .clients
@@ -1103,5 +1166,128 @@ mod tests {
 
         assert!(!client.has_expired(101, 1800));
         assert!(client.has_expired(101 + 1800 + 2, 1800));
+    }
+
+    #[tokio::test]
+    async fn cleanup_job_is_registered_lazily_with_go_metadata() {
+        let (app, _router) = app_with_rules(
+            vec![rule("GET /api/health", "", 60, 1)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        let state = RateLimitState::new(Arc::clone(&app));
+
+        // Go's `initRateLimitersStore` has not run yet, so the job is absent.
+        assert!(app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_none());
+
+        let settings = app.settings();
+        let limit_rule = rule("GET /api/health", "", 60, 1);
+        assert!(state.is_allowed(
+            &settings,
+            "GET /api/health".into(),
+            &limit_rule,
+            "203.0.113.9",
+            100
+        ));
+
+        let job = app
+            .cron()
+            .get(RATE_LIMITERS_CLEANUP_JOB)
+            .expect("cleanup cron must be registered");
+        assert_eq!(job.expression(), "2 * * * *");
+    }
+
+    #[tokio::test]
+    async fn cleanup_prunes_only_clients_idle_longer_than_go_threshold() {
+        let (app, _router) =
+            app_with_rules(vec![rule("/api/health", "", 60, 1)], Vec::new(), Vec::new()).await;
+        let state = RateLimitState::new(app);
+        let now = now_unix();
+
+        {
+            let mut store = lock(&state.store);
+            // Window ended far more than 30 minutes ago.
+            store.clients.insert(
+                "stale".to_owned(),
+                RateClient {
+                    max_allowed: 1,
+                    available: 0,
+                    start: 0,
+                    interval: 1,
+                },
+            );
+            // Current window: `now - (start + interval) <= 1800`.
+            store.clients.insert(
+                "fresh".to_owned(),
+                RateClient {
+                    max_allowed: 1,
+                    available: 0,
+                    start: now,
+                    interval: 60,
+                },
+            );
+        }
+
+        state.cleanup();
+
+        let store = lock(&state.store);
+        assert!(!store.clients.contains_key("stale"));
+        assert!(store.clients.contains_key("fresh"));
+        assert_eq!(store.total_deleted, 1);
+    }
+
+    #[tokio::test]
+    async fn cleanup_rebuilds_the_map_after_go_deletion_threshold() {
+        let (app, _router) =
+            app_with_rules(vec![rule("/api/health", "", 60, 1)], Vec::new(), Vec::new()).await;
+        let state = RateLimitState::new(app);
+
+        {
+            let mut store = lock(&state.store);
+            for index in 0..SHRINK_AFTER_DELETIONS {
+                store.clients.insert(
+                    format!("stale-{index}"),
+                    RateClient {
+                        max_allowed: 1,
+                        available: 0,
+                        start: 0,
+                        interval: 1,
+                    },
+                );
+            }
+            store.total_deleted = SHRINK_AFTER_DELETIONS - 1;
+        }
+
+        state.cleanup();
+
+        let store = lock(&state.store);
+        assert!(store.clients.is_empty());
+        // Go resets `totalDeleted` after rebuilding the map.
+        assert_eq!(store.total_deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn settings_reload_removes_the_cleanup_job_until_the_next_check() {
+        let (app, _router) = app_with_rules(
+            vec![rule("GET /api/health", "", 60, 1)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        let state = RateLimitState::new(Arc::clone(&app));
+        let limit_rule = rule("GET /api/health", "", 60, 1);
+        let first = app.settings();
+        assert!(state.is_allowed(&first, "limiter".into(), &limit_rule, "203.0.113.9", 100));
+        assert!(app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_some());
+
+        // Saving settings produces a new Arc snapshot; Go destroys the
+        // limiters store and unbinds the cron on `OnSettingsReload`.
+        let mut settings = app.settings().as_ref().clone();
+        settings.meta.app_name = "Reloaded".to_owned();
+        app.save_settings(settings).await.unwrap();
+        let second = app.settings();
+        assert!(state.is_allowed(&second, "limiter".into(), &limit_rule, "203.0.113.9", 101));
+        assert!(app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_some());
     }
 }
