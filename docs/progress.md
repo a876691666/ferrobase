@@ -214,3 +214,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (zip snapshot of `data.db`).
 - No request-log writer or scheduler loop yet; the read APIs operate on whatever
   rows/archives exist.
+
+## 2026-11-30 — auth response expansion and provider metadata
+
+- `auth-with-password` / `auth-refresh` honor `?expand=rel` on the returned
+  auth record.
+- `GET /api/collections/meta/oauth2-providers` returns the full 32-provider
+  metadata list (name/displayName/SVG logo) byte-for-byte equal to Go; guest
+  gets PocketBase's `401`.

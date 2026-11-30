@@ -1183,7 +1183,7 @@ async fn client_can_view(
     }
 }
 
-async fn expand_record(
+pub(crate) async fn expand_record(
     app: &App,
     collection: &Collection,
     record: &mut Map<String, Value>,

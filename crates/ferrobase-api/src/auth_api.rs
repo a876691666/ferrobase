@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{AuthContext, load_token_key};
 use crate::error::ApiError;
-use crate::records::query_one_by_id;
+use crate::records::{expand_record, query_one_by_id};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -98,6 +98,7 @@ pub(crate) async fn with_password(
         .into_response();
     }
 
+    let expand_spec = query_param(&request, "expand");
     let Some(body) = read_json(request).await else {
         return ApiError::bad_request("An error occurred while loading the submitted data.")
             .into_response();
@@ -192,7 +193,7 @@ pub(crate) async fn with_password(
         return ApiError::bad_request("Failed to authenticate.").into_response();
     }
 
-    match issue_response(&app, &collection, &record_id).await {
+    match issue_response(&app, &collection, &record_id, expand_spec.as_deref()).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -227,6 +228,7 @@ pub(crate) async fn refresh(
         .into_response();
     }
 
+    let expand_spec = query_param(&request, "expand");
     let token = auth.token.clone();
     let refreshable = jwt::verify_unverified(&token, ferrobase_auth::now_unix())
         .ok()
@@ -242,7 +244,15 @@ pub(crate) async fn refresh(
         token
     };
 
-    match record_response(&app, &collection, &auth.record.id, token).await {
+    match record_response(
+        &app,
+        &collection,
+        &auth.record.id,
+        token,
+        expand_spec.as_deref(),
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -252,9 +262,10 @@ async fn issue_response(
     app: &App,
     collection: &Collection,
     record_id: &str,
+    expand: Option<&str>,
 ) -> Result<Response, ApiError> {
     let token = issue_token(app, collection, record_id).await?;
-    record_response(app, collection, record_id, token).await
+    record_response(app, collection, record_id, token, expand).await
 }
 
 async fn issue_token(
@@ -290,6 +301,7 @@ async fn record_response(
     collection: &Collection,
     record_id: &str,
     token: String,
+    expand: Option<&str>,
 ) -> Result<Response, ApiError> {
     let id = record_id.to_owned();
     let collection_for_query = Arc::new(collection.clone());
@@ -304,6 +316,9 @@ async fn record_response(
     };
     record.insert("collectionId".to_owned(), json!(collection.id));
     record.insert("collectionName".to_owned(), json!(collection.name));
+    if let Some(expand) = expand {
+        expand_record(app, collection, &mut record, expand).await;
+    }
 
     Ok(Json(json!({
         "token": token,
@@ -330,4 +345,11 @@ fn missing_auth_collection() -> Response {
 async fn read_json(request: Request) -> Option<Value> {
     let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
     serde_json::from_slice(&body).ok()
+}
+
+fn query_param(request: &Request, name: &str) -> Option<String> {
+    request.uri().query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_owned())
+    })
 }
