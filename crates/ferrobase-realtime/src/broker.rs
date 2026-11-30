@@ -38,7 +38,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 
-use crate::client::Client;
+use crate::client::{AuthIdentity, Client};
 use crate::error::{BrokerError, SendError};
 use crate::message::Message;
 use crate::topic::Topic;
@@ -398,8 +398,8 @@ impl Broker {
     ///
     /// 1. resolve the client (`404` when missing);
     /// 2. reject auth changes other than guest→authenticated or no change
-    ///    (`403`);
-    /// 3. store the new auth id;
+    ///    (`403`), comparing `(collectionId, id)` like Go's `isSameAuth`;
+    /// 3. store the new auth identity;
     /// 4. replace **all** previous subscriptions with the new list.
     ///
     /// Validation of the form itself is [`crate::form::SubscribeForm::validate`].
@@ -408,15 +408,15 @@ impl Broker {
         &self,
         client_id: &str,
         subscriptions: &[String],
-        auth_id: Option<String>,
+        auth: Option<AuthIdentity>,
     ) -> Result<(), BrokerError> {
         let client = self.client_by_id(client_id)?;
 
-        if !client.can_switch_auth(auth_id.as_deref()) {
+        if !client.can_switch_auth(auth.as_ref()) {
             return Err(BrokerError::AuthMismatch);
         }
 
-        client.set_auth_id(auth_id);
+        client.set_auth(auth);
         client.unsubscribe_all();
         client.subscribe(subscriptions.iter().map(String::as_str));
 
@@ -434,7 +434,7 @@ impl Broker {
         let mut cleared = 0_usize;
 
         for client in self.clients_vec() {
-            if client.auth_id().is_some() && predicate(&client) && client.clear_auth_id() {
+            if client.auth_identity().is_some() && predicate(&client) && client.clear_auth() {
                 cleared += 1;
             }
         }
@@ -443,8 +443,21 @@ impl Broker {
     }
 
     /// Clears the auth state of every client authenticated as `auth_id`.
+    ///
+    /// Only the record id is compared; use [`Broker::unset_auth_by_record`]
+    /// when the collection matters (Go's auth hooks compare both).
     pub fn unset_auth_by_id(&self, auth_id: &str) -> usize {
         self.unset_auth_where(|client| client.auth_id().as_deref() == Some(auth_id))
+    }
+
+    /// Clears the auth state of every client authenticated as the exact
+    /// `(collectionId, id)` record, like Go's `realtimeUnsetClientsAuthByRecordModelOrProxy`.
+    pub fn unset_auth_by_record(&self, collection_id: &str, id: &str) -> usize {
+        self.unset_auth_where(|client| {
+            client.auth_identity().is_some_and(|identity| {
+                identity.collection_id == collection_id && identity.id == id
+            })
+        })
     }
 
     /// Clears the auth state of every authenticated client.
@@ -738,7 +751,7 @@ mod tests {
         let broker = Broker::new();
         let client = registered(&broker, 8, &[]);
         let mut receiver = client.take_receiver().expect("receiver");
-        client.set_auth_id(Some("user1".to_owned()));
+        client.set_auth(Some(AuthIdentity::new("users_collection", "user1")));
 
         broker
             .send_to(client.id(), Message::new("custom", "data"))
@@ -764,15 +777,12 @@ mod tests {
     fn update_subscriptions_replaces_and_checks_auth() {
         let broker = Broker::new();
         let client = registered(&broker, 8, &["old"]);
-        client.set_auth_id(Some("user1".to_owned()));
+        let user1 = AuthIdentity::new("users_collection", "user1");
+        client.set_auth(Some(user1.clone()));
 
         // Same auth: allowed, subscriptions replaced.
         broker
-            .update_subscriptions(
-                client.id(),
-                &["users/1".to_owned()],
-                Some("user1".to_owned()),
-            )
+            .update_subscriptions(client.id(), &["users/1".to_owned()], Some(user1.clone()))
             .expect("same auth");
         assert!(client.has_subscription("users/1"));
         assert!(!client.has_subscription("old"));
@@ -782,7 +792,7 @@ mod tests {
             .update_subscriptions(
                 client.id(),
                 &["posts/1".to_owned()],
-                Some("user2".to_owned()),
+                Some(AuthIdentity::new("users_collection", "user2")),
             )
             .expect_err("auth mismatch");
         assert!(matches!(error, BrokerError::AuthMismatch));
@@ -799,9 +809,39 @@ mod tests {
         // Guest->auth is allowed.
         let guest = registered(&broker, 4, &[]);
         broker
-            .update_subscriptions(guest.id(), &[], Some("user3".to_owned()))
+            .update_subscriptions(
+                guest.id(),
+                &[],
+                Some(AuthIdentity::new("users_collection", "user3")),
+            )
             .expect("guest upgrade");
         assert_eq!(guest.auth_id().as_deref(), Some("user3"));
+
+        // Same record id in a different auth collection is a different user:
+        // Go's isSameAuth compares the collection id too.
+        let shared_id = registered(&broker, 4, &[]);
+        broker
+            .update_subscriptions(
+                shared_id.id(),
+                &[],
+                Some(AuthIdentity::new("collection_a", "same_id")),
+            )
+            .expect("initial auth");
+        let error = broker
+            .update_subscriptions(
+                shared_id.id(),
+                &[],
+                Some(AuthIdentity::new("collection_b", "same_id")),
+            )
+            .expect_err("different collection must not match");
+        assert!(matches!(error, BrokerError::AuthMismatch));
+        assert_eq!(
+            shared_id
+                .auth_identity()
+                .expect("still authenticated")
+                .collection_id,
+            "collection_a"
+        );
     }
 
     #[tokio::test]

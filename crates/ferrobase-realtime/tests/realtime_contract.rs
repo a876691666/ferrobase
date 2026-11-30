@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_realtime::{
-    Broker, BrokerError, Client, ClientSession, Message, PB_CONNECT, SessionExpiry,
+    AuthIdentity, Broker, BrokerError, Client, ClientSession, Message, PB_CONNECT, SessionExpiry,
     SlowClientPolicy, SubscribeForm, SubscriptionOptions, Topic, ValidationError,
     record_broadcast_prefixes,
 };
@@ -187,14 +187,24 @@ fn auth_transitions_and_broker_errors_are_public() {
     let client = Client::new().shared();
     broker.register(Arc::clone(&client));
     broker
-        .update_subscriptions(client.id(), &[], Some("user1".to_owned()))
+        .update_subscriptions(client.id(), &[], Some(AuthIdentity::new("users", "user1")))
         .expect("guest upgrade");
 
     let error = broker
-        .update_subscriptions(client.id(), &[], Some("user2".to_owned()))
+        .update_subscriptions(client.id(), &[], Some(AuthIdentity::new("users", "user2")))
         .expect_err("auth mismatch");
     assert!(matches!(error, BrokerError::AuthMismatch));
     assert_eq!(error.status(), 403);
+
+    // Different collection with the same record id is a different auth.
+    let error = broker
+        .update_subscriptions(
+            client.id(),
+            &[],
+            Some(AuthIdentity::new("other_users", "user1")),
+        )
+        .expect_err("same id in another collection must not match");
+    assert!(matches!(error, BrokerError::AuthMismatch));
 
     let missing = broker.client_by_id("missing").expect_err("unknown client");
     assert_eq!(missing.status(), 404);

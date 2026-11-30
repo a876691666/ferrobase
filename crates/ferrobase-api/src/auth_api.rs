@@ -421,6 +421,15 @@ pub(crate) async fn record_response(
         expand_record(app, collection, &mut record, expand, Some(&auth)).await;
     }
 
+    // The authenticated record is always serialized as its own owner: the
+    // email is visible even when `emailVisibility` is disabled, and hidden
+    // fields are exported only for superusers.
+    let record = crate::record_visibility::visible_record_for_owner(
+        collection,
+        &record,
+        collection.name == "_superusers",
+    );
+
     Ok(Json(json!({
         "token": token,
         "record": Value::Object(record),
