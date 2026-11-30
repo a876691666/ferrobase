@@ -11,11 +11,13 @@ use std::sync::{Arc, RwLock};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ferrobase_db::Database;
+use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
 use ferrobase_realtime::Broker;
 use ferrobase_schema::Collection;
 
 use crate::config::Config;
+use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
 use crate::settings::{Settings, SharedSettings};
@@ -65,8 +67,9 @@ pub struct App {
     db: Option<Database>,
     plugins: Vec<Arc<dyn Plugin>>,
     hooks: AppHooks,
-    settings: ArcSwap<Settings>,
-    collections: CollectionsCache,
+    settings: Arc<ArcSwap<Settings>>,
+    collections: Arc<CollectionsCache>,
+    cron: Scheduler,
     realtime_broker: Arc<Broker>,
     mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
     started_at: DateTime<Utc>,
@@ -81,8 +84,9 @@ impl App {
             db: None,
             plugins: Vec::new(),
             hooks: AppHooks::default(),
-            settings: ArcSwap::from_pointee(Settings::default()),
-            collections: CollectionsCache::new(),
+            settings: Arc::new(ArcSwap::from_pointee(Settings::default())),
+            collections: Arc::new(CollectionsCache::new()),
+            cron: Scheduler::new(),
             realtime_broker: Arc::new(Broker::new()),
             mailer_override: RwLock::new(None),
             started_at: Utc::now(),
@@ -116,6 +120,17 @@ impl App {
         let settings = Settings::load_or_create(self.db()).await?;
         self.settings.store(Arc::new(settings));
 
+        // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
+        // cleanup). Registration never starts the ticker: `serve` calls
+        // `start_cron` explicitly, keeping unit-test bootstraps deterministic.
+        let runtime = Arc::new(CronRuntime::new(
+            self.db().clone(),
+            Arc::clone(&self.settings),
+            Arc::clone(&self.collections),
+            &self.config.data_dir,
+        ));
+        cron::register_default_jobs(&self.cron, runtime)?;
+
         let plugins = self.plugins.clone();
         for plugin in &plugins {
             plugin.register(self)?;
@@ -137,6 +152,7 @@ impl App {
 
     /// Releases resources and fires the terminate hook.
     pub fn shutdown(&mut self) {
+        self.cron.stop();
         let mut event = TerminateEvent { at: Utc::now() };
         if let Err(err) = self.hooks.on_terminate.trigger(&mut event) {
             tracing::warn!(error = %err, "terminate hook failed");
@@ -232,8 +248,30 @@ impl App {
         Ok(())
     }
 
-    /// Returns the configured mail transport.
+    /// Returns the cron scheduler shared by `/api/crons` and plugins.
     ///
+    /// Bootstrap registers PocketBase's four internal jobs; the ticker is
+    /// started only by [`App::start_cron`] (`serve`).
+    #[must_use]
+    pub fn cron(&self) -> &Scheduler {
+        &self.cron
+    }
+
+    /// Starts the cron ticker on the current tokio runtime.
+    ///
+    /// Returns [`Error::Jobs`] wrapping [`ferrobase_jobs::JobsError::NoRuntime`]
+    /// when called outside a runtime. Calling it while already running restarts
+    /// the ticker, matching PocketBase's `Cron.Start`.
+    pub fn start_cron(&self) -> Result<()> {
+        self.cron.start().map_err(Error::from)
+    }
+
+    /// Stops the cron ticker (no-op when it is not running).
+    pub fn stop_cron(&self) {
+        self.cron.stop();
+    }
+
+    /// Returns the configured mail transport.
     /// Mirrors PocketBase's `App.NewMailClient`: SMTP when
     /// `settings.smtp.enabled` is true, otherwise the local `sendmail`
     /// fallback. Construction never opens a connection; I/O happens in

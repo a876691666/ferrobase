@@ -112,6 +112,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let mut app = App::new(config);
     app.bootstrap().await?;
+    // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
+    // registers the default jobs.
+    app.start_cron()?;
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
@@ -129,6 +132,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    // `OnBootstrapClear`/`OnTerminate` stop the ticker before the app is
+    // released.
+    app.stop_cron();
     if let Ok(mut app) = Arc::try_unwrap(app) {
         app.shutdown();
     }

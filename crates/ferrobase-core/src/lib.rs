@@ -7,6 +7,7 @@
 pub mod app;
 pub mod collections;
 pub mod config;
+pub mod cron;
 pub mod error;
 pub mod hooks;
 pub mod settings;
@@ -14,6 +15,11 @@ pub mod system;
 
 pub use app::{App, AppHooks, Plugin};
 pub use config::{Config, ConfigError, parse_http_addr};
+pub use cron::{
+    DB_OPTIMIZE_EXPRESSION, DB_OPTIMIZE_JOB, DEFAULT_JOBS, LOGS_CLEANUP_EXPRESSION,
+    LOGS_CLEANUP_JOB, MFA_CLEANUP_EXPRESSION, MFA_CLEANUP_JOB, OTP_CLEANUP_EXPRESSION,
+    OTP_CLEANUP_JOB,
+};
 pub use error::{Error, Result};
 pub use hooks::{Handler, Hook};
 pub use settings::{S3Config, Settings, SharedSettings};

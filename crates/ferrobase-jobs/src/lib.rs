@@ -15,6 +15,8 @@
 //!   trait, a [`mailer::SmtpMailer`] and an in-memory [`mailer::MemoryMailer`].
 //! - [`logs`] — the `_logs` model, levels and rusqlite helpers over
 //!   `rusqlite::Connection`.
+//! - [`cleanup`] — the expiry SQL behind PocketBase's `__pbOTPCleanup__` and
+//!   `__pbMFACleanup__` cron jobs.
 //! - [`datetime`] — PocketBase's `YYYY-MM-DD HH:MM:SS.sssZ` timestamp helpers.
 //!
 //! # Timestamps
@@ -35,6 +37,7 @@
 #![warn(rust_2018_idioms)]
 
 pub mod backup;
+pub mod cleanup;
 pub mod cron;
 pub mod datetime;
 pub mod error;
