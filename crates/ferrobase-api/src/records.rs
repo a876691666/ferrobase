@@ -1450,6 +1450,20 @@ fn compile_rule(
     compile_expression(collection, collections, rule, auth, request)
 }
 
+/// Validates a collection API rule / auth option rule.
+///
+/// Mirrors PocketBase's `collectionValidator.checkRule`: the rule is parsed and
+/// resolved against the collection schema (including hidden fields), so a typo
+/// such as `bad &&` or an unknown column is rejected on save instead of
+/// producing broken record endpoints later.
+pub(crate) fn validate_rule(
+    collection: &Collection,
+    collections: &[Collection],
+    rule: &str,
+) -> Result<(), String> {
+    compile_rule(collection, collections, rule, None, None).map(|_| ())
+}
+
 /// Compiles a rule or `?filter=` expression with the schema-aware resolver.
 ///
 /// Relation paths (`author.name`), back relations (`comments_via_post.text`),

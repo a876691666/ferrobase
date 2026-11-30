@@ -8,7 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
-use ferrobase_schema::{Collection, CollectionType};
+use ferrobase_schema::{Collection, CollectionType, ValidationError};
 use serde_json::{Value, json};
 
 use crate::auth::require_superuser;
@@ -149,8 +149,13 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
 
     collection.prepare_for_save();
 
-    if let Err(error) = collection.validate() {
-        return collection_error("Failed to create collection.", error, app.as_ref())
+    let mut validation_errors = match collection.validate() {
+        Ok(()) => Vec::new(),
+        Err(error) => error.validation_errors(),
+    };
+    validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    if !validation_errors.is_empty() {
+        return collection_validation_error("Failed to create collection.", validation_errors)
             .into_response();
     }
 
@@ -198,8 +203,13 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     preserve_auth_secrets(&old, &mut collection);
     collection.prepare_for_save();
 
-    if let Err(error) = collection.validate_update(&old) {
-        return collection_error("Failed to update collection.", error, app.as_ref())
+    let mut validation_errors = match collection.validate_update(&old) {
+        Ok(()) => Vec::new(),
+        Err(error) => error.validation_errors(),
+    };
+    validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    if !validation_errors.is_empty() {
+        return collection_validation_error("Failed to update collection.", validation_errors)
             .into_response();
     }
 
@@ -283,6 +293,132 @@ fn collection_error(message: &str, error: impl std::fmt::Display, _app: &App) ->
     ApiError::bad_request(message)
 }
 
+/// Builds PocketBase's nested `data` object from dotted validation paths.
+///
+/// `options.authToken.secret` becomes
+/// `{"options":{"authToken":{"secret":{"code":...,"message":...}}}}`, which is
+/// the shape the dashboard's `app.store.errors` lookups expect.
+fn validation_error_data(errors: &[ValidationError]) -> Value {
+    let mut root = serde_json::Map::new();
+    for error in errors {
+        let path: Vec<&str> = error
+            .path
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .collect();
+        if path.is_empty() {
+            root.insert(String::new(), error.to_json());
+            continue;
+        }
+        insert_validation_error(&mut root, &path, error.to_json());
+    }
+    Value::Object(root)
+}
+
+fn insert_validation_error(map: &mut serde_json::Map<String, Value>, path: &[&str], leaf: Value) {
+    if path.is_empty() {
+        return;
+    }
+    if path.len() == 1 {
+        map.insert(path[0].to_owned(), leaf);
+        return;
+    }
+    let entry = map
+        .entry(path[0].to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(next) = entry {
+        insert_validation_error(next, &path[1..], leaf);
+    }
+}
+
+fn collection_validation_error(message: &str, errors: Vec<ValidationError>) -> ApiError {
+    tracing::debug!(?errors, message);
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        message,
+        validation_error_data(&errors),
+    )
+}
+
+/// Validates the collection API rules and auth option rules.
+///
+/// PocketBase's `collectionValidator.checkRule` parses every non-empty rule
+/// against the collection schema on save. Without this, a typo such as
+/// `bad &&` is accepted and the corresponding record endpoint fails later.
+fn rule_validation_errors(app: &App, collection: &Collection) -> Vec<ValidationError> {
+    let collections = app.collections();
+    let mut errors = Vec::new();
+
+    for (name, rule) in [
+        ("listRule", &collection.list_rule),
+        ("viewRule", &collection.view_rule),
+        ("createRule", &collection.create_rule),
+        ("updateRule", &collection.update_rule),
+        ("deleteRule", &collection.delete_rule),
+    ] {
+        if let Some(rule) = rule {
+            check_rule(&mut errors, collection, collections.as_slice(), rule, name);
+        }
+    }
+
+    if let Ok(options) = collection.options.as_auth() {
+        if let Some(rule) = &options.auth_rule {
+            check_rule(
+                &mut errors,
+                collection,
+                collections.as_slice(),
+                rule,
+                "authRule",
+            );
+        }
+        match &options.manage_rule {
+            Some(rule) if rule.is_empty() => {
+                errors.push(ValidationError::required("manageRule"));
+            }
+            Some(rule) => check_rule(
+                &mut errors,
+                collection,
+                collections.as_slice(),
+                rule,
+                "manageRule",
+            ),
+            None => {}
+        }
+        if options.mfa.enabled {
+            check_rule(
+                &mut errors,
+                collection,
+                collections.as_slice(),
+                &options.mfa.rule,
+                "mfa.rule",
+            );
+        }
+    }
+
+    errors
+}
+
+fn check_rule(
+    errors: &mut Vec<ValidationError>,
+    collection: &Collection,
+    collections: &[Collection],
+    rule: &str,
+    path: &str,
+) {
+    if rule.is_empty() {
+        return;
+    }
+    if let Err(error) = crate::records::validate_rule(collection, collections, rule) {
+        errors.push(
+            ValidationError::new(
+                "validation_invalid_rule",
+                format!("Invalid rule. Raw error: {error}"),
+            )
+            .at(path),
+        );
+    }
+}
+
 fn merge_json(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(base_map), Value::Object(patch_map)) => {
@@ -351,9 +487,20 @@ pub(crate) async fn scaffolds(State(app): State<Arc<App>>, request: Request) -> 
         return error.into_response();
     }
 
+    // PocketBase generates one random id per scaffold request and uses it for
+    // the default auth indexes, then clears the collection id before returning
+    // the templates (`apis/collection.go:collectionScaffolds`). Without the
+    // random id every auth scaffold would reuse the empty-name checksum in its
+    // index names and the second created auth collection would collide.
+    let scaffold_id = ferrobase_auth::random::random_string_with_alphabet(
+        10,
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    .unwrap_or_else(|_| "scaffold01".to_owned());
+
     let mut base = ferrobase_schema::Collection::new_base("");
     base.id.clear();
-    let mut auth = ferrobase_schema::Collection::new_auth("");
+    let mut auth = ferrobase_schema::Collection::new_auth_with_id("", &scaffold_id);
     auth.id.clear();
     let mut view = ferrobase_schema::Collection::new_view("");
     view.id.clear();
@@ -1481,6 +1628,146 @@ mod tests {
         assert!(app.collection("rollback_dup").is_none());
         assert!(app.collection("victim").is_some());
         assert_cache_matches_database(&app).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_api_rules_with_field_errors() {
+        let (router, app, token) = test_router().await;
+
+        // A malformed rule is rejected on create with the same `data` shape the
+        // dashboard uses to render the inline field error.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "rules_bad_create",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+                "listRule": "bad &&"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to create collection.");
+        assert_eq!(body["data"]["listRule"]["code"], "validation_invalid_rule");
+        assert!(
+            body["data"]["listRule"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid rule"),
+            "{body}"
+        );
+        assert!(app.collection("rules_bad_create").is_none());
+
+        // Valid rules still save, and an invalid update leaves the stored rule
+        // untouched.
+        let (status, created) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "rules_valid",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+                "listRule": "title != ''"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/rules_valid",
+            Some(&token),
+            Some(json!({"listRule": "title = "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["listRule"]["code"], "validation_invalid_rule");
+
+        let (_, stored) = send(
+            &router,
+            Method::GET,
+            "/api/collections/rules_valid",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(stored["listRule"], "title != ''");
+
+        // Auth option rules are validated too (`authRule`/`manageRule`).
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/users",
+            Some(&token),
+            Some(json!({"authRule": "bad &&"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["authRule"]["code"], "validation_invalid_rule");
+    }
+
+    #[tokio::test]
+    async fn scaffolds_use_unique_auth_index_names_and_create_twice() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, first) = send(
+            &router,
+            Method::GET,
+            "/api/collections/meta/scaffolds",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, second) = send(
+            &router,
+            Method::GET,
+            "/api/collections/meta/scaffolds",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+
+        assert_eq!(first["auth"]["id"], "");
+        assert_ne!(
+            first["auth"]["indexes"], second["auth"]["indexes"],
+            "each scaffold request must use a fresh temporary id for index names"
+        );
+
+        // Both templates must be usable one after another: reusing the
+        // empty-name checksum made the second POST fail with
+        // "index idx_tokenKey_... already exists".
+        for (index, scaffold) in [first, second].into_iter().enumerate() {
+            let name = format!("scaffold_auth_{index}");
+            let mut body = scaffold["auth"].clone();
+            body["name"] = json!(name);
+            // The dashboard rewrites the empty template table name in the
+            // default indexes when the collection name is entered.
+            if let Some(indexes) = body["indexes"].as_array_mut() {
+                for raw in indexes {
+                    if let Some(sql) = raw.as_str() {
+                        *raw = json!(sql.replace("ON ``", &format!("ON `{name}`")));
+                    }
+                }
+            }
+            let (status, created) = send(
+                &router,
+                Method::POST,
+                "/api/collections",
+                Some(&token),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "auth create {index}: {created}");
+            assert_eq!(created["name"], name);
+        }
     }
 
     /// Reloads the cache from `_collections` and asserts it matches the
