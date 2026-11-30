@@ -624,9 +624,7 @@ mod tests {
             &router,
             Method::POST,
             "/api/collections/users/auth-with-password",
-            &format!(
-                r#"{{"identity":"test@example.com","password":"user-password","mfaId":"aaaaaaaaaaaaaaa"}}"#
-            ),
+            r#"{"identity":"test@example.com","password":"user-password","mfaId":"aaaaaaaaaaaaaaa"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -646,9 +644,7 @@ mod tests {
             &router,
             Method::POST,
             "/api/collections/users/auth-with-password",
-            &format!(
-                r#"{{"identity":"test@example.com","password":"user-password","mfaId":"expiredmfa00001"}}"#
-            ),
+            r#"{"identity":"test@example.com","password":"user-password","mfaId":"expiredmfa00001"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -669,9 +665,7 @@ mod tests {
             &router,
             Method::POST,
             "/api/collections/users/auth-with-password",
-            &format!(
-                r#"{{"identity":"test@example.com","password":"user-password","mfaId":"othermfa0000001"}}"#
-            ),
+            r#"{"identity":"test@example.com","password":"user-password","mfaId":"othermfa0000001"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -1,0 +1,24 @@
+const { chromium } = require('@playwright/test');
+(async()=>{
+ const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH,headless:true});
+ const page=await browser.newPage();
+ page.on('console',m=>{if(m.type()==='error') console.log('CONSOLE',m.text())});
+ await page.goto('http://127.0.0.1:18155/_/');
+ await page.locator('#login_identity').fill('su@example.com');
+ await page.locator('#login_pass').fill('pass12345');
+ await page.getByRole('button',{name:'Login',exact:true}).click();
+ await page.locator('.app-main-nav').waitFor({timeout:15000});
+ await page.goto('http://127.0.0.1:18155/_/#/logs');
+ await page.locator('.page-logs').waitFor({timeout:15000});
+ await page.locator('.logs-table').waitFor();
+ const search=page.locator('.logs-searchbar [role="textbox"]');
+ await search.click(); await search.fill('message~"probe_marker_xyz"');
+ const respP=page.waitForResponse(r=>r.url().includes('/api/logs')&&r.url().includes('probe_marker_xyz'));
+ await search.press('Enter');
+ const resp=await respP; console.log('API',resp.status(), (await resp.text()).slice(0,300));
+ await page.waitForTimeout(3000);
+ console.log('rows',await page.locator('.logs-table tbody tr').count());
+ console.log('tbody', (await page.locator('.logs-table tbody').innerHTML()).slice(0,1000));
+ console.log('has text', await page.locator('.logs-table').innerText());
+ await browser.close();
+})();

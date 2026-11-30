@@ -1,0 +1,41 @@
+# Build context for the multi-stage Dockerfile: only the workspace manifests and
+# crate sources are needed. Keeping the context small makes the build faster and
+# avoids leaking local data directories into the image.
+
+# Build output and local tooling state
+target/
+**/*.rs.bk
+.rustup/
+.idea/
+.vscode/
+.DS_Store
+
+# Git metadata and CI definitions
+.git/
+.gitignore
+.github/
+.dockerignore
+Dockerfile
+docker-compose.yml
+
+# Runtime data: must never be baked into the image
+pb_data/
+pb_migrations/
+pb_plugins/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Tests, docs and generated fixtures are not needed to compile the binary
+tests/
+docs/
+scripts/
+tests/playwright/node_modules/
+**/node_modules/
+**/test-results/
+**/playwright-report/
+
+# Local caches and editor/OS noise
+.cache/
+*.log

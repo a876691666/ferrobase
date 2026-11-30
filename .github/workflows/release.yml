@@ -1,0 +1,142 @@
+name: Release build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Read-only on purpose: the workflow produces downloadable artifacts and a local
+# Docker image, but never publishes a release or pushes to a registry.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub-hosted Linux x86_64 runner.
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Native arm64 runner (no QEMU): `ubuntu-24.04-arm` is the public
+          # arm64 label.
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # Apple silicon runner; x86_64 is cross-compiled from it because the
+          # Intel macOS runners are being retired. Apple's clang/ring/rusqlite
+          # all cross-compile cleanly with the `-arch x86_64` flag cc-rs adds.
+          - name: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+    env:
+      # Keep the cross-built Intel binary runnable on older macOS releases.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked -p ferrobase-cli --target "${{ matrix.target }}"
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "ferrobase-cli") | .version')
+          NAME="ferrobase-${VERSION}-${{ matrix.target }}"
+          STAGING="staging/${NAME}"
+          mkdir -p "${STAGING}" dist
+          cp "target/${{ matrix.target }}/release/ferrobase" "${STAGING}/ferrobase"
+          cp README.md "${STAGING}/"
+          cp docs/production.md "${STAGING}/"
+          tar -C "${STAGING}" -czf "dist/${NAME}.tar.gz" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/${NAME}.tar.gz" > "dist/${NAME}.tar.gz.sha256"
+          else
+            shasum -a 256 "dist/${NAME}.tar.gz" > "dist/${NAME}.tar.gz.sha256"
+          fi
+          echo "archive=dist/${NAME}.tar.gz" >> "$GITHUB_ENV"
+          {
+            echo "### ${NAME}"
+            echo '```'
+            tar -tzf "dist/${NAME}.tar.gz"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrobase-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  docker:
+    name: docker image (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ferrobase:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm ferrobase:ci --version
+          docker run -d --name ferrobase-ci -p 18090:8090 ferrobase:ci
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18090/api/health >/tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          grep -q '"code":200' /tmp/health.json
+          docker stop ferrobase-ci
+          test "$(docker inspect -f '{{.State.ExitCode}}' ferrobase-ci)" = "0"
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs ferrobase-ci || true
+
+      - name: Clean up container
+        if: always()
+        run: docker rm -f ferrobase-ci || true

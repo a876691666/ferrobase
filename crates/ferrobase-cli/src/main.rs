@@ -418,9 +418,37 @@ fn init_tracing(dev: bool) {
         .try_init();
 }
 
+/// Resolves on Ctrl+C (all platforms) or SIGTERM (Unix).
+///
+/// `docker stop` and `systemctl stop` send SIGTERM; handling it here means both
+/// take the graceful path (stop the cron ticker, fire `OnTerminate`, release
+/// SQLite) instead of being killed after the stop timeout.
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!(error = %err, "failed to install Ctrl+C handler");
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to install SIGTERM handler");
+                // Never resolve: keep Ctrl+C as the only shutdown path.
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
     }
     tracing::info!("Shutdown signal received");
 }

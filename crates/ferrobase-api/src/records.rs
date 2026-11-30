@@ -1328,10 +1328,10 @@ async fn validate_storage_constraints(
         if field.field_type != FieldType::Relation {
             continue;
         }
-        if let Ok(options) = field.as_relation() {
-            if let Some(target) = app.collection(&options.collection_id) {
-                relations.push((field.name.clone(), target.name.clone()));
-            }
+        if let Ok(options) = field.as_relation()
+            && let Some(target) = app.collection(&options.collection_id)
+        {
+            relations.push((field.name.clone(), target.name.clone()));
         }
     }
     if unique_fields.is_empty() && relations.is_empty() {
@@ -1558,12 +1558,13 @@ fn decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -2278,10 +2279,10 @@ fn multipart_value(collection: &Collection, name: &str, text: &str) -> Value {
         if field.field_type == FieldType::Bool {
             return json!(text == "true" || text == "1");
         }
-        if field.field_type == FieldType::Json || is_multi_field(field) {
-            if let Ok(value) = serde_json::from_str::<Value>(text) {
-                return value;
-            }
+        if (field.field_type == FieldType::Json || is_multi_field(field))
+            && let Ok(value) = serde_json::from_str::<Value>(text)
+        {
+            return value;
         }
     }
     Value::String(text.to_owned())
@@ -3492,7 +3493,7 @@ mod realtime_tests {
         }
     }
 
-    fn expanded_author<'a>(record: &'a Map<String, Value>) -> Option<&'a Value> {
+    fn expanded_author(record: &Map<String, Value>) -> Option<&Value> {
         record.get("expand").and_then(|expand| expand.get("author"))
     }
 
