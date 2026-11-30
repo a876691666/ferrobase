@@ -207,6 +207,30 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
         .into_response();
     };
 
+    // `collectionCreate` binds a minimal `{type, name}` struct first, then the
+    // full collection. A wrong type therefore has its own envelope message.
+    if let Err(error) = ferrobase_schema::check_collection_type_bind(&value) {
+        tracing::debug!(%error, "collection type bind failed");
+        return ApiError::bad_request(
+            "Failed to load the collection type data due to invalid formatting.",
+        )
+        .into_response();
+    }
+    if let Err(error) = ferrobase_schema::check_collection_bind_types(&value) {
+        tracing::debug!(%error, "collection bind failed");
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    }
+
+    // `onCollectionSave` generates the id when the client omitted it and
+    // `updateGeneratedIdIfExists` suffixes it when the checksum is taken.
+    let auto_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+
     let mut collection = match Collection::from_api_value(value) {
         Ok(collection) => collection,
         Err(_) => {
@@ -218,6 +242,9 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
     };
 
     collection.prepare_for_save();
+    if auto_id {
+        ensure_unique_generated_id(app.as_ref(), &mut collection);
+    }
     let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
 
     let mut validation_errors = match collection.validate() {
@@ -225,33 +252,35 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
         Err(error) => error.validation_errors(),
     };
     validation_errors.extend(view_field_errors);
-    validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    let rule_errors = rule_validation_errors(app.as_ref(), &collection);
+    drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
+    validation_errors.extend(rule_errors);
+    // `checkFieldValidators` (and with it the relation checks) is skipped when
+    // an earlier `Fields` validation stage already failed.
+    if !fields_validation_skipped(&validation_errors) {
+        validation_errors.extend(relation_validation_errors(app.as_ref(), &collection, None));
+    }
     if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, None) {
         validation_errors.push(error);
+    } else if let Some(error) = internal_table_name_error(app.as_ref(), &collection, "").await {
+        validation_errors.push(error);
+    }
+    if !has_index_validation_error(&validation_errors) {
+        validation_errors.extend(existing_index_name_errors(app.as_ref(), &collection, "").await);
+    }
+    // Go's `validators.UniqueId` on the new collection id.
+    if app.collection(&collection.id).is_some() {
+        validation_errors.push(
+            ValidationError::new(
+                "validation_invalid_or_existing_id",
+                "The model id is invalid or already exists.",
+            )
+            .at("id"),
+        );
     }
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to create collection.", validation_errors)
             .into_response();
-    }
-
-    if app.collection(&collection.id).is_some() {
-        // Go's `validators.UniqueId` reports the duplicate primary key as a
-        // regular `data.id` validation error (the collection name check is a
-        // separate `data.name` error earlier in the envelope).
-        return collection_validation_error(
-            "Failed to create collection.",
-            vec![
-                ValidationError::new(
-                    "validation_invalid_or_existing_id",
-                    "The model id is invalid or already exists.",
-                )
-                .at("id"),
-            ],
-        )
-        .into_response();
-    }
-    if app.collection(&collection.name).is_some() {
-        return ApiError::bad_request("Failed to create collection.").into_response();
     }
 
     match app.save_collection(&mut collection, None).await {
@@ -278,12 +307,20 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         )
         .into_response();
     };
+    if let Err(error) = ferrobase_schema::check_collection_bind_types(&patch) {
+        tracing::debug!(%error, "collection bind failed");
+        return ApiError::bad_request(
+            "Failed to load the submitted data due to invalid formatting.",
+        )
+        .into_response();
+    }
 
     // Go binds the payload on top of the loaded collection. A body `id` that
     // differs from the stored id makes `Save` re-fetch the collection by the
     // new id: an existing collection yields a `data.id` "Values don't match."
-    // validation error, while an unknown id surfaces as a 404 (the save hook's
-    // lookup returns `sql.ErrNoRows`).
+    // validation error, while an unknown/empty/null id surfaces as a 404 (the
+    // save hook's lookup returns `sql.ErrNoRows`). Verified against
+    // PocketBase v0.42.3 (`collection_patch_body_id_matches_go`).
     if let Some(value) = patch.get("id") {
         match value {
             Value::String(submitted) if submitted == &old.id => {}
@@ -335,9 +372,26 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         Err(error) => error.validation_errors(),
     };
     validation_errors.extend(view_field_errors);
-    validation_errors.extend(rule_validation_errors(app.as_ref(), &collection));
+    let rule_errors = rule_validation_errors(app.as_ref(), &collection);
+    drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
+    validation_errors.extend(rule_errors);
+    if !fields_validation_skipped(&validation_errors) {
+        validation_errors.extend(relation_validation_errors(
+            app.as_ref(),
+            &collection,
+            Some(&old),
+        ));
+    }
     if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, Some(&old.id)) {
         validation_errors.push(error);
+    } else if let Some(error) =
+        internal_table_name_error(app.as_ref(), &collection, &old.name).await
+    {
+        validation_errors.push(error);
+    }
+    if !has_index_validation_error(&validation_errors) {
+        validation_errors
+            .extend(existing_index_name_errors(app.as_ref(), &collection, &old.name).await);
     }
     if !validation_errors.is_empty() {
         return collection_validation_error("Failed to update collection.", validation_errors)
@@ -631,8 +685,18 @@ fn name_uniqueness_error(
     collection: &Collection,
     original_id: Option<&str>,
 ) -> Option<ValidationError> {
-    let name = collection.name.to_lowercase();
     let existing = app.collections();
+    name_uniqueness_error_in(existing.as_slice(), collection, original_id)
+}
+
+/// [`name_uniqueness_error`] against an explicit schema (the import path
+/// validates the post-import collections cache).
+fn name_uniqueness_error_in(
+    existing: &[Collection],
+    collection: &Collection,
+    original_id: Option<&str>,
+) -> Option<ValidationError> {
+    let name = collection.name.to_lowercase();
     if existing
         .iter()
         .any(|other| Some(other.id.as_str()) != original_id && other.name.to_lowercase() == name)
@@ -657,6 +721,60 @@ fn name_uniqueness_error(
     None
 }
 
+/// Ports Go's `checkUniqueName` table collision rule: a name that is not used
+/// by any collection must also not match an existing internal table/view.
+async fn internal_table_name_error(
+    app: &App,
+    collection: &Collection,
+    original_name: &str,
+) -> Option<ValidationError> {
+    if collection.name == original_name
+        || app
+            .collections()
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&collection.name))
+    {
+        return None;
+    }
+    let name = collection.name.clone();
+    let exists = app
+        .db()
+        .with_conn(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema                  WHERE type IN ('table', 'view') AND LOWER(name) = LOWER(?1))",
+                [name],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await
+        .unwrap_or(0)
+        > 0;
+    exists.then(|| {
+        ValidationError::new(
+            "validation_collection_name_invalid",
+            "The name shouldn't match with an existing internal table.",
+        )
+        .at("name")
+    })
+}
+
+/// Ports `Collection.updateGeneratedIdIfExists`: a checksum id that is already
+/// taken gets a numeric suffix (`pbc_123`, `pbc_1232`, ...).
+fn ensure_unique_generated_id(app: &App, collection: &mut Collection) {
+    if collection.id.is_empty() {
+        return;
+    }
+    let base = collection.id.clone();
+    let mut candidate = base.clone();
+    for number in 2..1000 {
+        if app.collection(&candidate).is_none() {
+            break;
+        }
+        candidate = format!("{base}{number}");
+    }
+    collection.id = candidate;
+}
+
 /// Validates the collection API rules and auth option rules.
 ///
 /// PocketBase's `collectionValidator.checkRule` parses every non-empty rule
@@ -664,6 +782,15 @@ fn name_uniqueness_error(
 /// `bad &&` is accepted and the corresponding record endpoint fails later.
 fn rule_validation_errors(app: &App, collection: &Collection) -> Vec<ValidationError> {
     let collections = app.collections();
+    rule_validation_errors_with(collections.as_slice(), collection)
+}
+
+/// [`rule_validation_errors`] against an explicit schema (the import path
+/// validates the post-import collections cache).
+fn rule_validation_errors_with(
+    collections: &[Collection],
+    collection: &Collection,
+) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
     for (name, rule) in [
@@ -674,38 +801,39 @@ fn rule_validation_errors(app: &App, collection: &Collection) -> Vec<ValidationE
         ("deleteRule", &collection.delete_rule),
     ] {
         if let Some(rule) = rule {
-            check_rule(&mut errors, collection, collections.as_slice(), rule, name);
+            // Go: `validation.When(IsView, validation.Nil)` runs before
+            // `checkRule` for the write rules of view collections, so a
+            // non-null rule reports only `validation_nil` (from the schema
+            // validator) and its content is not parsed.
+            if collection.is_view() && matches!(name, "createRule" | "updateRule" | "deleteRule") {
+                continue;
+            }
+            check_rule(&mut errors, collection, collections, rule, name);
         }
     }
 
     if let Ok(options) = collection.options.as_auth() {
         if let Some(rule) = &options.auth_rule {
-            check_rule(
-                &mut errors,
-                collection,
-                collections.as_slice(),
-                rule,
-                "authRule",
-            );
+            check_rule(&mut errors, collection, collections, rule, "authRule");
         }
         match &options.manage_rule {
             Some(rule) if rule.is_empty() => {
-                errors.push(ValidationError::required("manageRule"));
+                errors.push(
+                    ValidationError::new(
+                        "validation_nil_or_not_empty_required",
+                        "Cannot be blank.",
+                    )
+                    .at("manageRule"),
+                );
             }
-            Some(rule) => check_rule(
-                &mut errors,
-                collection,
-                collections.as_slice(),
-                rule,
-                "manageRule",
-            ),
+            Some(rule) => check_rule(&mut errors, collection, collections, rule, "manageRule"),
             None => {}
         }
         if options.mfa.enabled {
             check_rule(
                 &mut errors,
                 collection,
-                collections.as_slice(),
+                collections,
                 &options.mfa.rule,
                 "mfa.rule",
             );
@@ -734,6 +862,163 @@ fn check_rule(
             .at(path),
         );
     }
+}
+
+/// Ports `RelationField.checkCollectionId`, which needs the collections cache:
+///
+/// - the referenced collection must exist (matched **by id**, not name),
+/// - the relation target cannot change on update,
+/// - only view collections may point at another view.
+///
+/// Field-level static validation already rejects an empty `collectionId`.
+/// Ports the `sqlite_master` index-name lookup of Go's `checkIndexes`: an
+/// index name must be unique across all collections (except the collection
+/// being updated and its previous name).
+async fn existing_index_name_errors(
+    app: &App,
+    collection: &Collection,
+    original_name: &str,
+) -> Vec<ValidationError> {
+    for (index, raw) in collection.indexes.iter().enumerate() {
+        let parsed = ferrobase_schema::IndexExpr::parse(raw);
+        if !parsed.is_valid() {
+            continue;
+        }
+        let name = parsed.index_name.clone();
+        let old_name = original_name.to_owned();
+        let new_name = collection.name.clone();
+        let used = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT tbl_name FROM sqlite_master WHERE type = 'index' \
+                     AND LOWER(tbl_name) != LOWER(?1) AND LOWER(tbl_name) != LOWER(?2) \
+                     AND LOWER(name) = LOWER(?3) LIMIT 1",
+                    [old_name, new_name, name],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .ok();
+        if let Some(used) = used {
+            return vec![
+                ValidationError::new(
+                    "validation_existing_index_name",
+                    format!("The index name is already used in {used} collection."),
+                )
+                .with_params([("usedTableName", json!(used))])
+                .at(format!("indexes.{index}")),
+            ];
+        }
+    }
+    Vec::new()
+}
+
+/// Returns `true` when a schema level index error was already collected.
+fn has_index_validation_error(errors: &[ValidationError]) -> bool {
+    errors
+        .iter()
+        .any(|error| error.path == "indexes" || error.path.starts_with("indexes."))
+}
+
+/// Go runs the password identity-field checks after the whole auth options
+/// struct validated, so a failing `authRule`/`manageRule`/`mfa.rule` suppresses
+/// them.
+fn drop_gated_identity_field_errors(
+    validation_errors: &mut Vec<ValidationError>,
+    rule_errors: &[ValidationError],
+) {
+    if rule_errors
+        .iter()
+        .any(|error| matches!(error.path.as_str(), "authRule" | "manageRule" | "mfa.rule"))
+    {
+        validation_errors.retain(|error| {
+            error.path != "options.passwordAuth.identityFields"
+                && error.path != "passwordAuth.identityFields"
+        });
+    }
+}
+
+/// Returns `true` when Go's staged `Fields` validation stopped before
+/// `checkFieldValidators` (duplicates, missing PK, reserved auth names).
+fn fields_validation_skipped(errors: &[ValidationError]) -> bool {
+    errors.iter().any(|error| {
+        error.path == "fields"
+            || matches!(
+                error.code.as_str(),
+                "validation_duplicated_field_id"
+                    | "validation_duplicated_field_name"
+                    | "validation_reserved_field_name"
+                    | "validation_missing_primary_key"
+            )
+    })
+}
+
+fn relation_validation_errors(
+    app: &App,
+    collection: &Collection,
+    original: Option<&Collection>,
+) -> Vec<ValidationError> {
+    let collections = app.collections();
+    relation_validation_errors_with(collections.as_slice(), collection, original)
+}
+
+fn relation_validation_errors_with(
+    collections: &[Collection],
+    collection: &Collection,
+    original: Option<&Collection>,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for (index, field) in collection.fields.iter().enumerate() {
+        if field.field_type != ferrobase_schema::FieldType::Relation {
+            continue;
+        }
+        let Ok(options) = field.as_relation() else {
+            continue;
+        };
+        let collection_id = options.collection_id.as_str();
+        if collection_id.is_empty() {
+            continue;
+        }
+
+        if let Some(original) = original
+            && let Some(old_field) = original.fields.iter().find(|item| item.id == field.id)
+            && old_field.field_type == ferrobase_schema::FieldType::Relation
+            && let Ok(old_options) = old_field.as_relation()
+            && old_options.collection_id != collection_id
+        {
+            errors.push(
+                ValidationError::new(
+                    "validation_field_relation_change",
+                    "The relation collection cannot be changed.",
+                )
+                .at(format!("fields.{index}.collectionId")),
+            );
+            continue;
+        }
+
+        match collections
+            .iter()
+            .find(|candidate| candidate.id == collection_id)
+        {
+            None => errors.push(
+                ValidationError::new(
+                    "validation_field_relation_missing_collection",
+                    "The relation collection doesn't exist.",
+                )
+                .at(format!("fields.{index}.collectionId")),
+            ),
+            Some(target) if !collection.is_view() && target.is_view() => errors.push(
+                ValidationError::new(
+                    "validation_relation_field_non_view_base_collection",
+                    "Only view collections are allowed to have relations to other views.",
+                )
+                .at(format!("fields.{index}.collectionId")),
+            ),
+            Some(_) => {}
+        }
+    }
+    errors
 }
 
 fn merge_json(base: &mut Value, patch: Value) {
@@ -911,6 +1196,9 @@ pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Res
 struct PlannedCollection {
     collection: Collection,
     original: Option<Collection>,
+    /// The id was generated by the server (the client did not submit one), so
+    /// `updateGeneratedIdIfExists` may suffix it on a checksum collision.
+    auto_id: bool,
 }
 
 /// The fully validated, ordered work of an import, ready to be applied.
@@ -933,7 +1221,7 @@ async fn import_collections(
     raw_items: Vec<Value>,
     delete_missing: bool,
 ) -> Result<(), Response> {
-    let planned = plan_import(app, raw_items, delete_missing).await?;
+    let mut planned = plan_import(app, raw_items, delete_missing).await?;
 
     // The whole apply phase runs on one transaction-scoped connection: a later
     // failure rolls back the earlier deletes and saves. `App::save_collection`
@@ -948,7 +1236,13 @@ async fn import_collections(
         Err(error) => return Err(import_failure(raw_import_error(&error))),
     };
 
-    match transaction.run(apply_import(app, planned)).await {
+    match transaction
+        .run(async {
+            apply_import(app, &mut planned).await?;
+            validate_planned_import(app, &planned)
+        })
+        .await
+    {
         Ok(()) => match transaction.commit() {
             Ok(()) => {
                 if let Err(error) = app.reload_collections().await {
@@ -987,7 +1281,7 @@ async fn import_collections(
 }
 
 /// Applies the planned deletes and saves on the scoped transaction connection.
-async fn apply_import(app: &App, planned: PlannedImport) -> Result<(), Response> {
+async fn apply_import(app: &App, planned: &mut PlannedImport) -> Result<(), Response> {
     // The view field derivation needs the schema as it exists inside the
     // transaction; the in-memory cache is still pre-import here.
     let mut schema = app.collections().as_ref().clone();
@@ -999,23 +1293,99 @@ async fn apply_import(app: &App, planned: PlannedImport) -> Result<(), Response>
         schema.retain(|existing| existing.id != collection.id);
     }
 
-    for mut planned in planned.to_save {
+    for planned_collection in &mut planned.to_save {
+        // Go's `CreateTable("")` does not fail for an empty collection name
+        // (SQLite accepts the quoted empty identifier), so the collection is
+        // saved and later rejected by the validator's `Required` name rule.
+        if planned_collection.collection.name.is_empty() {
+            continue;
+        }
         if let Err(error) = app
             .save_collection_with_schema(
-                &mut planned.collection,
-                planned.original.as_ref(),
+                &mut planned_collection.collection,
+                planned_collection.original.as_ref(),
                 schema.as_slice(),
             )
             .await
         {
-            return Err(import_failure(raw_import_error(&error)));
+            // Go wraps every `SaveNoValidate` failure as
+            // `failed to save collection "<name>": <raw db error>`.
+            let message = match &error {
+                ferrobase_core::Error::Schema(message) => message.clone(),
+                other => other.to_string(),
+            };
+            return Err(import_failure(format!(
+                "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: {message}",
+                planned_collection.collection.name
+            )));
         }
+        // Save derives the view fields in place; validation and the following
+        // saves must see the saved model (Go's `cv.new`).
+        let saved = planned_collection.collection.clone();
+        match schema.iter_mut().find(|existing| existing.id == saved.id) {
+            Some(existing) => *existing = saved,
+            None => schema.push(saved),
+        }
+    }
+
+    Ok(())
+}
+
+/// `collectionValidator.run()` for every imported collection, on the schema as
+/// persisted after the saves (this also sees relations to other collections
+/// from the same payload). Go validates only after saving the whole payload, so
+/// this runs after [`apply_import`] inside the import transaction.
+fn validate_planned_import(app: &App, planned: &PlannedImport) -> Result<(), Response> {
+    let deleted_ids: std::collections::HashSet<&str> = planned
+        .to_delete
+        .iter()
+        .map(|collection| collection.id.as_str())
+        .collect();
+    let mut schema: Vec<Collection> = app
+        .collections()
+        .iter()
+        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
+        .cloned()
+        .collect();
+    for planned_collection in &planned.to_save {
         match schema
             .iter_mut()
-            .find(|existing| existing.id == planned.collection.id)
+            .find(|collection| collection.id == planned_collection.collection.id)
         {
-            Some(existing) => *existing = planned.collection,
-            None => schema.push(planned.collection),
+            Some(existing) => *existing = planned_collection.collection.clone(),
+            None => schema.push(planned_collection.collection.clone()),
+        }
+    }
+
+    for planned_collection in &planned.to_save {
+        let collection = &planned_collection.collection;
+        let mut validation_errors = match &planned_collection.original {
+            Some(original) => match collection.validate_update(original) {
+                Ok(()) => Vec::new(),
+                Err(error) => error.validation_errors(),
+            },
+            None => match collection.validate() {
+                Ok(()) => Vec::new(),
+                Err(error) => error.validation_errors(),
+            },
+        };
+        let rule_errors = rule_validation_errors_with(&schema, collection);
+        drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
+        validation_errors.extend(rule_errors);
+        if !fields_validation_skipped(&validation_errors) {
+            validation_errors.extend(relation_validation_errors_with(
+                &schema,
+                collection,
+                planned_collection.original.as_ref(),
+            ));
+        }
+        if let Some(error) =
+            name_uniqueness_error_in(&schema, collection, Some(collection.id.as_str()))
+        {
+            validation_errors.push(error);
+        }
+        if !validation_errors.is_empty() {
+            return Err(import_validation_failure(collection, &validation_errors));
         }
     }
 
@@ -1035,10 +1405,36 @@ async fn plan_import(
     delete_missing: bool,
 ) -> Result<PlannedImport, Response> {
     let existing = app.collections();
-    let mut planned: Vec<PlannedCollection> = Vec::with_capacity(raw_items.len());
-    let mut imported_ids = std::collections::HashSet::new();
+    // Tables/views that don't belong to a collection (`_migrations`, etc.).
+    // `SaveNoValidate` fails when a new collection tries to create one of
+    // these tables, so it must be part of the simulation.
+    let internal_tables: Vec<String> = app
+        .db()
+        .with_conn(|conn| {
+            let mut statement =
+                conn.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|table| {
+            !existing
+                .iter()
+                .any(|collection| collection.name.eq_ignore_ascii_case(table))
+        })
+        .collect();
 
+    // Phase 1: decode every submitted collection. Go unmarshals the whole
+    // payload before touching the database, so a bind failure anywhere wins
+    // over any save/validation error.
+    let mut planned: Vec<PlannedCollection> = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
+        if let Err(error) = ferrobase_schema::check_collection_bind_types(&raw) {
+            return Err(import_failure(raw_import_error(&error)));
+        }
+
         let identifier = raw
             .get("id")
             .and_then(Value::as_str)
@@ -1051,6 +1447,11 @@ async fn plan_import(
             .iter()
             .find(|collection| collection.id == identifier || collection.name == identifier)
             .cloned();
+        let auto_id = original.is_none()
+            && raw
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
 
         // Existing collections are deep-copied and the import payload is
         // unmarshaled on top of them (partial imports keep omitted settings).
@@ -1071,12 +1472,18 @@ async fn plan_import(
 
         merge_json(&mut base, raw);
 
-        let mut collection = match Collection::from_api_value(base) {
+        // Existing collections are unmarshaled over their stored model, so
+        // omitted auth options keep their zero values instead of the factory
+        // defaults used for brand new collections.
+        let parsed = if original.is_some() {
+            Collection::from_api_value_without_defaults(base)
+        } else {
+            Collection::from_api_value(base)
+        };
+        let mut collection = match parsed {
             Ok(collection) => collection,
             Err(error) => {
-                return Err(import_failure(format!(
-                    "Failed to import the collections configuration. Raw error:\n{error}"
-                )));
+                return Err(import_failure(raw_import_error(&error)));
             }
         };
 
@@ -1085,81 +1492,20 @@ async fn plan_import(
         }
 
         collection.prepare_for_save();
-
-        // View fields are regenerated from `viewQuery` when the view is saved
-        // last, after the collections it references have been created. When the
-        // referenced tables already exist we can derive them here too, which
-        // matches Go's validator (it ignores the submitted view fields) and
-        // lets invalid view rules be checked against the real field list.
-        let mut view_fields_derived = false;
-        if collection.is_view() {
-            let query = collection.view_query().to_owned();
-            let collections = app.collections();
-            let derived = app
-                .db()
-                .with_write(move |conn| {
-                    Ok(ferrobase_core::view_fields::derive_view_fields(
-                        conn,
-                        collections.as_slice(),
-                        &query,
-                    ))
-                })
-                .await;
-            if let Ok(Ok(derived)) = derived {
-                collection.fields = derived.fields;
-                view_fields_derived = true;
-            }
-        }
-        let mut validation_errors = Vec::new();
-
-        let validation = match &original {
-            Some(original) => collection.validate_update(original),
-            None => collection.validate(),
-        };
-        if let Err(error) = validation {
-            validation_errors.extend(error.validation_errors());
-        }
-        // Imports run the same rule parser as regular saves; an invalid rule
-        // must reject the whole payload instead of being persisted for a later
-        // record request to fail on. Views are validated after their fields are
-        // derived from `viewQuery`; validating the stale submitted field list
-        // here would falsely reject e.g. `id != ''`.
-        if !collection.is_view() || view_fields_derived {
-            validation_errors.extend(rule_validation_errors(app, &collection));
-        }
-        if !validation_errors.is_empty() {
-            return Err(import_validation_errors(&collection, validation_errors));
-        }
-
-        // Go saves each collection in order, so the second row with a duplicate
-        // primary key hits the DB unique constraint and reports the failing
-        // collection name.
-        if !imported_ids.insert(collection.id.clone()) {
-            return Err(import_failure(format!(
-                "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: constraint failed: UNIQUE constraint failed: _collections.id (1555).",
-                collection.name
-            )));
-        }
         planned.push(PlannedCollection {
             collection,
-            original: original.clone(),
+            original,
+            auto_id,
         });
     }
 
-    // A rename must not collide with a collection that stays behind.
-    for planned in &planned {
-        let collides = existing.iter().any(|other| {
-            other.name == planned.collection.name
-                && other.id != planned.collection.id
-                && !(delete_missing && !other.system && !imported_ids.contains(&other.id))
-        });
-        if collides {
-            return Err(import_failure(
-                "Failed to import the collections configuration. Raw error:\nsql: UNIQUE constraint failed: _collections.name"
-                    .to_owned(),
-            ));
-        }
-    }
+    // Views last: their query may depend on the other imported collections.
+    planned.sort_by_key(|planned| planned.collection.is_view());
+
+    let imported_ids: std::collections::HashSet<String> = planned
+        .iter()
+        .map(|planned| planned.collection.id.clone())
+        .collect();
 
     // Delete missing non-system collections before saving imports (a freed
     // name/id can be reused by the imported configuration). The list is
@@ -1174,14 +1520,208 @@ async fn plan_import(
             to_delete.push(collection.clone());
         }
     }
+    let deleted_ids: std::collections::HashSet<&str> = to_delete
+        .iter()
+        .map(|collection| collection.id.as_str())
+        .collect();
+    let updated_ids: std::collections::HashSet<String> = planned
+        .iter()
+        .filter_map(|planned| planned.original.as_ref())
+        .map(|original| original.id.clone())
+        .collect();
 
-    // Views last: their query may depend on the other imported collections.
-    planned.sort_by_key(|planned| planned.collection.is_view());
+    // Phase 2: simulate `SaveNoValidate` in order. The Go import writes the
+    // `_collections` row (unique id/name) and only then syncs the table and its
+    // indexes, so the first failure decides which raw error is returned.
+    let mut live_names: std::collections::HashSet<String> = existing
+        .iter()
+        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
+        .filter(|collection| !updated_ids.contains(collection.id.as_str()))
+        .map(|collection| collection.name.clone())
+        .collect();
+    let mut live_ids: std::collections::HashSet<String> = existing
+        .iter()
+        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
+        .filter(|collection| !updated_ids.contains(collection.id.as_str()))
+        .map(|collection| collection.id.clone())
+        .collect();
+    let mut saved_names: Vec<String> = Vec::new();
+    let mut live_tables: Vec<String> = existing
+        .iter()
+        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
+        .filter(|collection| !updated_ids.contains(collection.id.as_str()))
+        .map(|collection| collection.name.clone())
+        .collect();
+    let mut live_indexes: Vec<String> = existing
+        .iter()
+        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
+        .filter(|collection| !updated_ids.contains(collection.id.as_str()))
+        .flat_map(|collection| {
+            collection
+                .indexes
+                .iter()
+                .map(|raw| ferrobase_schema::IndexExpr::parse(raw).index_name)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    for planned in &mut planned {
+        if planned.original.is_none() {
+            if planned.auto_id && live_ids.contains(&planned.collection.id) {
+                // `updateGeneratedIdIfExists` appends a counter instead of
+                // failing the import for a server-generated checksum id.
+                let base = planned.collection.id.clone();
+                let mut candidate = base.clone();
+                for number in 2..1000 {
+                    if !live_ids.contains(&candidate) {
+                        break;
+                    }
+                    candidate = format!("{base}{number}");
+                }
+                planned.collection.id = candidate;
+            }
+            if live_ids.contains(&planned.collection.id) {
+                return Err(import_failure(format!(
+                    "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: constraint failed: UNIQUE constraint failed: _collections.id (1555)",
+                    planned.collection.name
+                )));
+            }
+            live_ids.insert(planned.collection.id.clone());
+        }
+
+        if live_names.contains(&planned.collection.name) {
+            return Err(import_failure(format!(
+                "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: constraint failed: UNIQUE constraint failed: _collections.name (2067)",
+                planned.collection.name
+            )));
+        }
+        live_names.insert(planned.collection.name.clone());
+
+        // SQLite table names are case-insensitive, so a name that differs only
+        // by case fails later, when the table is created.
+        let case_variant = live_tables.iter().chain(saved_names.iter()).any(|name| {
+            name.eq_ignore_ascii_case(&planned.collection.name) && name != &planned.collection.name
+        }) || internal_tables
+            .iter()
+            .any(|table| table.eq_ignore_ascii_case(&planned.collection.name));
+        if case_variant {
+            return Err(import_failure(format!(
+                "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: SQL logic error: table `{}` already exists (1)",
+                planned.collection.name, planned.collection.name
+            )));
+        }
+        saved_names.push(planned.collection.name.clone());
+        live_tables.push(planned.collection.name.clone());
+
+        // `createCollectionIndexes` runs inside the save transaction.
+        if let Some(response) = import_index_sync_error(&planned.collection, &live_indexes) {
+            return Err(response);
+        }
+        live_indexes.extend(planned.collection.indexes.iter().filter_map(|raw| {
+            let parsed = ferrobase_schema::IndexExpr::parse(raw);
+            parsed.is_valid().then_some(parsed.index_name)
+        }));
+    }
 
     Ok(PlannedImport {
         to_delete,
         to_save: planned,
     })
+}
+
+/// Emulates the `createCollectionIndexes` validation that Go runs while saving
+/// an imported collection (before the collection validator). Its errors are
+/// surfaced at the top level (`data.indexes`) because the handler unwraps the
+/// `failed to save collection ...` wrapper via `errors.As`.
+fn import_index_sync_error(
+    collection: &Collection,
+    existing_index_names: &[String],
+) -> Option<Response> {
+    let mut names: Vec<String> = existing_index_names.to_vec();
+    for (index, raw) in collection.indexes.iter().enumerate() {
+        let parsed = ferrobase_schema::IndexExpr::parse(raw);
+        if !parsed.is_valid() {
+            return Some(import_index_error(
+                index,
+                "validation_invalid_index_expression",
+                "Invalid CREATE INDEX expression.",
+            ));
+        }
+        let name_lower = parsed.index_name.to_lowercase();
+        if names.iter().any(|name| name.to_lowercase() == name_lower) {
+            return Some(import_index_error(
+                index,
+                "validation_invalid_index_expression",
+                &format!(
+                    "Failed to create index {} - SQL logic error: index {} already exists (1).",
+                    parsed.index_name, parsed.index_name
+                ),
+            ));
+        }
+        names.push(parsed.index_name.clone());
+
+        // A valid expression can still reference a column that the collection
+        // does not have; SQLite reports that only when the index is created.
+        if let Some(column) = missing_index_column(&parsed, collection) {
+            return Some(import_index_error(
+                index,
+                "validation_invalid_index_expression",
+                &format!(
+                    "Failed to create index {} - SQL logic error: no such column: {column} (1).",
+                    parsed.index_name
+                ),
+            ));
+        }
+    }
+    None
+}
+
+fn missing_index_column(
+    parsed: &ferrobase_schema::IndexExpr,
+    collection: &Collection,
+) -> Option<String> {
+    for column in &parsed.columns {
+        let name = column.name.trim();
+        if name.is_empty() || name.contains('(') || name.contains('\'') || name.contains('"') {
+            return None;
+        }
+        let known = collection
+            .fields
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case(name));
+        if !known {
+            return Some(unquote_index_identifier(name).to_owned());
+        }
+    }
+    None
+}
+
+fn unquote_index_identifier(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'`' | b'"' | b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    }
+}
+
+fn import_index_error(index: usize, code: &str, message: &str) -> Response {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "Failed to import collections.",
+        json!({
+            "indexes": {
+                index.to_string(): {
+                    "code": code,
+                    "message": message,
+                }
+            }
+        }),
+    )
+    .into_response()
 }
 
 /// Merges the existing fields into the imported collection like
@@ -1249,20 +1789,28 @@ fn import_failure(raw_message: String) -> Response {
     .into_response()
 }
 
-fn import_validation_errors(collection: &Collection, errors: Vec<ValidationError>) -> Response {
+fn import_validation_failure(collection: &Collection, errors: &[ValidationError]) -> Response {
+    // Go serializes the raw `validation.Errors` value with `json.Marshal`:
+    // nested maps keyed by path segment whose leaves are the rendered message
+    // strings, e.g. `{"fields":{"1":{"collectionId":"The relation collection
+    // doesn't exist."}}}`. The API error renderer is *not* involved here.
     let mut data = serde_json::Map::new();
-    for validation_error in &errors {
-        let key = if validation_error.path.is_empty() {
-            "collections".to_owned()
-        } else {
-            validation_error.path.clone()
-        };
-        data.insert(
-            key,
-            json!({
-                "code": validation_error.code,
-                "message": validation_error.message,
-            }),
+    for validation_error in errors {
+        let parts: Vec<&str> = validation_error
+            .path
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .collect();
+        // Go validates the flattened auth options struct, so `options.*` is
+        // not part of the public error keys (same as the API renderer).
+        let parts: &[&str] = parts.strip_prefix(&["options"]).unwrap_or(&parts);
+        insert_import_validation_error(
+            &mut data,
+            parts,
+            Value::String(go_raw_validation_message(
+                &validation_error.code,
+                &validation_error.message,
+            )),
         );
     }
 
@@ -1273,6 +1821,67 @@ fn import_validation_errors(collection: &Collection, errors: Vec<ValidationError
         "Data validations failed for collection {:?} ({}):\n{}",
         collection.name, collection.id, serialized
     ))
+}
+
+fn insert_import_validation_error(
+    map: &mut serde_json::Map<String, Value>,
+    path: &[&str],
+    leaf: Value,
+) {
+    if path.is_empty() {
+        return;
+    }
+    if path.len() == 1 {
+        map.insert(path[0].to_owned(), leaf);
+        return;
+    }
+    let entry = map
+        .entry(path[0].to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(next) = entry {
+        insert_import_validation_error(next, &path[1..], leaf);
+    }
+}
+
+/// Recovers Go's raw error text for the errors produced by ozzo-validation's
+/// built-in rules. `ValidationError.message` is the API-rendered (sentenized)
+/// version; `ImportCollections` embeds the *raw* `Error()` strings, which are
+/// lowercase and unpunctuated for the built-in rules.
+fn go_raw_validation_message(code: &str, message: &str) -> String {
+    const BUILT_INS: [&str; 11] = [
+        "validation_required",
+        "validation_length_out_of_range",
+        "validation_not_in_invalid",
+        "validation_min_greater_equal_than_required",
+        "validation_max_less_equal_than_required",
+        "validation_in_invalid",
+        "validation_match_invalid",
+        "validation_length_invalid",
+        "validation_nil",
+        "validation_empty",
+        "validation_invalid_regex",
+    ];
+    // Custom errors whose Go message keeps the capital letter but has no
+    // trailing period.
+    const CAPITAL_NO_PERIOD: [&str; 5] = [
+        "validation_min_number_constraint",
+        "validation_max_number_constraint",
+        "validation_only_int_constraint",
+        "validation_missing_field",
+        "validation_missing_unique_constraint",
+    ];
+    if !BUILT_INS.contains(&code) {
+        if CAPITAL_NO_PERIOD.contains(&code) {
+            return message.strip_suffix('.').unwrap_or(message).to_owned();
+        }
+        return message.to_owned();
+    }
+    let message = message.strip_suffix('.').unwrap_or(message);
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// `POST /api/collections/meta/dry-run-view` — executes a candidate view query
@@ -3086,6 +3695,916 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Collection schema validation parity (fuzz REPORT_CURATED families
+    // 1-8). These assert the exact Go envelopes.
+    // -----------------------------------------------------------------
+
+    async fn create_base(router: &Router, token: &str, name: &str) -> Value {
+        let (status, body) = send(
+            router,
+            Method::POST,
+            "/api/collections",
+            Some(token),
+            Some(json!({"name": name, "type": "base", "fields": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    #[tokio::test]
+    async fn record_primary_key_change_is_rejected_like_go() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "pk_rec").await;
+        let (status, record) = send(
+            &router,
+            Method::POST,
+            "/api/collections/pk_rec/records",
+            Some(&token),
+            Some(json!({"title": "a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record}");
+        let record_id = record["id"].as_str().unwrap().to_owned();
+
+        for submitted in [
+            json!("BAD ID"),
+            json!("abcdefghij12345"),
+            json!(""),
+            json!(123),
+            Value::Null,
+        ] {
+            let (status, body) = send(
+                &router,
+                Method::PATCH,
+                &format!("/api/collections/pk_rec/records/{record_id}"),
+                Some(&token),
+                Some(json!({"id": submitted})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{submitted} -> {body}");
+            assert_eq!(
+                body,
+                json!({
+                    "status": 400,
+                    "message": "Failed to update record.",
+                    "data": {
+                        "id": {
+                            "code": "validation_pk_change",
+                            "message": "The record primary key cannot be changed."
+                        }
+                    }
+                }),
+                "{submitted}"
+            );
+        }
+
+        // Submitting the unchanged PK stays valid.
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            &format!("/api/collections/pk_rec/records/{record_id}"),
+            Some(&token),
+            Some(json!({"id": record_id, "title": "b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], record_id);
+    }
+
+    #[tokio::test]
+    async fn duplicate_index_definition_is_rejected() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "dup_index",
+                "type": "base",
+                "indexes": [
+                    "CREATE INDEX `i1` ON `dup_index` (`id` COLLATE NOCASE)",
+                    "CREATE INDEX `i2` ON `dup_index` (`id` COLLATE NOCASE)"
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["indexes"]["1"],
+            json!({
+                "code": "validation_duplicated_index_definition",
+                "message": "The index definition already exists."
+            }),
+            "{body}"
+        );
+
+        // A repeated index name is reported before the definition check.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "dup_index_name",
+                "type": "base",
+                "indexes": [
+                    "CREATE INDEX `i1` ON `dup_index_name` (`id`)",
+                    "CREATE INDEX `i1` ON `dup_index_name` (`id`)"
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["indexes"]["1"],
+            json!({
+                "code": "validation_duplicated_index_name",
+                "message": "The index name already exists."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relation_to_missing_collection_is_rejected() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "rel_missing",
+                "type": "base",
+                "fields": [{"name": "r", "type": "relation", "collectionId": "nonexistent12345"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["fields"]["1"]["collectionId"],
+            json!({
+                "code": "validation_field_relation_missing_collection",
+                "message": "The relation collection doesn't exist."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relation_collection_cannot_change_on_update() {
+        let (router, _app, token) = test_router().await;
+        let target_a = create_base(&router, &token, "rel_target_a").await;
+        let target_b = create_base(&router, &token, "rel_target_b").await;
+        let (status, holder) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "rel_holder",
+                "type": "base",
+                "fields": [{
+                    "name": "r",
+                    "type": "relation",
+                    "collectionId": target_a["id"]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{holder}");
+        let id_field = holder["fields"][0].clone();
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/rel_holder",
+            Some(&token),
+            Some(json!({
+                "fields": [
+                    id_field,
+                    {"name": "r", "type": "relation", "collectionId": target_b["id"]}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["fields"]["1"]["collectionId"],
+            json!({
+                "code": "validation_field_relation_change",
+                "message": "The relation collection cannot be changed."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_json_option_types_are_bind_errors() {
+        let (router, _app, token) = test_router().await;
+        for (name, fields) in [
+            (
+                "bind_required",
+                json!([{"name": "t", "type": "text", "required": "yes"}]),
+            ),
+            (
+                "bind_min",
+                json!([{"name": "t", "type": "text", "min": "x"}]),
+            ),
+            (
+                "bind_max_select",
+                json!([{"name": "f", "type": "file", "maxSelect": "2"}]),
+            ),
+            (
+                "bind_values",
+                json!([{"name": "s", "type": "select", "values": "a"}]),
+            ),
+        ] {
+            let (status, body) = send(
+                &router,
+                Method::POST,
+                "/api/collections",
+                Some(&token),
+                Some(json!({"name": name, "type": "base", "fields": fields})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+            assert_eq!(
+                body,
+                json!({
+                    "status": 400,
+                    "message": "Failed to load the submitted data due to invalid formatting.",
+                    "data": {}
+                }),
+                "{name}"
+            );
+        }
+
+        // A non-string `type`/`name` uses Go's pre-bind message.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": 5, "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Failed to load the collection type data due to invalid formatting.",
+                "data": {}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_collection_id_reports_the_id_key() {
+        let (router, _app, token) = test_router().await;
+        let first = create_base(&router, &token, "dup_id_first").await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"id": first["id"], "name": "dup_id_second", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["id"],
+            json!({
+                "code": "validation_invalid_or_existing_id",
+                "message": "The model id is invalid or already exists."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_level_validation_errors_use_field_keys() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "keys_src").await;
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/keys_src",
+            Some(&token),
+            Some(json!({"system": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["system"],
+            json!({
+                "code": "validation_collection_system_flag_change",
+                "message": "System collection state cannot be changed."
+            }),
+            "{body}"
+        );
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/_superusers",
+            Some(&token),
+            Some(json!({"name": "renamed_superusers"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["name"],
+            json!({
+                "code": "validation_collection_system_name_change",
+                "message": "System collection name cannot be changed."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_runs_the_same_validation_as_create() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "import_bad_rule", "type": "base", "listRule": "foo bar"}],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to import collections.");
+        assert_eq!(
+            body["data"]["collections"]["code"],
+            "validation_collections_import_failure"
+        );
+        let message = body["data"]["collections"]["message"]
+            .as_str()
+            .expect("message");
+        assert!(
+            message.starts_with("Data validations failed for collection \"import_bad_rule\" (pbc_"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"listRule\": \"Invalid rule."),
+            "{message}"
+        );
+
+        // Nothing was persisted (Go validates after the transactional saves).
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/import_bad_rule",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn import_rejects_duplicate_ids_and_names() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {"id": "dupdupdupdupdup", "name": "dup_payload_a", "type": "base"},
+                    {"id": "dupdupdupdupdup", "name": "dup_payload_b", "type": "base"}
+                ],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            "Failed to import the collections configuration. Raw error:\n\
+             failed to save collection \"dup_payload_b\": constraint failed: \
+             UNIQUE constraint failed: _collections.id (1555)."
+        );
+
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {"name": "dup_payload_name", "type": "base"},
+                    {"name": "dup_payload_name", "type": "base"}
+                ],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            "Failed to import the collections configuration. Raw error:\n\
+             failed to save collection \"dup_payload_name\": constraint failed: \
+             UNIQUE constraint failed: _collections.name (2067)."
+        );
+    }
+
+    #[tokio::test]
+    async fn import_rejects_invalid_field_option_types() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "import_bad_option",
+                    "type": "base",
+                    "fields": [{"name": "t", "type": "text", "required": "yes"}]
+                }],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            "Failed to import the collections configuration. Raw error:\n\
+             json: cannot unmarshal JSON object into Go core.fieldWithType within \"/fields/0\": \
+             failed to unmarshal field: json: cannot unmarshal JSON string into Go bool within \"/required\"."
+        );
+    }
+
+    #[tokio::test]
+    async fn import_rejects_duplicate_index_definitions_and_invalid_expressions() {
+        let (router, _app, token) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "import_dup_index",
+                    "type": "base",
+                    "indexes": [
+                        "CREATE INDEX `i1` ON `import_dup_index` (`id`)",
+                        "CREATE INDEX `i2` ON `import_dup_index` (`id`)"
+                    ]
+                }],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            "Data validations failed for collection \"import_dup_index\" (pbc_393849822):\n\
+             {\n  \"indexes\": {\n    \"1\": \"The index definition already exists.\"\n  }\n}."
+        );
+
+        // The sync-time invalid expression surfaces at `data.indexes` because
+        // Go unwraps the `failed to save collection` error.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "import_bad_index",
+                    "type": "base",
+                    "indexes": ["CREATE INDEX `i` ON `import_bad_index` (`id`) WHERE"]
+                }],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"],
+            json!({
+                "indexes": {
+                    "0": {
+                        "code": "validation_invalid_index_expression",
+                        "message": "Invalid CREATE INDEX expression."
+                    }
+                }
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_rejects_missing_relation_collections() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "import_missing_rel",
+                    "type": "base",
+                    "fields": [{"name": "r", "type": "relation", "collectionId": "nonexistent12345"}]
+                }],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["data"]["collections"]["message"]
+            .as_str()
+            .expect("message");
+        assert_eq!(
+            message,
+            "Data validations failed for collection \"import_missing_rel\" (pbc_1203951130):\n\
+             {\n  \"fields\": {\n    \"1\": {\n      \"collectionId\": \
+             \"The relation collection doesn't exist.\"\n    }\n  }\n}."
+        );
+    }
+
+    #[tokio::test]
+    async fn import_delete_missing_rolls_back_on_validation_failure() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "kept_collection").await;
+
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "bad_import", "type": "base", "listRule": "foo bar"}],
+                "deleteMissing": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // deleteMissing must not have removed the unrelated collection.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/kept_collection",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_view_rejects_duplicate_output_columns() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "dry_src").await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/meta/dry-run-view",
+            Some(&token),
+            Some(json!({"query": "SELECT id, id FROM dry_src"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Invalid view query. Raw error: \ninvalid field \"id:1\" (1): name: must be in a valid format.",
+                "data": {}
+            })
+        );
+
+        // The same query is also rejected when creating the view collection.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "dry_view",
+                "type": "view",
+                "viewQuery": "SELECT id, id FROM dry_src"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["viewQuery"]["code"], "validation_invalid_view_query",
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_table_names_are_rejected() {
+        let (router, _app, token) = test_router().await;
+        // `_migrations` is a system table but not a collection, so Go reports
+        // the name/table collision instead of a duplicate collection name.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "_migrations", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["name"],
+            json!({
+                "code": "validation_collection_name_invalid",
+                "message": "The name shouldn't match with an existing internal table."
+            }),
+            "{body}"
+        );
+
+        // Renaming an existing collection onto a system table is rejected too.
+        let (status, collection) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "to_rename", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{collection}");
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/to_rename",
+            Some(&token),
+            Some(json!({"name": "_params"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["name"]["code"], "validation_collection_name_invalid",
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_over_existing_base_reports_zeroed_auth_options() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "import_type_change", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Go unmarshals the payload over the stored base model, so the auth
+        // options keep their zero values and fail `Required` + `Length`.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "import_type_change", "type": "auth"}],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["data"]["collections"]["message"]
+            .as_str()
+            .expect("message");
+        assert!(
+            message.starts_with("Data validations failed for collection \"import_type_change\" ("),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"authToken\": {\n    \"duration\": \"cannot be blank\",\n    \"secret\": \"cannot be blank\"\n  }"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"otp\": {\n    \"emailTemplate\": {\n      \"body\": \"cannot be blank\",\n      \"subject\": \"cannot be blank\"\n    }\n  }"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"type\": \"Collection type cannot be changed.\""),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_internal_table_collision_uses_go_wrapper() {
+        let (router, _app, token) = test_router().await;
+        // `_migrations` is a system table but not a collection.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "_migrations", "type": "base"}],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            json!(
+                "Failed to import the collections configuration. Raw error:\nfailed to save collection \"_migrations\": SQL logic error: table `_migrations` already exists (1)."
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_bad_view_query_uses_go_save_wrapper() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "bad_view", "type": "view", "viewQuery": "SELECT FROM"}],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            json!(
+                "Failed to import the collections configuration. Raw error:\nfailed to save collection \"bad_view\": SQL logic error: near \"FROM\": syntax error (1)."
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_names_must_be_unique_across_collections() {
+        let (router, _app, token) = test_router().await;
+        let index = "CREATE INDEX shared_idx ON name (title)";
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "first_idx",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+                "indexes": [index]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Exact and case-insensitive reuse in another collection is rejected
+        // with Go's `validation_existing_index_name` params.
+        for name in ["second_idx", "THIRD_IDX"] {
+            let (status, body) = send(
+                &router,
+                Method::POST,
+                "/api/collections",
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}],
+                    "indexes": ["CREATE INDEX SHARED_IDX ON x (title)"]
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(
+                body["data"]["indexes"]["0"],
+                json!({
+                    "code": "validation_existing_index_name",
+                    "message": "The index name is already used in first_idx collection.",
+                    "params": {"usedTableName": "first_idx"}
+                }),
+                "{body}"
+            );
+        }
+
+        // Keeping your own index on update (even after a rename) is fine.
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/first_idx",
+            Some(&token),
+            Some(json!({"name": "renamed_idx"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn empty_manage_rule_uses_nil_or_not_empty_code() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "manage_rule_code",
+                "type": "auth",
+                "manageRule": ""
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["manageRule"],
+            json!({
+                "code": "validation_nil_or_not_empty_required",
+                "message": "Cannot be blank."
+            }),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_saves_before_validating_derived_view_fields() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "view_base",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // The submitted fields are replaced by the derived ones on save, so
+        // the `id`/`title` rules validate against the derived schema.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "derived_view",
+                    "type": "view",
+                    "fields": [{"name": "submitted_only", "type": "text"}],
+                    "viewQuery": "SELECT id, title FROM view_base",
+                    "viewRule": "id != '' && title != ''"
+                }],
+                "deleteMissing": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn import_reports_empty_collection_name_as_validation_error() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({"collections": [{"name": "", "type": "base"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["data"]["collections"]["message"]
+            .as_str()
+            .expect("message");
+        assert!(
+            message.starts_with("Data validations failed for collection \"\" ("),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"name\": \"cannot be blank\""),
+            "{message}"
+        );
     }
 
     /// Family 12: a PATCH body `id` different from the stored id makes Go's

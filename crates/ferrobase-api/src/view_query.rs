@@ -55,9 +55,11 @@ pub(crate) async fn dry_run(
     temp_collection.assign_generated_id();
     temp_collection.fields = derived.fields.clone();
 
-    // Go validates every generated field against a temporary view collection
-    // (`DryRunView`), which is how an invalid derived column name such as the
-    // `id:1` SQLite gives to a duplicated `id` projection is rejected.
+    // Go's `DryRunView` validates every generated view field with
+    // `Field.ValidateSettings`. A duplicate output column is aliased by SQLite
+    // as `id:1`, whose name fails the `^\w+$` rule, and the whole dry-run is
+    // rejected before the sample query runs. All validation details are joined
+    // like ozzo's `validation.Errors.Error()` (`; ` between sorted keys).
     for (index, field) in derived.fields.iter().enumerate() {
         if let Err(errors) = field.validate_settings(&temp_collection) {
             return Err(invalid_field_error(field, index, &errors));

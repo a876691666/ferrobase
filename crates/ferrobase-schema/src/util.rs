@@ -8,6 +8,42 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
+use serde_json::Value;
+
+/// Rewrites integral float literals (`2.0`, `1e3`) as integers.
+///
+/// `encoding/json` decodes such numbers into Go `int` fields, but
+/// `serde_json` keeps them as floats and rejects them for `i64` targets.
+/// Fractional values are left untouched so int targets still fail like Go.
+pub(crate) fn normalize_integral_numbers(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if number.as_i64().is_some() || number.as_u64().is_some() {
+                return;
+            }
+            let Some(float) = number.as_f64() else {
+                return;
+            };
+            if float.fract() == 0.0
+                && float >= i64::MIN as f64
+                && float < 9_223_372_036_854_775_808.0
+            {
+                *value = Value::from(float as i64);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_integral_numbers(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                normalize_integral_numbers(item);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// CRC32 (IEEE 802.3) checksum, matching Go's `crc32.ChecksumIEEE`.
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
@@ -131,6 +167,14 @@ pub(crate) fn parse_datetime(value: &str) -> Option<DateTime<Utc>> {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, format) {
             return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
         }
+    }
+
+    // `spf13/cast.ToTime` also accepts a bare `YYYY-MM-DD` date.
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(DateTime::from_naive_utc_and_offset(
+            date.and_hms_opt(0, 0, 0)?,
+            Utc,
+        ));
     }
 
     None
