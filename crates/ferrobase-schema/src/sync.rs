@@ -12,9 +12,15 @@
 //! - for `view` collections: (re)create a SQLite `VIEW` from the query.
 //!
 //! All mutations run in a transaction and every action is recorded in a
-//! [`SyncReport`] for tests/logging.
+//! [`SyncReport`] for tests/logging. The transaction helper is
+//! nesting-aware: when the connection already has an open transaction (e.g.
+//! the collections import or batch endpoint running inside a
+//! `ferrobase_db::TransactionScope`) the sync uses a `SAVEPOINT` instead of a
+//! second `BEGIN`, so the outer transaction stays in control of the commit.
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use std::ops::Deref;
+
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::collection::{Collection, CollectionType};
 use crate::error::SchemaError;
@@ -25,6 +31,71 @@ use crate::util::pseudorandom_string;
 
 /// Maximum length of a generated index name (SQLite's limit).
 const MAX_INDEX_NAME_LENGTH: usize = 64;
+
+/// A schema-mutation transaction that can be nested inside an outer one.
+///
+/// [`SchemaTransaction::begin`] starts a regular transaction when the
+/// connection is in autocommit mode (the common single-collection save) and a
+/// named `SAVEPOINT` otherwise (a save running inside a
+/// `ferrobase_db::TransactionScope`, such as the collections import). The
+/// savepoint is released on commit and rolled back on drop, so a failed inner
+/// sync never leaves partial DDL behind while the outer transaction still
+/// decides whether to commit everything.
+struct SchemaTransaction<'a> {
+    conn: &'a Connection,
+    savepoint: Option<String>,
+    finished: bool,
+}
+
+impl<'a> SchemaTransaction<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, SchemaError> {
+        let savepoint = if conn.is_autocommit() {
+            conn.execute_batch("BEGIN")?;
+            None
+        } else {
+            let name = format!("fb_schema_sp_{}", pseudorandom_string(8));
+            conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+            Some(name)
+        };
+        Ok(Self {
+            conn,
+            savepoint,
+            finished: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), SchemaError> {
+        let sql = match &self.savepoint {
+            Some(name) => format!("RELEASE SAVEPOINT {name}"),
+            None => "COMMIT".to_owned(),
+        };
+        self.conn.execute_batch(&sql)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Deref for SchemaTransaction<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
+impl Drop for SchemaTransaction<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let sql = match &self.savepoint {
+            Some(name) => format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"),
+            None => "ROLLBACK".to_owned(),
+        };
+        // Dropping during another error must not mask it.
+        let _ = self.conn.execute_batch(&sql);
+    }
+}
 
 /// A single physical schema change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +284,7 @@ pub fn sync_table(
     };
 
     if create {
-        let tx = conn.unchecked_transaction()?;
+        let tx = SchemaTransaction::begin(conn)?;
         create_table(&tx, new, &mut report)?;
         create_indexes(&tx, new, &mut report)?;
         tx.commit()?;
@@ -229,7 +300,7 @@ pub fn sync_table(
         || old.fields != new.fields
         || old.indexes != new.indexes;
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = SchemaTransaction::begin(conn)?;
 
     if need_indexes_update {
         drop_collection_indexes(&tx, old, &mut report)?;
@@ -331,7 +402,7 @@ pub fn sync_table(
 }
 
 fn create_table(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     collection: &Collection,
     report: &mut SyncReport,
 ) -> Result<(), SchemaError> {
@@ -370,7 +441,7 @@ fn create_table(
 }
 
 fn create_indexes(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     collection: &Collection,
     report: &mut SyncReport,
 ) -> Result<(), SchemaError> {
@@ -419,7 +490,7 @@ fn create_indexes(
 }
 
 fn drop_collection_indexes(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     collection: &Collection,
     report: &mut SyncReport,
 ) -> Result<(), SchemaError> {
@@ -461,7 +532,7 @@ fn drop_collection_indexes(
 
 /// Converts existing values when a field switches between single and multiple.
 fn normalize_single_vs_multiple(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     old: &Collection,
     new: &Collection,
     report: &mut SyncReport,
@@ -607,7 +678,7 @@ fn sync_view(
     let query = query.trim().trim_end_matches(';').trim();
 
     let mut report = SyncReport::default();
-    let tx = conn.unchecked_transaction()?;
+    let tx = SchemaTransaction::begin(conn)?;
 
     if let Some(old) = old
         && old.is_view()
@@ -742,7 +813,7 @@ pub fn materialize_view_fields(
     crate::collection::validate_view_query(query).map_err(SchemaError::InvalidViewQuery)?;
 
     let temp_name = format!("_fb_view_{}", pseudorandom_string(6));
-    let tx = conn.unchecked_transaction()?;
+    let tx = SchemaTransaction::begin(conn)?;
     tx.execute_batch(&format!(
         "CREATE VIEW {} AS SELECT * FROM ({})",
         quote_identifier(&temp_name),

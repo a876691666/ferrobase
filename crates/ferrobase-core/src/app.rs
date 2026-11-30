@@ -199,21 +199,52 @@ impl App {
     }
 
     /// Persists a collection and synchronizes its physical table.
+    ///
+    /// The in-memory collections cache is reloaded from the database right
+    /// after the write. Callers that run several writes inside one
+    /// [`ferrobase_db::TransactionScope`] must use
+    /// [`App::save_collection_without_cache`] instead (and reload once the
+    /// transaction commits), otherwise uncommitted rows would be published to
+    /// `/api/collections` readers and survive a rollback.
     pub async fn save_collection(
         &self,
         collection: &mut Collection,
         old: Option<&Collection>,
     ) -> Result<()> {
-        crate::collections::save(self.db(), collection, old).await?;
+        self.save_collection_without_cache(collection, old).await?;
         self.reload_collections().await?;
         Ok(())
     }
 
+    /// Persists a collection **without** touching the in-memory cache.
+    ///
+    /// This is the cache-safe building block for multi-step writes: the caller
+    /// owns the publication point and must call [`App::reload_collections`]
+    /// after the surrounding transaction has committed (or rolled back).
+    pub async fn save_collection_without_cache(
+        &self,
+        collection: &mut Collection,
+        old: Option<&Collection>,
+    ) -> Result<()> {
+        crate::collections::save(self.db(), collection, old).await
+    }
+
     /// Deletes a collection and its table.
+    ///
+    /// Like [`App::save_collection`], the cache is reloaded immediately; use
+    /// [`App::delete_collection_without_cache`] inside a transaction scope.
     pub async fn delete_collection(&self, collection: &Collection) -> Result<()> {
-        crate::collections::delete(self.db(), collection).await?;
+        self.delete_collection_without_cache(collection).await?;
         self.reload_collections().await?;
         Ok(())
+    }
+
+    /// Deletes a collection **without** touching the in-memory cache.
+    ///
+    /// The caller must reload the cache after the surrounding transaction has
+    /// committed or rolled back.
+    pub async fn delete_collection_without_cache(&self, collection: &Collection) -> Result<()> {
+        crate::collections::delete(self.db(), collection).await
     }
 
     /// Truncates a collection table.
