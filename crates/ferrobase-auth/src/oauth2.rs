@@ -947,6 +947,11 @@ impl OAuth2ProviderConfig {
 /// `id_token` (`tools/auth/microsoft.go`). The other providers have no
 /// `SetExtra` override.
 ///
+/// The check is Go's `cast.ToString(extra["idTokenEmailClaim"]) != ""`: any
+/// scalar (including a boolean `true` **or** `false`, whose string form is
+/// non-empty) triggers it, while nil/slices/maps stringify to `""`
+/// (third-round F9).
+///
 /// Public so the integration layer can apply the same override when it builds a
 /// provider from a collection config itself.
 pub fn apply_provider_extra_scopes(provider: &mut OAuth2Provider) {
@@ -954,10 +959,10 @@ pub fn apply_provider_extra_scopes(provider: &mut OAuth2Provider) {
         return;
     }
     let claim_is_set = match provider.extra.get("idTokenEmailClaim") {
-        // `cast.ToString` yields "" for nil, booleans, slices and maps.
         Some(Value::String(value)) => !value.is_empty(),
-        Some(Value::Number(_)) => true,
-        None | Some(Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => false,
+        Some(Value::Bool(_) | Value::Number(_)) => true,
+        // `cast.ToString` yields "" for nil, slices and maps.
+        None | Some(Value::Null | Value::Array(_) | Value::Object(_)) => false,
     };
     if claim_is_set && !provider.scopes.iter().any(|scope| scope == "openid") {
         provider.scopes.push("openid".to_owned());
@@ -1339,13 +1344,44 @@ mod tests {
         let url = provider.build_auth_methods_url("state", None).unwrap();
         assert!(url.contains("openid"), "{url}");
 
-        // Unset/unknown values do not add the scope.
-        let config = OAuth2ProviderConfig {
-            name: "microsoft".into(),
-            client_id: "client-id".into(),
-            ..OAuth2ProviderConfig::default()
-        };
-        let provider = config.provider().unwrap();
-        assert!(!provider.scopes.iter().any(|scope| scope == "openid"));
+        // `cast.ToString` stringifies any scalar, including booleans, so a
+        // boolean extra (true *or* false) also adds the scope (F9).
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(1),
+        ] {
+            let config = OAuth2ProviderConfig {
+                name: "microsoft".into(),
+                client_id: "client-id".into(),
+                extra: serde_json::from_value(serde_json::json!({
+                    "idTokenEmailClaim": value,
+                }))
+                .unwrap(),
+                ..OAuth2ProviderConfig::default()
+            };
+            let provider = config.provider().unwrap();
+            assert!(
+                provider.scopes.iter().any(|scope| scope == "openid"),
+                "{value} must add openid like Go's cast.ToString"
+            );
+        }
+
+        // Unset/unknown/nil/slice values do not add the scope.
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"idTokenEmailClaim": ""}),
+            serde_json::json!({"idTokenEmailClaim": null}),
+            serde_json::json!({"idTokenEmailClaim": ["email"]}),
+        ] {
+            let config = OAuth2ProviderConfig {
+                name: "microsoft".into(),
+                client_id: "client-id".into(),
+                extra: serde_json::from_value(extra).unwrap(),
+                ..OAuth2ProviderConfig::default()
+            };
+            let provider = config.provider().unwrap();
+            assert!(!provider.scopes.iter().any(|scope| scope == "openid"));
+        }
     }
 }
