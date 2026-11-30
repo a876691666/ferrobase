@@ -38,7 +38,8 @@ pub(crate) async fn backups(State(app): State<Arc<App>>, request: Request) -> Re
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager = BackupManager::new(&app.config().data_dir);
+    let manager =
+        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
 
     match *request.method() {
         Method::GET => match manager.list() {
@@ -79,7 +80,8 @@ pub(crate) async fn backup_item(
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager = BackupManager::new(&app.config().data_dir);
+    let manager =
+        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
 
     match *request.method() {
         Method::DELETE => match manager.delete(&key) {
