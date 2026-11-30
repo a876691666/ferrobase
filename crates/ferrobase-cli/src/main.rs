@@ -1,7 +1,9 @@
 //! Ferrobase CLI.
 //!
 //! Flags intentionally mirror PocketBase where they still make sense:
-//! `serve --http=... --dir=... --dev`. `--hooksDir` is rejected with an explicit
+//! `serve --http=... --dev`, `superuser ...` and `migrate ...`. `--dir` is a
+//! global flag, so it is accepted both before and after the subcommand like
+//! PocketBase's persistent flags. `--hooksDir` is rejected with an explicit
 //! message because Ferrobase has no JavaScript hooks.
 
 use std::net::SocketAddr;
@@ -12,6 +14,9 @@ use clap::{Args, Parser, Subcommand};
 use ferrobase_core::{App, Config, parse_http_addr};
 use tracing_subscriber::EnvFilter;
 
+mod migrate;
+mod migrations;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ferrobase",
@@ -19,6 +24,10 @@ use tracing_subscriber::EnvFilter;
     about = "Ferrobase — the iron box for your data (PocketBase-compatible BaaS in Rust)"
 )]
 struct Cli {
+    /// Data directory (PocketBase-compatible, defaults to pb_data).
+    #[arg(long, global = true, default_value = "pb_data", value_name = "DIR")]
+    dir: PathBuf,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -29,14 +38,12 @@ enum Command {
     Serve(ServeArgs),
     /// Manage superusers.
     Superuser(SuperuserArgs),
+    /// Manage the migration history (`up`, `down`, `history`, `create`).
+    Migrate(migrate::MigrateArgs),
 }
 
 #[derive(Debug, Args)]
 struct SuperuserArgs {
-    /// Data directory (PocketBase-compatible, defaults to pb_data).
-    #[arg(long, default_value = "pb_data", value_name = "DIR")]
-    dir: PathBuf,
-
     #[command(subcommand)]
     action: SuperuserAction,
 }
@@ -59,10 +66,6 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
     http: String,
 
-    /// Data directory (PocketBase-compatible, defaults to pb_data).
-    #[arg(long, default_value = "pb_data", value_name = "DIR")]
-    dir: PathBuf,
-
     /// Development mode (verbose logs).
     #[arg(long)]
     dev: bool,
@@ -76,7 +79,6 @@ impl ServeArgs {
     fn defaults() -> Self {
         Self {
             http: "127.0.0.1:8090".to_owned(),
-            dir: PathBuf::from("pb_data"),
             dev: false,
             hooks_dir: None,
         }
@@ -86,17 +88,19 @@ impl ServeArgs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let dir = cli.dir;
     let command = cli
         .command
         .unwrap_or_else(|| Command::Serve(ServeArgs::defaults()));
 
     match command {
-        Command::Serve(args) => serve(args).await,
-        Command::Superuser(args) => superuser(args).await,
+        Command::Serve(args) => serve(args, dir).await,
+        Command::Superuser(args) => superuser(args, dir).await,
+        Command::Migrate(args) => migrate::run(dir, args).await,
     }
 }
 
-async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+async fn serve(args: ServeArgs, dir: PathBuf) -> anyhow::Result<()> {
     if let Some(dir) = args.hooks_dir {
         anyhow::bail!(
             "--hooksDir={} is not supported: Ferrobase has no JavaScript hooks; \
@@ -108,7 +112,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     init_tracing(args.dev);
 
     let addr: SocketAddr = parse_http_addr(&args.http)?;
-    let config = Config::new(&args.dir, addr, args.dev);
+    let config = Config::new(&dir, addr, args.dev);
 
     let mut app = App::new(config);
     app.bootstrap().await?;
@@ -135,10 +139,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn superuser(args: SuperuserArgs) -> anyhow::Result<()> {
+async fn superuser(args: SuperuserArgs, dir: PathBuf) -> anyhow::Result<()> {
     init_tracing(false);
     let addr: SocketAddr = parse_http_addr("127.0.0.1:0")?;
-    let mut app = App::new(Config::new(&args.dir, addr, false));
+    let mut app = App::new(Config::new(&dir, addr, false));
     app.bootstrap().await?;
     let db = app.db();
 
@@ -280,11 +284,14 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("parse")
+    }
 
     #[test]
     fn parses_serve_flags() {
-        let cli = Cli::try_parse_from([
+        let cli = parse(&[
             "ferrobase",
             "serve",
             "--http",
@@ -292,22 +299,128 @@ mod tests {
             "--dir",
             "/tmp/fb",
             "--dev",
-        ])
-        .expect("parse");
+        ]);
 
+        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
         match cli.command.unwrap() {
             Command::Serve(args) => {
                 assert_eq!(args.http, ":8090");
-                assert_eq!(args.dir, PathBuf::from("/tmp/fb"));
                 assert!(args.dev);
             }
-            Command::Superuser(_) => panic!("expected serve command"),
+            other => panic!("expected serve command, got {other:?}"),
         }
     }
 
     #[test]
     fn parses_no_subcommand_as_default_serve() {
-        let cli = Cli::try_parse_from(["ferrobase"]).expect("parse");
+        let cli = parse(&["ferrobase"]);
         assert!(cli.command.is_none());
+        assert_eq!(cli.dir, PathBuf::from("pb_data"));
+    }
+
+    #[test]
+    fn accepts_global_dir_before_the_subcommand() {
+        let cli = parse(&["ferrobase", "--dir", "/tmp/before", "migrate", "up"]);
+        assert_eq!(cli.dir, PathBuf::from("/tmp/before"));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate(migrate::MigrateArgs {
+                action: Some(migrate::MigrateAction::Up)
+            }))
+        ));
+    }
+
+    #[test]
+    fn parses_migrate_actions() {
+        let cli = parse(&["ferrobase", "migrate", "up", "--dir", "/tmp/fb"]);
+        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate(migrate::MigrateArgs {
+                action: Some(migrate::MigrateAction::Up)
+            }))
+        ));
+
+        let cli = parse(&["ferrobase", "migrate", "down", "--dir", "/tmp/fb"]);
+        match cli.command.unwrap() {
+            Command::Migrate(args) => match args.action.unwrap() {
+                migrate::MigrateAction::Down(down) => assert_eq!(down.steps, 1),
+                other => panic!("expected down, got {other:?}"),
+            },
+            other => panic!("expected migrate, got {other:?}"),
+        }
+
+        let cli = parse(&["ferrobase", "migrate", "down", "3", "--dir", "/tmp/fb"]);
+        match cli.command.unwrap() {
+            Command::Migrate(args) => match args.action.unwrap() {
+                migrate::MigrateAction::Down(down) => assert_eq!(down.steps, 3),
+                other => panic!("expected down, got {other:?}"),
+            },
+            other => panic!("expected migrate, got {other:?}"),
+        }
+
+        let cli = parse(&["ferrobase", "migrate", "history", "--dir", "/tmp/fb"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate(migrate::MigrateArgs {
+                action: Some(migrate::MigrateAction::History)
+            }))
+        ));
+    }
+
+    #[test]
+    fn parses_migrate_create_with_default_and_custom_dir() {
+        let cli = parse(&["ferrobase", "migrate", "create", "add_widgets"]);
+        match cli.command.unwrap() {
+            Command::Migrate(args) => match args.action.unwrap() {
+                migrate::MigrateAction::Create(create) => {
+                    assert_eq!(create.name, "add_widgets");
+                    assert_eq!(
+                        create.migrations_dir,
+                        PathBuf::from(migrate::DEFAULT_MIGRATIONS_DIR)
+                    );
+                }
+                other => panic!("expected create, got {other:?}"),
+            },
+            other => panic!("expected migrate, got {other:?}"),
+        }
+
+        let cli = parse(&[
+            "ferrobase",
+            "migrate",
+            "create",
+            "add_widgets",
+            "--migrationsDir",
+            "/tmp/migrations",
+        ]);
+        match cli.command.unwrap() {
+            Command::Migrate(args) => match args.action.unwrap() {
+                migrate::MigrateAction::Create(create) => {
+                    assert_eq!(create.migrations_dir, PathBuf::from("/tmp/migrations"));
+                }
+                other => panic!("expected create, got {other:?}"),
+            },
+            other => panic!("expected migrate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_superuser_with_global_dir() {
+        let cli = parse(&[
+            "ferrobase",
+            "--dir",
+            "/tmp/fb",
+            "superuser",
+            "create",
+            "a@b.co",
+            "secret",
+        ]);
+        assert_eq!(cli.dir, PathBuf::from("/tmp/fb"));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Superuser(SuperuserArgs {
+                action: SuperuserAction::Create { .. }
+            }))
+        ));
     }
 }
