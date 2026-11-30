@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::settings::SettingsEncryption;
+
 /// Runtime configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -14,6 +16,10 @@ pub struct Config {
     pub http_addr: SocketAddr,
     /// Development mode (verbose SQL/logging, relaxed UI caching).
     pub dev: bool,
+    /// Name of the environment variable holding the settings encryption key
+    /// (`--encryptionEnv`). `None`/empty means settings are stored as plain
+    /// JSON.
+    pub encryption_env: Option<String>,
 }
 
 impl Config {
@@ -24,7 +30,25 @@ impl Config {
             data_dir: data_dir.into(),
             http_addr,
             dev,
+            encryption_env: None,
         }
+    }
+
+    /// Sets the `--encryptionEnv` variable *name* (not the key itself).
+    #[must_use]
+    pub fn with_encryption_env(mut self, env_name: impl Into<String>) -> Self {
+        self.encryption_env = Some(env_name.into());
+        self
+    }
+
+    /// Resolves the current encryption key from the process environment.
+    ///
+    /// Reads the variable on every call (load/save) like Go's `os.Getenv`, so
+    /// an unset or empty variable means plain JSON and a rotated key is picked
+    /// up without restarting.
+    #[must_use]
+    pub fn settings_encryption(&self) -> SettingsEncryption {
+        SettingsEncryption::resolve(self.encryption_env.as_deref())
     }
 }
 
@@ -82,5 +106,32 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(parse_http_addr("not-an-addr").is_err());
+    }
+
+    #[test]
+    fn default_config_keeps_settings_plain() {
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false);
+        assert_eq!(config.encryption_env, None);
+        assert!(!config.settings_encryption().is_enabled());
+    }
+
+    #[test]
+    fn encryption_env_name_is_resolved_from_the_environment() {
+        // `PATH` always exists; this avoids mutating the process environment
+        // while still proving the flag stores a name, not the key value.
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false)
+            .with_encryption_env("PATH");
+        assert_eq!(config.encryption_env.as_deref(), Some("PATH"));
+
+        let encryption = config.settings_encryption();
+        assert!(encryption.key().is_some());
+        assert!(encryption.is_enabled());
+    }
+
+    #[test]
+    fn unset_encryption_env_resolves_to_no_key() {
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false)
+            .with_encryption_env("FERROBASE_TEST_UNSET_ENCRYPTION_ENV");
+        assert_eq!(config.settings_encryption().key(), None);
     }
 }

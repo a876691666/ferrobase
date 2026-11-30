@@ -117,7 +117,8 @@ impl App {
         let collections = crate::system::load(self.db()).await?;
         self.collections.store(collections);
 
-        let settings = Settings::load_or_create(self.db()).await?;
+        let settings =
+            Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?;
         self.settings.store(Arc::new(settings));
 
         // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
@@ -235,15 +236,25 @@ impl App {
     }
 
     /// Reloads settings from `_params`, creating defaults when missing.
+    ///
+    /// The `--encryptionEnv` variable is resolved again on every reload, like
+    /// Go's `loadParam`.
     pub async fn reload_settings(&self) -> Result<SharedSettings> {
-        let settings = Arc::new(Settings::load_or_create(self.db()).await?);
+        let settings = Arc::new(
+            Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?,
+        );
         self.settings.store(Arc::clone(&settings));
         Ok(settings)
     }
 
     /// Persists settings and updates the in-memory snapshot.
+    ///
+    /// The `--encryptionEnv` variable is resolved at save time, so a rotated
+    /// key encrypts subsequent writes with the new value.
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
-        settings.save(self.db()).await?;
+        settings
+            .save(self.db(), &self.config.settings_encryption())
+            .await?;
         self.settings.store(Arc::new(settings));
         Ok(())
     }

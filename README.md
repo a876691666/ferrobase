@@ -34,6 +34,23 @@ CLI flags mirror PocketBase where they still apply:
 ferrobase serve --http=127.0.0.1:8090 --dir=pb_data --dev
 ```
 
+## Settings encryption
+
+`--encryptionEnv` is a global flag that names an environment variable, exactly
+like PocketBase. When that variable holds a 32-character key, the `_params`
+`settings` row is stored as a Go-compatible AES-256-GCM value
+(`base64(nonce || ciphertext || tag)`); when the variable is unset or empty the
+row stays plain JSON. Plain JSON is always tried first on load, so adding the
+flag to an existing unencrypted data directory keeps working.
+
+```bash
+export FERROBASE_SETTINGS_KEY=0123456789abcdef0123456789abcdef
+ferrobase serve --encryptionEnv FERROBASE_SETTINGS_KEY
+```
+
+The flag is global, so it also works with `superuser` commands:
+`ferrobase --encryptionEnv FERROBASE_SETTINGS_KEY superuser create ...`.
+
 `--hooksDir` is rejected on purpose:
 
 ```text

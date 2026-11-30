@@ -14,6 +14,68 @@ use ferrobase_db::Database;
 /// Key used in `_params`.
 pub const SETTINGS_KEY: &str = "settings";
 
+/// Settings encryption configuration resolved from `--encryptionEnv`.
+///
+/// PocketBase's flag stores the *name* of an environment variable; the actual
+/// 32-character key is read from the environment on every load/save (matching
+/// Go's `os.Getenv` calls in `core/settings_query.go` and
+/// `core/settings_model.go`). An unset or empty variable means plain JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsEncryption {
+    env_name: Option<String>,
+    key: Option<String>,
+}
+
+impl SettingsEncryption {
+    /// Resolves the key from the process environment.
+    ///
+    /// `env_name` is the raw `--encryptionEnv` value. An unset, non-Unicode or
+    /// empty variable resolves to no key, like `os.Getenv` returning `""`.
+    #[must_use]
+    pub fn resolve(env_name: Option<&str>) -> Self {
+        let key = env_name
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|key| !key.is_empty());
+        Self {
+            env_name: env_name.map(str::to_owned),
+            key,
+        }
+    }
+
+    /// Builds an explicit configuration (useful for tests and embedders).
+    #[must_use]
+    pub fn new(env_name: Option<&str>, key: Option<&str>) -> Self {
+        Self {
+            env_name: env_name.map(str::to_owned),
+            key: key.filter(|key| !key.is_empty()).map(str::to_owned),
+        }
+    }
+
+    /// The `--encryptionEnv` variable name, if the flag was provided.
+    #[must_use]
+    pub fn env_name(&self) -> Option<&str> {
+        self.env_name.as_deref()
+    }
+
+    /// The resolved encryption key, if present and non-empty.
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// Whether save/load should use AES-256-GCM.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Variable name used verbatim in PocketBase's error message (`""` when the
+    /// flag was not set).
+    fn display_name(&self) -> &str {
+        self.env_name.as_deref().unwrap_or("")
+    }
+}
+
 /// Top-level settings object.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -299,7 +361,12 @@ impl Default for LogsConfig {
 
 impl Settings {
     /// Loads settings from `_params`, returning `None` when the row is missing.
-    pub async fn load(db: &Database) -> Result<Option<Self>> {
+    ///
+    /// Mirrors PocketBase's `loadParam`: the stored value is first decoded as
+    /// plain JSON; only when that fails is it decrypted with the key from
+    /// `--encryptionEnv`. If decryption is needed but no non-empty key is
+    /// available, the exact Go error is returned.
+    pub async fn load(db: &Database, encryption: &SettingsEncryption) -> Result<Option<Self>> {
         let raw: Option<Vec<u8>> = db
             .with_conn(|conn| {
                 conn.query_row(
@@ -325,33 +392,56 @@ impl Settings {
             })
             .await?;
 
-        match raw {
-            Some(value) => {
-                let value = String::from_utf8(value)
-                    .map_err(|err| Error::Settings(format!("settings is not UTF-8: {err}")))?;
-                serde_json::from_str(&value)
-                    .map(Some)
-                    .map_err(|err| Error::Settings(format!("invalid settings JSON: {err}")))
-            }
-            None => Ok(None),
+        let Some(value) = raw else {
+            return Ok(None);
+        };
+
+        // 1. Try plain JSON first, exactly like Go's `json.Unmarshal(param.Value, s)`.
+        if let Ok(settings) = serde_json::from_slice::<Self>(&value) {
+            return Ok(Some(settings));
         }
+
+        // 2. Plain JSON failed: a missing key is a hard error with Go's message.
+        let Some(key) = encryption.key() else {
+            return Err(Error::SettingsEncryptionKeyMissing(
+                encryption.display_name().to_owned(),
+            ));
+        };
+
+        // 3. Decrypt, then decode the recovered JSON.
+        let ciphertext = std::str::from_utf8(&value)
+            .map_err(|err| Error::SettingsCrypto(format!("settings value is not UTF-8: {err}")))?;
+        let decrypted = crate::crypto::decrypt(ciphertext, key)?;
+        serde_json::from_slice(&decrypted)
+            .map(Some)
+            .map_err(|err| Error::Settings(format!("invalid decrypted settings JSON: {err}")))
     }
 
     /// Loads settings, creating and persisting defaults when missing.
-    pub async fn load_or_create(db: &Database) -> Result<Self> {
-        if let Some(settings) = Self::load(db).await? {
+    pub async fn load_or_create(db: &Database, encryption: &SettingsEncryption) -> Result<Self> {
+        if let Some(settings) = Self::load(db, encryption).await? {
             return Ok(settings);
         }
 
         let settings = Self::default();
-        settings.save(db).await?;
+        settings.save(db, encryption).await?;
         Ok(settings)
     }
 
     /// Persists the settings object into `_params`.
-    pub async fn save(&self, db: &Database) -> Result<()> {
-        let value = serde_json::to_string(self)
+    ///
+    /// When [`SettingsEncryption`] carries a non-empty key the JSON is stored
+    /// as a Go-compatible AES-256-GCM base64 string; otherwise it is stored as
+    /// plain JSON.
+    pub async fn save(&self, db: &Database, encryption: &SettingsEncryption) -> Result<()> {
+        let json = serde_json::to_vec(self)
             .map_err(|err| Error::Settings(format!("failed to serialize settings: {err}")))?;
+
+        let value = match encryption.key() {
+            Some(key) => crate::crypto::encrypt(&json, key)?,
+            None => String::from_utf8(json)
+                .map_err(|err| Error::Settings(format!("settings JSON is not UTF-8: {err}")))?,
+        };
 
         db.with_write(|conn| {
             conn.execute(
@@ -376,8 +466,62 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Key and ciphertext produced by PocketBase's actual Go implementation:
+    ///
+    /// ```text
+    /// security.Encrypt([]byte(`{"meta":{"appName":"GoEncryptedSettings"}}`),
+    ///                  "0123456789abcdef0123456789abcdef")
+    /// ```
+    ///
+    /// The Go program was compiled from `tools/security/encrypt.go` at
+    /// PocketBase v0.42.3 so the fixture exercises the real wire format
+    /// (`base64.StdEncoding(nonce || ciphertext || tag)`).
+    const GO_KEY: &str = "0123456789abcdef0123456789abcdef";
+    const GO_SETTINGS_CIPHERTEXT: &str = "sAieLEssqwwTqsvJRrdRNb/3EiZA3n2BxW9Zyiy+Lf0eawSEFASEKWeJiok2Ga4r6oJ+F4o7l5AWSVw5S9iOQXTOzhZZsw==";
+
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ferrobase-settings-{name}-{}", std::process::id()))
+    }
+
+    async fn open_db(name: &str) -> (PathBuf, Database) {
+        let dir = temp_dir(name);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.unwrap();
+        (dir, db)
+    }
+
+    async fn raw_value(db: &Database) -> String {
+        let raw: Vec<u8> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value FROM _params WHERE id = 'settings'",
+                    [],
+                    |row| {
+                        use rusqlite::types::ValueRef;
+                        Ok(match row.get_ref(0)? {
+                            ValueRef::Text(value) | ValueRef::Blob(value) => value.to_vec(),
+                            other => panic!("unexpected settings value type: {other:?}"),
+                        })
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    }
+
+    async fn write_raw_value(db: &Database, value: &str) {
+        let value = value.to_owned();
+        db.with_write(move |conn| {
+            conn.execute(
+                "INSERT INTO `_params` (id, value) VALUES ('settings', ?1)
+                 ON CONFLICT(id) DO UPDATE SET value = excluded.value",
+                [value],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -397,33 +541,200 @@ mod tests {
         assert!(value["backups"]["s3"].get("secret").is_none());
     }
 
+    #[test]
+    fn resolves_encryption_key_from_environment() {
+        // `PATH` is guaranteed to be present in the test environment, so this
+        // verifies the `--encryptionEnv` name -> value resolution without
+        // mutating the process environment (which is unsafe in edition 2024).
+        let resolved = SettingsEncryption::resolve(Some("PATH"));
+        assert!(resolved.key().is_some());
+        assert!(resolved.is_enabled());
+        assert_eq!(resolved.env_name(), Some("PATH"));
+
+        let missing = SettingsEncryption::resolve(Some("FERROBASE_TEST_UNSET_ENCRYPTION_ENV"));
+        assert_eq!(missing.key(), None);
+        assert!(!missing.is_enabled());
+        assert_eq!(
+            missing.env_name(),
+            Some("FERROBASE_TEST_UNSET_ENCRYPTION_ENV")
+        );
+
+        // Empty keys are the same as an unset variable: plain JSON.
+        assert_eq!(SettingsEncryption::new(Some("X"), Some("")).key(), None);
+    }
+
     #[tokio::test]
-    async fn save_and_load_roundtrip() {
-        let dir = temp_dir("roundtrip");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        let db = Database::open(dir.join("data.db")).await.unwrap();
+    async fn plain_save_and_load_roundtrip_is_unchanged() {
+        let (dir, db) = open_db("roundtrip").await;
+        let plain = SettingsEncryption::default();
 
         let mut settings = Settings::default();
         settings.meta.app_name = "Ferrobase".to_owned();
         settings.smtp.password = "secret".to_owned();
-        settings.save(&db).await.unwrap();
+        settings.save(&db, &plain).await.unwrap();
 
-        let loaded = Settings::load(&db).await.unwrap().expect("settings row");
+        let raw = raw_value(&db).await;
+        assert!(raw.starts_with('{'), "plain settings must stay JSON: {raw}");
+
+        let loaded = Settings::load(&db, &plain)
+            .await
+            .unwrap()
+            .expect("settings row");
         assert_eq!(loaded.meta.app_name, "Ferrobase");
         assert_eq!(loaded.smtp.password, "secret");
 
         // Second load_or_create must not overwrite existing data.
-        let same = Settings::load_or_create(&db).await.unwrap();
+        let same = Settings::load_or_create(&db, &plain).await.unwrap();
         assert_eq!(same.meta.app_name, "Ferrobase");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
-    async fn load_accepts_pocketbase_blob_value() {
-        let dir = temp_dir("blob");
+    async fn encrypted_save_and_load_roundtrip() {
+        let (dir, db) = open_db("encrypted-roundtrip").await;
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+
+        let mut settings = Settings::default();
+        settings.meta.app_name = "Encrypted Ferrobase".to_owned();
+        settings.smtp.password = "top-secret".to_owned();
+        settings.save(&db, &encryption).await.unwrap();
+
+        let raw = raw_value(&db).await;
+        assert!(!raw.starts_with('{'), "encrypted settings must not be JSON");
+        assert!(
+            serde_json::from_str::<Settings>(&raw).is_err(),
+            "encrypted value must not decode as plain JSON"
+        );
+        // Go writes standard padded base64.
+        assert_eq!(raw.len() % 4, 0);
+
+        let loaded = Settings::load(&db, &encryption)
+            .await
+            .unwrap()
+            .expect("settings row");
+        assert_eq!(loaded.meta.app_name, "Encrypted Ferrobase");
+        assert_eq!(loaded.smtp.password, "top-secret");
+
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        let db = Database::open(dir.join("data.db")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_go_encrypted_settings_fixture() {
+        let (dir, db) = open_db("go-fixture").await;
+        write_raw_value(&db, GO_SETTINGS_CIPHERTEXT).await;
+
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+        let loaded = Settings::load(&db, &encryption)
+            .await
+            .unwrap()
+            .expect("Go encrypted settings");
+        assert_eq!(loaded.meta.app_name, "GoEncryptedSettings");
+        // Fields omitted by the Go fixture fall back to PocketBase defaults.
+        assert_eq!(loaded.smtp.host, "smtp.example.com");
+        assert_eq!(loaded.logs.max_days, 5);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn plain_value_loads_even_with_encryption_configured() {
+        let (dir, db) = open_db("plain-with-key").await;
+        let plain = SettingsEncryption::default();
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+
+        let mut settings = Settings::default();
+        settings.meta.app_name = "Plain".to_owned();
+        settings.save(&db, &plain).await.unwrap();
+
+        // Go first tries plain JSON, so an existing unencrypted database keeps
+        // working after `--encryptionEnv` is added.
+        let loaded = Settings::load(&db, &encryption).await.unwrap().unwrap();
+        assert_eq!(loaded.meta.app_name, "Plain");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn missing_key_reports_go_error_message() {
+        let (dir, db) = open_db("missing-key").await;
+        write_raw_value(&db, GO_SETTINGS_CIPHERTEXT).await;
+
+        // Flag set, env var unset/empty.
+        let err = Settings::load(&db, &SettingsEncryption::new(Some("PB_SETTINGS_KEY"), None))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &err,
+            Error::SettingsEncryptionKeyMissing(name) if name == "PB_SETTINGS_KEY"
+        ));
+        assert_eq!(
+            err.to_string(),
+            r#"invalid settings db data or missing encryption key "PB_SETTINGS_KEY""#
+        );
+
+        // Flag absent: Go's message still includes an empty quoted name.
+        let err = Settings::load(&db, &SettingsEncryption::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"invalid settings db data or missing encryption key """#
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn wrong_key_fails_to_decrypt() {
+        let (dir, db) = open_db("wrong-key").await;
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+
+        let settings = Settings::default();
+        settings.save(&db, &encryption).await.unwrap();
+
+        let wrong_key = SettingsEncryption::new(
+            Some("PB_TEST_SETTINGS_KEY"),
+            Some("0123456789abcdef0123456789abcdee"),
+        );
+        let err = Settings::load(&db, &wrong_key).await.unwrap_err();
+        assert!(matches!(err, Error::SettingsCrypto(_)));
+        assert!(err.to_string().contains("wrong encryption key"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn empty_key_saves_plain_json() {
+        let (dir, db) = open_db("empty-key").await;
+        let empty_key = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(""));
+
+        let settings = Settings::default();
+        settings.save(&db, &empty_key).await.unwrap();
+
+        assert!(raw_value(&db).await.starts_with('{'));
+        assert!(Settings::load(&db, &empty_key).await.unwrap().is_some());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn load_or_create_with_encryption_writes_encrypted_defaults() {
+        let (dir, db) = open_db("create-encrypted").await;
+        let encryption = SettingsEncryption::new(Some("PB_TEST_SETTINGS_KEY"), Some(GO_KEY));
+
+        assert!(Settings::load(&db, &encryption).await.unwrap().is_none());
+        let settings = Settings::load_or_create(&db, &encryption).await.unwrap();
+        assert_eq!(settings.meta.app_name, "Acme");
+        assert!(!raw_value(&db).await.starts_with('{'));
+        assert!(Settings::load(&db, &encryption).await.unwrap().is_some());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn load_accepts_pocketbase_blob_value() {
+        let (dir, db) = open_db("blob").await;
 
         let json = serde_json::to_vec(&Settings::default()).unwrap();
         db.with_write(move |conn| {
@@ -436,7 +747,10 @@ mod tests {
         .await
         .unwrap();
 
-        let loaded = Settings::load(&db).await.unwrap().expect("blob settings");
+        let loaded = Settings::load(&db, &SettingsEncryption::default())
+            .await
+            .unwrap()
+            .expect("blob settings");
         assert_eq!(loaded.meta.app_name, "Acme");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -444,14 +758,13 @@ mod tests {
 
     #[tokio::test]
     async fn load_or_create_inserts_default_row() {
-        let dir = temp_dir("create");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        let db = Database::open(dir.join("data.db")).await.unwrap();
+        let (dir, db) = open_db("create").await;
+        let plain = SettingsEncryption::default();
 
-        assert!(Settings::load(&db).await.unwrap().is_none());
-        let settings = Settings::load_or_create(&db).await.unwrap();
+        assert!(Settings::load(&db, &plain).await.unwrap().is_none());
+        let settings = Settings::load_or_create(&db, &plain).await.unwrap();
         assert_eq!(settings.meta.app_name, "Acme");
-        assert!(Settings::load(&db).await.unwrap().is_some());
+        assert!(Settings::load(&db, &plain).await.unwrap().is_some());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

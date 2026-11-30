@@ -20,6 +20,16 @@ pub enum Error {
     /// Settings load/save failure.
     #[error("settings error: {0}")]
     Settings(String),
+    /// Settings encryption/decryption failure.
+    #[error("settings encryption error: {0}")]
+    SettingsCrypto(String),
+    /// Encrypted settings were found but no key is available.
+    ///
+    /// The message matches PocketBase's `core/settings_query.go` exactly,
+    /// including the quoted `--encryptionEnv` variable name (`""` when the
+    /// flag was not set).
+    #[error("invalid settings db data or missing encryption key \"{0}\"")]
+    SettingsEncryptionKeyMissing(String),
     /// Collection schema/model failure.
     #[error("schema error: {0}")]
     Schema(String),
