@@ -4,5 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "PocketBase-compatible SSE realtime broker: clients, subscriptions, topics, message framing and connection lifetime."
 
 [dependencies]
+axum = { workspace = true, optional = true }
+bytes = "1"
+futures-core = "0.3"
+getrandom = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[features]
+default = ["axum"]
+# Enables the `sse` module: an `axum::body::Body` stream adapter that yields
+# SSE frames and unregisters its client on drop.
+axum = ["dep:axum"]
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
