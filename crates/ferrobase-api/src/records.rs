@@ -594,11 +594,21 @@ async fn create(
     {
         return ApiError::bad_request("Failed to create record.").into_response();
     }
-    let outcome =
-        match apply_uploads(&app, &collection, &record_id, &raw, &mut data, uploads, &[]).await {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_response(),
-        };
+    let outcome = match apply_uploads(
+        &app,
+        &collection,
+        &record_id,
+        &raw,
+        &mut data,
+        uploads,
+        &[],
+        "Failed to create record.",
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return error.into_response(),
+    };
     let saved_files = outcome.saved;
     // Go's `recordCreate` checks the request and record data against the create
     // rule right after the form is loaded (before `created`/`updated` are set)
@@ -871,6 +881,7 @@ async fn update(
         &mut merged,
         uploads,
         &existing_files,
+        "Failed to update record.",
     )
     .await
     {
@@ -4341,6 +4352,7 @@ async fn apply_uploads(
     data: &mut Map<String, Value>,
     uploads: Vec<UploadPart>,
     existing_files: &[(String, String)],
+    failure_message: &str,
 ) -> Result<UploadOutcome, ApiError> {
     // Group the parts by their raw form key like Go's `FindUploadedFiles`,
     // which returns one file list per key (repeated keys are not separate
@@ -4501,7 +4513,10 @@ async fn apply_uploads(
             Err(error) => {
                 cleanup_uploads(app, collection, record_id, &saved).await;
                 tracing::warn!(%error, "file upload rejected");
-                return Err(ApiError::bad_request("Failed to upload file."));
+                // Go's `recordCreate`/`recordUpdate` wrap any `Submit` error
+                // that is not already an API error in their generic
+                // "Failed to create/update record." envelope.
+                return Err(ApiError::bad_request(failure_message));
             }
         }
     }

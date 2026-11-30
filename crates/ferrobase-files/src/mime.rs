@@ -102,21 +102,95 @@ pub const SERVED_CONTENT_SECURITY_POLICY: &str =
 pub const SERVED_CACHE_CONTROL: &str = "max-age=2592000, stale-while-revalidate=86400";
 
 /// Maximum number of leading bytes inspected by content detection.
-const DETECTION_SNIFF_LEN: usize = 3072;
+///
+/// Go's `mimetype` package reads at most 4096 bytes (`defaultLimit`).
+const DETECTION_SNIFF_LEN: usize = 4096;
+
+/// Number of leading bytes used for the plain-text charset decision.
+///
+/// Go's `mimetype` charset helpers inspect `in[:min(len(in), 1024)]`.
+const CHARSET_SNIFF_LEN: usize = 1024;
 
 /// Detects the content type of `bytes` from magic bytes and a text heuristic.
 ///
-/// Magic bytes win; when they are unknown but the prefix is valid UTF-8 text
-/// the type is one of `text/html`, `application/json`, `application/xml` or
-/// `text/plain`, otherwise `application/octet-stream`.
+/// Magic bytes win. Otherwise this mirrors Go's `mimetype` root fallback: any
+/// payload without "binary" control bytes is text (even when it is not valid
+/// UTF-8), classified as `text/html`, `text/xml`, `application/json` or
+/// `text/plain`; only data that trips the binary detector is
+/// `application/octet-stream`.
+///
+/// Go's `mimetype` reports a charset parameter for `text/plain`/`text/html`/
+/// `text/xml` (for example `text/plain; charset=iso-8859-1` for high-byte
+/// non-UTF-8 data), and PocketBase stores that string verbatim in `.attrs`.
 pub fn detect_content_type(bytes: &[u8]) -> String {
-    if let Some(kind) = infer::get(sniff(bytes)) {
-        return kind.mime_type().to_ascii_lowercase();
+    if let Some(magic) = magic_content_type(bytes) {
+        return magic;
     }
-    if looks_like_text(bytes) {
-        return sniff_text_type(bytes).to_string();
+    detect_text_content_type(bytes).unwrap_or_else(|| OCTET_STREAM.to_string())
+}
+
+/// Magic-byte detection plus Go's charset parameter for textual types.
+///
+/// `infer` can return `text/html`/`text/plain` directly; Go's `mimetype`
+/// always pairs those with the charset it detects.
+fn magic_content_type(bytes: &[u8]) -> Option<String> {
+    let kind = infer::get(sniff(bytes))?;
+    let mime = kind.mime_type().to_ascii_lowercase();
+    // Go checks APK before plain ZIP: a "Zipflinger virtual entry" (an empty
+    // local header with a zero method/CRC/sizes/name) is reported as an APK
+    // even though it is not a real archive. Keep that quirk out of the way of
+    // real zip files, whose first entry has a non-zero CRC/size or a name.
+    if mime == "application/zip" && is_zipflinger_virtual_entry(bytes) {
+        return Some("application/vnd.android.package-archive".to_owned());
     }
-    OCTET_STREAM.to_string()
+    Some(with_detected_charset(&mime, bytes))
+}
+
+/// Mirrors Go's `mimetype` `zipIterator.skipZipflingerEntry`.
+fn is_zipflinger_virtual_entry(bytes: &[u8]) -> bool {
+    let bytes = sniff(bytes);
+    // Go only verifies that a local-file-header signature exists anywhere in
+    // the sniffed window; the fields below are read from the absolute offset
+    // it uses afterwards (not from the signature position).
+    if !bytes
+        .windows(4)
+        .any(|window| window == [0x50, 0x4B, 0x03, 0x04])
+    {
+        return false;
+    }
+    // signature (4) + version (2) + flags (2) + method (2)
+    let Some(fields) = bytes.get(8..) else {
+        return false;
+    };
+    let read_u16 = |offset: usize| {
+        fields
+            .get(offset..offset + 2)
+            .map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |offset: usize| {
+        fields
+            .get(offset..offset + 4)
+            .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    // fields[0..2] = compression method, 6..10 = CRC32,
+    // 10..14 = compressed size, 14..18 = uncompressed size, 18..20 = name len.
+    if read_u16(0) != Some(0)
+        || read_u32(6) != Some(0)
+        || read_u32(10) != Some(0)
+        || read_u32(14) != Some(0)
+        || read_u16(18) != Some(0)
+    {
+        return false;
+    }
+    true
+}
+
+/// Appends Go's charset parameter to the mime types that carry one.
+fn with_detected_charset(mime: &str, bytes: &[u8]) -> String {
+    match mime {
+        "text/plain" | "text/html" | "text/xml" => with_charset(mime, plain_charset(bytes)),
+        other => other.to_string(),
+    }
 }
 
 /// Detects the content type of an upload, using the filename extension to
@@ -129,7 +203,7 @@ pub fn detect_content_type(bytes: &[u8]) -> String {
 /// actually contains HTML is therefore still detected as `text/html` and can
 /// be rejected by the configured mime allow-list.
 pub fn detect_content_type_with_name(bytes: &[u8], filename: &str) -> String {
-    let magic = infer::get(sniff(bytes)).map(|kind| kind.mime_type().to_ascii_lowercase());
+    let magic = magic_content_type(bytes);
     let by_extension = mime_guess::from_path(filename)
         .first_raw()
         .map(normalize_mime);
@@ -140,19 +214,32 @@ pub fn detect_content_type_with_name(bytes: &[u8], filename: &str) -> String {
             Some(extension) if extension != magic => extension,
             _ => magic,
         },
-        None => {
-            if looks_like_text(bytes) {
+        None => match detect_text_content_type(bytes) {
+            Some(detected) => {
                 match by_extension {
-                    Some(extension) if is_textual_mime(&extension) => extension,
-                    _ => sniff_text_type(bytes).to_string(),
+                    // Go detects `.docx`/`.svg`/... from content; recover the
+                    // same specific type from the extension when the payload is
+                    // text and the extension describes a textual type. Keep
+                    // Go's charset decision for the textual extension as well
+                    // (a high-byte `.txt` is still Latin-1, not UTF-8).
+                    Some(extension) if is_textual_mime(&extension) => {
+                        match extension.as_str() {
+                            // Charset-bearing types keep Go's charset decision
+                            // (a high-byte `.txt` is still Latin-1, not UTF-8).
+                            "text/plain" | "text/html" | "text/xml" => {
+                                with_charset(&extension, plain_charset(bytes))
+                            }
+                            _ => extension,
+                        }
+                    }
+                    _ => detected,
                 }
-            } else {
-                // Go's `mimetype` falls back to the `application/octet-stream`
-                // root type here; it never trusts a binary extension alone, so
-                // neither do we (a higher-level caller may still declare one).
-                OCTET_STREAM.to_string()
             }
-        }
+            // Go's `mimetype` falls back to the `application/octet-stream`
+            // root type here; it never trusts a binary extension alone, so
+            // neither do we (a higher-level caller may still declare one).
+            None => OCTET_STREAM.to_string(),
+        },
     }
 }
 
@@ -168,10 +255,14 @@ pub fn detect_extension(bytes: &[u8]) -> Option<String> {
             return Some(format!(".{extension}"));
         }
     }
-    if looks_like_text(bytes) {
-        return Some(".txt".to_string());
-    }
-    None
+    let detected = detect_text_content_type(bytes)?;
+    let extension = match detected.as_str() {
+        "text/html" => ".html",
+        "text/xml" => ".xml",
+        "application/json" => ".json",
+        _ => ".txt",
+    };
+    Some(extension.to_string())
 }
 
 /// Returns the mime type without parameters, trimmed and lowercased.
@@ -332,15 +423,47 @@ fn is_textual_mime(mime: &str) -> bool {
         )
 }
 
+/// Detects the content type of a payload that has no magic-byte signature,
+/// mirroring the `text/plain` branch of Go's `mimetype` tree.
+///
+/// Returns `None` when Go's binary-data check rejects the payload (it contains
+/// a byte in `0x00..=0x08`, `0x0B`, `0x0E..=0x1A` or `0x1C..=0x1F`).
+fn detect_text_content_type(bytes: &[u8]) -> Option<String> {
+    if !mimetype_text(bytes) {
+        return None;
+    }
+    let subtype = sniff_text_type(bytes);
+    Some(match subtype {
+        TEXT_PLAIN | "text/html" | "text/xml" => with_detected_charset(subtype, bytes),
+        other => other.to_string(),
+    })
+}
+
+/// Mirrors Go's `mimetype/internal/magic.Text` detector: a BOM always counts
+/// as text, otherwise the first 4096 bytes must not contain a binary control
+/// byte. High bytes and invalid UTF-8 are text as far as this detector is
+/// concerned (the charset helper then picks Latin-1/Windows-1252).
+fn mimetype_text(bytes: &[u8]) -> bool {
+    let prefix = sniff(bytes);
+    if bom_charset(prefix).is_some() {
+        return true;
+    }
+    !prefix.iter().any(|byte| {
+        *byte <= 0x08
+            || *byte == 0x0B
+            || (0x0E..=0x1A).contains(byte)
+            || (0x1C..=0x1F).contains(byte)
+    })
+}
+
 /// Best-effort classification of textual payloads that have no magic bytes.
 fn sniff_text_type(bytes: &[u8]) -> &'static str {
     let prefix = sniff(bytes);
+    // Go's HTML/XML/JSON detectors need their signature bytes; a payload that
+    // is not valid UTF-8 cannot match them and stays plain text.
     let text = match std::str::from_utf8(prefix) {
         Ok(text) => text,
-        Err(err) if err.error_len().is_none() => {
-            std::str::from_utf8(&prefix[..err.valid_up_to()]).unwrap_or_default()
-        }
-        Err(_) => return OCTET_STREAM,
+        Err(_) => return TEXT_PLAIN,
     };
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     let lower = trimmed
@@ -353,7 +476,7 @@ fn sniff_text_type(bytes: &[u8]) -> &'static str {
         return "text/html";
     }
     if lower.starts_with("<?xml") {
-        return "application/xml";
+        return "text/xml";
     }
     if (lower.starts_with('{') || lower.starts_with('['))
         && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
@@ -363,23 +486,81 @@ fn sniff_text_type(bytes: &[u8]) -> &'static str {
     TEXT_PLAIN
 }
 
-/// Heuristic used to classify UTF-8 text the way Go's `mimetype` does.
-fn looks_like_text(bytes: &[u8]) -> bool {
-    let prefix = sniff(bytes);
-    if prefix.is_empty() || prefix.contains(&0) {
-        return false;
+/// Appends a `charset` parameter when one was detected.
+fn with_charset(mime: &str, charset: Option<&'static str>) -> String {
+    match charset {
+        Some(charset) => format!("{mime}; charset={charset}"),
+        None => mime.to_string(),
     }
-    let valid = match std::str::from_utf8(prefix) {
-        Ok(text) => text,
-        Err(err) if err.error_len().is_none() => {
-            // Only an incomplete code point at the sniff boundary is tolerated.
-            std::str::from_utf8(&prefix[..err.valid_up_to()]).unwrap_or_default()
+}
+
+/// Mirrors Go's `charset.FromPlain`: BOM first, then valid UTF-8, then the
+/// Latin-1/Windows-1252 fallback.
+fn plain_charset(bytes: &[u8]) -> Option<&'static str> {
+    let prefix = &bytes[..bytes.len().min(CHARSET_SNIFF_LEN)];
+    if prefix.is_empty() {
+        return None;
+    }
+    if let Some(charset) = bom_charset(prefix) {
+        return Some(charset);
+    }
+
+    // Eliminate a partial UTF-8 rune at the sniff boundary (Go drops at most
+    // the last three continuation bytes).
+    let mut content = prefix;
+    for index in (prefix.len().saturating_sub(3)..prefix.len()).rev() {
+        let byte = prefix[index];
+        if byte < 0x80 {
+            break;
         }
-        Err(_) => return false,
-    };
-    !valid
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{0c}'))
+        if byte & 0xC0 != 0x80 {
+            content = &prefix[..index];
+            break;
+        }
+    }
+    if std::str::from_utf8(content).is_ok() {
+        return Some("utf-8");
+    }
+
+    latin_charset(prefix)
+}
+
+/// Mirrors Go's `charset.latin`: ISO-8859-1 when every byte is valid Latin-1
+/// text, Windows-1252 when a C1 control byte is present, and no charset when
+/// the payload contains a byte that is not text in either encoding.
+fn latin_charset(bytes: &[u8]) -> Option<&'static str> {
+    let mut has_c1_control = false;
+    for byte in bytes {
+        let allowed = matches!(
+            byte,
+            0x07..=0x0D | 0x1B | 0x20..=0x7E | 0x85 | 0xA0..=0xFF
+        );
+        if !allowed {
+            return None;
+        }
+        if (0x80..=0x9F).contains(byte) {
+            has_c1_control = true;
+        }
+    }
+    Some(if has_c1_control {
+        "windows-1252"
+    } else {
+        "iso-8859-1"
+    })
+}
+
+/// Returns the charset declared by a byte-order mark, if any.
+fn bom_charset(bytes: &[u8]) -> Option<&'static str> {
+    const BOMS: [(&[u8], &str); 5] = [
+        (&[0xEF, 0xBB, 0xBF], "utf-8"),
+        (&[0x00, 0x00, 0xFE, 0xFF], "utf-32be"),
+        (&[0xFF, 0xFE, 0x00, 0x00], "utf-32le"),
+        (&[0xFE, 0xFF], "utf-16be"),
+        (&[0xFF, 0xFE], "utf-16le"),
+    ];
+    BOMS.iter()
+        .find(|(bom, _)| bytes.starts_with(bom))
+        .map(|(_, charset)| *charset)
 }
 
 /// Returns the lowercase extension of `file_key` including the dot, matching
@@ -406,20 +587,87 @@ mod tests {
     fn detects_common_types_from_magic_bytes() {
         assert_eq!(detect_content_type(PNG_1X1), "image/png");
         assert_eq!(detect_content_type(b"%PDF-1.7\n..."), "application/pdf");
-        assert_eq!(detect_content_type(b"hello world"), "text/plain");
+        assert_eq!(
+            detect_content_type(b"hello world"),
+            "text/plain; charset=utf-8"
+        );
         assert_eq!(
             detect_content_type(&[0x00, 0x01, 0x02, 0xff]),
             "application/octet-stream"
         );
-        assert_eq!(detect_content_type(b"<!DOCTYPE html><p>x</p>"), "text/html");
+        assert_eq!(
+            detect_content_type(b"<!DOCTYPE html><p>x</p>"),
+            "text/html; charset=utf-8"
+        );
         assert_eq!(detect_content_type(br#"{"a":1}"#), "application/json");
+    }
+
+    /// Matrix captured from the Go oracle (`mimetype` v1.4.16 through
+    /// PocketBase's `filesystem.Upload`): the text detector accepts high
+    /// bytes, invalid UTF-8 becomes Latin-1/Windows-1252, and only "binary"
+    /// control bytes fall back to `application/octet-stream`.
+    #[test]
+    fn detects_go_mimetype_text_charset_matrix() {
+        let cases: &[(&[u8], &str)] = &[
+            // Empty input falls back to plain text without a charset.
+            (b"", "text/plain"),
+            (b"hello world\n", "text/plain; charset=utf-8"),
+            ("héllo".as_bytes(), "text/plain; charset=utf-8"),
+            // 0xAB is a valid ISO-8859-1 letter but not valid UTF-8.
+            (&[0xAB; 64], "text/plain; charset=iso-8859-1"),
+            (&[0xA0, 0xE9, 0xFF], "text/plain; charset=iso-8859-1"),
+            // C1 control bytes make Go choose Windows-1252 ...
+            (&[0x85, b'a'], "text/plain; charset=windows-1252"),
+            // 0x80 is a non-ISO extended-ASCII byte (Mac/IBM), which Go's
+            // Latin-1 charset helper rejects, so no charset is emitted.
+            (&[0x80], "text/plain"),
+            // 0x7F is valid ASCII, so Go reports UTF-8 even though it is
+            // absent from the Latin-1 charset table.
+            (&[0x7F], "text/plain; charset=utf-8"),
+            // BOMs are honoured before the plain-text check.
+            (&[0xEF, 0xBB, 0xBF, b'h', b'i'], "text/plain; charset=utf-8"),
+            (&[0xFF, 0xFE, b'a', 0x00], "text/plain; charset=utf-16le"),
+            (&[0xFE, 0xFF, 0x00, b'a'], "text/plain; charset=utf-16be"),
+            // ESC (0x1B) is text for Go's detector, 0x0B is binary.
+            (&[0x1B], "text/plain; charset=utf-8"),
+            (&[0x0B], "application/octet-stream"),
+            (&[0x0E], "application/octet-stream"),
+            (&[0x00], "application/octet-stream"),
+            // Text detection continues after a 4096-byte clean prefix.
+            (&[b'a'; 4096], "text/plain; charset=utf-8"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                detect_content_type(input),
+                *expected,
+                "input {:?}",
+                &input[..input.len().min(16)]
+            );
+        }
+
+        // A .txt upload of non-UTF-8 text keeps the detected charset instead
+        // of the old unconditional `charset=utf-8`.
+        assert_eq!(
+            detect_content_type_with_name(&[0xAB; 64], "blob_ab12cd34ef.txt"),
+            "text/plain; charset=iso-8859-1"
+        );
+        // The binary detector still wins over a textual extension.
+        assert_eq!(
+            detect_content_type_with_name(&[0x00, 0xFF, 0x01, 0x02], "fake_ab12cd34ef.txt"),
+            "application/octet-stream"
+        );
     }
 
     #[test]
     fn prefers_extension_for_office_documents() {
         // A zip container with a docx extension must not be labelled "zip".
+        // Give the fake archive a real (non-empty) first entry name so Go's
+        // Zipflinger/APK special case does not kick in.
         let mut zip = vec![0x50, 0x4b, 0x03, 0x04];
-        zip.extend_from_slice(&[0u8; 64]);
+        zip.extend_from_slice(&[0u8; 22]);
+        zip.extend_from_slice(&1u16.to_le_bytes()); // file name length
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        zip.push(b'x');
         let detected = detect_content_type_with_name(&zip, "report_ab12cd34ef.docx");
         assert_eq!(
             detected,
@@ -429,7 +677,7 @@ mod tests {
         // ... but a mislabeled HTML upload is still detected as text.
         assert_eq!(
             detect_content_type_with_name(b"<html>hi</html>", "fake_ab12cd34ef.png"),
-            "text/html"
+            "text/html; charset=utf-8"
         );
 
         // ... and a textual extension is honored when no magic bytes exist.
@@ -447,6 +695,15 @@ mod tests {
         assert_eq!(
             detect_content_type_with_name(&[0x00, 0xff, 0x01, 0x02], "fake_ab12cd34ef.png"),
             "application/octet-stream"
+        );
+
+        // Go's Zipflinger special case: an "empty" local header is an APK,
+        // even when the filename says .zip.
+        let mut zipflinger = vec![0x50, 0x4b, 0x03, 0x04];
+        zipflinger.extend_from_slice(&[0u8; 40]);
+        assert_eq!(
+            detect_content_type_with_name(&zipflinger, "fake_ab12cd34ef.zip"),
+            "application/vnd.android.package-archive"
         );
     }
 

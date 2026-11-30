@@ -42,17 +42,22 @@
 //!
 //! # Retries
 //!
-//! Every idempotent request (`GET`, `HEAD`, `PUT Object`, `PUT Object Part`,
-//! `CopyObject`, `DELETE`) is retried when it fails with a transient error:
-//! a network/transport failure, `408`, `429`, or a retryable `5xx`
-//! (`500`/`502`/`503`/`504`) as well as S3's `InternalError` / `SlowDown` /
-//! `ServiceUnavailable` / `RequestTimeout` codes. Retries are bounded by
-//! [`S3RetryPolicy`] (3 retries with exponential backoff by default). `4xx`
-//! responses are never retried. The two non-idempotent multipart calls
-//! (`CreateMultipartUpload` and `CompleteMultipartUpload`) are attempted once:
-//! retrying them could orphan an upload or turn a lost success into a
-//! spurious failure; the surrounding upload aborts the multipart upload on any
-//! permanent (or exhausted) part failure so no orphaned parts remain.
+//! By default every request is attempted exactly once, matching PocketBase's
+//! custom S3 client (which has no retry loop). This is observable: a transient
+//! `500`/`503` fails the operation with the same error status/envelope as the
+//! Go oracle instead of silently succeeding on a second attempt.
+//!
+//! Retries are an explicit opt-in: [`S3Client::with_retry_policy`] or the
+//! `FERROBASE_S3_MAX_ATTEMPTS` environment variable. When enabled, only
+//! idempotent requests (`GET`, `HEAD`, `PUT Object`, `PUT Object Part`,
+//! `CopyObject`, `DELETE`) are retried for a network/transport failure, `408`,
+//! `429`, or a retryable `5xx` (`500`/`502`/`503`/`504`) as well as S3's
+//! `InternalError` / `SlowDown` / `ServiceUnavailable` / `RequestTimeout`
+//! codes; `4xx` responses are never retried. The two non-idempotent multipart
+//! calls (`CreateMultipartUpload` and `CompleteMultipartUpload`) are always
+//! attempted once: retrying them could orphan an upload or turn a lost success
+//! into a spurious failure; the surrounding upload aborts the multipart upload
+//! on any permanent (or exhausted) part failure so no orphaned parts remain.
 //!
 //! # Async and blocking use
 //!
@@ -111,10 +116,15 @@ const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Bounds and delays for automatic retries of transient failures.
 ///
-/// The defaults (4 attempts, 100 ms base delay, 2 s cap) mirror the AWS SDK
-/// defaults and keep the total added latency of a failed upload under a
-/// second. Use [`S3Client::with_retry_policy`] to tune or disable them
-/// (`max_attempts: 1` disables retries).
+/// PocketBase's S3 client issues every request exactly once: its custom
+/// SigV4 sender has no retry loop, so a transient `500`/`503` fails the
+/// operation immediately. The default policy therefore does **not** retry,
+/// which keeps the failure/observability contract identical to Go.
+///
+/// Retries remain available as an explicit opt-in through
+/// [`S3Client::with_retry_policy`] or the [`S3_RETRY_MAX_ATTEMPTS_ENV`]
+/// environment variable (for example `FERROBASE_S3_MAX_ATTEMPTS=4`). When
+/// enabled, only idempotent requests are retried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3RetryPolicy {
     /// Total number of attempts, including the first one (at least 1).
@@ -125,22 +135,46 @@ pub struct S3RetryPolicy {
     pub max_delay: Duration,
 }
 
+/// Environment variable that opts into transient-failure retries.
+///
+/// Unset (the default) means "one attempt", matching PocketBase. A value of
+/// `N` means at most `N` total attempts (values below 1 are clamped to 1).
+pub const S3_RETRY_MAX_ATTEMPTS_ENV: &str = "FERROBASE_S3_MAX_ATTEMPTS";
+
 impl Default for S3RetryPolicy {
     fn default() -> Self {
-        S3RetryPolicy {
-            max_attempts: 4,
-            base_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(2),
-        }
+        S3RetryPolicy::none()
     }
 }
 
 impl S3RetryPolicy {
-    /// Creates a policy that never retries.
+    /// Creates a policy that never retries, matching PocketBase's S3 client.
     pub fn none() -> Self {
         S3RetryPolicy {
             max_attempts: 1,
-            ..S3RetryPolicy::default()
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(2),
+        }
+    }
+
+    /// Creates a retrying policy with the given total attempt count.
+    pub fn with_max_attempts(max_attempts: u32) -> Self {
+        S3RetryPolicy {
+            max_attempts: max_attempts.max(1),
+            ..S3RetryPolicy::none()
+        }
+    }
+
+    /// Builds the policy from [`S3_RETRY_MAX_ATTEMPTS_ENV`].
+    ///
+    /// The default (no environment variable) is [`S3RetryPolicy::none`].
+    fn from_env() -> Self {
+        match std::env::var(S3_RETRY_MAX_ATTEMPTS_ENV) {
+            Ok(value) => match value.trim().parse::<u32>() {
+                Ok(attempts) => S3RetryPolicy::with_max_attempts(attempts),
+                Err(_) => S3RetryPolicy::none(),
+            },
+            Err(_) => S3RetryPolicy::none(),
         }
     }
 
@@ -420,7 +454,7 @@ impl S3Client {
             config,
             endpoint,
             http,
-            retry: S3RetryPolicy::default(),
+            retry: S3RetryPolicy::from_env(),
             multipart_part_size: DEFAULT_MULTIPART_PART_SIZE,
         })
     }
@@ -2956,6 +2990,89 @@ mod tests {
         assert_eq!(policy.delay_after(3), Duration::from_millis(25));
         assert_eq!(policy.delay_after(30), Duration::from_millis(25));
         assert_eq!(S3RetryPolicy::none().max_attempts, 1);
+        // PocketBase's S3 client never retries, so the default must too.
+        assert_eq!(S3RetryPolicy::default(), S3RetryPolicy::none());
+        assert_eq!(S3RetryPolicy::default().max_attempts, 1);
+        assert_eq!(S3RetryPolicy::with_max_attempts(0).max_attempts, 1);
+        assert_eq!(S3RetryPolicy::with_max_attempts(4).max_attempts, 4);
+    }
+
+    /// A client built with the default policy must issue a single request for
+    /// a transient `503`, matching Go's one-attempt S3 client.
+    #[tokio::test]
+    async fn default_client_does_not_retry_transient_failures() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_clone = Arc::clone(&calls);
+        let server = spawn_mock(Arc::new(move |_request| {
+            *calls_clone.lock().unwrap() += 1;
+            MockResponse::xml(
+                503,
+                "<Error><Code>ServiceUnavailable</Code>\
+                 <Message>try again</Message></Error>"
+                    .to_owned(),
+            )
+        }))
+        .await;
+        let client = S3Client::new(test_config(server.endpoint.clone(), true))
+            .unwrap()
+            .with_retry_policy(S3RetryPolicy::default());
+
+        let error = client
+            .put_object("a.txt", b"hello", &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{error}");
+        assert!(
+            error.to_string().starts_with("503 ServiceUnavailable"),
+            "{error}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "the default policy is one attempt"
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    /// A transient failure during a multipart part must abort on the first
+    /// failed attempt instead of retrying, mirroring oracle probe A10.
+    #[tokio::test]
+    async fn default_client_aborts_on_first_transient_part_failure() {
+        let (handler, state) = multipart_s3();
+        state.lock().unwrap().transient_part_failures.insert(2, 1);
+        let server = spawn_mock(handler).await;
+        let client = S3Client::new(test_config(server.endpoint.clone(), true))
+            .unwrap()
+            .with_retry_policy(S3RetryPolicy::default());
+
+        let data = vec![0x55_u8; DEFAULT_MULTIPART_PART_SIZE + 1024 * 1024];
+        let error = client
+            .put_object("coll/rec/big.bin", &data, &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("503 ServiceUnavailable"),
+            "{error}"
+        );
+
+        let requests = server.requests.lock().unwrap();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec!["POST", "PUT", "PUT", "DELETE"],
+            "one part attempt, then abort"
+        );
+        assert_eq!(requests[3].query(), "uploadId=upload-1");
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.part_attempts.get(&2), Some(&1));
+        assert_eq!(state.part_attempts.get(&1), Some(&1));
+        assert_eq!(state.aborted_upload_ids, vec!["upload-1".to_owned()]);
+        assert!(state.uploads.is_empty(), "no orphaned multipart state");
+        assert!(state.object.is_none());
     }
 
     #[test]
@@ -3076,6 +3193,17 @@ mod tests {
         assert!(requests[1].query().contains("partNumber=1"));
         assert!(requests[2].query().contains("partNumber=2"));
         assert!(requests[3].query().contains("uploadId=upload-1"));
+        // Go's s3blob passes the object Content-Type to every multipart request
+        // (`reqOptions`), not only to CreateMultipartUpload.
+        for request in &requests[1..] {
+            assert_eq!(
+                request.header("content-type"),
+                Some("application/octet-stream"),
+                "{} {} must repeat the object content type",
+                request.method,
+                request.path()
+            );
+        }
         for request in requests.iter() {
             verify_signature(request, SECRET_KEY, REGION).unwrap();
         }

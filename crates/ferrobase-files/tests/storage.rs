@@ -516,6 +516,74 @@ fn detects_content_types_on_save() {
     assert_eq!(unknown.content_type, "application/x-custom");
 }
 
+/// Matrix captured from the Go oracle: high-byte non-UTF-8 payloads are
+/// `text/plain; charset=iso-8859-1` even when the client declares
+/// `application/octet-stream` or `text/plain`, while binary control bytes
+/// still fall back to `application/octet-stream`.
+#[test]
+fn stores_go_mimetype_content_type_matrix() {
+    let (dir, storage) = open();
+
+    let cases: [(&[u8], &str, &str); 5] = [
+        // 0xAB is Latin-1 text for Go's mimetype, not binary.
+        (
+            &[0xAB; 64],
+            "application/octet-stream",
+            "text/plain; charset=iso-8859-1",
+        ),
+        (&[0xAB; 64], "text/plain", "text/plain; charset=iso-8859-1"),
+        // C1 bytes select Windows-1252 in Go's charset helper.
+        (
+            &[0x85, b'a'],
+            "application/octet-stream",
+            "text/plain; charset=windows-1252",
+        ),
+        (
+            b"hello world\n",
+            "application/octet-stream",
+            "text/plain; charset=utf-8",
+        ),
+        // NUL is a binary-data byte; the declared type then wins.
+        (
+            &[0x00, 0xFF, 0x01, 0x02],
+            "application/octet-stream",
+            "application/octet-stream",
+        ),
+    ];
+
+    for (index, (bytes, declared, expected)) in cases.into_iter().enumerate() {
+        let name = format!("matrix{index}.bin");
+        let stored = storage
+            .save(
+                COLLECTION,
+                RECORD,
+                Upload::new(bytes.to_vec(), name).with_content_type(declared),
+                &SaveOptions::unlimited(),
+            )
+            .unwrap();
+        assert_eq!(stored.content_type, expected, "case {index}");
+
+        let attrs = read_attrs(dir.path(), &stored);
+        assert_eq!(attrs["user.content_type"], expected, "attrs case {index}");
+        assert_eq!(attrs["md5"], expected_md5(bytes), "md5 case {index}");
+
+        let read = storage.read(COLLECTION, RECORD, &stored.name).unwrap();
+        assert_eq!(read.content_type, expected, "served case {index}");
+        assert_eq!(read.data, bytes);
+    }
+
+    // A `.txt` extension must not turn Latin-1 bytes into UTF-8.
+    let stored = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(vec![0xAB; 64], "latin.txt").with_content_type("text/plain"),
+            &SaveOptions::unlimited(),
+        )
+        .unwrap();
+    assert_eq!(stored.content_type, "text/plain; charset=iso-8859-1");
+}
+
 #[test]
 fn deletes_record_directories() {
     let (_dir, storage) = open();
