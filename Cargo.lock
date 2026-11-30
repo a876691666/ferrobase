@@ -833,6 +833,7 @@ dependencies = [
  "ferrobase-core",
  "ferrobase-files",
  "ferrobase-filter",
+ "ferrobase-jobs",
  "ferrobase-plugin-api",
  "ferrobase-realtime",
  "ferrobase-schema",

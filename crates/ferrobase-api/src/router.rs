@@ -48,6 +48,12 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/collections/{collection}",
             any(crate::collections::item),
         )
+        .route("/api/crons", any(crate::ops_api::crons))
+        .route("/api/backups", any(crate::ops_api::backups))
+        .route("/api/backups/{key}", any(crate::ops_api::backup_item))
+        .route("/api/logs", any(crate::logs_api::root))
+        .route("/api/logs/stats", any(crate::logs_api::root))
+        .route("/api/logs/{id}", any(crate::logs_api::item))
         .route("/api/files/token", any(crate::files::token))
         .route(
             "/api/files/{collection}/{record}/{filename}",

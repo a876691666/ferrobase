@@ -12,6 +12,7 @@ ferrobase-ui.workspace = true
 ferrobase-realtime.workspace = true
 ferrobase-filter.workspace = true
 ferrobase-files.workspace = true
+ferrobase-jobs.workspace = true
 ferrobase-auth.workspace = true
 ferrobase-schema.workspace = true
 rusqlite.workspace = true

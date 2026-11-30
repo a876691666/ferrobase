@@ -10,6 +10,8 @@ pub mod auth_api;
 pub mod collections;
 pub mod error;
 pub mod files;
+pub mod logs_api;
+pub mod ops_api;
 pub mod realtime;
 pub mod records;
 pub mod router;

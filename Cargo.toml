@@ -31,6 +31,7 @@ ferrobase-core = { path = "crates/ferrobase-core" }
 ferrobase-db = { path = "crates/ferrobase-db" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }
 ferrobase-files = { path = "crates/ferrobase-files" }
+ferrobase-jobs = { path = "crates/ferrobase-jobs" }
 ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
 ferrobase-schema = { path = "crates/ferrobase-schema" }
 ferrobase-realtime = { path = "crates/ferrobase-realtime" }

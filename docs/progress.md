@@ -201,3 +201,16 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   a collection removes its storage prefix.
 - Verified on `docs.attachment`: replacing the file removes the previous blob;
   deleting the record removes the record directory.
+
+## 2026-11-30 — logs, crons and backups endpoints
+
+- `GET /api/logs`, `/api/logs/{id}`, `/api/logs/stats`, `DELETE /api/logs`
+  (superuser) backed by `pb_data/auxiliary.db` through `ferrobase-jobs::logs`;
+  list envelope, stats dates and truncate verified against a manually inserted
+  warning row.
+- `GET /api/crons` returns PocketBase's four default cron entries.
+- `GET/POST /api/backups`, `GET/DELETE /api/backups/{key}` use
+  `ferrobase-jobs::backup::BackupManager`; create/list/download/delete verified
+  (zip snapshot of `data.db`).
+- No request-log writer or scheduler loop yet; the read APIs operate on whatever
+  rows/archives exist.
