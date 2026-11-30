@@ -81,7 +81,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | File cleanup | replaced files / deleted records-collections | works | ✅ |
 | `/api/logs` + stats | auxiliary DB list/view/stats/truncate | works | ✅ |
 | `/api/crons` | default task list | equal | ✅ |
-| `/api/backups` | create/list/download/delete | works | 🟡 |
+| `/api/backups` | create/list/download/delete/upload | works (local + S3) | 🟡 |
 | `GET /api/collections/meta/oauth2-providers` | 32 providers + logos | deep equal | ✅ |
 | View collection create/query/delete | materialized fields + SQLite view | works | 🟡 |
 | Superuser impersonate | static non-refreshable token | works | ✅ |

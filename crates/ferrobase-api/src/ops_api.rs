@@ -9,7 +9,9 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_jobs::JobsError;
-use ferrobase_jobs::backup::BackupManager;
+use ferrobase_jobs::backup::{BackupManager, is_valid_api_backup_name};
+
+use serde_json::{Value, json};
 
 use crate::error::ApiError;
 
@@ -67,36 +69,130 @@ pub(crate) async fn backups(State(app): State<Arc<App>>, request: Request) -> Re
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager =
-        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
 
     match *request.method() {
-        Method::GET => match manager.list() {
-            Ok(items) => Json(items).into_response(),
-            Err(error) => {
-                tracing::warn!(%error, "list backups failed");
-                ApiError::internal("Failed to list backups.").into_response()
-            }
-        },
-        Method::POST => {
-            let result = app
-                .db()
-                .with_conn(move |conn| {
-                    manager
-                        .create_with_snapshot(None, conn, None)
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-                })
-                .await;
+        Method::GET => {
+            let manager = match manager_or_error(&app, StatusCode::BAD_REQUEST) {
+                Ok(manager) => manager,
+                Err(error) => return error.into_response(),
+            };
+
+            let result = tokio::task::spawn_blocking(move || manager.list()).await;
             match result {
-                Ok(info) => Json(info).into_response(),
+                Ok(Ok(items)) => Json(items).into_response(),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "list backups failed");
+                    ApiError::bad_request(format!(
+                        "Failed to retrieve backup items. Raw error: \n{error}"
+                    ))
+                    .into_response()
+                }
                 Err(error) => {
-                    tracing::warn!(%error, "create backup failed");
-                    ApiError::internal("Failed to create backup.").into_response()
+                    tracing::warn!(%error, "list backups task failed");
+                    ApiError::internal("Failed to retrieve backup items.").into_response()
                 }
             }
         }
+        Method::POST => create_backup(app, request).await,
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
+    }
+}
+
+/// `POST /api/backups` (`apis/backup_create.go`).
+async fn create_backup(app: Arc<App>, request: Request) -> Response {
+    let manager = match manager_or_error(&app, StatusCode::BAD_REQUEST) {
+        Ok(manager) => manager,
+        Err(error) => return error.into_response(),
+    };
+
+    let body = match axum::body::to_bytes(request.into_body(), MAX_JSON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
+    };
+    let name = match parse_backup_name(&body) {
+        Ok(name) => name,
+        Err(error) => return error.into_response(),
+    };
+
+    if let Some(name) = name.as_deref() {
+        if !(1..=150).contains(&name.len()) {
+            return validation_error(
+                "name",
+                json!({
+                    "code": "validation_length_out_of_range",
+                    "message": "The length must be between 1 and 150.",
+                    "params": {"min": 1, "max": 150},
+                }),
+            )
+            .into_response();
+        }
+        if !is_valid_api_backup_name(name) {
+            return validation_error(
+                "name",
+                json!({
+                    "code": "validation_match_invalid",
+                    "message": "Must be in a valid format.",
+                }),
+            )
+            .into_response();
+        }
+        // PocketBase's backupCreateForm.checkUniqueName uses the same
+        // filesystem that the archive is about to be stored in.
+        if manager.exists(name) {
+            return validation_error(
+                "name",
+                json!({
+                    "code": "validation_backup_name_exists",
+                    "message": "The backup file name is invalid or already exists.",
+                }),
+            )
+            .into_response();
+        }
+    }
+
+    // PocketBase archives the live databases through VACUUM INTO (data.db and,
+    // when present, auxiliary.db) and then uploads the resulting zip.
+    let aux_path = app.config().data_dir.join("auxiliary.db");
+    let result = app
+        .db()
+        .with_conn(move |conn| {
+            let aux = aux_path
+                .is_file()
+                .then(|| rusqlite::Connection::open(&aux_path).ok())
+                .flatten();
+            manager
+                .create_with_snapshot(name.as_deref(), conn, aux.as_ref())
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })
+        .await;
+
+    match result {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "create backup failed");
+            ApiError::bad_request("Failed to create backup.").into_response()
+        }
+    }
+}
+
+/// Parses the optional `{"name":"..."}` body of `POST /api/backups`.
+fn parse_backup_name(body: &[u8]) -> Result<Option<String>, ApiError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
+
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(mut object) => match object.remove("name") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(name)) => Ok(Some(name)),
+            Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
+        },
+        _ => Err(ApiError::bad_request(LOAD_ERROR)),
     }
 }
 
@@ -105,43 +201,83 @@ pub(crate) async fn backup_upload(State(app): State<Arc<App>>, request: Request)
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
+
     let mut multipart = match Multipart::from_request(request, &()).await {
         Ok(multipart) => multipart,
-        Err(_) => return ApiError::bad_request("Invalid multipart data.").into_response(),
+        // Go's `e.FindUploadedFiles("file")` ignores multipart errors and the
+        // required validator reports the missing file instead.
+        Err(_) => return missing_uploaded_file().into_response(),
     };
+
+    let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
     while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() != Some("backup") && field.name() != Some("file") {
+        if field.name() != Some("file") && field.name() != Some("backup") {
             continue;
         }
-        let Some(filename) = field.file_name().map(str::to_owned) else {
-            return ApiError::bad_request("Missing backup file.").into_response();
-        };
-        if !filename.to_ascii_lowercase().ends_with(".zip") {
-            return ApiError::bad_request("Invalid backup file.").into_response();
-        }
-        let key = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("backup.zip")
-            .to_owned();
+        let filename = field.file_name().map(str::to_owned);
         let data = match field.bytes().await {
-            Ok(data) => data,
+            Ok(data) => data.to_vec(),
             Err(_) => {
                 return ApiError::bad_request("Failed to load the backup file.").into_response();
             }
         };
-        let dir = app.config().data_dir.join("backups");
-        if let Err(error) = tokio::fs::create_dir_all(&dir).await {
-            tracing::warn!(%error, "create backups dir failed");
-            return ApiError::internal("Failed to upload backup.").into_response();
-        }
-        if let Err(error) = tokio::fs::write(dir.join(&key), &data).await {
-            tracing::warn!(%error, "write backup failed");
-            return ApiError::internal("Failed to upload backup.").into_response();
-        }
-        return StatusCode::NO_CONTENT.into_response();
+        uploaded = Some((filename, data));
+        break;
     }
-    ApiError::bad_request("Missing backup file.").into_response()
+
+    let Some((Some(filename), data)) = uploaded else {
+        return missing_uploaded_file().into_response();
+    };
+
+    // Go's multipart parser already hands back the base file name; keep only
+    // the final component so a crafted form value cannot escape the bucket.
+    let key = std::path::Path::new(&filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "backup.zip".to_owned());
+
+    // Go validates the *content* type (`UploadedFileMimeType`), not the
+    // extension: an empty or non-zip body is rejected.
+    let detected = ferrobase_files::mime::detect_content_type(&data);
+    if !ferrobase_files::mime::mime_type_matches(&detected, "application/zip") {
+        return validation_error(
+            "file",
+            json!({
+                "code": "validation_invalid_mime_type",
+                "message": format!(
+                    "{key:?} mime type must be one of: application/zip.",
+                ),
+            }),
+        )
+        .into_response();
+    }
+
+    let manager = match manager_or_error(&app, StatusCode::BAD_REQUEST) {
+        Ok(manager) => manager,
+        Err(error) => return error.into_response(),
+    };
+
+    // `checkUniqueName`: uploads use the original name, never overwrite.
+    if manager.exists(&key) {
+        return validation_error(
+            "file",
+            json!({
+                "code": "validation_backup_name_exists",
+                "message": "Backup file with the specified name already exists.",
+            }),
+        )
+        .into_response();
+    }
+
+    match manager.upload(&key, &data) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "upload backup failed");
+            ApiError::bad_request("Failed to upload backup.").into_response()
+        }
+    }
 }
 
 /// `GET/DELETE /api/backups/{key}`
@@ -153,23 +289,69 @@ pub(crate) async fn backup_item(
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
-    let manager =
-        BackupManager::new(&app.config().data_dir).with_app_name(&app.settings().meta.app_name);
 
     match *request.method() {
-        Method::DELETE => match manager.delete(&key) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => {
-                tracing::warn!(%error, "delete backup failed");
-                ApiError::not_found().into_response()
-            }
-        },
-        Method::GET | Method::HEAD => {
-            let path = app.config().data_dir.join("backups").join(&key);
-            let data = match tokio::fs::read(&path).await {
-                Ok(data) => data,
-                Err(_) => return ApiError::file_not_found().into_response(),
+        Method::DELETE => {
+            let manager = match manager_or_error(&app, StatusCode::INTERNAL_SERVER_ERROR) {
+                Ok(manager) => manager,
+                Err(error) => return error.into_response(),
             };
+
+            if key != "" && manager.active_operation().as_deref() == Some(key.as_str()) {
+                return ApiError::bad_request(
+                    "The backup is currently being used and cannot be deleted.",
+                )
+                .into_response();
+            }
+
+            let request_key = key.clone();
+            let result = tokio::task::spawn_blocking(move || manager.delete(&request_key)).await;
+            match result {
+                Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "delete backup failed");
+                    ApiError::bad_request(format!(
+                        "Invalid or already deleted backup file. Raw error: \n{error}"
+                    ))
+                    .into_response()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "delete backup task failed");
+                    ApiError::internal("Failed to delete backup.").into_response()
+                }
+            }
+        }
+        Method::GET | Method::HEAD => {
+            let manager = match manager_or_error(&app, StatusCode::INTERNAL_SERVER_ERROR) {
+                Ok(manager) => manager,
+                Err(error) => return error.into_response(),
+            };
+
+            let request_key = key.clone();
+            let result = tokio::task::spawn_blocking(move || manager.download(&request_key)).await;
+            let data = match result {
+                Ok(Ok(data)) => data,
+                Ok(Err(JobsError::BackupNotFound(_))) => {
+                    // Go's `fsys.Serve` surfaces `fs.ErrNotExist`, which the
+                    // router converts into the default 404 envelope.
+                    return ApiError::new(StatusCode::NOT_FOUND, "Not Found.", json!({}))
+                        .into_response();
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "download backup failed");
+                    // Go's Serve returns the raw backend error, which the router
+                    // wraps into PocketBase's generic 400 envelope.
+                    return ApiError::bad_request(
+                        "Something went wrong while processing your request.",
+                    )
+                    .into_response();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "download backup task failed");
+                    return ApiError::internal("Failed to download backup.").into_response();
+                }
+            };
+
             let body = if request.method() == Method::HEAD {
                 Body::empty()
             } else {
@@ -193,6 +375,43 @@ pub(crate) async fn backup_item(
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
+}
+
+const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
+const BACKUPS_FS_ERROR: &str = "Failed to load backups filesystem.";
+const VALIDATION_ERROR: &str = "An error occurred while validating the submitted data.";
+
+/// Builds the backups filesystem for the current settings
+/// (`settings.backups.s3` or `pb_data/backups`).
+fn backups_manager(app: &App) -> Result<BackupManager, JobsError> {
+    let settings = app.settings();
+    ferrobase_core::backups_manager(&app.config().data_dir, settings.as_ref())
+}
+
+fn manager_or_error(app: &App, status: StatusCode) -> Result<BackupManager, ApiError> {
+    backups_manager(app).map_err(|error| {
+        tracing::warn!(%error, "failed to initialize the backups filesystem");
+        ApiError::new(status, BACKUPS_FS_ERROR, json!({}))
+    })
+}
+
+fn validation_error(field: &str, item: Value) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        VALIDATION_ERROR,
+        json!({field: item}),
+    )
+}
+
+fn missing_uploaded_file() -> ApiError {
+    validation_error(
+        "file",
+        json!({
+            "code": "validation_required",
+            "message": "Cannot be blank.",
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -455,5 +674,657 @@ mod tests {
 
         let (status, _) = send(&router, Method::POST, "/api/crons/__pbOTPCleanup__", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // -----------------------------------------------------------------
+    // S3-backed backups (local mock S3 server, no AWS)
+    // -----------------------------------------------------------------
+
+    #[derive(Debug, Clone)]
+    struct S3Request {
+        method: String,
+        target: String,
+        headers: std::collections::BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl S3Request {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn path(&self) -> &str {
+            self.target.split('?').next().unwrap_or("")
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct S3Object {
+        data: Vec<u8>,
+        content_type: String,
+        modified: std::time::SystemTime,
+    }
+
+    struct S3Mock {
+        endpoint: String,
+        objects: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, S3Object>>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<S3Request>>>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for S3Mock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl S3Mock {
+        fn start() -> Self {
+            use std::io::Read;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock s3");
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+
+            let objects =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let thread_objects = std::sync::Arc::clone(&objects);
+            let thread_requests = std::sync::Arc::clone(&requests);
+            let thread_fail = std::sync::Arc::clone(&fail);
+            let thread_stop = std::sync::Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                use std::io::Write;
+
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            socket.set_nonblocking(false).ok();
+                            socket.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                            let mut raw = Vec::new();
+                            let mut buffer = [0u8; 4096];
+                            let header_end = loop {
+                                let Ok(read) = socket.read(&mut buffer) else {
+                                    break None;
+                                };
+                                if read == 0 {
+                                    break None;
+                                }
+                                raw.extend_from_slice(&buffer[..read]);
+                                if let Some(position) =
+                                    raw.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    break Some(position);
+                                }
+                            };
+                            let Some(header_end) = header_end else {
+                                continue;
+                            };
+
+                            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                            let mut lines = head.split("\r\n");
+                            let mut request_line =
+                                lines.next().unwrap_or_default().split_whitespace();
+                            let method = request_line.next().unwrap_or_default().to_owned();
+                            let target = request_line.next().unwrap_or_default().to_owned();
+                            let mut headers = std::collections::BTreeMap::new();
+                            for line in lines {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    headers.insert(
+                                        name.trim().to_ascii_lowercase(),
+                                        value.trim().to_owned(),
+                                    );
+                                }
+                            }
+                            let content_length: usize = headers
+                                .get("content-length")
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(0);
+                            let mut body = raw[header_end + 4..].to_vec();
+                            while body.len() < content_length {
+                                let Ok(read) = socket.read(&mut buffer) else {
+                                    break;
+                                };
+                                if read == 0 {
+                                    break;
+                                }
+                                body.extend_from_slice(&buffer[..read]);
+                            }
+                            body.truncate(content_length);
+
+                            let request = S3Request {
+                                method,
+                                target,
+                                headers,
+                                body,
+                            };
+                            thread_requests.lock().unwrap().push(request.clone());
+
+                            let failed = thread_fail.load(Ordering::Relaxed);
+                            let (status, extra_headers, response_body) = if failed {
+                                (
+                                    500,
+                                    Vec::new(),
+                                    b"<Error><Code>InternalError</Code><Message>boom</Message></Error>"
+                                        .to_vec(),
+                                )
+                            } else {
+                                route_s3_request(&request, &thread_objects)
+                            };
+
+                            let mut response = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                response_body.len()
+                            );
+                            for (name, value) in &extra_headers {
+                                response.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            response.push_str("\r\n");
+                            let _ = socket.write_all(response.as_bytes());
+                            let _ = socket.write_all(&response_body);
+                            let _ = socket.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                endpoint,
+                objects,
+                requests,
+                fail,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn config(&self) -> serde_json::Value {
+            serde_json::json!({
+                "enabled": true,
+                "bucket": "test-bucket",
+                "region": "us-east-1",
+                "endpoint": self.endpoint,
+                "accessKey": "key",
+                "secret": "secret",
+                "forcePathStyle": true,
+            })
+        }
+
+        fn fail_requests(&self) {
+            self.fail.store(true, Ordering::Relaxed);
+        }
+
+        fn put(&self, key: &str, data: &[u8], modified: std::time::SystemTime) {
+            self.objects.lock().unwrap().insert(
+                key.to_owned(),
+                S3Object {
+                    data: data.to_vec(),
+                    content_type: "application/zip".to_owned(),
+                    modified,
+                },
+            );
+        }
+
+        fn object(&self, key: &str) -> Option<S3Object> {
+            self.objects.lock().unwrap().get(key).cloned()
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.objects.lock().unwrap().keys().cloned().collect()
+        }
+
+        fn requests(&self) -> Vec<S3Request> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn route_s3_request(
+        request: &S3Request,
+        objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, S3Object>>>,
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let path = request.path();
+        let bucket_path = "/test-bucket";
+        if path != bucket_path && !path.starts_with(&format!("{bucket_path}/")) {
+            return (
+                404,
+                Vec::new(),
+                b"<Error><Code>NoSuchBucket</Code></Error>".to_vec(),
+            );
+        }
+
+        let key = path
+            .strip_prefix(&format!("{bucket_path}/"))
+            .map(ferrobase_files::s3::percent_decode)
+            .unwrap_or_default();
+
+        match request.method.as_str() {
+            "PUT" if !key.is_empty() => {
+                let content_type = request
+                    .header("content-type")
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                objects.lock().unwrap().insert(
+                    key,
+                    S3Object {
+                        data: request.body.clone(),
+                        content_type,
+                        modified: std::time::SystemTime::now(),
+                    },
+                );
+                (200, Vec::new(), Vec::new())
+            }
+            "GET" if key.is_empty() => {
+                let mut contents = String::new();
+                for (key, object) in objects.lock().unwrap().iter() {
+                    let modified: chrono::DateTime<chrono::Utc> = object.modified.into();
+                    contents.push_str(&format!(
+                        "<Contents><Key>{key}</Key><LastModified>{}</LastModified><Size>{}</Size></Contents>",
+                        modified.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        object.data.len()
+                    ));
+                }
+                let body = format!(
+                    "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                );
+                (200, Vec::new(), body.into_bytes())
+            }
+            "GET" | "HEAD" => {
+                let Some(object) = objects.lock().unwrap().get(&key).cloned() else {
+                    return (
+                        404,
+                        Vec::new(),
+                        b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                    );
+                };
+                let modified: chrono::DateTime<chrono::Utc> = object.modified.into();
+                let headers = vec![
+                    ("content-type".to_owned(), object.content_type.clone()),
+                    (
+                        "last-modified".to_owned(),
+                        modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+                    ),
+                ];
+                let body = if request.method == "HEAD" {
+                    Vec::new()
+                } else {
+                    object.data
+                };
+                (200, headers, body)
+            }
+            "DELETE" if !key.is_empty() => {
+                objects.lock().unwrap().remove(&key);
+                (204, Vec::new(), Vec::new())
+            }
+            _ => (400, Vec::new(), Vec::new()),
+        }
+    }
+
+    async fn enable_backups_s3(app: &App, s3: serde_json::Value) {
+        let mut settings = app.settings().as_ref().clone();
+        settings.backups.s3 = ferrobase_core::S3Config {
+            enabled: true,
+            bucket: "test-bucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: s3["endpoint"].as_str().unwrap().to_owned(),
+            access_key: "key".to_owned(),
+            secret: "secret".to_owned(),
+            force_path_style: true,
+        };
+        app.save_settings(settings)
+            .await
+            .expect("enable backups s3");
+    }
+
+    fn empty_zip() -> Vec<u8> {
+        b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            .to_vec()
+    }
+
+    fn multipart_body(filename: &str, data: &[u8]) -> (Vec<u8>, String) {
+        let boundary = "ferrobase-test-boundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/zip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (body, format!("multipart/form-data; boundary={boundary}"))
+    }
+
+    async fn send_body(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+        let request = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn patch_settings(router: &Router, token: &str, body: serde_json::Value) -> Value {
+        let (status, _, bytes) = send_body(
+            router,
+            Method::PATCH,
+            "/api/settings",
+            token,
+            "application/json",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    async fn backup_keys(router: &Router, token: &str) -> Vec<String> {
+        let (status, body) = send(router, Method::GET, "/api/backups", Some(token)).await;
+        assert_eq!(status, StatusCode::OK);
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn backups_s3_upload_list_download_delete_round_trip() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+
+        let (body, content_type) = multipart_body("uploaded.zip", &empty_zip());
+        let (status, _, _) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups/upload",
+            &token,
+            &content_type,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(server.keys(), vec!["uploaded.zip"]);
+        let object = server.object("uploaded.zip").unwrap();
+        assert_eq!(object.content_type, "application/zip");
+
+        // The upload is a single PUT at the bucket root.
+        let put = server
+            .requests()
+            .into_iter()
+            .find(|request| request.method == "PUT")
+            .expect("put request");
+        assert_eq!(put.path(), "/test-bucket/uploaded.zip");
+
+        assert_eq!(backup_keys(&router, &token).await, vec!["uploaded.zip"]);
+        let (status, body) = send(&router, Method::GET, "/api/backups", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body[0]["size"], 22);
+        assert!(body[0]["modified"].as_str().unwrap().ends_with('Z'));
+
+        // Download streams the S3 object with Go's headers.
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/backups/uploaded.zip")
+            .header(header::AUTHORIZATION, &token)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/zip"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "22"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), empty_zip().as_slice());
+
+        // Delete removes the S3 object; a missing key is a 404 on download.
+        let (status, body) = send(
+            &router,
+            Method::DELETE,
+            "/api/backups/uploaded.zip",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert!(server.keys().is_empty());
+        assert!(backup_keys(&router, &token).await.is_empty());
+
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/backups/uploaded.zip",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "Not Found.");
+        assert_eq!(body["data"], serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn backups_settings_toggle_switches_local_and_s3() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        // Local is the default: a file in pb_data/backups is listed.
+        let local_dir = app.config().data_dir.join("backups");
+        tokio::fs::create_dir_all(&local_dir).await.unwrap();
+        tokio::fs::write(local_dir.join("local.zip"), b"local")
+            .await
+            .unwrap();
+        assert_eq!(backup_keys(&router, &token).await, vec!["local.zip"]);
+
+        // Enabling settings.backups.s3 switches the whole endpoint to the bucket.
+        let server = S3Mock::start();
+        patch_settings(
+            &router,
+            &token,
+            serde_json::json!({"backups": {"s3": server.config()}}),
+        )
+        .await;
+        assert!(backup_keys(&router, &token).await.is_empty());
+
+        server.put("remote.zip", b"remote", std::time::SystemTime::now());
+        assert_eq!(backup_keys(&router, &token).await, vec!["remote.zip"]);
+
+        // Disabling it restores the local filesystem (local.zip is untouched).
+        patch_settings(
+            &router,
+            &token,
+            serde_json::json!({"backups": {"s3": {"enabled": false}}}),
+        )
+        .await;
+        assert_eq!(backup_keys(&router, &token).await, vec!["local.zip"]);
+    }
+
+    #[tokio::test]
+    async fn backups_create_uses_s3_and_pocketbase_key_naming() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+
+        // Explicit name + PocketBase's generated `pb_backup_<app>_<ts>.zip`.
+        let (status, _, _) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups",
+            &token,
+            "application/json",
+            br#"{"name":"nightly.zip"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let object = server.object("nightly.zip").expect("uploaded archive");
+        assert_eq!(object.content_type, "application/zip");
+
+        let (status, _, _) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups",
+            &token,
+            "application/json",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let generated = server
+            .keys()
+            .into_iter()
+            .find(|key| key.starts_with("pb_backup_acme_"))
+            .expect("generated backup name");
+        assert!(generated.ends_with(".zip"), "{generated}");
+        assert!(
+            !app.config().data_dir.join("backups").exists(),
+            "no local backups dir for S3"
+        );
+
+        // Duplicate names fail the unique-name validator.
+        let (status, _, bytes) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups",
+            &token,
+            "application/json",
+            br#"{"name":"nightly.zip"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["data"]["name"]["code"],
+            "validation_backup_name_exists"
+        );
+
+        // Invalid names use Go's match validator envelope.
+        let (status, _, bytes) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups",
+            &token,
+            "application/json",
+            br#"{"name":"!test.zip"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["data"]["name"]["code"], "validation_match_invalid");
+        assert_eq!(
+            value["message"],
+            "An error occurred while validating the submitted data."
+        );
+    }
+
+    #[tokio::test]
+    async fn autobackup_cron_uses_s3_and_enforces_retention() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+
+        let now = std::time::SystemTime::now();
+        let old = now - Duration::from_secs(3600);
+        server.put("@auto_pb_backup_acme_20260101000001.zip", b"old-1", old);
+        server.put("@auto_pb_backup_acme_20260101000002.zip", b"old-2", old);
+
+        patch_settings(
+            &router,
+            &token,
+            serde_json::json!({"backups": {"cron": "0 * * * *", "cronMaxKeep": 2}}),
+        )
+        .await;
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/crons/__pbAutoBackup__",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        // The job runs fire-and-forget: wait for the archive to be created and
+        // the oldest seeded backup to be pruned (maxKeep = 2).
+        let mut keys = Vec::new();
+        for _ in 0..400 {
+            keys = backup_keys(&router, &token).await;
+            if keys.len() == 2
+                && !keys.contains(&"@auto_pb_backup_acme_20260101000001.zip".to_owned())
+                && keys
+                    .iter()
+                    .any(|key| key.starts_with("@auto_pb_backup_acme_"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(keys.len(), 2, "remaining backups: {keys:?}");
+        assert!(
+            !keys.contains(&"@auto_pb_backup_acme_20260101000001.zip".to_owned()),
+            "oldest auto backup was not pruned: {keys:?}"
+        );
+        assert!(
+            keys.contains(&"@auto_pb_backup_acme_20260101000002.zip".to_owned()),
+            "newer auto backup was pruned: {keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .any(|key| key.starts_with("@auto_pb_backup_acme_")
+                    && key != "@auto_pb_backup_acme_20260101000002.zip"),
+            "the cron did not create a new backup: {keys:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backups_s3_list_failure_uses_go_raw_error_envelope() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+        server.fail_requests();
+
+        let (status, body) = send(&router, Method::GET, "/api/backups", Some(&token)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["data"], serde_json::json!({}));
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Failed to retrieve backup items. Raw error: \n"),
+            "{message}"
+        );
     }
 }

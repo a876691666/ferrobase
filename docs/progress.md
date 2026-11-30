@@ -675,3 +675,37 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - `/api/collections/{unknown}/records` now returns Go's
   `404 {"data":{},"message":"Missing collection context.","status":404}` instead
   of the generic "requested resource wasn't found" envelope.
+
+## 2026-11-30 — backups on S3 (`settings.backups.s3`)
+
+- `ferrobase-jobs`: new `backup::filesystem` abstraction (`BackupFilesystem`,
+  `LocalBackupFilesystem`, `S3BackupFilesystem`) selected by
+  `BackupManager::with_s3`; list/create/upload/download/delete and
+  auto-backup retention now run against either `pb_data/backups` or the S3
+  bucket root, mirroring `App.NewBackupsFilesystem`.
+- S3 keys match Go exactly: `pb_backup_<snake_app>_<UTC ts>.zip` and
+  `@auto_pb_backup_<snake_app>_<UTC ts>.zip` at the bucket root, uploaded
+  names verbatim; archives carry `Content-Type: application/zip` and
+  `original-filename` metadata. Local remains the default and keeps its atomic
+  rename path.
+- `ferrobase-core`: `backups_manager(data_dir, settings)` and
+  `S3Config::to_backup_s3_config()` feed both the API and
+  `__pbAutoBackup__`; the cron re-reads settings per run, so toggling S3 or
+  `CronMaxKeep` applies without re-registering the job.
+- `ferrobase-api`: `/api/backups` list/create/download/delete/upload use the
+  settings-selected filesystem. Error envelopes follow Go
+  (`Failed to load backups filesystem.`, `Failed to retrieve backup items.
+  Raw error: \n...`, `Invalid or already deleted backup file. Raw error:
+  \n...`, validation `data.name`/`data.file` details); create now returns
+  `204`, validates the optional `{"name":...}` against
+  `^[a-z0-9_-]+\.zip$`/1-150/unique, and upload validates the detected
+  `application/zip` MIME + unique original name.
+- Tests: `ferrobase-jobs` mock-S3 suite (create/list/stat/download/upload/
+  delete/retention/failure/restore-gap) and `ferrobase-api` mock-S3 suite
+  (upload→list→download→delete, settings local↔S3 toggle, create naming and
+  validation, `__pbAutoBackup__` creation + retention, list failure envelope),
+  no real AWS.
+- Known gap: restore stays local-only. An S3-backed manager returns
+  `JobsError::BackupStorage`; download the archive into `pb_data/backups` and
+  restore it with a local manager until the S3 download-then-restore flow is
+  ported. `/api/backups/{key}/restore` is still unmounted (pre-existing).

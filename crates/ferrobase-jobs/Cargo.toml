@@ -10,6 +10,7 @@ description = "Ferrobase operational primitives: cron scheduler, backups, mailer
 async-trait = "0.1"
 chrono.workspace = true
 chrono-tz = "0.10"
+ferrobase-files.workspace = true
 lettre = { version = "0.11", default-features = false, features = [
     "builder",
     "hostname",

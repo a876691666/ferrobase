@@ -37,7 +37,33 @@
 //! restricts user supplied names to `^[a-z0-9_-]+\.zip$` and 1-150 characters
 //! — see [`is_valid_api_backup_name`].
 //!
+//! # Storage backends
+//!
+//! Backups are written to the local `pb_data/backups` directory by default.
+//! [`BackupManager::with_s3`] switches to the configured S3 bucket root
+//! (`settings.backups.s3.enabled`), mirroring PocketBase's
+//! `App.NewBackupsFilesystem`:
+//!
+//! | Operation | Local | S3 |
+//! |---|---|---|
+//! | list | `read_dir` | `ListObjectsV2` with an empty prefix |
+//! | create | temp zip + atomic rename | temp zip + `PUT Object` |
+//! | download | file read | `GET Object` |
+//! | delete | missing key errors | idempotent `DELETE` |
+//! | retention | mtime sorted | `LastModified` sorted |
+//!
+//! Keys are stored verbatim at the bucket root — `pb_backup_<app>_<ts>.zip`
+//! for manual backups and `@auto_pb_backup_<app>_<ts>.zip` for the cron — with
+//! `Content-Type: application/zip` and PocketBase's `original-filename`
+//! metadata. The `backups/` directory is still excluded from the archive when
+//! it lives inside `pb_data`.
+//!
 //! # Restore strategy
+//!
+//! Restore is **local only**: PocketBase downloads an S3 backup to a temp file
+//! first, but Ferrobase currently returns [`JobsError::BackupStorage`] for
+//! S3-backed managers. Download the archive into `pb_data/backups` and restore
+//! it with a local manager in the meantime.
 //!
 //! 1. Extract into `pb_data/.pb_temp_to_delete/pb_restore_<id>/` with entry
 //!    validation (zip slip, symlinks) and require `data.db`.
@@ -56,6 +82,7 @@
 //! the next bootstrap; [`BackupManager::cleanup_temp`] does the same).
 
 pub mod archive;
+pub mod filesystem;
 
 use std::fs::{self, File};
 use std::io;
@@ -75,6 +102,10 @@ use crate::error::{JobsError, Result};
 pub use archive::{
     ExtractLimits, ExtractReport, add_dir_to_zip, add_file_to_zip, create_zip_from_dir,
     extract_zip, extract_zip_with_limits, is_excluded, safe_entry_path,
+};
+pub use filesystem::{
+    BACKUP_CONTENT_TYPE, BackupFilesystem, LocalBackupFilesystem, S3BackupConfig,
+    S3BackupFilesystem,
 };
 
 /// Name of the main SQLite database inside `pb_data`.
@@ -223,10 +254,10 @@ impl Drop for ActiveOperation {
 #[derive(Debug, Clone)]
 pub struct BackupManager {
     data_dir: PathBuf,
-    backups_dir: PathBuf,
     app_name: String,
     excludes: Vec<String>,
     active: Arc<Mutex<Option<String>>>,
+    filesystem: BackupFilesystem,
 }
 
 impl BackupManager {
@@ -237,20 +268,35 @@ impl BackupManager {
         let backups_dir = data_dir.join(BACKUPS_DIR_NAME);
         Self {
             data_dir,
-            backups_dir,
             app_name: "Acme".to_string(),
             excludes: CREATE_EXCLUDES
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
             active: Arc::new(Mutex::new(None)),
+            filesystem: BackupFilesystem::local(backups_dir),
         }
     }
 
-    /// Uses a different backups directory (S3-style layouts are out of scope;
-    /// this is a local path).
+    /// Uses a different local backups directory.
     pub fn with_backups_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.backups_dir = path.into();
+        self.filesystem = BackupFilesystem::local(path);
+        self
+    }
+
+    /// Stores backups in the configured S3 bucket root instead of the local
+    /// `pb_data/backups` directory (`settings.backups.s3.enabled`).
+    ///
+    /// Returns [`JobsError::BackupStorage`] when the S3 configuration is
+    /// invalid, like PocketBase's `App.NewBackupsFilesystem`.
+    pub fn with_s3(mut self, config: S3BackupConfig) -> Result<Self> {
+        self.filesystem = BackupFilesystem::s3(config)?;
+        Ok(self)
+    }
+
+    /// Replaces the backups filesystem explicitly.
+    pub fn with_filesystem(mut self, filesystem: BackupFilesystem) -> Self {
+        self.filesystem = filesystem;
         self
     }
 
@@ -282,9 +328,19 @@ impl BackupManager {
         &self.data_dir
     }
 
-    /// The backups directory.
-    pub fn backups_dir(&self) -> &Path {
-        &self.backups_dir
+    /// The local backups directory, or `None` when backups live in S3.
+    pub fn backups_dir(&self) -> Option<&Path> {
+        self.filesystem.local_root()
+    }
+
+    /// The active backups filesystem (local directory or S3 bucket root).
+    pub fn filesystem(&self) -> &BackupFilesystem {
+        &self.filesystem
+    }
+
+    /// Whether backups are stored in S3.
+    pub fn is_s3(&self) -> bool {
+        self.filesystem.is_remote()
     }
 
     /// The application name used by generated backup names.
@@ -340,9 +396,10 @@ impl BackupManager {
     /// Creates a backup of the data directory.
     ///
     /// When `name` is `None` (or empty) a name is generated with
-    /// [`BACKUP_NAME_PREFIX`]. An existing archive with the same name is
-    /// replaced atomically: the archive is built in
-    /// `pb_data/.pb_temp_to_delete/` and then renamed into place.
+    /// [`BACKUP_NAME_PREFIX`]. The archive is built in
+    /// `pb_data/.pb_temp_to_delete/` and then stored through the configured
+    /// filesystem: atomically renamed into `pb_data/backups` locally, or
+    /// uploaded to the S3 bucket root when [`BackupManager::with_s3`] was used.
     ///
     /// This variant copies `data.db`/`auxiliary.db` as files. Prefer
     /// [`BackupManager::create_with_snapshot`] while the database is open.
@@ -384,7 +441,6 @@ impl BackupManager {
 
         let _active = self.begin_operation(&name)?;
 
-        fs::create_dir_all(&self.backups_dir)?;
         let temp_dir = self.temp_dir();
         fs::create_dir_all(&temp_dir)?;
 
@@ -396,13 +452,12 @@ impl BackupManager {
             return Err(err);
         }
 
-        let destination = self.backups_dir.join(&name);
-        if let Err(err) = replace_file(&temp_zip, &destination) {
-            let _ = fs::remove_file(&temp_zip);
-            return Err(err);
-        }
-
-        self.file_info(&destination)
+        // The archive is built locally (PocketBase also writes a temp zip inside
+        // pb_data) and then handed to the backups filesystem: an atomic rename
+        // for local backups, an S3 PUT at the bucket root otherwise.
+        let info = self.filesystem.upload_file(&name, &temp_zip);
+        let _ = fs::remove_file(&temp_zip);
+        info
     }
 
     fn build_archive(
@@ -466,7 +521,9 @@ impl BackupManager {
     fn archive_excludes(&self) -> Vec<String> {
         let mut excludes = self.excludes.clone();
 
-        if let Ok(relative) = self.backups_dir.strip_prefix(&self.data_dir) {
+        if let Some(backups_dir) = self.filesystem.local_root()
+            && let Ok(relative) = backups_dir.strip_prefix(&self.data_dir)
+        {
             let relative = relative.to_string_lossy().replace('\\', "/");
             if !relative.is_empty() {
                 excludes.push(relative);
@@ -481,26 +538,11 @@ impl BackupManager {
 
     /// Lists the backup files, sorted by key (name) ascending.
     ///
-    /// A missing backups directory yields an empty list, like PocketBase's
-    /// local blob listing.
+    /// A missing local backups directory yields an empty list; an S3 listing
+    /// returns the objects at the bucket root, like PocketBase's
+    /// `fsys.List("")`.
     pub fn list(&self) -> Result<Vec<BackupFileInfo>> {
-        if !self.backups_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&self.backups_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let metadata = entry.metadata()?;
-            if !metadata.is_file() {
-                continue;
-            }
-            files.push(self.file_info(&path)?);
-        }
-
-        files.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(files)
+        self.filesystem.list()
     }
 
     /// Lists the backup files whose key starts with `prefix`, sorted by key
@@ -551,11 +593,7 @@ impl BackupManager {
 
     /// Returns the metadata of one backup.
     pub fn stat(&self, key: &str) -> Result<BackupFileInfo> {
-        let path = self.path(key)?;
-        if !path.is_file() {
-            return Err(JobsError::BackupNotFound(key.to_string()));
-        }
-        self.file_info(&path)
+        self.filesystem.stat(key)
     }
 
     /// Returns the absolute path of a backup, validating the key.
@@ -563,28 +601,50 @@ impl BackupManager {
     /// Uses [`validate_backup_key`] so any file living in the backups
     /// directory can be addressed (PocketBase lists them all), while still
     /// refusing path separators and `..`.
+    ///
+    /// S3-backed managers have no local path; use
+    /// [`BackupManager::download`] instead.
     pub fn path(&self, key: &str) -> Result<PathBuf> {
         validate_backup_key(key)?;
-        Ok(self.backups_dir.join(key))
+        match self.filesystem.local_root() {
+            Some(root) => Ok(root.join(key)),
+            None => Err(JobsError::BackupStorage(
+                "S3 backups have no local path; use BackupManager::download".to_owned(),
+            )),
+        }
     }
 
     /// Returns whether a backup with the given key exists.
     pub fn exists(&self, key: &str) -> bool {
-        self.path(key).map(|path| path.is_file()).unwrap_or(false)
+        self.filesystem.exists(key).unwrap_or(false)
+    }
+
+    /// Uploads a backup archive (used by `POST /api/backups/upload`).
+    ///
+    /// Unlike [`BackupManager::create`] this accepts arbitrary keys (PocketBase
+    /// stores the uploaded original name); only path traversal is rejected.
+    pub fn upload(&self, key: &str, data: &[u8]) -> Result<BackupFileInfo> {
+        self.filesystem.upload(key, data)
+    }
+
+    /// Downloads a backup archive (local read or S3 `GET Object`).
+    pub fn download(&self, key: &str) -> Result<Vec<u8>> {
+        self.filesystem.download(key)
+    }
+
+    /// Downloads a backup archive to `destination`.
+    pub fn download_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
+        self.filesystem.download_to(key, destination)
     }
 
     /// Deletes a backup.
     ///
-    /// Returns [`JobsError::BackupNotFound`] when it does not exist (PocketBase
-    /// answers `400` in that case). The API layer must additionally reject the
-    /// currently active backup (see [`BackupManager::active_operation`]).
+    /// Missing local backups return [`JobsError::BackupNotFound`] (PocketBase
+    /// answers `400` in that case); S3 deletes are idempotent. The API layer
+    /// must additionally reject the currently active backup (see
+    /// [`BackupManager::active_operation`]).
     pub fn delete(&self, key: &str) -> Result<()> {
-        let path = self.path(key)?;
-        if !path.is_file() {
-            return Err(JobsError::BackupNotFound(key.to_string()));
-        }
-        fs::remove_file(&path)?;
-        Ok(())
+        self.filesystem.delete(key)
     }
 
     /// Restores the local backup `key`.
@@ -593,7 +653,20 @@ impl BackupManager {
     }
 
     /// Restores the local backup `key` with explicit options.
+    ///
+    /// # S3 gap
+    ///
+    /// PocketBase downloads an S3 backup to a temp file before restoring it.
+    /// Ferrobase currently only restores local backups: S3-backed managers
+    /// return [`JobsError::BackupStorage`]. Download the archive (for example
+    /// through `GET /api/backups/{key}`) into `pb_data/backups` first, then
+    /// restore it with a local [`BackupManager`].
     pub fn restore_with(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
+        if self.filesystem.is_remote() {
+            return Err(JobsError::BackupStorage(format!(
+                "restoring S3 backup {key:?} is not supported yet; download it to the local backups directory first"
+            )));
+        }
         let path = self.path(key)?;
         if !path.is_file() {
             return Err(JobsError::BackupNotFound(key.to_string()));
@@ -731,24 +804,6 @@ impl BackupManager {
             fs::remove_dir_all(&temp_dir)?;
         }
         Ok(())
-    }
-
-    fn file_info(&self, path: &Path) -> Result<BackupFileInfo> {
-        let metadata = fs::metadata(path)?;
-        let modified = metadata
-            .modified()
-            .map(DateTime::<Utc>::from)
-            .map(datetime::truncate_to_millis)
-            .unwrap_or_else(|_| datetime::now_millis());
-
-        Ok(BackupFileInfo {
-            modified,
-            key: path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-        })
     }
 }
 

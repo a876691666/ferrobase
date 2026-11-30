@@ -41,6 +41,10 @@ pub enum JobsError {
     #[error("invalid backup archive {0:?}: {1}")]
     InvalidArchive(String, String),
 
+    /// The backups filesystem (local directory or S3 bucket) failed.
+    #[error("backup storage error: {0}")]
+    BackupStorage(String),
+
     /// A zip entry tried to escape the extraction directory (zip slip).
     #[error("path traversal detected in archive entry {0:?}")]
     PathTraversal(String),
@@ -82,6 +86,7 @@ impl JobsError {
             Self::BackupNotFound(_) => "backup_not_found",
             Self::Busy(_) => "busy",
             Self::InvalidArchive(_, _) => "backup_archive",
+            Self::BackupStorage(_) => "backup_storage",
             Self::PathTraversal(_) => "path_traversal",
             Self::Mail(_) => "mail",
             Self::Logs(_) => "logs",
@@ -90,6 +95,11 @@ impl JobsError {
             Self::Sqlite(_) => "sqlite",
             Self::Json(_) => "json",
         }
+    }
+
+    /// Wraps an arbitrary error into [`JobsError::BackupStorage`].
+    pub fn storage(err: impl std::fmt::Display) -> Self {
+        Self::BackupStorage(err.to_string())
     }
 
     /// Wraps an arbitrary error into [`JobsError::Mail`].

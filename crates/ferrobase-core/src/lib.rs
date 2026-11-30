@@ -5,6 +5,7 @@
 //! singleton, no 198-method interface, and no JavaScript runtime.
 
 pub mod app;
+pub mod backup;
 pub mod collections;
 pub mod config;
 pub mod cron;
@@ -16,6 +17,7 @@ pub mod store;
 pub mod system;
 
 pub use app::{App, AppHooks, Plugin};
+pub use backup::backups_manager;
 pub use config::{Config, ConfigError, parse_http_addr};
 pub use cron::{
     DB_OPTIMIZE_EXPRESSION, DB_OPTIMIZE_JOB, DEFAULT_JOBS, LOGS_CLEANUP_EXPRESSION,

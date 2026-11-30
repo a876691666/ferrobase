@@ -116,11 +116,12 @@ impl CronRuntime {
 
     /// Builds a [`BackupManager`] from the *current* settings snapshot.
     ///
-    /// PocketBase reads `Settings().Meta.AppName` at backup time, so a settings
-    /// rename applies to the next run without re-registering the job.
-    fn backup_manager(&self) -> BackupManager {
-        let app_name = self.settings.load_full().meta.app_name.clone();
-        BackupManager::new(self.data_dir.clone()).with_app_name(app_name)
+    /// PocketBase reads `Settings().Meta.AppName` and
+    /// `Settings().Backups.S3` at backup time, so a rename or an S3 toggle
+    /// applies to the next run without re-registering the job.
+    fn backup_manager(&self) -> Result<BackupManager> {
+        let settings = self.settings.load_full();
+        crate::backup::backups_manager(&self.data_dir, &settings).map_err(crate::Error::Jobs)
     }
 
     /// `__pbAutoBackup__`: creates one `@auto_pb_backup_*` archive and then
@@ -130,7 +131,15 @@ impl CronRuntime {
     /// contract must never surface a panic); retention still runs after a
     /// failed creation, matching `core/backup.go`.
     async fn run_auto_backup(&self) {
-        let manager = self.backup_manager();
+        let manager = match self.backup_manager() {
+            Ok(manager) => manager,
+            Err(error) => {
+                // PocketBase logs "Failed to initialize the backup filesystem"
+                // and skips both the create and the retention step.
+                tracing::error!(%error, "Failed to initialize the backup filesystem");
+                return;
+            }
+        };
         let name = manager.generate_backup_name(AUTO_BACKUP_NAME_PREFIX);
         let aux_path = self.auxiliary_path.clone();
 
