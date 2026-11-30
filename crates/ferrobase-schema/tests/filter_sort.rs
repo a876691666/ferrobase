@@ -31,12 +31,20 @@ fn collections() -> Vec<Collection> {
     let mut posts = Collection::new_base("sort_posts");
     posts.add_field(Field::text("title"));
     posts.add_field(Field::json("data"));
+    posts.add_field(Field::select("labels", ["red", "green", "blue"], 3));
     posts.add_field(Field::relation("author", &authors.id, 1));
     posts.add_field(Field::relation("reviewers", &authors.id, 3));
     posts.add_field(Field::relation("private_author", &private_authors.id, 1));
     posts.prepare_for_save();
 
-    vec![authors, private_authors, posts]
+    let mut comments = Collection::new_base("sort_comments");
+    comments.add_field(Field::text("text"));
+    comments.add_field(Field::number("score"));
+    comments.add_field(Field::relation("post", &posts.id, 1));
+    comments.list_rule = Some(String::new());
+    comments.prepare_for_save();
+
+    vec![authors, private_authors, posts, comments]
 }
 
 fn compiler<'a>(collections: &'a [Collection], base: &'a Collection) -> FilterCompiler<'a> {
@@ -77,6 +85,40 @@ fn dotted_relation_sort_fields_resolve_with_left_joins() {
     assert_eq!(reviewers.sql, "\"sort_posts_reviewers\".\"name\"");
     assert_eq!(reviewers.joins.len(), 2);
     assert!(reviewers.joins[0].table.starts_with("json_each("));
+}
+
+#[test]
+fn multi_value_select_and_back_relation_sort_fields_resolve_like_go() {
+    let collections = collections();
+    let posts = &collections[2];
+
+    // A multi-select is a plain JSON array column: Go orders by its raw text
+    // and registers no join (`finalizeActivePropsProcessing` default branch).
+    let labels = compiler(&collections, posts)
+        .resolve_sort("labels")
+        .expect("multi-select sort field");
+    assert_eq!(labels.sql, "\"sort_posts\".\"labels\"");
+    assert!(labels.joins.is_empty());
+
+    // A back relation joins the referencing collection once. The extra
+    // `DISTINCT` the list query adds for any join is what keeps each base
+    // record on the page exactly once.
+    let back = compiler(&collections, posts)
+        .resolve_sort("sort_comments_via_post.score")
+        .expect("back relation sort field");
+    assert_eq!(back.sql, "\"sort_posts_sort_comments_via_post\".\"score\"");
+    assert_eq!(back.joins.len(), 1);
+    assert_eq!(back.joins[0].alias, "sort_posts_sort_comments_via_post");
+    assert!(back.joins[0].table.contains("sort_comments"));
+    assert!(
+        back.joins[0]
+            .on
+            .contains("\"sort_posts_sort_comments_via_post\".\"post\""),
+        "{}",
+        back.joins[0].on
+    );
+    assert!(back.joins[0].on.contains("\"sort_posts\".\"id\""));
+    assert!(back.joins[0].params.is_empty());
 }
 
 #[test]
