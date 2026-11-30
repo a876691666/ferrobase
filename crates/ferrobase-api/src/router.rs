@@ -1,6 +1,7 @@
 //! Router and M0 endpoints.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
@@ -22,6 +23,20 @@ use crate::error::ApiError;
 /// M0 exposes `/api/health`; the fallback, CORS and security headers match
 /// PocketBase's defaults so the later route groups can be mounted unchanged.
 pub fn router(app: Arc<App>) -> Router {
+    router_with_request_log(app, crate::request_log::LOG_FLUSH_INTERVAL).0
+}
+
+/// Builds the application router and hands back the request-log writer.
+///
+/// The returned [`crate::request_log::RequestLogState`] must be kept alive and
+/// [`crate::request_log::RequestLogState::shutdown`]ed by a long-running server
+/// so the last batch of activity logs is flushed before the process exits —
+/// PocketBase's `OnBootstrapClear` does the same with `handler.WriteAll`.
+/// `flush_interval` replaces the 3s ticker and exists for tests.
+pub fn router_with_request_log(
+    app: Arc<App>,
+    flush_interval: Duration,
+) -> (Router, crate::request_log::RequestLogState) {
     let dev = app.config().dev;
     let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
 
@@ -40,10 +55,12 @@ pub fn router(app: Arc<App>) -> Router {
     let ui = ferrobase_ui::router_with(ui_options);
     // PocketBase's `activityLogger` runs after CORS (preflights are not
     // counted) and before the auth token loader.
-    let request_log = crate::request_log::RequestLogState::start(Arc::clone(&app));
+    let request_log =
+        crate::request_log::RequestLogState::start_with_interval(Arc::clone(&app), flush_interval);
+    let request_log_handle = request_log.clone();
     let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
 
-    Router::new()
+    let router = Router::new()
         .route("/api/health", any(health_dispatch))
         .route("/api/realtime", any(crate::realtime::dispatch))
         .route("/api/oauth2-redirect", any(crate::oauth2_api::redirect))
@@ -196,7 +213,9 @@ pub fn router(app: Arc<App>) -> Router {
         // reproduces that.
         .layer(middleware::from_fn(
             crate::public_static::canonical_path_redirect,
-        ))
+        ));
+
+    (router, request_log_handle)
 }
 
 #[derive(Debug, Serialize)]

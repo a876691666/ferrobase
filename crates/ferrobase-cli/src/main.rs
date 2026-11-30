@@ -460,7 +460,10 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     app.start_cron()?;
 
     let app = Arc::new(app);
-    let router = ferrobase_api::router(Arc::clone(&app));
+    let (router, request_log) = ferrobase_api::router_with_request_log(
+        Arc::clone(&app),
+        ferrobase_api::request_log::LOG_FLUSH_INTERVAL,
+    );
 
     match tls_plan {
         Some(plan) => serve_tls(plan, &data_dir, router).await?,
@@ -480,8 +483,11 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
         }
     }
 
-    // `OnBootstrapClear`/`OnTerminate` stop the ticker before the app is
-    // released.
+    // PocketBase's `OnBootstrapClear` flushes the batch handler (`WriteAll` with
+    // `BlockKey`) before stopping the ticker and releasing the app; do the same
+    // so the last queued activity logs are durable when `stop_cron`/`shutdown`
+    // run.
+    request_log.shutdown().await;
     app.stop_cron();
     if let Ok(mut app) = Arc::try_unwrap(app) {
         app.shutdown();

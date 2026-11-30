@@ -42,7 +42,7 @@ mod s3_mock;
 mod s3_wire_test;
 
 pub use error::ApiError;
-pub use router::router;
+pub use router::{router, router_with_request_log};
 
 /// Content type used by PocketBase for JSON responses (no charset suffix).
 pub const JSON_CONTENT_TYPE: &str = "application/json";
