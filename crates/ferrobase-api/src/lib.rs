@@ -8,6 +8,7 @@
 pub mod apple_secret;
 pub mod auth;
 pub mod auth_api;
+pub mod avatar_download;
 pub mod batch;
 pub mod collections;
 pub mod email_api;

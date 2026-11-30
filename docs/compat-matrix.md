@@ -114,9 +114,11 @@ Known gaps after the M3/M4 waves (all non-blocking for the dashboard):
   emails (verification, reset, email-change, OTP) through the configured SMTP
   or sendmail fallback.
 - **S3** is connectivity-checked only (no signed upload/delete).
-- **OAuth2** user-info mapping is generic (GitHub email fallback only), avatar
-  download into `file` fields is skipped, and provider-specific edge fields are
-  partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
+- **OAuth2** user-info mapping is generic (GitHub email fallback only);
+  avatars are downloaded into mapped `file` fields (10s/10MiB, validated
+  redirects, image-only) and stored as URL strings otherwise; provider-specific
+  edge fields are partial. MFA uses v0.42.3's second-auth-method flow (no TOTP
+  endpoint).
 - **Batch** accepts JSON only (not multipart `@jsonPayload`/file uploads) and
   does not defer realtime broadcasts until commit.
 - **Import** is sequential rather than a single transaction and imported view

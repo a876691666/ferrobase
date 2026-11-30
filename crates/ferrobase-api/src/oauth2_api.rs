@@ -33,9 +33,14 @@
 //!   lives in [`ReqwestOAuth2Client::fetch_user`]. Documented gap: providers
 //!   with deeply nested profiles (for example Kakao's `kakao_account`) are only
 //!   partially mapped.
-//! * **Avatar file download is not implemented.** When the mapped avatar field
-//!   is a `file` field PocketBase downloads the image; Ferrobase skips the
-//!   mapping (the URL is not written to a file field).
+//! * **Avatar file download.** When the mapped avatar field is a `file` field,
+//!   the provider image is downloaded through
+//!   [`crate::avatar_download::safe_file_from_url`] (10s / 10MiB, http(s) only,
+//!   validated redirects) and stored in the field; a failed download is logged
+//!   and the avatar field is omitted, exactly like PocketBase. Non-file mapped
+//!   fields still receive the URL string.
+//! * **Avatar mapping runs on record creation only**, matching PocketBase: the
+//!   existing-record update path does not re-download or overwrite an avatar.
 //! * **`state` is not a CSRF token in the auth endpoint**, exactly like
 //!   PocketBase: it is bound to the realtime subscription client by the redirect
 //!   relay. PKCE is forwarded as the `code_verifier` token-endpoint parameter.
@@ -70,6 +75,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::AuthContext;
 use crate::auth_api::{auth_collection, issue_token, missing_auth_collection};
+use crate::avatar_download::{DownloadedFile, SafeFileError, SafeFileOptions, safe_file_from_url};
 use crate::error::ApiError;
 use crate::records::{create_record_internal, generate_id, now_timestamp, query_one_by_id};
 
@@ -866,6 +872,13 @@ pub(crate) async fn with_oauth2(
         .get::<OAuth2ClientHandle>()
         .cloned()
         .unwrap_or_else(OAuth2ClientHandle::production);
+    // Tests (and embedders) can shrink the avatar download limits; production
+    // uses PocketBase's 10s / 10MiB / no-private-hosts defaults.
+    let avatar_options = request
+        .extensions()
+        .get::<SafeFileOptions>()
+        .cloned()
+        .unwrap_or_default();
 
     let Some(mut body) = read_json(request).await else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
@@ -1019,7 +1032,7 @@ pub(crate) async fn with_oauth2(
 
     let mut is_new = false;
     if record_id.is_empty() {
-        match create_oauth2_record(&app, &collection, &create_data, &user).await {
+        match create_oauth2_record(&app, &collection, &create_data, &user, &avatar_options).await {
             Ok(id) => {
                 record_id = id;
                 is_new = true;
@@ -1165,11 +1178,21 @@ async fn find_auth_record_by_email(
         })
 }
 
+/// A provider avatar that was downloaded and written to the files storage.
+///
+/// Kept so the file can be removed when the follow-up record create fails
+/// (PocketBase runs both steps in a transaction; Ferrobase cleans up manually).
+struct SavedAvatar {
+    record_id: String,
+    filename: String,
+}
+
 async fn create_oauth2_record(
     app: &App,
     collection: &Collection,
     create_data: &Map<String, Value>,
     user: &OAuth2User,
+    avatar_options: &SafeFileOptions,
 ) -> Result<String, ApiError> {
     // Extra check so that a superuser record can never be created through OAuth2.
     if collection.name == "_superusers" {
@@ -1218,18 +1241,33 @@ async fn create_oauth2_record(
     {
         payload.insert(fields.username.clone(), json!(user.username));
     }
+    let mut saved_avatar: Option<SavedAvatar> = None;
     if !fields.avatar_url.is_empty()
         && !payload.contains_key(&fields.avatar_url)
         && !user.avatar_url.is_empty()
     {
         match collection.field(&fields.avatar_url) {
-            // PocketBase downloads the avatar into `file` fields; Ferrobase
-            // deliberately skips that (documented gap).
+            // PocketBase downloads the provider image when the mapped field is
+            // a `file` field (see `record_auth_with_oauth2.go`). A failed
+            // download must never fail the authentication.
             Some(field) if field.field_type == FieldType::File => {
-                tracing::debug!(
-                    field = %fields.avatar_url,
-                    "skipping OAuth2 avatar file download"
-                );
+                match store_avatar_file(
+                    app,
+                    collection,
+                    &mut payload,
+                    field,
+                    &user.avatar_url,
+                    avatar_options,
+                )
+                .await
+                {
+                    Ok(saved) => saved_avatar = Some(saved),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        url = %user.avatar_url,
+                        "Failed to retrieve OAuth2 avatar"
+                    ),
+                }
             }
             Some(_) => {
                 payload.insert(fields.avatar_url.clone(), json!(user.avatar_url));
@@ -1238,7 +1276,15 @@ async fn create_oauth2_record(
         }
     }
 
-    let record = create_record_internal(app, collection, payload).await?;
+    let record = match create_record_internal(app, collection, payload).await {
+        Ok(record) => record,
+        Err(error) => {
+            if let Some(saved) = saved_avatar.as_ref() {
+                cleanup_saved_avatar(app, collection, saved).await;
+            }
+            return Err(error);
+        }
+    };
     let record_id = record
         .get("id")
         .and_then(Value::as_str)
@@ -1262,6 +1308,95 @@ async fn create_oauth2_record(
     }
 
     Ok(record_id)
+}
+
+/// Downloads the provider avatar and stores it in the record's `file` field.
+///
+/// This mirrors PocketBase's `MappedFields.AvatarURL` block:
+///
+/// - the payload field keeps an explicit submitted value (checked by the
+///   caller before reaching this function);
+/// - the file name is `path.Base(url)` normalized by the storage layer, so the
+///   extension is taken from the URL or detected from the image bytes;
+/// - the field's `maxSize`/`mimeTypes` are enforced; a rejected image is a
+///   warning (and the avatar field is omitted), never an auth failure;
+/// - the record id is generated up front when the payload has none, matching
+///   `create_record_internal`, so the file lands in
+///   `storage/<collectionId>/<recordId>/`.
+async fn store_avatar_file(
+    app: &App,
+    collection: &Collection,
+    payload: &mut Map<String, Value>,
+    field: &ferrobase_schema::Field,
+    url: &str,
+    options: &SafeFileOptions,
+) -> Result<SavedAvatar, AvatarStoreError> {
+    let record_id = match payload.get("id").and_then(Value::as_str) {
+        Some(id) => id.to_owned(),
+        None => {
+            let id = generate_id(collection);
+            payload.insert("id".to_owned(), json!(id));
+            id
+        }
+    };
+
+    let downloaded: DownloadedFile = safe_file_from_url(url, options).await?;
+
+    let file_options = field
+        .as_file()
+        .map_err(|_| AvatarStoreError::InvalidField)?;
+    let max_size = if file_options.max_size > 0 {
+        file_options.max_size
+    } else {
+        ferrobase_files::DEFAULT_MAX_FILE_SIZE
+    };
+    let save_options = ferrobase_files::SaveOptions {
+        max_size: Some(max_size),
+        allowed_mime_types: file_options.mime_types.clone().unwrap_or_default(),
+    };
+
+    let storage = ferrobase_files::Storage::local(&app.config().data_dir)
+        .map_err(AvatarStoreError::Storage)?;
+    let stored = storage
+        .save(
+            &collection.id,
+            &record_id,
+            ferrobase_files::Upload::new(downloaded.bytes, downloaded.original_name)
+                .with_content_type(downloaded.content_type),
+            &save_options,
+        )
+        .map_err(AvatarStoreError::Storage)?;
+
+    let value = if file_options.max_select > 1 {
+        json!([stored.name.clone()])
+    } else {
+        json!(stored.name.clone())
+    };
+    payload.insert(field.name.clone(), value);
+
+    Ok(SavedAvatar {
+        record_id,
+        filename: stored.name,
+    })
+}
+
+/// Removes an avatar stored for a record that could not be created.
+async fn cleanup_saved_avatar(app: &App, collection: &Collection, saved: &SavedAvatar) {
+    let Ok(storage) = ferrobase_files::Storage::local(&app.config().data_dir) else {
+        return;
+    };
+    let _ = storage.delete(&collection.id, &saved.record_id, &saved.filename);
+    let _ = storage.delete_empty_record_dir(&collection.id, &saved.record_id);
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AvatarStoreError {
+    #[error(transparent)]
+    Download(#[from] SafeFileError),
+    #[error("the mapped avatar field is not a valid file field")]
+    InvalidField,
+    #[error(transparent)]
+    Storage(#[from] ferrobase_files::StorageError),
 }
 
 /// `oldCanAssignUsername`: only assign the mapped username when the value is
@@ -1459,6 +1594,8 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -1584,8 +1721,10 @@ mod tests {
             email: email.to_owned(),
             name: name.to_owned(),
             username: "oauthuser".to_owned(),
-            avatar_url: "https://example.com/avatar.png".to_owned(),
-            avatar_url_legacy: "https://example.com/avatar.png".to_owned(),
+            // Empty by default: tests must never reach the public network. The
+            // avatar tests below point this at a local mock server.
+            avatar_url: String::new(),
+            avatar_url_legacy: String::new(),
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             ..OAuth2User::default()
@@ -1604,6 +1743,20 @@ mod tests {
         body: &str,
         client: Option<OAuth2ClientHandle>,
     ) -> (StatusCode, Option<Value>, Option<String>) {
+        send_ext(router, method, uri, content_type, body, client, None).await
+    }
+
+    /// Like [`send`], but also injects [`SafeFileOptions`] so avatar download
+    /// tests can talk to a loopback mock server with smaller limits.
+    async fn send_ext(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        content_type: &str,
+        body: &str,
+        client: Option<OAuth2ClientHandle>,
+        avatar_options: Option<SafeFileOptions>,
+    ) -> (StatusCode, Option<Value>, Option<String>) {
         let mut request = HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -1612,6 +1765,9 @@ mod tests {
             .unwrap();
         if let Some(client) = client {
             request.extensions_mut().insert(client);
+        }
+        if let Some(options) = avatar_options {
+            request.extensions_mut().insert(options);
         }
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
@@ -1646,6 +1802,59 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    // -- avatar download helpers -----------------------------------------
+
+    /// 1x1 transparent PNG (same fixture as `ferrobase-files`).
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Serves `router` on an ephemeral loopback port and returns its base URL.
+    async fn spawn_avatar_server(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind avatar server");
+        let address = listener.local_addr().expect("avatar server address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{address}")
+    }
+
+    /// Production-shaped limits, but loopback hosts are allowed for the mock.
+    fn test_avatar_options() -> SafeFileOptions {
+        SafeFileOptions::default().with_private_hosts_allowed(true)
+    }
+
+    async fn avatar_png_response() -> axum::response::Response {
+        ([(header::CONTENT_TYPE, "image/png")], PNG_1X1.to_vec()).into_response()
+    }
+
+    /// Replaces the `avatar` mapping with a new `url` field (`avatarUrl`) to
+    /// exercise the "not a file field" branch.
+    async fn map_avatar_to_url_field(app: &App) {
+        let mut collection = (*app.collection("users").expect("users")).clone();
+        let old = collection.clone();
+        collection.add_field(ferrobase_schema::Field::new(
+            ferrobase_schema::FieldType::Url,
+            "avatarUrl",
+        ));
+        collection
+            .options
+            .as_auth_mut()
+            .expect("auth options")
+            .oauth2
+            .mapped_fields
+            .avatar_url = "avatarUrl".to_owned();
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("add avatarUrl field");
     }
 
     // -- auth-methods -----------------------------------------------------
@@ -2055,6 +2264,482 @@ mod tests {
             }
         }
         assert_eq!(external_auth_count(&app).await, 1);
+    }
+
+    // -- OAuth2 avatar mapping -------------------------------------------
+
+    #[tokio::test]
+    async fn auth_with_oauth2_downloads_avatar_into_file_field() {
+        let base =
+            spawn_avatar_server(axum::Router::new().route("/avatar.png", get(avatar_png_response)))
+                .await;
+
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "avatar@example.com", "Avatar User");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-avatar"),
+            Some(mock_client(&state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("body");
+
+        let filename = body["record"]["avatar"]
+            .as_str()
+            .expect("stored avatar filename");
+        // `path.Base(url)` → normalized `avatar_<random>.png`.
+        assert!(filename.starts_with("avatar_"), "{filename}");
+        assert!(filename.ends_with(".png"), "{filename}");
+        assert!(!filename.contains("http"), "{filename}");
+
+        let collection = app.collection("users").expect("users");
+        let record_id = body["record"]["id"].as_str().expect("record id");
+        let storage = ferrobase_files::Storage::local(&app.config().data_dir).expect("storage");
+        let stored = storage
+            .read(&collection.id, record_id, filename)
+            .expect("stored avatar");
+        assert_eq!(stored.data, PNG_1X1);
+        assert_eq!(stored.content_type, "image/png");
+        assert_eq!(stored.original_name.as_deref(), Some("avatar.png"));
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_avatar_follows_validated_redirect() {
+        let base = spawn_avatar_server(
+            axum::Router::new()
+                .route(
+                    "/redirect",
+                    get(|| async { axum::response::Redirect::temporary("/avatar.png") }),
+                )
+                .route("/avatar.png", get(avatar_png_response)),
+        )
+        .await;
+
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "redirect@example.com", "Redirect User");
+        // PocketBase derives the file name from the *original* URL, so the
+        // stored name is based on "redirect" and the extension is detected
+        // from the image bytes.
+        user.avatar_url = format!("{base}/redirect");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-redirect"),
+            Some(mock_client(&state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let filename = body.expect("body")["record"]["avatar"]
+            .as_str()
+            .expect("avatar filename")
+            .to_owned();
+        assert!(filename.starts_with("redirect_"), "{filename}");
+        assert!(filename.ends_with(".png"), "{filename}");
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_skips_non_image_avatar() {
+        let base = spawn_avatar_server(axum::Router::new().route(
+            "/avatar.png",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    b"<html>not an image</html>".to_vec(),
+                )
+            }),
+        ))
+        .await;
+
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "nonimage@example.com", "Non Image");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-nonimage"),
+            Some(mock_client(&state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "auth must not fail: {body:?}");
+        let avatar = &body.expect("body")["record"]["avatar"];
+        assert!(
+            avatar.is_null() || avatar.as_str().is_some_and(str::is_empty),
+            "{avatar:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_skips_too_large_avatar() {
+        let base = spawn_avatar_server(axum::Router::new().route(
+            "/avatar.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], vec![0u8; 4096]) }),
+        ))
+        .await;
+
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "large@example.com", "Large Avatar");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-large"),
+            Some(mock_client(&state)),
+            Some(test_avatar_options().with_max_bytes(1024)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "auth must not fail: {body:?}");
+        let avatar = &body.expect("body")["record"]["avatar"];
+        assert!(
+            avatar.is_null() || avatar.as_str().is_some_and(str::is_empty),
+            "{avatar:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_skips_timed_out_avatar() {
+        let base = spawn_avatar_server(axum::Router::new().route(
+            "/avatar.png",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                avatar_png_response().await
+            }),
+        ))
+        .await;
+
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "timeout@example.com", "Timeout Avatar");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let started = tokio::time::Instant::now();
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-timeout"),
+            Some(mock_client(&state)),
+            Some(test_avatar_options().with_timeout(Duration::from_millis(100))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "auth must not fail: {body:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "download should be cancelled by the timeout"
+        );
+        let avatar = &body.expect("body")["record"]["avatar"];
+        assert!(
+            avatar.is_null() || avatar.as_str().is_some_and(str::is_empty),
+            "{avatar:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_explicit_avatar_value_wins_over_download() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let route_hits = Arc::clone(&hits);
+        let base = spawn_avatar_server(axum::Router::new().route(
+            "/avatar.png",
+            get(move || {
+                let route_hits = Arc::clone(&route_hits);
+                async move {
+                    route_hits.fetch_add(1, Ordering::Relaxed);
+                    avatar_png_response().await
+                }
+            }),
+        ))
+        .await;
+
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "explicit@example.com", "Explicit Avatar");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let request_body = json!({
+            "provider": "github",
+            "code": "code-explicit",
+            "codeVerifier": "verifier-123",
+            "redirectURL": "https://app.example.com/api/oauth2-redirect",
+            "createData": {"avatar": "submitted.png"},
+        })
+        .to_string();
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &request_body,
+            Some(mock_client(&state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("body");
+        assert_eq!(body["record"]["avatar"], json!("submitted.png"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "no download expected");
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_removes_avatar_when_record_create_fails() {
+        let base =
+            spawn_avatar_server(axum::Router::new().route("/avatar.png", get(avatar_png_response)))
+                .await;
+
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        let mut user = oauth_user("42", "cleanup@example.com", "Cleanup Avatar");
+        user.avatar_url = format!("{base}/avatar.png");
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        // An explicit invalid email keeps the provider email from being used
+        // and makes the record validation fail *after* the avatar was stored.
+        let request_body = json!({
+            "provider": "github",
+            "code": "code-cleanup",
+            "codeVerifier": "verifier-123",
+            "redirectURL": "https://app.example.com/api/oauth2-redirect",
+            "createData": {"email": "not-an-email"},
+        })
+        .to_string();
+        let (status, body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &request_body,
+            Some(mock_client(&state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+
+        let collection = app.collection("users").expect("users");
+        let record_dirs = app.config().data_dir.join("storage").join(&collection.id);
+        let leftovers: Vec<_> = match std::fs::read_dir(&record_dirs) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read storage dir: {error}"),
+        };
+        assert!(
+            leftovers.is_empty(),
+            "avatar file should be cleaned up: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_keeps_url_for_non_file_avatar_field() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        map_avatar_to_url_field(&app).await;
+
+        let mut user = oauth_user("42", "urlfield@example.com", "URL Avatar");
+        user.avatar_url = "https://avatars.example.com/u/42.png".to_owned();
+        user.avatar_url_legacy = user.avatar_url.clone();
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(user),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-urlfield"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("body");
+        assert_eq!(
+            body["record"]["avatarUrl"],
+            json!("https://avatars.example.com/u/42.png")
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_with_oauth2_existing_record_update_keeps_avatar() {
+        let new_hits = Arc::new(AtomicU64::new(0));
+        let route_hits = Arc::clone(&new_hits);
+        let base = spawn_avatar_server(
+            axum::Router::new()
+                .route("/avatar.png", get(avatar_png_response))
+                .route(
+                    "/new.png",
+                    get(move || {
+                        let route_hits = Arc::clone(&route_hits);
+                        async move {
+                            route_hits.fetch_add(1, Ordering::Relaxed);
+                            avatar_png_response().await
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let (app, router) = test_app("users", vec![github_config()]).await;
+
+        let mut first_user = oauth_user("42", "first@example.com", "First User");
+        first_user.avatar_url = format!("{base}/avatar.png");
+        first_user.avatar_url_legacy = first_user.avatar_url.clone();
+        let first_state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(first_user),
+            ..MockState::default()
+        });
+        let (status, first_body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-first"),
+            Some(mock_client(&first_state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first_body:?}");
+        let first_body = first_body.expect("body");
+        let record_id = first_body["record"]["id"]
+            .as_str()
+            .expect("record id")
+            .to_owned();
+        let avatar = first_body["record"]["avatar"]
+            .as_str()
+            .expect("avatar filename")
+            .to_owned();
+        assert!(avatar.starts_with("avatar_"), "{avatar}");
+
+        // Force the existing-record path: unverified with an empty email.
+        let id = record_id.clone();
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    "UPDATE users SET email = '', verified = 0 WHERE id = ?1",
+                    [id],
+                )
+            })
+            .await
+            .expect("unverify record");
+
+        let mut second_user = oauth_user("42", "restored@example.com", "Restored User");
+        second_user.avatar_url = format!("{base}/new.png");
+        second_user.avatar_url_legacy = second_user.avatar_url.clone();
+        let second_state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(second_user),
+            ..MockState::default()
+        });
+        let (status, second_body, _) = send_ext(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-second"),
+            Some(mock_client(&second_state)),
+            Some(test_avatar_options()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second_body:?}");
+        let second_body = second_body.expect("body");
+        assert_eq!(second_body["meta"]["isNew"], json!(false));
+        assert_eq!(second_body["record"]["id"], json!(record_id));
+        assert_eq!(
+            second_body["record"]["email"],
+            json!("restored@example.com")
+        );
+        // PocketBase only maps the avatar on record creation, so the existing
+        // file is neither replaced nor re-downloaded.
+        assert_eq!(second_body["record"]["avatar"], json!(avatar));
+        assert_eq!(new_hits.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
