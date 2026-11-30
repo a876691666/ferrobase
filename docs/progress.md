@@ -29,3 +29,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Collections/system tables + settings/collections API (M1 wave 2).
 - 8 lane reports: filter, schema, auth, realtime, files, jobs, UI (done),
   differential harness.
+
+## 2026-11-30 — Lane 3 (auth) + Lane 8 (harness)
+
+- Auth primitives: HS256 JWT with PocketBase's exact 5 token types/claims, bcrypt
+  `$2a$10$`, OTP/MFA, 32 OAuth2 providers, PKCE/state, file tokens. Go
+  cross-checks: Rust hash verifies in Go bcrypt; Rust JWT parses in PocketBase.
+  84 tests pass; clippy clean. Commit `6352508`.
+- Differential harness: `./scripts/compat/oracle.sh` builds/starts Go + Rust on
+  isolated dirs, compares 7 cases, supports goldens/xfail/offline mode.
+- Integration fix: unsupported methods (e.g. `POST /api/health`) now return
+  PocketBase's 404 envelope instead of axum's 405 + `Allow`; the xfail marker was
+  removed and the harness reports **7/7 pass**. Commit `273b695`.

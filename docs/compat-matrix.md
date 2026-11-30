@@ -52,6 +52,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `_params` DDL | exact | exact (whitespace/backtick differences only) | ✅ |
 | `_collections` DDL + index | exact | exact | ✅ |
 | `_migrations` DDL | exact | exact | ✅ |
+| `POST /api/health` | `404` resource envelope | `404` resource envelope | ✅ |
 | `GET /_/` (admin index) | `200`, 656-byte HTML | `200`, 656-byte HTML | ✅ byte-identical |
 | `GET /_` | `307` → `/_/`, 39-byte body | `307` → `/_/`, 39-byte body | ✅ byte-identical |
 | `GET /_/libs/shablon/shablon.iife.js` | `200` · 8007 bytes `text/javascript` | same | ✅ |
@@ -90,7 +91,7 @@ Known **expected** differences at M0/M1:
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
-| Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 |
+| Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
 | Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
