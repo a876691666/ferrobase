@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use ferrobase_files::{META_ORIGINAL_FILENAME, ObjectStore, S3Config, S3ObjectStore, WriteOptions};
+use ferrobase_files::{
+    META_ORIGINAL_FILENAME, ObjectStore, S3Config, S3ObjectStore, StorageError, WriteOptions,
+};
 
 use crate::datetime;
 use crate::error::{JobsError, Result};
@@ -199,6 +201,26 @@ impl BackupFilesystem {
         }
     }
 
+    /// Downloads a backup archive to `destination` without buffering it in
+    /// memory, aborting the transfer once it would exceed `max_bytes`.
+    ///
+    /// Local backups are copied (the stored archive is left untouched). For S3
+    /// the body is streamed from `GET Object` into `destination`; a partial
+    /// file is removed on every failure path. `max_bytes == 0` means "no
+    /// limit" (matching [`super::RestoreOptions::max_download_bytes`]).
+    pub fn download_to_bounded(
+        &self,
+        key: &str,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<BackupFileInfo> {
+        validate_backup_key(key)?;
+        match self {
+            Self::Local(local) => local.copy_to(key, destination),
+            Self::S3(s3) => s3.download_to_bounded(key, destination, max_bytes),
+        }
+    }
+
     /// Deletes a backup.
     ///
     /// Local missing keys return [`JobsError::BackupNotFound`]; S3 deletes are
@@ -304,6 +326,23 @@ impl LocalBackupFilesystem {
         fs::remove_file(path)?;
         Ok(())
     }
+
+    /// Copies (not moves) an archive out of the backups directory.
+    fn copy_to(&self, key: &str, destination: &Path) -> Result<BackupFileInfo> {
+        let path = self.root.join(key);
+        if !path.is_file() {
+            return Err(JobsError::BackupNotFound(key.to_owned()));
+        }
+        let info = self.stat(key)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(error) = fs::copy(&path, destination) {
+            let _ = fs::remove_file(destination);
+            return Err(error.into());
+        }
+        Ok(info)
+    }
 }
 
 /// Backups stored at the root of an S3-compatible bucket.
@@ -387,6 +426,38 @@ impl S3BackupFilesystem {
         }
         fs::write(destination, &data)?;
         self.stat(key)
+    }
+
+    /// Streams an S3 object into `destination`, removing the partial file on
+    /// every failure path.
+    fn download_to_bounded(
+        &self,
+        key: &str,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<BackupFileInfo> {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let limit = if max_bytes == 0 { u64::MAX } else { max_bytes };
+        let file = fs::File::create(destination)?;
+        let attributes = match self.store.read_to_writer(key, file, limit) {
+            Ok(attributes) => attributes,
+            Err(error) => {
+                let _ = fs::remove_file(destination);
+                return Err(match error {
+                    StorageError::NotFound(_) => JobsError::BackupNotFound(key.to_owned()),
+                    error => JobsError::storage(error),
+                });
+            }
+        };
+
+        Ok(BackupFileInfo {
+            modified: modified_or_now(attributes.modified),
+            key: key.to_owned(),
+            size: attributes.size,
+        })
     }
 
     fn delete(&self, key: &str) -> Result<()> {

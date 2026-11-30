@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ferrobase_jobs::JobsError;
-use ferrobase_jobs::backup::{AUTO_BACKUP_NAME_PREFIX, BackupManager, S3BackupConfig};
+use ferrobase_jobs::backup::{
+    AUTO_BACKUP_NAME_PREFIX, BackupActivity, BackupManager, RestoreOptions, S3BackupConfig,
+};
 use tempfile::TempDir;
 
 const BUCKET: &str = "test-bucket";
@@ -64,6 +66,7 @@ struct MockS3 {
     objects: Arc<Mutex<BTreeMap<String, Object>>>,
     requests: Arc<Mutex<Vec<Request>>>,
     fail: Arc<AtomicBool>,
+    fail_gets: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -86,11 +89,13 @@ impl MockS3 {
         let objects = Arc::new(Mutex::new(BTreeMap::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let fail = Arc::new(AtomicBool::new(false));
+        let fail_gets = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_objects = Arc::clone(&objects);
         let thread_requests = Arc::clone(&requests);
         let thread_fail = Arc::clone(&fail);
+        let thread_fail_gets = Arc::clone(&fail_gets);
         let thread_stop = Arc::clone(&stop);
 
         let handle = std::thread::spawn(move || {
@@ -101,11 +106,12 @@ impl MockS3 {
                         let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
                         if let Some(request) = read_request(&mut socket) {
                             let failed = thread_fail.load(Ordering::Relaxed);
+                            let fail_get = thread_fail_gets.load(Ordering::Relaxed);
                             thread_requests.lock().unwrap().push(request.clone());
                             let response = if failed {
                                 error_response(500, "InternalError", "boom")
                             } else {
-                                route(&request, &thread_objects)
+                                route(&request, &thread_objects, fail_get)
                             };
                             write_response(&mut socket, response);
                         }
@@ -123,6 +129,7 @@ impl MockS3 {
             objects,
             requests,
             fail,
+            fail_gets,
             stop,
             handle: Some(handle),
         }
@@ -141,6 +148,13 @@ impl MockS3 {
 
     fn fail_requests(&self) {
         self.fail.store(true, Ordering::Relaxed);
+    }
+
+    /// Fails only `GET Object` (downloads); `HEAD`/listing keep working so the
+    /// existence check succeeds and the failure happens in the background
+    /// download, like a real S3 outage mid-restore.
+    fn fail_gets(&self) {
+        self.fail_gets.store(true, Ordering::Relaxed);
     }
 
     fn put(&self, key: &str, data: &[u8], modified: SystemTime) {
@@ -276,7 +290,11 @@ fn error_response(status: u16, code: &str, message: &str) -> Response {
     )])
 }
 
-fn route(request: &Request, objects: &Arc<Mutex<BTreeMap<String, Object>>>) -> Response {
+fn route(
+    request: &Request,
+    objects: &Arc<Mutex<BTreeMap<String, Object>>>,
+    fail_get_objects: bool,
+) -> Response {
     let path = request.path();
     let bucket_path = format!("/{BUCKET}");
 
@@ -342,6 +360,9 @@ fn route(request: &Request, objects: &Arc<Mutex<BTreeMap<String, Object>>>) -> R
             )])
         }
         "GET" | "HEAD" => {
+            if fail_get_objects && request.method == "GET" {
+                return error_response(500, "InternalError", "download failed");
+            }
             let Some(object) = objects.lock().unwrap().get(&key).cloned() else {
                 return error_response(404, "NoSuchKey", "missing key");
             };
@@ -422,6 +443,19 @@ fn zip_entry_names(data: &[u8]) -> Vec<String> {
 
 fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn temp_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+fn has_prefix(names: &[String], prefix: &str) -> bool {
+    names.iter().any(|name| name.starts_with(prefix))
 }
 
 // ---------------------------------------------------------------------------
@@ -636,28 +670,202 @@ fn s3_failures_are_reported_as_storage_errors() {
 }
 
 #[test]
-fn s3_restore_is_rejected_with_a_documented_gap() {
+fn s3_restore_downloads_then_swaps_the_data_directory() {
     let temp = sample_data_dir();
     let server = MockS3::start();
     let manager = manager(temp.path(), &server);
-    server.put("old.zip", b"zip", at(1_767_225_600));
 
-    let error = manager.restore("old.zip").unwrap_err();
+    manager.create(Some("t1.zip")).unwrap();
+    assert!(server.object("t1.zip").is_some());
+
+    // Mutate the live data directory after the backup was taken.
+    std::fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+    std::fs::write(temp.path().join("storage/new.txt"), b"new").unwrap();
+    std::fs::remove_file(temp.path().join("storage/abc123/photo.png")).unwrap();
+
+    let report = manager.restore("t1.zip").unwrap();
+    assert_eq!(report.backup, "t1.zip");
+    assert!(
+        report.files_restored >= 2,
+        "files: {}",
+        report.files_restored
+    );
+
+    // The archive content replaced the live files.
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"sqlite-ish"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("storage/abc123/photo.png")).unwrap(),
+        b"png-bytes"
+    );
+    assert!(!temp.path().join("storage/new.txt").exists());
+
+    // The previous state is kept for rollback and the S3 archive is untouched.
+    let old_data_dir = report.old_data_dir.expect("old data dir");
+    assert_eq!(
+        std::fs::read(old_data_dir.join("data.db")).unwrap(),
+        b"mutated"
+    );
+    assert!(server.object("t1.zip").is_some());
+
+    // The streamed temporary archive was removed on success.
+    let leftovers = temp_names(&manager.temp_dir());
+    assert!(
+        has_prefix(&leftovers, "old_pb_data_"),
+        "missing rollback dir: {leftovers:?}"
+    );
+    assert!(
+        !has_prefix(&leftovers, "pb_restore_zip_"),
+        "temporary archive not removed: {leftovers:?}"
+    );
+
+    // The archive was fetched with `GET Object` from the bucket root.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.method == "GET"
+                && request.path() == format!("/{BUCKET}/t1.zip")),
+        "no GET Object request recorded"
+    );
+
+    // Local managers keep the local restore path.
+    let local = BackupManager::new(temp.path());
+    assert!(matches!(
+        local.restore("missing.zip"),
+        Err(JobsError::BackupNotFound(_))
+    ));
+}
+
+#[test]
+fn s3_restore_missing_key_uses_s3_stat_and_validates_like_list_delete() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let manager = manager(temp.path(), &server);
+
+    // A missing S3 object is BackupNotFound (the API turns it into Go's 400).
+    assert!(matches!(
+        manager.restore("missing.zip"),
+        Err(JobsError::BackupNotFound(key)) if key == "missing.zip"
+    ));
+
+    // Traversal keys are rejected by the same validator list/delete use,
+    // before any S3 request or local path is touched.
+    for invalid in ["../evil.zip", "sub/a.zip", "a\\b.zip", ".."] {
+        assert!(matches!(
+            manager.restore(invalid),
+            Err(JobsError::InvalidBackupName(_, _))
+        ));
+        assert!(!manager.exists(invalid));
+    }
+
+    // No temp download directory/file was created for any failure above.
+    assert!(!manager.temp_dir().exists());
+    assert_eq!(server.keys(), Vec::<String>::new());
+}
+
+#[test]
+fn s3_restore_download_failure_keeps_live_data_and_cleans_up() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let manager = manager(temp.path(), &server);
+    manager.create(Some("t1.zip")).unwrap();
+
+    // The existence check (HEAD) still succeeds, but the archive download
+    // fails: exactly the case the API must turn into a background error.
+    std::fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+    server.fail_gets();
+
+    let error = manager.restore("t1.zip").unwrap_err();
+    assert!(
+        matches!(error, JobsError::BackupStorage(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(error.kind(), "backup_storage");
+
+    // Nothing was moved: the live data directory is intact.
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"mutated"
+    );
+    assert!(
+        temp.path().join("storage/abc123/photo.png").is_file(),
+        "live files must not be touched by a failed download"
+    );
+
+    let leftovers = temp_names(&manager.temp_dir());
+    assert!(
+        !has_prefix(&leftovers, "pb_restore_zip_"),
+        "partial archive not removed: {leftovers:?}"
+    );
+    assert!(
+        !has_prefix(&leftovers, "old_pb_data_"),
+        "the data directory was swapped despite the download failure: {leftovers:?}"
+    );
+}
+
+#[test]
+fn s3_restore_rejects_an_archive_above_the_download_limit() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let manager = manager(temp.path(), &server);
+    manager.create(Some("t1.zip")).unwrap();
+
+    let options = RestoreOptions {
+        max_download_bytes: 16,
+        ..RestoreOptions::default()
+    };
+    let error = manager.restore_with("t1.zip", &options).unwrap_err();
     assert!(
         matches!(error, JobsError::BackupStorage(_)),
         "unexpected error: {error:?}"
     );
     assert!(
-        error.to_string().contains("not supported"),
+        error.to_string().contains("exceeds"),
         "unexpected message: {error}"
     );
 
-    // Local backups keep the existing restore behavior.
-    let local = BackupManager::new(temp.path());
+    // The live data and its files are untouched; no temp archive was created.
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"sqlite-ish"
+    );
+    assert!(temp_names(&manager.temp_dir()).is_empty());
+}
+
+#[test]
+fn s3_restore_respects_the_shared_operation_slot() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let activity = BackupActivity::new();
+    let api = BackupManager::new(temp.path())
+        .with_activity(activity.clone())
+        .with_s3(server.config())
+        .expect("s3 backup manager");
+    let cron = BackupManager::new(temp.path()).with_activity(activity);
+
+    api.create(Some("t1.zip")).unwrap();
+
+    let guard = api.begin_operation("t1.zip").unwrap();
+    assert_eq!(cron.active_operation().as_deref(), Some("t1.zip"));
     assert!(matches!(
-        local.restore("old.zip"),
-        Err(JobsError::BackupNotFound(_))
+        cron.restore("t1.zip"),
+        Err(JobsError::Busy(name)) if name == "t1.zip"
     ));
+
+    // `restore_reserved` uses the slot the API already reserved.
+    std::fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+    let report = api.restore_reserved("t1.zip").unwrap();
+    assert_eq!(report.backup, "t1.zip");
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"sqlite-ish"
+    );
+
+    drop(guard);
+    assert!(cron.active_operation().is_none());
 }
 
 #[test]

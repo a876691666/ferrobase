@@ -657,6 +657,43 @@ impl S3ObjectStore {
         self.client.as_ref()
     }
 
+    /// Streams `key` into `writer` without buffering the object in memory.
+    ///
+    /// Returns the object attributes. A missing key is
+    /// [`StorageError::NotFound`]. The transfer is aborted with a backend
+    /// error as soon as it would exceed `max_bytes`; the writer then holds at
+    /// most `max_bytes` of partial data, which the caller must remove when
+    /// `writer` is a file.
+    pub fn read_to_writer<W>(
+        &self,
+        key: &str,
+        writer: W,
+        max_bytes: u64,
+    ) -> Result<ObjectAttributes>
+    where
+        W: std::io::Write + Send + 'static,
+    {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let request_key = key.to_owned();
+        match Self::run(async move {
+            client
+                .get_object_to_writer(&request_key, writer, max_bytes)
+                .await
+        }) {
+            Ok(Some(head)) => Ok(ObjectAttributes {
+                content_type: effective_content_type(&head.content_type),
+                key: key.to_owned(),
+                size: head.size,
+                modified: head.modified,
+                metadata: head.metadata,
+            }),
+            Ok(None) => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) => Err(backend_error(error)),
+        }
+    }
+
     fn run<T, F>(future: F) -> std::result::Result<T, S3Error>
     where
         T: Send + 'static,

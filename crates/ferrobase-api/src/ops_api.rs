@@ -388,9 +388,14 @@ const VALIDATION_ERROR: &str = "An error occurred while validating the submitted
 
 /// Builds the backups filesystem for the current settings
 /// (`settings.backups.s3` or `pb_data/backups`).
+///
+/// The manager shares the app's process-wide backup/restore slot, so list,
+/// create, upload, delete, restore and `__pbAutoBackup__` cannot overlap
+/// (PocketBase's `StoreKeyActiveBackup`).
 fn backups_manager(app: &App) -> Result<BackupManager, JobsError> {
     let settings = app.settings();
     ferrobase_core::backups_manager(&app.config().data_dir, settings.as_ref())
+        .map(|manager| manager.with_activity(app.backups().activity().clone()))
 }
 
 fn manager_or_error(app: &App, status: StatusCode) -> Result<BackupManager, ApiError> {
@@ -455,9 +460,10 @@ const MISSING_BACKUP_MESSAGE: &str = "Missing or invalid backup file.";
 /// 2. wait [`RESTORE_RESPONSE_GRACE`] so the `204` reaches the client;
 /// 3. stop the cron ticker and close the SQLite writer/read pool
 ///    ([`App::quiesce_for_restore`]);
-/// 4. run the two-phase `pb_data` swap from `ferrobase-jobs` (extract to
-///    `.pb_temp_to_delete`, move the old content aside, move the extracted
-///    content in, revert on failure);
+/// 4. run the restore from `ferrobase-jobs`: for an S3 backups filesystem the
+///    archive is streamed into a temporary file inside `.pb_temp_to_delete`
+///    first, then extracted, the old content is moved aside and the extracted
+///    content moved in (reverting on failure);
 /// 5. re-execute the server binary with the same arguments and environment
 ///    (`core/backup_restore.go`'s `App.Restart`). The new process bootstraps
 ///    from the restored directory and removes the temporary old-data folder.
@@ -496,16 +502,17 @@ pub(crate) async fn backup_restore(
         return ApiError::bad_request("Restore is not supported on Windows.").into_response();
     }
 
-    let manager = app
-        .backups()
-        .clone()
-        .with_app_name(app.settings().meta.app_name.clone());
-
-    // Go checks the active operation before the file existence, so a busy
-    // instance answers `400` even for a missing key.
-    if manager.active_operation().is_some() {
+    // Go checks the active operation before loading the backups filesystem and
+    // before the file existence check, so a busy instance answers `400` even
+    // for a missing key or a broken S3 configuration.
+    if app.backups().active_operation().is_some() {
         return ApiError::bad_request(BUSY_MESSAGE).into_response();
     }
+
+    let manager = match manager_or_error(&app, StatusCode::INTERNAL_SERVER_ERROR) {
+        Ok(manager) => manager,
+        Err(error) => return error.into_response(),
+    };
 
     // Reserve the slot before replying so two concurrent restores cannot both
     // receive `204` (Go has a race there: both pass the `Store().Has` check and
@@ -536,16 +543,28 @@ pub(crate) async fn backup_restore(
         tracing::info!(backup = %key, "live backup restore started; quiescing the process");
         restore_app.quiesce_for_restore().await;
 
-        let outcome = match manager.restore_reserved(&key) {
-            Ok(report) => RestoreOutcome::Restored(report),
-            Err(error) => {
-                tracing::error!(backup = %key, %error, "live backup restore failed");
-                RestoreOutcome::Failed {
-                    backup: key.clone(),
-                    error: error.to_string(),
+        // The S3 download and the archive extraction are blocking file/HTTP work;
+        // keep them off the async workers (Go does the same in a goroutine).
+        let restore_key = key.clone();
+        let outcome =
+            match tokio::task::spawn_blocking(move || manager.restore_reserved(&restore_key)).await
+            {
+                Ok(Ok(report)) => RestoreOutcome::Restored(report),
+                Ok(Err(error)) => {
+                    tracing::error!(backup = %key, %error, "live backup restore failed");
+                    RestoreOutcome::Failed {
+                        backup: key.clone(),
+                        error: error.to_string(),
+                    }
                 }
-            }
-        };
+                Err(error) => {
+                    tracing::error!(backup = %key, %error, "live backup restore task failed");
+                    RestoreOutcome::Failed {
+                        backup: key.clone(),
+                        error: error.to_string(),
+                    }
+                }
+            };
 
         restore_app.restart_after_restore(&outcome);
     });
@@ -849,6 +868,7 @@ mod tests {
         objects: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, S3Object>>>,
         requests: std::sync::Arc<std::sync::Mutex<Vec<S3Request>>>,
         fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fail_downloads: std::sync::Arc<std::sync::atomic::AtomicBool>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -874,11 +894,13 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_downloads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             let thread_objects = std::sync::Arc::clone(&objects);
             let thread_requests = std::sync::Arc::clone(&requests);
             let thread_fail = std::sync::Arc::clone(&fail);
+            let thread_fail_downloads = std::sync::Arc::clone(&fail_downloads);
             let thread_stop = std::sync::Arc::clone(&stop);
 
             let handle = std::thread::spawn(move || {
@@ -949,6 +971,7 @@ mod tests {
                             thread_requests.lock().unwrap().push(request.clone());
 
                             let failed = thread_fail.load(Ordering::Relaxed);
+                            let fail_download = thread_fail_downloads.load(Ordering::Relaxed);
                             let (status, extra_headers, response_body) = if failed {
                                 (
                                     500,
@@ -957,7 +980,7 @@ mod tests {
                                         .to_vec(),
                                 )
                             } else {
-                                route_s3_request(&request, &thread_objects)
+                                route_s3_request(&request, &thread_objects, fail_download)
                             };
 
                             let mut response = format!(
@@ -985,6 +1008,7 @@ mod tests {
                 objects,
                 requests,
                 fail,
+                fail_downloads,
                 stop,
                 handle: Some(handle),
             }
@@ -1004,6 +1028,12 @@ mod tests {
 
         fn fail_requests(&self) {
             self.fail.store(true, Ordering::Relaxed);
+        }
+
+        /// Fails only `GET Object` so the restore's existence check (`HEAD`)
+        /// succeeds and the download fails in the background.
+        fn fail_downloads(&self) {
+            self.fail_downloads.store(true, Ordering::Relaxed);
         }
 
         fn put(&self, key: &str, data: &[u8], modified: std::time::SystemTime) {
@@ -1033,6 +1063,7 @@ mod tests {
     fn route_s3_request(
         request: &S3Request,
         objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, S3Object>>>,
+        fail_downloads: bool,
     ) -> (u16, Vec<(String, String)>, Vec<u8>) {
         let path = request.path();
         let bucket_path = "/test-bucket";
@@ -1081,6 +1112,14 @@ mod tests {
                 (200, Vec::new(), body.into_bytes())
             }
             "GET" | "HEAD" => {
+                if fail_downloads && request.method == "GET" {
+                    return (
+                        500,
+                        Vec::new(),
+                        b"<Error><Code>InternalError</Code><Message>download failed</Message></Error>"
+                            .to_vec(),
+                    );
+                }
                 let Some(object) = objects.lock().unwrap().get(&key).cloned() else {
                     return (
                         404,
@@ -1465,5 +1504,252 @@ mod tests {
             message.starts_with("Failed to retrieve backup items. Raw error: \n"),
             "{message}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Backup restore (S3 download-then-restore + local swap)
+    // -----------------------------------------------------------------
+
+    fn dir_names(path: &std::path::Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect()
+    }
+
+    type RecordedOutcome = std::sync::Arc<std::sync::Mutex<Option<ferrobase_core::RestoreOutcome>>>;
+
+    fn recording_restart() -> (ferrobase_core::RestartHandler, RecordedOutcome) {
+        let outcome: RecordedOutcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorded = std::sync::Arc::clone(&outcome);
+        let handler: ferrobase_core::RestartHandler =
+            std::sync::Arc::new(move |value: &ferrobase_core::RestoreOutcome| {
+                *recorded.lock().unwrap() = Some(value.clone());
+            });
+        (handler, outcome)
+    }
+
+    async fn wait_for_restore(outcome: &RecordedOutcome) -> ferrobase_core::RestoreOutcome {
+        for _ in 0..800 {
+            if let Some(value) = outcome.lock().unwrap().clone() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the backup restore did not finish");
+    }
+
+    async fn create_s3_backup(router: &Router, token: &str, name: &str) {
+        let (status, _, _) = send_body(
+            router,
+            Method::POST,
+            "/api/backups",
+            token,
+            "application/json",
+            format!(r#"{{"name":"{name}"}}"#).into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn backups_restore_s3_downloads_archive_and_swaps_pb_data() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+        create_s3_backup(&router, &token, "restore_me.zip").await;
+        assert!(server.object("restore_me.zip").is_some());
+
+        let (handler, outcome) = recording_restart();
+        app.set_restart_handler(handler);
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/restore_me.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        let outcome = wait_for_restore(&outcome).await;
+        match &outcome {
+            ferrobase_core::RestoreOutcome::Restored(report) => {
+                assert_eq!(report.backup, "restore_me.zip");
+                assert!(
+                    report.files_restored >= 1,
+                    "files: {}",
+                    report.files_restored
+                );
+            }
+            other => panic!("expected a restored outcome, got {other:?}"),
+        }
+
+        // The archive was streamed from the bucket root with `GET Object`.
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.method == "GET"
+                    && request.path() == "/test-bucket/restore_me.zip"),
+            "missing GET Object request"
+        );
+
+        let data_dir = app.config().data_dir.clone();
+        assert!(
+            data_dir.join("data.db").is_file(),
+            "the restored data.db is missing"
+        );
+        let leftovers = dir_names(&data_dir.join(".pb_temp_to_delete"));
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("pb_restore_zip_")),
+            "temporary archive not removed: {leftovers:?}"
+        );
+        assert!(
+            leftovers
+                .iter()
+                .any(|name| name.starts_with("old_pb_data_")),
+            "rollback copy missing: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backups_restore_s3_missing_key_answers_go_400() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+
+        // A same-named file in the local backups directory must not satisfy an
+        // S3-backed restore: existence uses `HEAD Object`, not a local path.
+        let local_dir = app.config().data_dir.join("backups");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("local_only.zip"), empty_zip()).unwrap();
+
+        for key in ["missing.zip", "local_only.zip"] {
+            let (status, body) = send(
+                &router,
+                Method::POST,
+                &format!("/api/backups/{key}/restore"),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "status": 400,
+                    "message": "Missing or invalid backup file.",
+                    "data": {},
+                }),
+                "{key}"
+            );
+        }
+        assert!(app.backups().active_operation().is_none());
+    }
+
+    #[tokio::test]
+    async fn backups_restore_s3_download_failure_keeps_old_data() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+        create_s3_backup(&router, &token, "restore_fail.zip").await;
+
+        // A file that is not part of the backup proves the data directory was
+        // never swapped by the failed restore.
+        let data_dir = app.config().data_dir.clone();
+        std::fs::write(data_dir.join("sentinel.txt"), b"old-data").unwrap();
+
+        server.fail_downloads();
+        let (handler, outcome) = recording_restart();
+        app.set_restart_handler(handler);
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/backups/restore_fail.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let outcome = wait_for_restore(&outcome).await;
+        match outcome {
+            ferrobase_core::RestoreOutcome::Failed { backup, error } => {
+                assert_eq!(backup, "restore_fail.zip");
+                assert!(
+                    error.contains("download failed") || error.contains("500"),
+                    "unexpected error: {error}"
+                );
+            }
+            other => panic!("expected a failed outcome, got {other:?}"),
+        }
+
+        // The background failure is not destructive: old data and files stay,
+        // and no leftover download/rollback directory remains.
+        assert_eq!(
+            std::fs::read(data_dir.join("sentinel.txt")).unwrap(),
+            b"old-data"
+        );
+        assert!(data_dir.join("data.db").is_file());
+        let leftovers = dir_names(&data_dir.join(".pb_temp_to_delete"));
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("pb_restore_zip_")),
+            "partial archive not removed: {leftovers:?}"
+        );
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("old_pb_data_")),
+            "the data directory was swapped despite the download failure: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backups_restore_busy_slot_answers_go_400() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+
+        // The busy check runs before the existence check, like Go; the key is
+        // not even present in the bucket.
+        let guard = app.backups().begin_operation("in-flight.zip").unwrap();
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/in-flight.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": 400,
+                "message": "Try again later - another backup/restore process has already been started.",
+                "data": {},
+            })
+        );
+        assert_eq!(
+            app.backups().active_operation().as_deref(),
+            Some("in-flight.zip")
+        );
+        assert!(
+            server.requests().is_empty(),
+            "a busy restore must not query the backup storage"
+        );
+
+        drop(guard);
+        assert!(app.backups().active_operation().is_none());
     }
 }
