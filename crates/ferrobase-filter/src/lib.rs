@@ -36,14 +36,23 @@
 //!   not a filter modifier).
 //! * `?` ("any") operators on fields the resolver marks
 //!   [`ResolvedField::with_multi_value`] are rendered as `json_each` subqueries
-//!   (a resolver-supplied convenience; PocketBase itself compares the raw JSON
-//!   column and only expands arrays through `:each`).
+//!   (a resolver-supplied convenience for non-path multi values). Path-based
+//!   multi values instead follow PocketBase's multi-match subqueries.
+//! * `:each` on a multi-value field is "all values match" (Go's
+//!   `MultiValuer` rule): `=` requires at least one element to match and no
+//!   element to differ, `!=` is vacuously true for an empty array, and the
+//!   modifier is ignored on scalars and plain relation-path leaves.
+//! * `strftime(format, time[, modifiers...])` and
+//!   `geoDistance(lonA, latA, lonB, latB)` are rendered locally, including
+//!   relation-path arguments and Go's null/parameter behavior.
 //! * A resolver can return [`ResolvedField::with_relation_path`] for dotted
 //!   relation paths. The renderer then evaluates the comparison inside a
 //!   correlated `LEFT JOIN` product and reproduces PocketBase's semantics:
 //!   `?` operators match at least one related value, every other operator
 //!   requires all related values to match, and an empty relation compares
-//!   using its `NULL`-extended row.
+//!   using its `NULL`-extended row. Comparisons in one `&&` chain share the
+//!   same join product, so two predicates on the same relation must be
+//!   satisfied by one related row (Go's outer-join semantics).
 //! * `@collection.*` and `@request.*` carry no hidden app state. A resolver
 //!   binds them to SQL/parameters (see [`SimpleResolver::bind_macro`]); time
 //!   macros such as `@now` are bound the same way so the caller controls the

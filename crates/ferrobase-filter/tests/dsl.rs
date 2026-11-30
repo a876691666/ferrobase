@@ -285,26 +285,30 @@ fn modifiers_produce_sql_functions() {
         "UPPER(\"title\") = ?",
         vec![json!("x")],
     );
-    assert_sql("views:length > 2", "LENGTH(\"views\") > ?", vec![json!(2)]);
+    // PocketBase only applies `:length` to multi-value fields; on a scalar it
+    // is ignored and the raw column is compared.
+    assert_sql("views:length > 2", "\"views\" > ?", vec![json!(2)]);
     assert_sql(
         "tags:length > 2",
         "json_array_length(\"tags\") > ?",
         vec![json!(2)],
     );
-    assert_sql("title:isset = true", "(\"title\" IS NOT NULL) = 1", vec![]);
+    // `:isset` is likewise ignored on regular fields.
+    assert_sql("title:isset = true", "\"title\" = 1", vec![]);
 }
 
 #[test]
 fn each_and_any_modifiers() {
-    assert_sql(
-        "tags:each = 'a'",
-        "EXISTS (SELECT 1 FROM json_each(\"tags\") AS \"__fb_each_0\" WHERE \"__fb_each_0\".value = ?)",
-        vec![json!("a")],
-    );
+    // Go's `:each` is "all values match": at least one value must match and
+    // no value may violate the comparison (empty arrays compare as `!=` true
+    // and `=` false through the NULL-extended row).
+    let each_eq = "(EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN json_each(\"tags\") AS \"__fb_each_0\" ON 1 WHERE \"__fb_each_0\".value = ?) AND NOT EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN json_each(\"tags\") AS \"__fb_each_0\" ON 1 WHERE NOT (\"__fb_each_0\".value = ?)))";
+    assert_sql("tags:each = 'a'", each_eq, vec![json!("a"), json!("a")]);
+    let each_like = "(EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN json_each(\"tags\") AS \"__fb_each_0\" ON 1 WHERE \"__fb_each_0\".value LIKE ? ESCAPE '\\') AND NOT EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN json_each(\"tags\") AS \"__fb_each_0\" ON 1 WHERE NOT (\"__fb_each_0\".value LIKE ? ESCAPE '\\')))";
     assert_sql(
         "tags:each ~ 'a'",
-        "EXISTS (SELECT 1 FROM json_each(\"tags\") AS \"__fb_each_0\" WHERE \"__fb_each_0\".value LIKE ? ESCAPE '\\')",
-        vec![json!("%a%")],
+        each_like,
+        vec![json!("%a%"), json!("%a%")],
     );
     assert_sql(
         "tags ?= 'a'",
@@ -486,14 +490,12 @@ fn changed_modifier_is_delegated_to_the_resolver() {
     assert_eq!(sql, "? = ?");
     assert_eq!(params, vec![json!("old"), json!("new")]);
 
-    let mut resolver = fake();
-    let expr = parse("title:changed = 'new'").expect("parse");
-    let error = expr.compile(&mut resolver).expect_err("field :changed");
-    assert_eq!(error_kind(&error), "unsupported");
+    // Go's field resolver ignores `:changed` on regular fields.
+    assert_sql("title:changed = 'new'", "\"title\" = ?", vec![json!("new")]);
 }
 
 #[test]
-fn function_calls_are_forwarded_to_the_resolver() {
+fn function_calls_are_rendered_locally_or_forwarded() {
     struct FunctionResolver {
         inner: SimpleResolver,
     }
@@ -522,10 +524,30 @@ fn function_calls_are_forwarded_to_the_resolver() {
         }
     }
 
+    // `strftime` is rendered by the DSL itself (PocketBase's token function),
+    // not forwarded to the resolver.
     let mut resolver = FunctionResolver { inner: fake() };
     let (sql, params, _) = compile_with("strftime('%Y', created) = '2026'", &mut resolver);
-    assert_eq!(sql, "strftime(?, \"created\") = ?");
+    assert_eq!(sql, "strftime(?,\"created\") = ?");
     assert_eq!(params, vec![json!("%Y"), json!("2026")]);
+
+    let (sql, params, _) = compile_with("geoDistance(1,2,3,4) < 100", &mut resolver);
+    assert!(
+        sql.starts_with("(6371 * acos(min(1, max(-1, cos(radians(?))"),
+        "{sql}"
+    );
+    assert_eq!(
+        params,
+        vec![
+            json!(2),
+            json!(4),
+            json!(3),
+            json!(1),
+            json!(2),
+            json!(4),
+            json!(100)
+        ]
+    );
 
     let mut resolver = fake();
     let expr = parse("unknown_fn(1) = 2").expect("parse");

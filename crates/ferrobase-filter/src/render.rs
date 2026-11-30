@@ -72,7 +72,7 @@ fn operand_error(side: &'static str, operand: &Operand, error: FilterError) -> F
 }
 
 /// A SQL fragment with its bound parameters, in placeholder order.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Frag {
     sql: String,
     params: Vec<Value>,
@@ -99,16 +99,10 @@ struct OperandSql {
     params: Vec<Value>,
     null_fallback: NullFallback,
     multi_value: bool,
-    each: Option<ArrayExpr>,
     array_sql: Option<String>,
     path: Option<RelationPath>,
-}
-
-/// The array expression a `:each` modifier iterates over.
-#[derive(Debug)]
-struct ArrayExpr {
-    sql: String,
-    params: Vec<Value>,
+    guard: Option<String>,
+    no_multi_match: bool,
 }
 
 impl OperandSql {
@@ -118,9 +112,10 @@ impl OperandSql {
             params: Vec::new(),
             null_fallback: NullFallback::Auto,
             multi_value: false,
-            each: None,
             array_sql: None,
             path: None,
+            guard: None,
+            no_multi_match: false,
         }
     }
 
@@ -130,9 +125,10 @@ impl OperandSql {
             params: vec![value],
             null_fallback: NullFallback::Auto,
             multi_value: false,
-            each: None,
             array_sql: None,
             path: None,
+            guard: None,
+            no_multi_match: false,
         }
     }
 
@@ -142,9 +138,10 @@ impl OperandSql {
             params: field.params().to_vec(),
             null_fallback: field.null_fallback(),
             multi_value: field.is_multi_value(),
-            each: None,
             array_sql: field.array_sql().map(str::to_owned),
             path: field.relation_path().cloned(),
+            guard: field.guard().map(str::to_owned),
+            no_multi_match: field.no_multi_match(),
         }
     }
 
@@ -162,9 +159,10 @@ impl OperandSql {
             params: self.params,
             null_fallback: self.null_fallback,
             multi_value: false,
-            each: None,
             array_sql: self.array_sql,
             path: self.path,
+            guard: self.guard,
+            no_multi_match: self.no_multi_match,
         }
     }
 
@@ -189,9 +187,10 @@ impl OperandSql {
             params,
             null_fallback: self.null_fallback,
             multi_value: false,
-            each: None,
             array_sql: self.array_sql,
             path: self.path,
+            guard: self.guard,
+            no_multi_match: self.no_multi_match,
         }
     }
 }
@@ -278,14 +277,17 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     .map_err(|error| operand_error("right", &comparison.right, error))?;
                 self.render_cmp(comparison.op, left, right)
             }
-            Filter::Logical { op, left, right } => {
+            Filter::Logical {
+                op: LogicalOp::And, ..
+            } => self.render_conjunction(filter, depth),
+            Filter::Logical {
+                op: LogicalOp::Or,
+                left,
+                right,
+            } => {
                 let left = self.render_filter(left, depth + 1)?;
                 let right = self.render_filter(right, depth + 1)?;
-                let keyword = match op {
-                    LogicalOp::And => " AND ",
-                    LogicalOp::Or => " OR ",
-                };
-                Ok(join_fragments(left, keyword, right))
+                Ok(join_fragments(left, " OR ", right))
             }
         }
     }
@@ -308,6 +310,16 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     .resolver
                     .resolve_at(&field_ref.identifier(), field_ref.offset)?;
                 self.register(&field);
+                // PocketBase's record field resolver ignores `:isset` and
+                // `:changed` for regular fields (they fall through to the
+                // default column expression); only `:length`/`:each` on a
+                // multi-value field and `:lower` are meaningful there.
+                if matches!(
+                    field_ref.modifier,
+                    Some(Modifier::Isset | Modifier::Changed)
+                ) {
+                    return Ok(OperandSql::from_field(field));
+                }
                 self.apply_modifier(field, field_ref.modifier.as_ref())
             }
             Operand::Macro(mac) => {
@@ -321,44 +333,7 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 }
                 self.apply_modifier(field, mac.modifier.as_ref())
             }
-            Operand::Function(call) => {
-                let mut args = Vec::with_capacity(call.args.len());
-                for arg in &call.args {
-                    let operand = self.resolve_operand(arg)?;
-                    if operand.each.is_some() {
-                        return Err(FilterError::Unsupported(
-                            "the `:each` modifier is not supported inside function arguments",
-                        ));
-                    }
-                    if operand.path.is_some() {
-                        return Err(FilterError::Unsupported(
-                            "relation paths are not supported inside function arguments",
-                        ));
-                    }
-                    args.push(
-                        ResolvedField::expression(operand.sql)
-                            .with_params(operand.params)
-                            .with_null_fallback(operand.null_fallback)
-                            .with_multi_value(operand.multi_value),
-                    );
-                }
-                let field = self.resolver.resolve_function(&call.name, &args)?;
-                self.register(&field);
-                let mut params = Vec::new();
-                for arg in &args {
-                    params.extend(arg.params().iter().cloned());
-                }
-                params.extend(field.params().iter().cloned());
-                Ok(OperandSql {
-                    sql: field.sql().to_string(),
-                    params,
-                    null_fallback: field.null_fallback(),
-                    multi_value: field.is_multi_value(),
-                    each: None,
-                    array_sql: field.array_sql().map(str::to_owned),
-                    path: field.relation_path().cloned(),
-                })
-            }
+            Operand::Function(call) => self.resolve_function_call(call),
         }
     }
 
@@ -389,7 +364,7 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         field: ResolvedField,
         modifier: Option<&Modifier>,
     ) -> Result<OperandSql, FilterError> {
-        let base = OperandSql::from_field(field);
+        let mut base = OperandSql::from_field(field);
         let Some(modifier) = modifier else {
             return Ok(base);
         };
@@ -397,31 +372,42 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
             Modifier::Lower => Ok(base.wrap(|sql| format!("LOWER({sql})"))),
             Modifier::Upper => Ok(base.wrap(|sql| format!("UPPER({sql})"))),
             Modifier::Length => {
+                // PocketBase applies `:length` only to `MultiValuer` fields
+                // (multi relation/select/file); on any other field the
+                // modifier is silently ignored and the raw column is used.
+                let Some(array) = base.array_sql.clone() else {
+                    return Ok(base);
+                };
                 let multi = base.multi_value;
-                let array_sql = base.array_sql.clone();
-                Ok(base.wrap(move |sql| match array_sql {
-                    Some(array) => format!("json_array_length({array})"),
-                    None if multi => format!("json_array_length({sql})"),
-                    None => format!("LENGTH({sql})"),
-                }))
+                let mut out = base.wrap(move |_| format!("json_array_length({array})"));
+                out.multi_value = multi;
+                Ok(out)
             }
             Modifier::Isset => Ok(base.wrap(|sql| format!("({sql} IS NOT NULL)"))),
             Modifier::Excerpt { max, ellipsis } => Ok(base.excerpt(*max, ellipsis.as_deref())),
             Modifier::Each => {
-                // `:each` iterates the coerced JSON array; when the resolver
-                // supplied one, its parameters replace the leaf expression's.
-                let (array, params) = match base.array_sql {
-                    Some(array) => (array, Vec::new()),
-                    None => (base.sql, base.params),
+                // `:each` iterates the coerced JSON array through a
+                // `LEFT JOIN json_each(...)`, which also supplies the
+                // NULL-extended row Go sees for empty arrays. Only
+                // `MultiValuer` fields accept the modifier; on scalars and
+                // plain relation path leaves it is ignored.
+                let Some(array) = base.array_sql.clone() else {
+                    return Ok(base);
                 };
+                let alias = self.next_alias("each");
+                let mut joins = base.path.take().map(|path| path.joins).unwrap_or_default();
+                let mut join = RelationJoin::new(format!("json_each({array})"), alias.clone(), "1");
+                join.params = base.params.clone();
+                joins.push(join);
                 Ok(OperandSql {
-                    sql: String::new(),
+                    sql: format!("{}", quote_identifier(&alias)) + ".value",
                     params: Vec::new(),
                     null_fallback: base.null_fallback,
-                    multi_value: false,
-                    each: Some(ArrayExpr { sql: array, params }),
+                    multi_value: true,
                     array_sql: None,
-                    path: base.path,
+                    path: Some(RelationPath::new(joins)),
+                    guard: base.guard,
+                    no_multi_match: false,
                 })
             }
             Modifier::Changed => Err(FilterError::Unsupported(
@@ -430,26 +416,357 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         }
     }
 
+    /// Resolves a function call operand.
+    ///
+    /// `strftime` and `geoDistance` are rendered here because they need the
+    /// raw argument token kinds (PocketBase's `TokenFunctions` receive the
+    /// `fexpr.Token`s, not only resolved SQL). Other function names are
+    /// delegated to the resolver.
+    fn resolve_function_call(
+        &mut self,
+        call: &crate::ast::FunctionCall,
+    ) -> Result<OperandSql, FilterError> {
+        match call.name.as_str() {
+            "strftime" => self.render_strftime(call),
+            "geoDistance" => self.render_geo_distance(call),
+            _ => {
+                let mut args = Vec::with_capacity(call.args.len());
+                for arg in &call.args {
+                    let operand = self.resolve_operand(arg)?;
+                    if operand.path.is_some() {
+                        return Err(FilterError::Unsupported(
+                            "relation paths are not supported inside function arguments",
+                        ));
+                    }
+                    args.push(
+                        ResolvedField::expression(operand.sql)
+                            .with_params(operand.params)
+                            .with_null_fallback(operand.null_fallback)
+                            .with_multi_value(operand.multi_value),
+                    );
+                }
+                let field = self.resolver.resolve_function(&call.name, &args)?;
+                self.register(&field);
+                let mut params = Vec::new();
+                for arg in &args {
+                    params.extend(arg.params().iter().cloned());
+                }
+                params.extend(field.params().iter().cloned());
+                Ok(OperandSql {
+                    sql: field.sql().to_string(),
+                    params,
+                    null_fallback: field.null_fallback(),
+                    multi_value: field.is_multi_value(),
+                    array_sql: field.array_sql().map(str::to_owned),
+                    path: field.relation_path().cloned(),
+                    guard: field.guard().map(str::to_owned),
+                    no_multi_match: field.no_multi_match(),
+                })
+            }
+        }
+    }
+
+    /// Renders PocketBase's `strftime(format, [timeValue, modifiers...])`.
+    fn render_strftime(
+        &mut self,
+        call: &crate::ast::FunctionCall,
+    ) -> Result<OperandSql, FilterError> {
+        let total = call.args.len();
+        if total < 1 {
+            return Err(FilterError::Unsupported(
+                "[strftime] expected at least 1 arguments",
+            ));
+        }
+        if total > 10 {
+            return Err(FilterError::Unsupported(
+                "[strftime] too many arguments (max allowed 10)",
+            ));
+        }
+        if !matches!(call.args[0], Operand::String(_)) {
+            return Err(FilterError::Unsupported(
+                "[strftime] expects the first argument to be a format string",
+            ));
+        }
+        if total > 1
+            && !matches!(
+                call.args[1],
+                Operand::String(_)
+                    | Operand::Number(_)
+                    | Operand::Field(_)
+                    | Operand::Macro(_)
+                    | Operand::Bool { .. }
+                    | Operand::Null { .. }
+            )
+        {
+            return Err(FilterError::Unsupported(
+                "[strftime] expects the second argument to be a valid time-value type",
+            ));
+        }
+        for arg in call.args.iter().skip(2) {
+            if !matches!(arg, Operand::String(_)) {
+                return Err(FilterError::Unsupported(
+                    "[strftime] modifiers must be string literals",
+                ));
+            }
+        }
+        let mut operands = Vec::with_capacity(total);
+        for arg in &call.args {
+            operands.push(self.resolve_operand(arg)?);
+        }
+        let sql = format!(
+            "strftime({})",
+            operands
+                .iter()
+                .map(|operand| operand.sql.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut params = Vec::new();
+        for operand in &operands {
+            params.extend(operand.params.iter().cloned());
+        }
+        let path = combine_paths(&operands);
+        let guard = combine_guards(&operands);
+        let multi_value = operands.get(1).is_some_and(|operand| operand.multi_value);
+        Ok(OperandSql {
+            sql,
+            params,
+            null_fallback: NullFallback::Enforced,
+            multi_value,
+            array_sql: None,
+            path,
+            guard,
+            no_multi_match: false,
+        })
+    }
+
+    /// Renders PocketBase's Haversine `geoDistance(lonA, latA, lonB, latB)`.
+    fn render_geo_distance(
+        &mut self,
+        call: &crate::ast::FunctionCall,
+    ) -> Result<OperandSql, FilterError> {
+        if call.args.len() != 4 {
+            return Err(FilterError::Unsupported(
+                "[geoDistance] expected 4 arguments",
+            ));
+        }
+        for arg in &call.args {
+            if !matches!(
+                arg,
+                Operand::Field(_)
+                    | Operand::Macro(_)
+                    | Operand::Number(_)
+                    | Operand::Bool { .. }
+                    | Operand::Null { .. }
+            ) {
+                return Err(FilterError::Unsupported(
+                    "[geoDistance] argument must be an identifier or number",
+                ));
+            }
+        }
+        let mut operands = Vec::with_capacity(4);
+        for arg in &call.args {
+            operands.push(self.resolve_operand(arg)?);
+        }
+        let lon_a = &operands[0].sql;
+        let lat_a = &operands[1].sql;
+        let lon_b = &operands[2].sql;
+        let lat_b = &operands[3].sql;
+        let sql = format!(
+            "(6371 * acos(min(1, max(-1, cos(radians({lat_a})) * cos(radians({lat_b})) *              cos(radians({lon_b}) - radians({lon_a})) + sin(radians({lat_a})) * sin(radians({lat_b}))))))"
+        );
+        // The Haversine SQL references `latA`/`latB` twice and `lonA`/`lonB`
+        // once; positional `?` parameters must be repeated in textual order.
+        let mut params = Vec::new();
+        for operand in [
+            &operands[1],
+            &operands[3],
+            &operands[2],
+            &operands[0],
+            &operands[1],
+            &operands[3],
+        ] {
+            params.extend(operand.params.iter().cloned());
+        }
+        Ok(OperandSql {
+            sql,
+            params,
+            null_fallback: NullFallback::Disabled,
+            multi_value: false,
+            array_sql: None,
+            path: combine_paths(&operands),
+            guard: combine_guards(&operands),
+            no_multi_match: true,
+        })
+    }
+
+    /// Renders an `&&` chain, sharing one relation join product across every
+    /// comparison that traverses a relation.
+    ///
+    /// PocketBase's resolver `LEFT JOIN`s relation paths onto the outer query,
+    /// so two predicates on the same relation (`reviewers.rating ?< 1 &&
+    /// reviewers.name ?= author.name`) are evaluated against the *same* related
+    /// row. Rendering each comparison as an independent `EXISTS` would accept
+    /// rows where different related records satisfy each side. Grouping the
+    /// conjunction's path comparisons into one product restores Go's per-row
+    /// semantics.
+    fn render_conjunction(&mut self, filter: &Filter, depth: usize) -> Result<Frag, FilterError> {
+        let mut items = Vec::new();
+        flatten_and(filter, &mut items);
+
+        // (op, left, right, own joins) for relational comparisons that can be
+        // evaluated inside one shared product.
+        let mut relational: Vec<(CompareOp, OperandSql, OperandSql)> = Vec::new();
+        let mut fragments: Vec<Frag> = Vec::new();
+        for item in items {
+            let Filter::Comparison(comparison) = item else {
+                fragments.push(self.render_filter(item, depth + 1)?);
+                continue;
+            };
+            let left = self
+                .resolve_operand(&comparison.left)
+                .map_err(|error| operand_error("left", &comparison.left, error))?;
+            let right = self
+                .resolve_operand(&comparison.right)
+                .map_err(|error| operand_error("right", &comparison.right, error))?;
+            if left.path.is_none() && right.path.is_none() {
+                fragments.push(self.render_cmp(comparison.op, left, right)?);
+                continue;
+            }
+            // A many-vs-many comparison has its own independent subqueries in
+            // Go, so it cannot share the outer product.
+            if !comparison.op.is_any()
+                && left.multi_value
+                && right.multi_value
+                && !left.no_multi_match
+                && !right.no_multi_match
+            {
+                fragments.push(self.render_cmp(comparison.op, left, right)?);
+                continue;
+            }
+            relational.push((comparison.op, left, right));
+        }
+
+        if !relational.is_empty() {
+            fragments.push(self.render_relational_conjunction(relational)?);
+        }
+
+        let mut combined: Option<Frag> = None;
+        for fragment in fragments {
+            combined = Some(match combined {
+                Some(previous) => join_fragments(previous, " AND ", fragment),
+                None => fragment,
+            });
+        }
+        Ok(combined.unwrap_or_else(|| Frag::new("1=1")))
+    }
+
+    fn render_relational_conjunction(
+        &mut self,
+        mut comparisons: Vec<(CompareOp, OperandSql, OperandSql)>,
+    ) -> Result<Frag, FilterError> {
+        // Union the joins of every comparison (deduplicated by alias) for the
+        // shared base predicate.
+        let mut shared: Vec<RelationJoin> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (_, left, right) in &comparisons {
+            for join in left
+                .path
+                .iter()
+                .chain(right.path.iter())
+                .flat_map(|path| path.joins.iter())
+            {
+                if seen.insert(join.alias.clone()) {
+                    shared.push(join.clone());
+                }
+            }
+        }
+        let shared_product = join_product_root(&shared, "__fb_path");
+
+        let mut base: Option<Frag> = None;
+        let mut all_checks: Vec<(Vec<RelationJoin>, Frag)> = Vec::new();
+        let mut guards: Vec<String> = Vec::new();
+
+        for (op, left, right) in &mut comparisons {
+            let any = op.is_any();
+            let no_multi_match = left.no_multi_match || right.no_multi_match;
+            if let Some(guard) = left.guard.take() {
+                guards.push(guard);
+            }
+            if let Some(guard) = right.guard.take() {
+                guards.push(guard);
+            }
+            // This comparison's own joins are all the all-match guard needs
+            // (Go's multi-match subquery only contains the operand's path).
+            let mut own: Vec<RelationJoin> = Vec::new();
+            let mut own_seen: BTreeSet<String> = BTreeSet::new();
+            for join in left
+                .path
+                .take()
+                .into_iter()
+                .chain(right.path.take())
+                .flat_map(|path| path.joins)
+            {
+                if own_seen.insert(join.alias.clone()) {
+                    own.push(join);
+                }
+            }
+            // Strip the multi marker: the product now owns the relation.
+            let left_multi = left.multi_value;
+            let right_multi = right.multi_value;
+            left.multi_value = false;
+            right.multi_value = false;
+
+            let predicate = render_base(*op, left, right)?;
+            base = Some(match base {
+                Some(previous) => join_fragments(previous, " AND ", predicate.clone()),
+                None => Frag {
+                    sql: predicate.sql.clone(),
+                    params: predicate.params.clone(),
+                },
+            });
+            if !any && !no_multi_match && (left_multi || right_multi) {
+                let mut own_shared: Vec<RelationJoin> = Vec::new();
+                let mut own_aliases = BTreeSet::new();
+                for join in own {
+                    if own_aliases.insert(join.alias.clone()) {
+                        own_shared.push(join);
+                    }
+                }
+                all_checks.push((own_shared, predicate));
+            }
+        }
+
+        let base = base.unwrap_or_else(|| Frag::new("1=1"));
+        let mut frag = relation_exists(&shared_product, &shared, base);
+        // Go's `AfterBuild` (auth email visibility) is AND-ed outside the
+        // multi-match guard, so it only needs any visible joined row.
+        for guard in guards {
+            frag = join_fragments(
+                frag,
+                " AND ",
+                relation_exists(&shared_product, &shared, Frag::new(guard)),
+            );
+        }
+        for (joins, predicate) in all_checks {
+            let product = join_product_root(&joins, "__fb_path");
+            frag = join_fragments(
+                frag,
+                " AND ",
+                relation_not_exists(&product, &joins, predicate),
+            );
+        }
+        Ok(frag)
+    }
+
     fn render_cmp(
         &mut self,
         op: CompareOp,
-        mut left: OperandSql,
-        mut right: OperandSql,
+        left: OperandSql,
+        right: OperandSql,
     ) -> Result<Frag, FilterError> {
         if left.path.is_some() || right.path.is_some() {
             return self.render_relation_cmp(op, left, right);
-        }
-        if let Some(array) = left.each.take() {
-            let alias = self.next_alias("each");
-            let inner_left = OperandSql::bare(format!("\"{alias}\".value"));
-            let inner = self.render_cmp(op, inner_left, right)?;
-            return Ok(exists_over(array, inner, &alias));
-        }
-        if let Some(array) = right.each.take() {
-            let alias = self.next_alias("each");
-            let inner_right = OperandSql::bare(format!("\"{alias}\".value"));
-            let inner = self.render_cmp(op, left, inner_right)?;
-            return Ok(exists_over(array, inner, &alias));
         }
         if op.is_any() {
             let plain = op.plain();
@@ -501,7 +818,17 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 return Ok(frag);
             }
         }
-        render_base(op, &left, &right)
+        let base = render_base(op, &left, &right)?;
+        let mut frag = base;
+        // A guarded (auth email) operand without a relation path is a plain
+        // column on the base table, so the guard is a simple conjunction.
+        if let Some(guard) = left.guard {
+            frag = join_fragments(frag, " AND ", Frag::new(guard));
+        }
+        if let Some(guard) = right.guard {
+            frag = join_fragments(frag, " AND ", Frag::new(guard));
+        }
+        Ok(frag)
     }
 
     /// Renders a comparison that references at least one correlated relation
@@ -515,57 +842,162 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
     /// relation and the `EXISTS`/`NOT EXISTS` pair reproduces the multi-match
     /// semantics without joining the caller's query, so no duplicate rows are
     /// produced and no `DISTINCT` is needed.
+    ///
+    /// When *both* operands are multi-valued, PocketBase evaluates two
+    /// independent multi-match subqueries (`manyVsManyExpr`), so two distinct
+    /// relation rows are compared against each other rather than a row being
+    /// compared with itself. That is rendered as a cross product of the two
+    /// paths with prefixed aliases.
     fn render_relation_cmp(
         &mut self,
         op: CompareOp,
         mut left: OperandSql,
         mut right: OperandSql,
     ) -> Result<Frag, FilterError> {
+        let any = op.is_any();
+        let no_multi_match = left.no_multi_match || right.no_multi_match;
+        let both_multi = left.multi_value && right.multi_value;
+        let left_guard = left.guard.take();
+        let right_guard = right.guard.take();
+        let left_joins = left.path.take().map(|path| path.joins).unwrap_or_default();
+        let right_joins = right.path.take().map(|path| path.joins).unwrap_or_default();
+
+        let all_check = !any && !no_multi_match;
+
+        // PocketBase's `manyVsManyExpr`: two multi-match subqueries are
+        // evaluated independently, hence a cross product of their values.
+        if all_check && both_multi {
+            let mapping: std::collections::BTreeMap<String, String> = right_joins
+                .iter()
+                .map(|join| (join.alias.clone(), format!("__r_{}", join.alias)))
+                .collect();
+            let mut renamed_sql = right.sql.clone();
+            for (old, new) in &mapping {
+                renamed_sql = rename_quoted_alias(&renamed_sql, old, new);
+            }
+            let renamed_joins: Vec<RelationJoin> = right_joins
+                .iter()
+                .map(|join| RelationJoin {
+                    table: join.table.clone(),
+                    alias: mapping
+                        .get(&join.alias)
+                        .cloned()
+                        .unwrap_or_else(|| join.alias.clone()),
+                    on: mapping.iter().fold(join.on.clone(), |sql, (old, new)| {
+                        rename_quoted_alias(&sql, old, new)
+                    }),
+                    params: join.params.clone(),
+                })
+                .collect();
+            right.sql = renamed_sql;
+            let right_guard = right_guard.map(|guard| {
+                mapping
+                    .iter()
+                    .fold(guard, |sql, (old, new)| rename_quoted_alias(&sql, old, new))
+            });
+
+            let left_count = left_joins.len();
+            let mut joins = left_joins;
+            joins.extend(renamed_joins);
+            let product = format!(
+                "{}, {}",
+                join_product_root(&joins[..left_count], "__fb_path_l"),
+                join_product_root(&joins[left_count..], "__fb_path_r")
+            );
+            let predicate = render_base(op, &left, &right)?;
+            let predicate_copy = Frag {
+                sql: predicate.sql.clone(),
+                params: predicate.params.clone(),
+            };
+            let mut frag = relation_exists(&product, &joins, predicate_copy);
+            if let Some(guard) = left_guard {
+                frag = join_fragments(
+                    frag,
+                    " AND ",
+                    relation_exists(&product, &joins, Frag::new(guard)),
+                );
+            }
+            if let Some(guard) = right_guard {
+                frag = join_fragments(
+                    frag,
+                    " AND ",
+                    relation_exists(&product, &joins, Frag::new(guard)),
+                );
+            }
+            frag = join_fragments(
+                frag,
+                " AND ",
+                relation_not_exists(&product, &joins, predicate),
+            );
+            return Ok(frag);
+        }
+
+        // The path is now carried by the product; clear the multi-value
+        // marker so the recursive base rendering never wraps the leaf column
+        // in another `json_each`.
+        left.multi_value = false;
+        right.multi_value = false;
+
+        // Shared joins: `author.name = author.email` sees one related row.
         let mut joins: Vec<RelationJoin> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for operand in [&mut left, &mut right] {
-            if let Some(path) = operand.path.take() {
-                for join in path.joins {
-                    // Both operands may traverse the same relation path (for
-                    // example `author.name = author.email`); share the join so
-                    // the comparison sees one related row, like PocketBase's
-                    // deterministic join aliases.
-                    if seen.insert(join.alias.clone()) {
-                        joins.push(join);
-                    }
-                }
+        for join in left_joins.into_iter().chain(right_joins) {
+            if seen.insert(join.alias.clone()) {
+                joins.push(join);
             }
         }
 
-        // Render the comparison against the path leaves; recursion terminates
-        // because both operands no longer carry a path.
+        // Render the comparison against the path leaves; the operands no
+        // longer carry a path, so `render_cmp` returns the base comparison.
         let predicate = self.render_cmp(op, left, right)?;
-        let product = join_product(&joins);
-
-        let mut frag = Frag::new(format!("EXISTS (SELECT 1 FROM {product} WHERE "));
-        push_join_params(&mut frag, &joins);
-        frag.push(Frag {
+        let predicate_copy = Frag {
             sql: predicate.sql.clone(),
             params: predicate.params.clone(),
-        });
-        frag.sql.push(')');
+        };
+        let product = join_product_root(&joins, "__fb_path");
 
-        if !op.is_any() {
-            frag.sql.push_str(" AND NOT EXISTS (SELECT 1 FROM ");
-            frag.sql.push_str(&product);
-            frag.sql.push_str(" WHERE NOT (");
-            push_join_params(&mut frag, &joins);
-            frag.push(predicate);
-            frag.sql.push_str("))");
+        let mut frag = relation_exists(&product, &joins, predicate_copy);
+        // A guarded operand (auth email) is PocketBase's `AfterBuild`: the
+        // guard is AND-ed outside the multi-match "all values" check, so the
+        // NOT EXISTS below deliberately omits it.
+        for guard in [left_guard, right_guard].into_iter().flatten() {
+            frag = join_fragments(
+                frag,
+                " AND ",
+                relation_exists(&product, &joins, Frag::new(guard)),
+            );
+        }
+
+        if all_check {
+            frag = join_fragments(
+                frag,
+                " AND ",
+                relation_not_exists(&product, &joins, predicate),
+            );
         }
 
         Ok(frag)
     }
 }
 
+/// Flattens an `&&` tree into its leaf expressions (keeps `||` subtrees whole).
+fn flatten_and<'a>(filter: &'a Filter, out: &mut Vec<&'a Filter>) {
+    match filter {
+        Filter::Logical {
+            op: LogicalOp::And,
+            left,
+            right,
+        } => {
+            flatten_and(left, out);
+            flatten_and(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
 /// Builds the `LEFT JOIN` product used to evaluate a relation path.
-fn join_product(joins: &[RelationJoin]) -> String {
-    let mut from = String::from("(SELECT 1) AS \"__fb_path\"");
+fn join_product_root(joins: &[RelationJoin], root: &str) -> String {
+    let mut from = format!("(SELECT 1) AS {}", quote_identifier(root));
     for join in joins {
         from.push_str(" LEFT JOIN ");
         from.push_str(&join.table);
@@ -577,24 +1009,64 @@ fn join_product(joins: &[RelationJoin]) -> String {
     from
 }
 
+/// Builds `EXISTS (SELECT 1 FROM <product> WHERE <body>)`, binding the join
+/// parameters before the body parameters.
+fn relation_exists(product: &str, joins: &[RelationJoin], body: Frag) -> Frag {
+    let mut frag = Frag::new(format!("EXISTS (SELECT 1 FROM {product} WHERE "));
+    push_join_params(&mut frag, joins);
+    frag.push(body);
+    frag.sql.push(')');
+    frag
+}
+
+/// Builds `NOT EXISTS (SELECT 1 FROM <product> WHERE NOT (<body>))`.
+fn relation_not_exists(product: &str, joins: &[RelationJoin], body: Frag) -> Frag {
+    let mut frag = Frag::new(format!("NOT EXISTS (SELECT 1 FROM {product} WHERE NOT ("));
+    push_join_params(&mut frag, joins);
+    frag.push(body);
+    frag.sql.push_str("))");
+    frag
+}
+
+/// Replaces every quoted occurrence of `old` with `new`.
+fn rename_quoted_alias(sql: &str, old: &str, new: &str) -> String {
+    sql.replace(
+        &format!("{}", quote_identifier(old)),
+        &format!("{}", quote_identifier(new)),
+    )
+}
+
+/// Combines the relation paths of several operands, de-duplicating joins by
+/// alias.
+fn combine_paths(operands: &[OperandSql]) -> Option<RelationPath> {
+    let mut joins: Vec<RelationJoin> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for operand in operands {
+        if let Some(path) = &operand.path {
+            for join in &path.joins {
+                if seen.insert(join.alias.clone()) {
+                    joins.push(join.clone());
+                }
+            }
+        }
+    }
+    (!joins.is_empty()).then(|| RelationPath::new(joins))
+}
+
+/// Combines row-level guards with `AND`.
+fn combine_guards(operands: &[OperandSql]) -> Option<String> {
+    let guards: Vec<&str> = operands
+        .iter()
+        .filter_map(|operand| operand.guard.as_deref())
+        .collect();
+    (!guards.is_empty()).then(|| guards.join(" AND "))
+}
+
 /// Appends the parameters referenced by the product's `ON` conditions.
 fn push_join_params(frag: &mut Frag, joins: &[RelationJoin]) {
     for join in joins {
         frag.params.extend(join.params.iter().cloned());
     }
-}
-
-/// Wraps a comparison in `EXISTS (SELECT 1 FROM json_each(<array>) ...)`.
-fn exists_over(array: ArrayExpr, inner: Frag, alias: &str) -> Frag {
-    let mut frag = Frag::new("EXISTS (SELECT 1 FROM json_each(");
-    frag.push(Frag {
-        sql: array.sql,
-        params: array.params,
-    });
-    frag.sql.push_str(&format!(") AS \"{alias}\" WHERE "));
-    frag.push(inner);
-    frag.sql.push(')');
-    frag
 }
 
 fn join_nodes(left: Frag, separator: &str, right: Frag) -> Frag {

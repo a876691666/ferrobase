@@ -325,7 +325,37 @@ fn configure(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> 
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;",
     )?;
+    register_math_functions(conn)?;
     conn.busy_timeout(busy_timeout)
+}
+
+/// Registers the SQLite math functions PocketBase's `geoDistance` filter
+/// function relies on.
+///
+/// The bundled SQLite is built without `SQLITE_ENABLE_MATH_FUNCTIONS`, while
+/// PocketBase's Go driver enables them. Registering the four used by
+/// `geoDistance` keeps `strftime`/distance filters byte-compatible.
+fn register_math_functions(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("radians", 1, flags, |context| {
+        let degrees: Option<f64> = context.get(0)?;
+        Ok(degrees.map(f64::to_radians))
+    })?;
+    conn.create_scalar_function("sin", 1, flags, |context| {
+        let value: Option<f64> = context.get(0)?;
+        Ok(value.map(f64::sin))
+    })?;
+    conn.create_scalar_function("cos", 1, flags, |context| {
+        let value: Option<f64> = context.get(0)?;
+        Ok(value.map(f64::cos))
+    })?;
+    conn.create_scalar_function("acos", 1, flags, |context| {
+        let value: Option<f64> = context.get(0)?;
+        Ok(value.map(|value| value.clamp(-1.0, 1.0).acos()))
+    })?;
+    Ok(())
 }
 
 /// A clonable SQLite handle with a serialized writer and a read pool.
@@ -776,6 +806,39 @@ mod tests {
             std::process::id(),
             now_unix_micros()
         ))
+    }
+
+    #[tokio::test]
+    async fn registers_the_math_functions_used_by_geo_distance_filters() {
+        let dir = temp_dir("math");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+
+        let (acos, cos, sin, radians, null_value) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT acos(1.0), cos(0.0), sin(0.0), radians(180.0), radians(NULL)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, f64>(0)?,
+                            row.get::<_, f64>(1)?,
+                            row.get::<_, f64>(2)?,
+                            row.get::<_, f64>(3)?,
+                            row.get::<_, Option<f64>>(4)?,
+                        ))
+                    },
+                )
+            })
+            .await
+            .expect("math query");
+        assert!(acos.abs() < 1e-12);
+        assert!((cos - 1.0).abs() < 1e-12);
+        assert!(sin.abs() < 1e-12);
+        assert!((radians - std::f64::consts::PI).abs() < 1e-12);
+        assert!(null_value.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

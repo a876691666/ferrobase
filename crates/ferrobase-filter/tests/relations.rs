@@ -71,10 +71,10 @@ fn simple_relation_path_renders_exists_product() {
     assert_eq!(
         sql,
         format!(
-            "EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN \"users\" {AUTHOR_JOIN} \
+            "(EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN \"users\" {AUTHOR_JOIN} \
              WHERE \"posts_author\".\"name\" = ?) \
              AND NOT EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN \"users\" {AUTHOR_JOIN} \
-             WHERE NOT (\"posts_author\".\"name\" = ?))"
+             WHERE NOT (\"posts_author\".\"name\" = ?)))"
         )
     );
     assert_eq!(params, vec![json!("Alice"), json!("Alice")]);
@@ -181,13 +181,21 @@ fn array_sql_is_used_for_length_and_each() {
 }
 
 #[test]
-fn relation_path_inside_function_arguments_is_rejected() {
-    let expr = parse("strftime('%Y', author.name) = '2024'").expect("parse");
-    let error = expr
-        .compile(&mut RelationResolver)
-        .expect_err("paths in function arguments are unsupported");
-    assert!(
-        matches!(error, FilterError::Unsupported(message) if message.contains("relation paths")),
-        "unexpected error: {error}"
+fn relation_path_inside_function_arguments_is_rendered() {
+    // PocketBase's `strftime` accepts a relation field as its time argument and
+    // applies the usual multi-match semantics through that path.
+    let (sql, params) = compile("strftime('%Y', author.name) = '2024'");
+    assert_eq!(
+        sql,
+        format!(
+            "(EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN \"users\" {AUTHOR_JOIN} \
+             WHERE strftime(?,\"posts_author\".\"name\") = ?) \
+             AND NOT EXISTS (SELECT 1 FROM (SELECT 1) AS \"__fb_path\" LEFT JOIN \"users\" {AUTHOR_JOIN} \
+             WHERE NOT (strftime(?,\"posts_author\".\"name\") = ?)))"
+        )
+    );
+    assert_eq!(
+        params,
+        vec![json!("%Y"), json!("2024"), json!("%Y"), json!("2024")]
     );
 }

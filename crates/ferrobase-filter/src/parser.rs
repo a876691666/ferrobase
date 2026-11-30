@@ -25,7 +25,10 @@ use crate::ast::{
 use crate::lexer::{Token, TokenKind, tokenize};
 
 /// Maximum parenthesis/function nesting accepted by the parser.
-const MAX_NESTING: usize = 64;
+///
+/// PocketBase's `fexpr` scanner has no parenthesis-depth limit (only function
+/// argument depth is capped at 3); the hard cap here only bounds recursion.
+const MAX_NESTING: usize = 1024;
 
 /// Maximum number of comparisons in a single filter.
 ///
