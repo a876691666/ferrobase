@@ -640,9 +640,10 @@ fn validate_file(field: &Field, value: &Value, path: &str) -> Result<(), Validat
     if files.len() as i64 > max_select {
         return Err(ValidationError::new(
             "validation_too_many_files",
-            format!("The maximum allowed files is {max_select}"),
+            format!("The maximum allowed files is {max_select}."),
         )
-        .at(path.to_owned()));
+        .at(path.to_owned())
+        .with_params([("maxSelect", serde_json::json!(max_select))]));
     }
     for file in &files {
         if file.starts_with('.')

@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T13:01:41Z",
+  "case": "upload_bodies.urlencoded_auth_login",
+  "description": "auth-with-password accepts application/x-www-form-urlencoded credentials.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase Go oracle",
+  "request": {
+    "headers": {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    "method": "POST",
+    "path": "/api/collections/compat_members/auth-with-password"
+  },
+  "response": {
+    "body_text": "{\"record\":{\"collectionId\":\"pbc_792227337\",\"collectionName\":\"compat_members\",\"email\":\"member@example.com\",\"emailVisibility\":false,\"id\":\"9g0t6phkg2amk7r\",\"verified\":false},\"token\":\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJwYmNfNzkyMjI3MzM3IiwiZXhwIjoxNzk2NDc1NzAxLCJpZCI6IjlnMHQ2cGhrZzJhbWs3ciIsInJlZnJlc2hhYmxlIjp0cnVlLCJ0eXBlIjoiYXV0aCJ9.g3GV7zkPykdNyVifzOaXo8jTVDLaXwEIo7EZjm4dx_s\"}",
+    "headers": {
+      "content-length": [
+        "402"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

@@ -821,6 +821,17 @@ def _mask_file_names(value: str) -> str:
     return "<file>" if _FILE_NAME_RE.match(value) else value
 
 
+#: Same generated-name shape as ``_FILE_NAME_RE`` but anywhere inside a larger
+#: string (e.g. the ``"<name>" mime type must be one of: ...`` error message).
+_FILE_NAME_TOKEN_RE = re.compile(
+    r"[a-z0-9]+(?:_[a-z0-9]+)*_[a-z0-9]{10}\.[a-z0-9]+"
+)
+
+
+def _mask_embedded_file_names(value: str) -> str:
+    return _FILE_NAME_TOKEN_RE.sub("<file>", value)
+
+
 def _mask_backup_paths(value: str) -> str:
     return _BACKUP_PATH_RE.sub("<data>/backups/", value)
 
@@ -844,6 +855,8 @@ def _apply_normalizer(value: Any, spec: str) -> Any:
         return _transform_strings(value, _mask_jwt)
     if name == "mask_file_names":
         return _transform_strings(value, _mask_file_names)
+    if name == "mask_embedded_file_names":
+        return _transform_strings(value, _mask_embedded_file_names)
     if name == "mask_backup_paths":
         return _transform_strings(value, _mask_backup_paths)
     if name == "mask_upload_suffix":

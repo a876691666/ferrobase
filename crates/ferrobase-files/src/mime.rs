@@ -240,8 +240,11 @@ pub fn is_inline_serve_content_type(content_type: &str) -> bool {
 
 /// Returns the `Content-Type` that PocketBase sends for a stored file.
 ///
-/// The stored sidecar type is used, except for the extensions listed in
-/// [`MANUAL_EXTENSION_CONTENT_TYPES`] where a browser-friendly type is forced.
+/// PocketBase serves the `.attrs` content type verbatim (only overriding a
+/// handful of extensions, see [`MANUAL_EXTENSION_CONTENT_TYPES`]) and never
+/// appends a charset at serve time: textual uploads are already stored as
+/// `text/plain; charset=utf-8` (or `text/plain` for a zero-byte upload, exactly
+/// as PocketBase's `mimetype` detection reports them).
 pub fn serve_content_type(file_key: &str, stored_content_type: &str) -> String {
     if let Some(extension) = extension_of(file_key)
         && let Some((_, forced)) = MANUAL_EXTENSION_CONTENT_TYPES
@@ -250,11 +253,7 @@ pub fn serve_content_type(file_key: &str, stored_content_type: &str) -> String {
     {
         return (*forced).to_string();
     }
-    let content_type = stored_content_type.to_string();
-    if content_type.starts_with("text/") && !content_type.contains("charset=") {
-        return format!("{content_type}; charset=utf-8");
-    }
-    content_type
+    stored_content_type.to_string()
 }
 
 /// Builds the `Content-Disposition` header value used by PocketBase.

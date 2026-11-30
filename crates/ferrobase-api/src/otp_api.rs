@@ -577,11 +577,21 @@ async fn mark_verified(
 }
 
 async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    // `BindBody` accepts JSON, `multipart/form-data` and
+    // `application/x-www-form-urlencoded`; auth forms are plain text fields.
+    let urlencoded = crate::request_body::is_urlencoded(&request);
     let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
     if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Ok(Map::new());
+    }
+    if urlencoded {
+        let mut map = Map::new();
+        for (name, text) in crate::request_body::parse_urlencoded_pairs(&bytes) {
+            crate::request_body::insert_or_append(&mut map, &name, Value::String(text));
+        }
+        return Ok(map);
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),

@@ -86,7 +86,7 @@ fn saves_file_using_pocketbase_layout() {
     // The Go-compatible sidecar carries the content type and original name.
     let attrs: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&attrs_path).unwrap()).unwrap();
-    assert_eq!(attrs["user.content_type"], "text/plain");
+    assert_eq!(attrs["user.content_type"], "text/plain; charset=utf-8");
     assert_eq!(
         attrs["user.metadata"]["original-filename"],
         "Hello World.txt"
@@ -100,7 +100,7 @@ fn reads_stored_bytes_and_reports_not_found() {
 
     let read = storage.read(COLLECTION, RECORD, &stored.name).unwrap();
     assert_eq!(read.data, b"hello world");
-    assert_eq!(read.content_type, "text/plain");
+    assert_eq!(read.content_type, "text/plain; charset=utf-8");
     assert_eq!(read.size, 11);
     assert_eq!(read.original_name.as_deref(), Some("notes.txt"));
     assert!(read.modified.is_some());
@@ -122,7 +122,7 @@ fn attributes_expose_metadata_without_body() {
     assert_eq!(attributes.name, stored.name);
     assert_eq!(attributes.key, stored.key);
     assert_eq!(attributes.size, 3);
-    assert_eq!(attributes.content_type, "text/plain");
+    assert_eq!(attributes.content_type, "text/plain; charset=utf-8");
     assert_eq!(attributes.original_name.as_deref(), Some("notes.txt"));
     assert_eq!(
         file_key(COLLECTION, RECORD, &stored.name).unwrap(),
@@ -152,18 +152,8 @@ fn creates_unique_names_for_identical_uploads() {
 }
 
 #[test]
-fn rejects_empty_too_large_and_disallowed_uploads() {
+fn rejects_too_large_and_disallowed_uploads() {
     let (_dir, storage) = open();
-
-    let err = storage
-        .save(
-            COLLECTION,
-            RECORD,
-            Upload::new(Vec::new(), "empty.txt"),
-            &SaveOptions::default(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, StorageError::EmptyFile));
 
     let err = storage
         .save(
@@ -184,7 +174,9 @@ fn rejects_empty_too_large_and_disallowed_uploads() {
         )
         .unwrap_err();
     match err {
-        StorageError::MimeRejected { detected, .. } => assert_eq!(detected, "text/plain"),
+        StorageError::MimeRejected { detected, .. } => {
+            assert_eq!(detected, "text/plain; charset=utf-8")
+        }
         other => panic!("unexpected error: {other}"),
     }
 
@@ -474,7 +466,7 @@ fn detects_content_types_on_save() {
     assert_eq!(image.content_type, "image/png");
 
     let text = save_text(&storage, "readme.txt", "hello");
-    assert_eq!(text.content_type, "text/plain");
+    assert_eq!(text.content_type, "text/plain; charset=utf-8");
 
     let svg = storage
         .save(
@@ -627,4 +619,40 @@ fn deletes_a_whole_collection_directory() {
     // Invalid collection ids are rejected before touching the filesystem.
     assert!(storage.delete_collection_dir("../escape").is_err());
     assert!(storage.delete_collection_dir("").is_err());
+}
+
+#[test]
+fn accepts_zero_byte_uploads_like_pocketbase() {
+    let (dir, storage) = open();
+
+    // PocketBase's multipart path (`NewFileFromMultipart` + `UploadMultipart`)
+    // stores zero-byte uploads; `mimetype` reports them as plain `text/plain`.
+    let stored = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(Vec::new(), "empty.bin"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    assert!(stored.name.starts_with("empty_"));
+    assert!(stored.name.ends_with(".bin"));
+    assert_eq!(stored.size, 0);
+    assert_eq!(stored.content_type, "text/plain");
+
+    let attrs_path = dir
+        .path()
+        .join("storage")
+        .join(COLLECTION)
+        .join(RECORD)
+        .join(format!("{}.attrs", stored.name));
+    let attrs: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&attrs_path).unwrap()).unwrap();
+    assert_eq!(attrs["user.content_type"], "text/plain");
+    assert_eq!(attrs["user.metadata"]["original-filename"], "empty.bin");
+
+    let read = storage.read(COLLECTION, RECORD, &stored.name).unwrap();
+    assert!(read.data.is_empty());
+    assert_eq!(read.size, 0);
+    assert_eq!(read.content_type, "text/plain");
 }

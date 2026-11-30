@@ -1,0 +1,42 @@
+{
+  "captured_at": "2026-11-30T13:01:41Z",
+  "case": "upload_bodies.file_size_error_shape",
+  "description": "An oversize upload returns validation_file_size_limit with file/maxSize params and the original filename.",
+  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "oracle_label": "PocketBase Go oracle",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    },
+    "method": "POST",
+    "path": "/api/collections/compat_upload/records"
+  },
+  "response": {
+    "body_text": "{\"data\":{\"doc\":{\"code\":\"validation_file_size_limit\",\"message\":\"Failed to upload big.png - the maximum allowed file size is 16 bytes.\",\"params\":{\"file\":\"big.png\",\"maxSize\":16}}},\"message\":\"Failed to create record.\",\"status\":400}",
+    "headers": {
+      "content-length": [
+        "227"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 400
+  },
+  "schema": 1
+}

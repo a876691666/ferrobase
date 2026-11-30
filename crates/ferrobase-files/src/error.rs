@@ -11,7 +11,7 @@
 /// | [`StorageError::InvalidName`] | `400` validation error |
 /// | [`StorageError::TooLarge`] | `validation_file_size_limit` |
 /// | [`StorageError::MimeRejected`] | `validation_invalid_mime_type` |
-/// | [`StorageError::EmptyFile`] | `400` "cannot create an empty file" |
+/// | [`StorageError::EmptyFile`] | not returned by `Storage::save` (PocketBase accepts empty uploads) |
 /// | [`StorageError::InvalidThumbSize`] | `400` invalid `thumb` query value |
 /// | [`StorageError::Backend`] | `500` (upstream object-store failure) |
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +43,11 @@ pub enum StorageError {
         allowed: Vec<String>,
     },
 
-    /// An empty byte slice cannot be stored.
+    /// An empty byte slice was supplied to a caller that requires content.
+    ///
+    /// [`crate::Storage::save`] no longer returns this: PocketBase stores and
+    /// serves zero-byte uploads, so empty uploads are accepted there. The
+    /// variant is kept for explicit emptiness checks (and API stability).
     #[error("cannot store an empty file")]
     EmptyFile,
 

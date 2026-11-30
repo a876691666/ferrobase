@@ -543,11 +543,12 @@ async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let saved_files =
-        match apply_uploads(&app, &collection, &record_id, &raw, &mut data, uploads).await {
-            Ok(saved) => saved,
+    let outcome =
+        match apply_uploads(&app, &collection, &record_id, &raw, &mut data, uploads, &[]).await {
+            Ok(outcome) => outcome,
             Err(error) => return error.into_response(),
         };
+    let saved_files = outcome.saved;
     // Go's `recordCreate` checks the request and record data against the create
     // rule right after the form is loaded (before `created`/`updated` are set)
     // and before the record is inserted.
@@ -572,7 +573,13 @@ async fn create(
         data.insert("updated".to_owned(), json!(now));
     }
 
-    if let Err(errors) = collection.validate_record_values(&data) {
+    let schema_errors = collection.validate_record_values(&data).err();
+    if !outcome.errors.is_empty() {
+        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        let errors = combine_upload_errors(outcome.errors, schema_errors);
+        return validation_errors(errors, "Failed to create record.").into_response();
+    }
+    if let Some(errors) = schema_errors {
         cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(errors, "Failed to create record.").into_response();
     }
@@ -735,13 +742,29 @@ async fn update(
     if collection.field("updated").is_some() {
         merged.insert("updated".to_owned(), json!(now_timestamp()));
     }
-    let saved_files = match apply_uploads(&app, &collection, &id, &raw, &mut merged, uploads).await
+    let outcome = match apply_uploads(
+        &app,
+        &collection,
+        &id,
+        &raw,
+        &mut merged,
+        uploads,
+        &existing_files,
+    )
+    .await
     {
-        Ok(saved) => saved,
+        Ok(outcome) => outcome,
         Err(error) => return error.into_response(),
     };
+    let saved_files = outcome.saved;
 
-    if let Err(errors) = collection.validate_record_values(&merged) {
+    let schema_errors = collection.validate_record_values(&merged).err();
+    if !outcome.errors.is_empty() {
+        cleanup_uploads(&app, &collection, &id, &saved_files).await;
+        let errors = combine_upload_errors(outcome.errors, schema_errors);
+        return validation_errors(errors, "Failed to update record.").into_response();
+    }
+    if let Some(errors) = schema_errors {
         cleanup_uploads(&app, &collection, &id, &saved_files).await;
         return validation_errors(errors, "Failed to update record.").into_response();
     }
@@ -1976,18 +1999,24 @@ async fn validate_storage_constraints(
         .unwrap_or_default()
 }
 
-fn record_file_names(collection: &Collection, record: &Map<String, Value>) -> Vec<String> {
+/// Returns the stored `(field name, file name)` pairs of a record.
+fn record_file_names(
+    collection: &Collection,
+    record: &Map<String, Value>,
+) -> Vec<(String, String)> {
     let mut names = Vec::new();
     for field in &collection.fields {
         if field.field_type != FieldType::File {
             continue;
         }
         match record.get(&field.name) {
-            Some(Value::String(name)) if !name.is_empty() => names.push(name.clone()),
+            Some(Value::String(name)) if !name.is_empty() => {
+                names.push((field.name.clone(), name.clone()));
+            }
             Some(Value::Array(values)) => {
                 for value in values {
                     if let Some(name) = value.as_str().filter(|name| !name.is_empty()) {
-                        names.push(name.to_owned());
+                        names.push((field.name.clone(), name.to_owned()));
                     }
                 }
             }
@@ -2009,16 +2038,17 @@ async fn cleanup_replaced_files(
     app: &App,
     collection: &Collection,
     record_id: &str,
-    before: &[String],
+    before: &[(String, String)],
     after: &Map<String, Value>,
 ) {
     let after = record_file_names(collection, after);
-    let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
+    let removed: Vec<&(String, String)> =
+        before.iter().filter(|name| !after.contains(name)).collect();
     if removed.is_empty() {
         return;
     }
     if let Ok(storage) = app.async_storage() {
-        for name in removed {
+        for (_, name) in removed {
             let _ = storage
                 .delete(collection.id.clone(), record_id.to_owned(), name.clone())
                 .await;
@@ -2181,14 +2211,41 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
+/// Merges PocketBase's per-field file validation errors with the regular schema
+/// validation errors, honoring the priority order of a single
+/// `FileField.ValidateValue` pass:
+///
+/// `validation_invalid_file` > the schema checks (`validation_too_many_files`,
+/// `validation_required`, ...) > `validation_file_size_limit` /
+/// `validation_invalid_mime_type`.
+fn combine_upload_errors(
+    upload_errors: Vec<ferrobase_schema::ValidationError>,
+    schema_errors: Option<Vec<ferrobase_schema::ValidationError>>,
+) -> Vec<ferrobase_schema::ValidationError> {
+    let mut combined = schema_errors.unwrap_or_default();
+    for error in upload_errors
+        .iter()
+        .filter(|error| error.code == "validation_invalid_file")
+    {
+        combined.retain(|item| item.path != error.path);
+        combined.push(error.clone());
+    }
+    for error in upload_errors
+        .into_iter()
+        .filter(|error| error.code != "validation_invalid_file")
+    {
+        if !combined.iter().any(|item| item.path == error.path) {
+            combined.push(error);
+        }
+    }
+    combined
+}
+
 fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &str) -> ApiError {
     let mut data = Map::new();
     for error in errors {
         if !error.path.is_empty() {
-            data.insert(
-                error.path.clone(),
-                json!({"code": error.code, "message": error.message}),
-            );
+            data.insert(error.path.clone(), error.to_json());
         }
     }
     ApiError::new(StatusCode::BAD_REQUEST, message, Value::Object(data))
@@ -2902,30 +2959,34 @@ async fn read_record_body(
     request: Request,
     collection: &Collection,
 ) -> Result<(Map<String, Value>, Vec<UploadPart>), ApiError> {
-    let is_multipart = request
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if !is_multipart {
+    let invalid_format =
+        || ApiError::bad_request("Failed to load the submitted data due to invalid formatting.");
+
+    // `BindBody` equivalents: JSON by default, `multipart/form-data` for
+    // uploads and `application/x-www-form-urlencoded` for HTML forms/SDKs
+    // (`Request.ParseForm`).
+    let is_multipart = crate::request_body::is_multipart(&request);
+    let is_urlencoded = crate::request_body::is_urlencoded(&request);
+    if !is_multipart && !is_urlencoded {
         let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
-            .map_err(|_| {
-                ApiError::bad_request(
-                    "Failed to load the submitted data due to invalid formatting.",
-                )
-            })?;
-        let value: Value = serde_json::from_slice(&body).map_err(|_| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
-        let object = value.as_object().cloned().ok_or_else(|| {
-            ApiError::bad_request("Failed to load the submitted data due to invalid formatting.")
-        })?;
+            .map_err(|_| invalid_format())?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid_format())?;
+        let object = value.as_object().cloned().ok_or_else(invalid_format)?;
         return Ok((object, Vec::new()));
+    }
+
+    if is_urlencoded {
+        let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
+            .await
+            .map_err(|_| invalid_format())?;
+        let (mut data, json_payload) = parse_urlencoded_record_body(collection, &body)?;
+        if let Some(payload) = json_payload {
+            for (key, value) in payload {
+                data.insert(key, value);
+            }
+        }
+        return Ok((data, Vec::new()));
     }
 
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| {
@@ -2989,6 +3050,35 @@ async fn read_record_body(
     }
 
     Ok((data, uploads))
+}
+
+/// Parses a `application/x-www-form-urlencoded` record body the same way the
+/// multipart reader does: repeated keys accumulate and each value is coerced
+/// against the collection field type, with `@jsonPayload` decoded last.
+/// Parsed `application/x-www-form-urlencoded` record body: field values plus
+/// the optional decoded `@jsonPayload` object.
+type UrlencodedRecordBody = (Map<String, Value>, Option<Map<String, Value>>);
+
+fn parse_urlencoded_record_body(
+    collection: &Collection,
+    body: &[u8],
+) -> Result<UrlencodedRecordBody, ApiError> {
+    let invalid_format =
+        || ApiError::bad_request("Failed to load the submitted data due to invalid formatting.");
+    let mut data = Map::new();
+    let mut json_payload = None;
+    for (name, text) in crate::request_body::parse_urlencoded_pairs(body) {
+        if name == JSON_PAYLOAD_KEY {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(object)) => json_payload = Some(object),
+                _ => return Err(invalid_format()),
+            }
+            continue;
+        }
+        let value = multipart_value(collection, &name, &text);
+        insert_or_append(&mut data, &name, value);
+    }
+    Ok((data, json_payload))
 }
 
 fn multipart_value(collection: &Collection, name: &str, text: &str) -> Value {
@@ -3280,6 +3370,39 @@ fn is_hidden_upload(collection: &Collection, name: &str) -> bool {
     upload_target_field(collection, name).is_some_and(|field| field.hidden)
 }
 
+/// A single multipart file part that survived PocketBase's modifier/normalize
+/// pass and is therefore going to be stored.
+struct UploadCandidate {
+    /// Unique placeholder inserted into the simulated record value so the
+    /// selection pass can run before any byte is written.
+    placeholder: String,
+    /// Canonical field name the part was submitted for.
+    field: String,
+    /// Pending upload.
+    upload: ferrobase_files::Upload,
+}
+
+/// Result of [`apply_uploads`]: the files that were stored and the
+/// PocketBase-shaped validation errors that prevented storing.
+struct UploadOutcome {
+    /// Stored `(field name, generated file name)` pairs.
+    saved: Vec<(String, String)>,
+    /// Field validation errors (`validation_invalid_file`,
+    /// `validation_invalid_mime_type`, `validation_file_size_limit`).
+    errors: Vec<ferrobase_schema::ValidationError>,
+}
+
+/// Resolves the submitted file parts against the record value, validates them
+/// like PocketBase's `FileField.ValidateValue`, and stores only the parts that
+/// survive the `field+`/`+field`/`field-` modifiers and the single-value "last
+/// one wins" normalization.
+///
+/// This is the fix for the storage-leak class of bugs: PocketBase validates and
+/// normalizes the `*filesystem.File` values **before** uploading, so a discarded
+/// part is never written. Ferrobase uses opaque placeholders for the same
+/// simulation and only calls [`ferrobase_files::Storage::save`] for the selected
+/// parts, so there is nothing to clean up on the success path (and validation
+/// failures never write anything at all).
 async fn apply_uploads(
     app: &App,
     collection: &Collection,
@@ -3287,22 +3410,129 @@ async fn apply_uploads(
     raw: &Map<String, Value>,
     data: &mut Map<String, Value>,
     uploads: Vec<UploadPart>,
-) -> Result<Vec<(String, String)>, ApiError> {
-    if uploads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let storage = app
-        .async_storage()
-        .map_err(|_| ApiError::internal("Failed to save file."))?;
-    let mut saved: Vec<(String, String)> = Vec::new();
-
+    existing_files: &[(String, String)],
+) -> Result<UploadOutcome, ApiError> {
     // Group the parts by their raw form key like Go's `FindUploadedFiles`,
     // which returns one file list per key (repeated keys are not separate
     // fields). Keys are then applied shortest first, matching
     // `Record.ReplaceModifiers`.
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        ferrobase_files::random_string(8)
+    );
+    let mut candidates: Vec<UploadCandidate> = Vec::new();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for part in uploads {
         let Some(field) = upload_target_field(collection, &part.field) else {
+            continue;
+        };
+        let index = candidates.len();
+        candidates.push(UploadCandidate {
+            placeholder: format!("\u{0}fb-upload-{nonce}-{index}"),
+            field: field.name.clone(),
+            upload: part.upload,
+        });
+        match groups.iter_mut().find(|(key, _)| key == &part.field) {
+            Some((_, indexes)) => indexes.push(index),
+            None => groups.push((part.field.clone(), vec![index])),
+        }
+    }
+    groups.sort_by_key(|(key, _)| key.len());
+
+    // Simulate the resolved record values with placeholders instead of files.
+    let mut values = data.clone();
+    for (key, indexes) in &groups {
+        let Some(field) = upload_target_field(collection, key) else {
+            continue;
+        };
+        let field_name = field.name.clone();
+        let modifier = if key.strip_prefix('+') == Some(field_name.as_str()) {
+            FieldModifier::Prepend
+        } else if key.strip_suffix('+') == Some(field_name.as_str()) {
+            FieldModifier::Append
+        } else {
+            FieldModifier::Set
+        };
+        let submitted: Vec<String> = indexes
+            .iter()
+            .map(|index| candidates[*index].placeholder.clone())
+            .collect();
+
+        let resolved = match modifier {
+            FieldModifier::Set => {
+                // A plain file upload replaces the stored file list. Go only
+                // merges the submitted *body* value for the same key (not the
+                // existing record files) to avoid accidental deletions when
+                // the multipart body also repeats plain file names.
+                let mut names = if raw.contains_key(&field_name) {
+                    string_list(raw.get(&field_name))
+                } else {
+                    Vec::new()
+                };
+                names.extend(submitted);
+                normalize_multi_value(field, names)
+            }
+            FieldModifier::Prepend => {
+                let mut names = submitted;
+                names.extend(string_list(values.get(&field_name)));
+                normalize_multi_value(field, names)
+            }
+            FieldModifier::Append => {
+                let mut names = string_list(values.get(&field_name));
+                names.extend(submitted);
+                normalize_multi_value(field, names)
+            }
+            _ => unreachable!("file uploads only support set/append/prepend"),
+        };
+
+        values.insert(field_name, resolved);
+    }
+
+    // Only the placeholders still present in the final value are uploaded.
+    let mut selected: Vec<usize> = Vec::new();
+    for field in &collection.fields {
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        for name in string_list(values.get(&field.name)) {
+            if let Some(index) = candidates
+                .iter()
+                .position(|candidate| candidate.placeholder == name)
+                && !selected.contains(&index)
+            {
+                selected.push(index);
+            }
+        }
+    }
+
+    let mut errors =
+        invalid_file_name_errors(collection, &values, existing_files, &candidates, &selected);
+    errors.extend(upload_value_errors(collection, &candidates, &selected));
+    if !errors.is_empty() {
+        // PocketBase validates the `*filesystem.File` objects before uploading
+        // them, so nothing is written when a field fails validation.
+        return Ok(UploadOutcome {
+            saved: Vec::new(),
+            errors,
+        });
+    }
+
+    if selected.is_empty() {
+        return Ok(UploadOutcome {
+            saved: Vec::new(),
+            errors,
+        });
+    }
+
+    let storage = app
+        .async_storage()
+        .map_err(|_| ApiError::internal("Failed to save file."))?;
+    let mut saved: Vec<(String, String)> = Vec::new();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for index in selected {
+        let candidate = &candidates[index];
+        let Some(field) = collection.field(&candidate.field) else {
             continue;
         };
         let Ok(options) = field.as_file() else {
@@ -3317,76 +3547,203 @@ async fn apply_uploads(
             max_size: Some(max_size),
             allowed_mime_types: options.mime_types.clone().unwrap_or_default(),
         };
-        let stored = match storage
+        match storage
             .save(
                 collection.id.clone(),
                 record_id.to_owned(),
-                part.upload,
+                candidate.upload.clone(),
                 save_options,
             )
             .await
         {
-            Ok(stored) => stored,
+            Ok(stored) => {
+                renames.push((candidate.placeholder.clone(), stored.name.clone()));
+                saved.push((candidate.field.clone(), stored.name));
+            }
             Err(error) => {
                 cleanup_uploads(app, collection, record_id, &saved).await;
                 tracing::warn!(%error, "file upload rejected");
                 return Err(ApiError::bad_request("Failed to upload file."));
             }
-        };
-
-        match groups.iter_mut().find(|(key, _)| key == &part.field) {
-            Some((_, names)) => names.push(stored.name.clone()),
-            None => groups.push((part.field.clone(), vec![stored.name.clone()])),
         }
-        saved.push((field.name.clone(), stored.name));
     }
 
-    groups.sort_by_key(|(key, _)| key.len());
+    // Commit the selected uploads to the record value.
+    for value in values.values_mut() {
+        *value = replace_placeholders(value, &renames);
+    }
+    *data = values;
 
-    for (key, names) in groups {
-        let Some(field) = upload_target_field(collection, &key) else {
+    Ok(UploadOutcome {
+        saved,
+        errors: Vec::new(),
+    })
+}
+
+/// Replaces the placeholder tokens of a value with the generated file names.
+fn replace_placeholders(value: &Value, renames: &[(String, String)]) -> Value {
+    match value {
+        Value::String(name) => {
+            let renamed = renames
+                .iter()
+                .find(|(placeholder, _)| placeholder == name)
+                .map(|(_, renamed)| renamed.clone())
+                .unwrap_or_else(|| name.clone());
+            Value::String(renamed)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| replace_placeholders(item, renames))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Collects PocketBase's `validation_invalid_file` errors: a plain filename is
+/// only accepted when it is one of the record's existing files (update) or a
+/// file uploaded by this request.
+fn invalid_file_name_errors(
+    collection: &Collection,
+    values: &Map<String, Value>,
+    existing_files: &[(String, String)],
+    candidates: &[UploadCandidate],
+    selected: &[usize],
+) -> Vec<ferrobase_schema::ValidationError> {
+    let mut errors = Vec::new();
+    for field in &collection.fields {
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        let existing: Vec<&str> = existing_files
+            .iter()
+            .filter(|(name, _)| name == &field.name)
+            .map(|(_, file)| file.as_str())
+            .collect();
+        let uploaded: Vec<&str> = selected
+            .iter()
+            .filter(|index| candidates[**index].field == field.name)
+            .map(|index| candidates[*index].placeholder.as_str())
+            .collect();
+
+        let mut invalid: Vec<String> = Vec::new();
+        for name in string_list(values.get(&field.name)) {
+            if name.is_empty()
+                || existing.contains(&name.as_str())
+                || uploaded.contains(&name.as_str())
+            {
+                continue;
+            }
+            let truncated = cut_str_bytes(&name, 250);
+            invalid.push(truncated);
+        }
+        if invalid.is_empty() {
+            continue;
+        }
+        errors.push(
+            ferrobase_schema::ValidationError::new(
+                "validation_invalid_file",
+                format!("Invalid new files: [{}].", invalid.join(" ")),
+            )
+            .at(field.name.clone())
+            .with_params([("invalidFiles", json!(invalid))]),
+        );
+    }
+    errors
+}
+
+/// Validates the selected uploads against the field's size and mime rules and
+/// returns PocketBase's per-field errors.
+fn upload_value_errors(
+    collection: &Collection,
+    candidates: &[UploadCandidate],
+    selected: &[usize],
+) -> Vec<ferrobase_schema::ValidationError> {
+    let mut errors: Vec<ferrobase_schema::ValidationError> = Vec::new();
+    for index in selected {
+        let candidate = &candidates[*index];
+        let Some(field) = collection.field(&candidate.field) else {
             continue;
         };
-        let field_name = field.name.clone();
-        let modifier = if key.strip_prefix('+') == Some(field_name.as_str()) {
-            FieldModifier::Prepend
-        } else if key.strip_suffix('+') == Some(field_name.as_str()) {
-            FieldModifier::Append
+        let Ok(options) = field.as_file() else {
+            continue;
+        };
+        if errors.iter().any(|error| error.path == field.name) {
+            continue;
+        }
+        let max_size = if options.max_size > 0 {
+            options.max_size
         } else {
-            FieldModifier::Set
+            ferrobase_files::DEFAULT_MAX_FILE_SIZE
         };
-
-        let resolved = match modifier {
-            FieldModifier::Set => {
-                // A plain file upload replaces the stored file list. Go only
-                // merges the submitted *body* value for the same key (not the
-                // existing record files) to avoid accidental deletions when
-                // the multipart body also repeats plain file names.
-                let mut values = if raw.contains_key(&field_name) {
-                    string_list(raw.get(&field_name))
-                } else {
-                    Vec::new()
-                };
-                values.extend(names);
-                normalize_multi_value(field, values)
-            }
-            FieldModifier::Prepend => {
-                let mut values = names;
-                values.extend(string_list(data.get(&field_name)));
-                normalize_multi_value(field, values)
-            }
-            FieldModifier::Append => {
-                let mut values = string_list(data.get(&field_name));
-                values.extend(names);
-                normalize_multi_value(field, values)
-            }
-            _ => unreachable!("file uploads only support set/append/prepend"),
-        };
-
-        data.insert(field_name, resolved);
+        let size = candidate.upload.size();
+        if size > max_size {
+            errors.push(
+                ferrobase_schema::ValidationError::new(
+                    "validation_file_size_limit",
+                    format!(
+                        "Failed to upload {} - the maximum allowed file size is {max_size} bytes.",
+                        cut_upload_name(&candidate.upload.original_name)
+                    ),
+                )
+                .at(field.name.clone())
+                .with_params([
+                    (
+                        "file",
+                        json!(cut_upload_name(&candidate.upload.original_name)),
+                    ),
+                    ("maxSize", json!(max_size)),
+                ]),
+            );
+            continue;
+        }
+        let allowed = options.mime_types.clone().unwrap_or_default();
+        if allowed.is_empty() {
+            continue;
+        }
+        let content_type = ferrobase_files::effective_content_type(&candidate.upload);
+        if ferrobase_files::mime::mime_allowed(&content_type, &allowed) {
+            continue;
+        }
+        let generated = ferrobase_files::normalize_filename_with_content(
+            &candidate.upload.original_name,
+            &candidate.upload.bytes,
+        );
+        errors.push(
+            ferrobase_schema::ValidationError::new(
+                "validation_invalid_mime_type",
+                format!(
+                    "\"{generated}\" mime type must be one of: {}.",
+                    allowed.join(", ")
+                ),
+            )
+            .at(field.name.clone()),
+        );
     }
+    errors
+}
 
-    Ok(saved)
+/// Go's `cutStr(originalName, 300)`: truncate to 300 bytes and append `...`.
+fn cut_upload_name(name: &str) -> String {
+    if name.len() <= 300 {
+        return name.to_owned();
+    }
+    format!("{}...", cut_str_bytes(name, 300))
+}
+
+/// Truncates `value` to at most `max_bytes` bytes without splitting a UTF-8
+/// code point (Go slices raw bytes; a Rust `&str` slice must stay on a
+/// boundary).
+fn cut_str_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
 
 async fn cleanup_uploads(
@@ -7814,5 +8171,589 @@ mod realtime_tests {
         let body = json_response(response).await;
         assert_eq!(body["totalItems"], 1, "{body:?}");
         assert_eq!(body["items"][0]["id"], "join_post_01", "{body:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Upload body compatibility: urlencoded bodies, zero-byte uploads,
+    // dangling filenames, per-field upload errors and discarded-upload cleanup.
+    // -----------------------------------------------------------------------
+
+    fn urlencoded_request(
+        method: &str,
+        uri: &str,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            );
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_owned()))
+            .expect("urlencoded request")
+    }
+
+    /// Fields shared by the upload compatibility tests.
+    fn upload_compat_fields() -> Vec<Field> {
+        vec![
+            Field::text("title"),
+            Field::number("count"),
+            Field::bool("flag"),
+            Field::select("tags", ["a", "b", "c"], 3),
+            Field::file("doc", 0)
+                .with_option("maxSelect", json!(1))
+                .with_option("mimeTypes", json!(["image/png", "image/jpeg"])),
+            Field::file("gallery", 0).with_option("maxSelect", json!(3)),
+            Field::file("any", 0).with_option("maxSelect", json!(1)),
+        ]
+    }
+
+    /// A base collection with the file fields used by the upload tests.
+    async fn upload_compat_collection(app: &App, name: &str) -> Collection {
+        save_collection(app, {
+            let mut collection = base_collection(name, upload_compat_fields());
+            collection.create_rule = Some(String::new());
+            collection.update_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn urlencoded_record_create_and_update_match_go_binding() {
+        let app = test_app().await;
+        let collection = upload_compat_collection(&app, "form_records").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // Go's `Request.ParseForm` path: repeated keys become arrays and
+        // numeric/bool values are coerced by the field.
+        let (status, record) = send(
+            &router,
+            urlencoded_request(
+                "POST",
+                "/api/collections/form_records/records",
+                "title=form+create&count=42&flag=true&tags=a&tags=b",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        assert_eq!(record["title"], "form create");
+        assert_eq!(record["count"], 42);
+        assert_eq!(record["flag"], true);
+        assert_eq!(record["tags"], json!(["a", "b"]));
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+
+        // Go's documented html-form update path, including the `field-`
+        // removal modifier.
+        let (status, updated) = send(
+            &router,
+            urlencoded_request(
+                "PATCH",
+                &format!("/api/collections/form_records/records/{record_id}"),
+                "title=patched&count-=2",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["title"], "patched");
+        assert_eq!(updated["count"], 40);
+
+        // `@jsonPayload` is applied after the plain form fields, like Go's
+        // `UnmarshalRequestData`.
+        let (status, payload_record) = send(
+            &router,
+            urlencoded_request(
+                "POST",
+                "/api/collections/form_records/records",
+                "@jsonPayload=%7B%22title%22%3A%22payload%22%7D&title=ignored",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{payload_record:?}");
+        assert_eq!(payload_record["title"], "payload");
+
+        // A JSON body keeps working.
+        let (status, json_record) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/form_records/records",
+                json!({"title": "json"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json_record:?}");
+        assert_eq!(json_record["title"], "json");
+
+        // Genuinely malformed bodies still use Go's formatting error.
+        let (status, error) = send(
+            &router,
+            urlencoded_request(
+                "POST",
+                "/api/collections/form_records/records",
+                "@jsonPayload=not-json",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error["message"],
+            "Failed to load the submitted data due to invalid formatting."
+        );
+
+        let _ = collection;
+    }
+
+    #[tokio::test]
+    async fn urlencoded_auth_with_password_login() {
+        let app = test_app().await;
+        let mut collection = Collection::new_auth("form_members");
+        collection.options = {
+            let mut options = collection.options.as_auth().expect("auth options").clone();
+            options.password_auth.enabled = true;
+            options.password_auth.identity_fields = vec!["email".to_owned()];
+            ferrobase_schema::CollectionOptions::Auth(options.clone())
+        };
+        let collection = save_collection(&app, collection).await;
+        let password = "password123";
+        let hash = ferrobase_auth::password::hash_password(password).expect("hash password");
+        seed_auth_record_full(
+            &app,
+            &collection,
+            "form_member_01",
+            "u1@example.com",
+            false,
+            json!({"password": hash, "passwordConfirm": hash}),
+        )
+        .await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            urlencoded_request(
+                "POST",
+                "/api/collections/form_members/auth-with-password",
+                "identity=u1%40example.com&password=password123",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["record"]["email"], "u1@example.com");
+        assert!(
+            body["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+
+        // Wrong credentials still fail with the regular envelope.
+        let (status, error) = send(
+            &router,
+            urlencoded_request(
+                "POST",
+                "/api/collections/form_members/auth-with-password",
+                "identity=u1%40example.com&password=wrong",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+
+        // JSON login remains supported.
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/form_members/auth-with-password",
+                json!({"identity": "u1@example.com", "password": "password123"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn zero_byte_uploads_are_stored_and_served_like_pocketbase() {
+        let app = test_app().await;
+        let collection = upload_compat_collection(&app, "zero_files").await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/zero_files/records",
+                &[("title", "empty")],
+                &[("any", "empty.bin", b"")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let name = record["any"].as_str().expect("file name").to_owned();
+        assert!(name.starts_with("empty_"));
+        assert!(name.ends_with(".bin"), "{name}");
+
+        let storage = app.async_storage().expect("storage");
+        let attributes = storage
+            .attributes(collection_id.clone(), record_id.clone(), name.clone())
+            .await
+            .expect("attributes");
+        assert_eq!(attributes.size, 0);
+        // Go's `mimetype` reports an empty blob as plain text/plain.
+        assert_eq!(attributes.content_type, "text/plain");
+        let data = storage
+            .read(collection_id.clone(), record_id.clone(), name.clone())
+            .await
+            .expect("read");
+        assert!(data.data.is_empty());
+
+        use tower::ServiceExt;
+        let response = router
+            .clone()
+            .oneshot(get_request(
+                format!("/api/files/zero_files/{record_id}/{name}"),
+                None,
+            ))
+            .await
+            .expect("file request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&axum::http::HeaderValue::from_static("text/plain"))
+        );
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_LENGTH),
+            Some(&axum::http::HeaderValue::from_static("0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ghost_file_names_are_rejected_on_create_and_update() {
+        let app = test_app().await;
+        let _collection = upload_compat_collection(&app, "ghost_files").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, error) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/collections/ghost_files/records",
+                json!({"title": "g", "gallery": ["ghost.png"]}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["data"]["gallery"]["code"], "validation_invalid_file");
+        assert_eq!(
+            error["data"]["gallery"]["message"],
+            "Invalid new files: [ghost.png]."
+        );
+        assert_eq!(
+            error["data"]["gallery"]["params"]["invalidFiles"],
+            json!(["ghost.png"])
+        );
+
+        // An existing record file name is accepted; a mix reports only the
+        // dangling name.
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/ghost_files/records",
+                &[("title", "real")],
+                &[("gallery", "real.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let existing = record["gallery"][0]
+            .as_str()
+            .expect("gallery name")
+            .to_owned();
+
+        let (status, updated) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/ghost_files/records/{record_id}"),
+                json!({"gallery": [existing]}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        assert_eq!(updated["gallery"], json!([existing]));
+
+        let (status, error) = send(
+            &router,
+            json_request(
+                "PATCH",
+                &format!("/api/collections/ghost_files/records/{record_id}"),
+                json!({"gallery": [existing, "ghost.png"]}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["data"]["gallery"]["code"], "validation_invalid_file");
+        assert_eq!(
+            error["data"]["gallery"]["params"]["invalidFiles"],
+            json!(["ghost.png"])
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_validation_errors_are_per_field_and_pocketbase_shaped() {
+        let app = test_app().await;
+        // A dedicated collection with a tightened single-value `doc` field so
+        // the oversize check is deterministic.
+        let mut fields = upload_compat_fields();
+        for field in &mut fields {
+            if field.name == "doc" {
+                field.set_option("maxSize", json!(16));
+            }
+        }
+        let collection = save_collection(&app, {
+            let mut collection = base_collection("upload_errors", fields);
+            collection.create_rule = Some(String::new());
+            collection.update_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // Wrong mime: Go returns the generated name and the allow-list.
+        let (status, error) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/upload_errors/records",
+                &[("title", "x")],
+                &[("doc", "hello.txt", b"hello")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let doc_error = &error["data"]["doc"];
+        assert_eq!(doc_error["code"], "validation_invalid_mime_type");
+        let message = doc_error["message"]
+            .as_str()
+            .expect("mime message")
+            .to_owned();
+        assert!(
+            message.starts_with('"')
+                && message.ends_with("mime type must be one of: image/png, image/jpeg."),
+            "{message}"
+        );
+        assert!(doc_error.get("params").is_none(), "{doc_error:?}");
+
+        // Oversize: Go reports the original name plus `file`/`maxSize` params.
+        let (status, error) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/upload_errors/records",
+                &[("title", "x")],
+                &[("doc", "big.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let doc_error = &error["data"]["doc"];
+        assert_eq!(doc_error["code"], "validation_file_size_limit");
+        assert_eq!(
+            doc_error["message"],
+            "Failed to upload big.png - the maximum allowed file size is 16 bytes."
+        );
+        assert_eq!(doc_error["params"]["file"], "big.png");
+        assert_eq!(doc_error["params"]["maxSize"], 16);
+
+        // Too many files: Go includes the limit as a param.
+        let (status, error) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/upload_errors/records",
+                &[("title", "x")],
+                &[
+                    ("gallery", "one.png", PNG_1X1),
+                    ("gallery", "two.png", PNG_1X1),
+                    ("gallery", "three.png", PNG_1X1),
+                    ("gallery", "four.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error["data"]["gallery"]["code"],
+            "validation_too_many_files"
+        );
+        assert_eq!(
+            error["data"]["gallery"]["message"],
+            "The maximum allowed files is 3."
+        );
+        assert_eq!(error["data"]["gallery"]["params"]["maxSelect"], 3);
+
+        // Nothing was uploaded for the rejected requests.
+        let storage = app.async_storage().expect("storage");
+        let leftovers = storage
+            .list(format!("{}/", collection_id))
+            .await
+            .expect("list");
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn discarded_uploads_are_never_stored_on_create_or_update() {
+        let app = test_app().await;
+        let collection = upload_compat_collection(&app, "discard_files").await;
+        let collection_id = collection.id.clone();
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let storage = app.async_storage().expect("storage");
+
+        // Two plain parts on a single-value field: only the last one is kept
+        // (PocketBase drops the first before uploading).
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/discard_files/records",
+                &[("title", "discard")],
+                &[
+                    ("doc", "first.png", PNG_1X1),
+                    ("doc", "second.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let doc = record["doc"].as_str().expect("doc name").to_owned();
+        assert!(doc.starts_with("second"), "{doc}");
+        let files = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files");
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        // Two `field+` parts on the same single-value field.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &format!("/api/collections/discard_files/records/{record_id}"),
+                &[("title", "discard")],
+                &[
+                    ("doc+", "first.png", PNG_1X1),
+                    ("doc+", "second.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let files = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files");
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        // A plain part and a `field+` part on the same field.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &format!("/api/collections/discard_files/records/{record_id}"),
+                &[("title", "discard")],
+                &[
+                    ("doc", "first.png", PNG_1X1),
+                    ("doc+", "second.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let files = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files");
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        // Validation failure (too many files) must not leave uploads behind.
+        let (status, error) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &format!("/api/collections/discard_files/records/{record_id}"),
+                &[("title", "discard")],
+                &[
+                    ("gallery", "one.png", PNG_1X1),
+                    ("gallery", "two.png", PNG_1X1),
+                    ("gallery", "three.png", PNG_1X1),
+                    ("gallery", "four.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+        let files = storage
+            .list_record_files(collection_id.clone(), record_id.clone())
+            .await
+            .expect("list record files");
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        // A discarded invalid upload is not validated either: the last part on
+        // the single-value field wins before the mime check runs.
+        let (status, updated) = send(
+            &router,
+            multipart_request(
+                "PATCH",
+                &format!("/api/collections/discard_files/records/{record_id}"),
+                &[("title", "discard")],
+                &[
+                    ("doc", "not-an-image.txt", b"hello"),
+                    ("doc", "valid.png", PNG_1X1),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated:?}");
+        let doc = updated["doc"].as_str().expect("doc name").to_owned();
+        assert!(doc.starts_with("valid"), "{doc}");
     }
 }

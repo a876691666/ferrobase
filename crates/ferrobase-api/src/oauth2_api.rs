@@ -887,10 +887,7 @@ pub(crate) async fn with_oauth2(
         .cloned()
         .unwrap_or_default();
 
-    let Some(mut body) = read_json(request).await else {
-        return ApiError::bad_request(LOAD_ERROR).into_response();
-    };
-    let Some(body_object) = body.as_object_mut() else {
+    let Some(body_object) = crate::request_body::read_object(request).await else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
 
@@ -1141,11 +1138,6 @@ fn has_provider(providers: &Option<Vec<OAuth2ProviderConfig>>, name: &str) -> bo
 fn default_redirect_url(app: &App) -> String {
     let app_url = app.settings().meta.app_url.trim_end_matches('/').to_owned();
     format!("{app_url}/api/oauth2-redirect")
-}
-
-async fn read_json(request: Request) -> Option<Value> {
-    let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
-    serde_json::from_slice(&body).ok()
 }
 
 fn query_param(request: &Request, name: &str) -> Option<String> {
