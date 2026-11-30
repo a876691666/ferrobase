@@ -28,6 +28,99 @@ tokio::task_local! {
 /// Name of PocketBase's migration history table.
 pub const MIGRATIONS_TABLE: &str = "_migrations";
 
+/// PocketBase v0.42.3's built-in system migrations, in apply order.
+///
+/// Go's `migrations/*.go` files register themselves through
+/// `core.SystemMigrations.Register`, which derives `Migration.File` from the
+/// source file basename and sorts the list lexicographically. These eight files
+/// are the complete system list for v0.42.3 (captured from a Go-created
+/// `pb_data/data.db`; see `tests/fixtures/pocketbase_v0_42_3_migrations.txt`).
+///
+/// Ferrobase materialises the same schema directly in
+/// [`Database::open`]/`ferrobase_core::system::bootstrap` instead of running
+/// these Go functions, so it must record the same history. Without it, Go sees
+/// an empty `_migrations` table, treats the directory as uninitialised and
+/// replays `1640988000_init.go`, failing with `table '_params' already exists`.
+pub const POCKETBASE_SYSTEM_MIGRATIONS: [&str; 8] = [
+    "1640988000_aux_init.go",
+    "1640988000_init.go",
+    "1717233556_v0.23_migrate.go",
+    "1717233557_v0.23_migrate2.go",
+    "1717233558_v0.23_migrate3.go",
+    "1717233559_v0.23_migrate4.go",
+    "1763020353_update_default_auth_alert_templates.go",
+    "1778828400_normalize_indexes.go",
+];
+
+/// Returns `true` when `file` is a Ferrobase-native migration file.
+///
+/// Ferrobase `migrate create` emits `.rs` stubs, while PocketBase (and the
+/// captured built-in list) uses `.go`. The extension is how
+/// [`seed_pocketbase_system_migrations`] distinguishes a Ferrobase-managed
+/// history from a Go-managed one.
+#[must_use]
+pub fn is_ferrobase_migration(file: &str) -> bool {
+    file.ends_with(".rs")
+}
+
+/// Records PocketBase's built-in migration history on a Ferrobase-managed DB.
+///
+/// Go writes one `_migrations` row per file it applies (`file VARCHAR(255)
+/// PRIMARY KEY`, `applied INTEGER` holding Unix **microseconds**). Ferrobase
+/// creates the same bootstrap schema itself, so it records the same eight rows;
+/// otherwise the data directory cannot be opened by PocketBase.
+///
+/// The seed is conservative:
+///
+/// * An empty history (a fresh or pre-fix Ferrobase directory) gets all eight
+///   rows.
+/// * A history made only of Ferrobase `.rs` migrations keeps those rows and
+///   gains any missing built-ins — user migrations are never fabricated or
+///   rewritten.
+/// * A history containing any `.go` row is treated as PocketBase-owned and is
+///   left byte-for-byte untouched. Go applies its own missing system
+///   migrations, and this keeps "open a Go data directory with Ferrobase"
+///   read-only in practice.
+///
+/// Rows are inserted in [`POCKETBASE_SYSTEM_MIGRATIONS`] order with strictly
+/// increasing microsecond timestamps. Returns the file names actually inserted.
+pub async fn seed_pocketbase_system_migrations(db: &Database) -> Result<Vec<String>> {
+    let existing: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT file FROM {MIGRATIONS_TABLE} ORDER BY applied, file"
+            ))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .await?;
+
+    if existing.iter().any(|file| !is_ferrobase_migration(file)) {
+        return Ok(Vec::new());
+    }
+
+    let base = now_unix_micros();
+    let mut inserted = Vec::new();
+    db.transaction(|tx| {
+        for (index, file) in POCKETBASE_SYSTEM_MIGRATIONS.iter().enumerate() {
+            let applied = base.saturating_add(index as i64);
+            let changed = tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {MIGRATIONS_TABLE} (file, applied) VALUES (?1, ?2)"
+                ),
+                params![file, applied],
+            )?;
+            if changed == 1 {
+                inserted.push((*file).to_owned());
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    Ok(inserted)
+}
+
 /// Database errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -459,7 +552,7 @@ impl MigrationsRunner {
                 (migration.up)(tx)?;
                 tx.execute(
                     &format!("INSERT INTO {MIGRATIONS_TABLE} (file, applied) VALUES (?1, ?2)"),
-                    params![migration.file, now_unix()],
+                    params![migration.file, now_unix_micros()],
                 )?;
                 Ok(())
             })
@@ -513,10 +606,15 @@ impl MigrationsRunner {
     }
 }
 
-fn now_unix() -> i64 {
+/// Current Unix time in microseconds.
+///
+/// This is the unit PocketBase v0.42 writes to `_migrations.applied`
+/// (`time.Now().UnixMicro()`), so Ferrobase uses it too and the history table
+/// is byte-compatible in both directions.
+fn now_unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
+        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -528,7 +626,7 @@ mod tests {
         std::env::temp_dir().join(format!(
             "ferrobase-db-{name}-{}-{}",
             std::process::id(),
-            now_unix()
+            now_unix_micros()
         ))
     }
 

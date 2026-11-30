@@ -64,6 +64,7 @@ PASS    filters.relation_rule_restore    200/200     -
 | Path | Purpose |
 |---|---|
 | `scripts/compat/oracle.sh` | Build/start/stop both servers, run the diff, cleanup. |
+| `scripts/compat/go_boot_rust_dir.sh` | Reverse check: Go PocketBase boots, authenticates and restores a Ferrobase-created data dir. |
 | `tests/compat/diff_api.py` | Stdlib-only runner, normalizers and comparison logic. |
 | `tests/compat/cases/*.json` | Case definitions plus optional per-file `fixtures` (checked in; one file per feature area). |
 | `tests/compat/golden/*.json` | Captured Go responses for offline drift checks. |
@@ -107,6 +108,27 @@ SKIP_BUILD=1 ./scripts/compat/oracle.sh
 
 Everything after `oracle.sh` is forwarded to `diff_api.py`; run
 `python3 tests/compat/diff_api.py --help` for the full flag list.
+
+### Reverse data-dir check (Go on a Ferrobase dir)
+
+`oracle.sh` always starts each server on its own fresh data dir, so it cannot
+catch a regression where the Go binary refuses to open a Ferrobase-created
+`pb_data`. Run the dedicated check separately:
+
+```bash
+./scripts/compat/go_boot_rust_dir.sh
+# reuse binaries / keep the data dirs and logs
+SKIP_BUILD=1 KEEP=1 ./scripts/compat/go_boot_rust_dir.sh
+```
+
+It creates a Ferrobase data dir with a superuser, collection, record, changed
+setting and a backup, asserts `_migrations` holds exactly the eight v0.42.3
+built-ins in order, then boots Go PocketBase on that directory (health,
+superuser auth, record and setting reads) and restores the Ferrobase backup
+into a second Go instance. A pre-fix directory dies with
+`failed to apply migration 1640988000_init.go: ... table '_params' already
+exists`. Environment: `FERROBASE_BIN`, `GO_BIN`, `SKIP_BUILD`, `KEEP`,
+`TIMEOUT`.
 
 ### Environment
 

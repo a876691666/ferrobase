@@ -52,19 +52,22 @@ auth, files, logs, jobs) and the hook surface is typed per event.
 ensure data dir
 → open SQLite (WAL, busy_timeout, foreign_keys, synchronous=NORMAL)
 → ensure bootstrap schema (_params, _collections, _migrations)
+→ create system collections / sync tables
+→ record PocketBase v0.42.3 built-in migration history (_migrations)
 → register compile-time plugins
 → fire on_bootstrap hooks
-→ (M1+) run system migrations
-→ (M1+) reload cached collections
-→ (M1+) reload settings
+→ reload cached collections
+→ reload settings
 ```
 
 `App::shutdown()` fires `on_terminate` and releases the pool.
 
 The idempotent `IF NOT EXISTS` bootstrap schema means an existing PocketBase
-database is not modified on first open. M1 adds the full set of system
-collections and migration-history recognition so an old `pb_data` can be served
-without replaying migrations.
+database is not modified on first open. Ferrobase creates the full set of
+system collections and records the eight built-in v0.42.3 migrations as applied
+history (see `ferrobase_db::POCKETBASE_SYSTEM_MIGRATIONS`), so an old `pb_data`
+is served without replaying migrations and a Ferrobase-created `pb_data` can be
+opened by the Go binary. Go-owned histories are never modified.
 
 ## 4. Data model
 

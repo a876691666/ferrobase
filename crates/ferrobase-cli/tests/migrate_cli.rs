@@ -28,6 +28,14 @@ fn run(args: &[&str]) -> Output {
         .expect("spawn ferrobase")
 }
 
+fn run_in(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn ferrobase")
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -40,13 +48,59 @@ fn dir_string(dir: &Path) -> String {
     dir.to_str().expect("utf-8 temp path").to_owned()
 }
 
+/// Built-in migration names captured from a Go PocketBase v0.42.3 data dir.
+fn expected_migrations() -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/pocketbase_v0_42_3_migrations.txt");
+    std::fs::read_to_string(&path)
+        .expect("read captured Go migration fixture")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split_once('|')
+                .expect("fixture line is file|applied")
+                .0
+                .to_owned()
+        })
+        .collect()
+}
+
+fn stored_migrations(db: &Path) -> Vec<(String, i64)> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT file, applied FROM _migrations ORDER BY applied, file")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+}
+
+fn assert_rows_match_expectation(rows: &[(String, i64)]) {
+    let expected = expected_migrations();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    let files: Vec<&str> = rows.iter().map(|(file, _)| file.as_str()).collect();
+    assert_eq!(files, expected_refs, "unexpected `_migrations` rows");
+    assert!(
+        rows.iter()
+            .all(|(_, applied)| *applied >= 1_000_000_000_000_000),
+        "PocketBase v0.42 stores Unix microseconds: {rows:?}"
+    );
+    assert!(
+        rows.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "rows must preserve Go's apply order: {rows:?}"
+    );
+}
+
 #[test]
-fn up_is_idempotent_and_history_starts_empty() {
+fn up_is_idempotent_and_records_go_history() {
     let dir = temp_dir("up");
     let data = dir_string(&dir.join("pb_data"));
 
     let first = run(&["migrate", "up", "--dir", &data]);
     assert!(first.status.success(), "stderr: {}", stderr(&first));
+    // The Ferrobase registry stays empty: Ferrobase-native migrations are
+    // opt-in and none are compiled in, so `up` reports PocketBase's wording.
     assert_eq!(stdout(&first), "No new migrations to apply.\n");
 
     // Running up again must not fail, duplicate history or recreate the app.
@@ -56,7 +110,7 @@ fn up_is_idempotent_and_history_starts_empty() {
     assert!(dir.join("pb_data/data.db").exists());
 
     // `up` leaves a usable Ferrobase app behind: the six bootstrap collections
-    // exist even before the first `serve`.
+    // exist even before the first `serve`, and the Go system history is seeded.
     let conn = rusqlite::Connection::open(dir.join("pb_data/data.db")).unwrap();
     let collections: i64 = conn
         .query_row("SELECT COUNT(*) FROM _collections", [], |row| row.get(0))
@@ -64,30 +118,60 @@ fn up_is_idempotent_and_history_starts_empty() {
     assert_eq!(collections, 6);
     drop(conn);
 
+    assert_rows_match_expectation(&stored_migrations(&dir.join("pb_data/data.db")));
+
     let history = run(&["migrate", "history", "--dir", &data]);
     assert!(history.status.success(), "stderr: {}", stderr(&history));
-    assert_eq!(stdout(&history), "No migrations have been applied.\n");
+    let text = stdout(&history);
+    let expected = expected_migrations();
+    assert!(
+        text.starts_with(&format!("Applied migrations ({}):", expected.len())),
+        "{text}"
+    );
+    let mut last = 0;
+    for file in &expected {
+        let position = text.find(file).unwrap_or_else(|| panic!("{file} missing"));
+        assert!(position >= last, "{file} out of order in:\n{text}");
+        last = position;
+    }
 
     // `migrate` with no action defaults to `up`, like PocketBase.
     let default = run(&["migrate", "--dir", &data]);
     assert!(default.status.success(), "stderr: {}", stderr(&default));
     assert_eq!(stdout(&default), "No new migrations to apply.\n");
+    assert_eq!(
+        stored_migrations(&dir.join("pb_data/data.db")).len(),
+        expected.len()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn down_with_empty_history_is_a_noop() {
+fn down_with_only_builtin_history_is_a_noop() {
     let dir = temp_dir("down");
     let data = dir_string(&dir.join("pb_data"));
+    let expected = expected_migrations();
 
     let output = run(&["migrate", "down", "--dir", &data]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), "No migrations to revert.\n");
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "No registered migrations to revert ({} applied migration(s) have no Rust counterpart in this binary).\n",
+            expected.len()
+        )
+    );
 
     let output = run(&["migrate", "down", "5", "--dir", &data]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), "No migrations to revert.\n");
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "No registered migrations to revert ({} applied migration(s) have no Rust counterpart in this binary).\n",
+            expected.len()
+        )
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -132,6 +216,7 @@ fn create_writes_a_rust_stub() {
 fn global_dir_is_accepted_before_the_subcommand() {
     let dir = temp_dir("global-dir");
     let data = dir_string(&dir.join("pb_data"));
+    let expected = expected_migrations();
 
     let output = run(&["--dir", &data, "migrate", "up"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
@@ -139,7 +224,12 @@ fn global_dir_is_accepted_before_the_subcommand() {
 
     let output = run(&["--dir", &data, "migrate", "history"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), "No migrations have been applied.\n");
+    let text = stdout(&output);
+    assert!(
+        text.starts_with(&format!("Applied migrations ({}):", expected.len())),
+        "{text}"
+    );
+    assert!(text.contains(&expected[0]), "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -173,12 +263,96 @@ fn history_reads_a_pocketbase_style_migration_table() {
     assert!(text.contains("1778828400_normalize_indexes.go"));
     assert!(text.contains("2026-11-30"), "{text}");
 
+    // This is a Go-owned (partial) history: Ferrobase must not fill in the
+    // missing system rows, because that would silently claim migrations Go has
+    // not applied yet.
+    assert_eq!(
+        stored_migrations(&data.join("data.db")),
+        vec![
+            ("1640988000_init.go".to_owned(), 1796034479696261),
+            (
+                "1778828400_normalize_indexes.go".to_owned(),
+                1796034479700219
+            ),
+        ]
+    );
+
     // Go migrations have no Rust counterpart, so down must refuse to fake it.
     let output = run(&["migrate", "down", "1", "--dir", &data_arg]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert_eq!(
         stdout(&output),
         "No registered migrations to revert (2 applied migration(s) have no Rust counterpart in this binary).\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn superuser_boot_writes_go_compatible_history() {
+    let dir = temp_dir("superuser-history");
+    let data = dir_string(&dir.join("pb_data"));
+
+    let output = run(&[
+        "superuser",
+        "create",
+        "boot@example.com",
+        "pass12345",
+        "--dir",
+        &data,
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_rows_match_expectation(&stored_migrations(&dir.join("pb_data/data.db")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_fix_ferrobase_dir_gets_its_history_repaired() {
+    let dir = temp_dir("repair");
+    let data = dir_string(&dir.join("pb_data"));
+
+    // A directory created by a pre-fix Ferrobase has the schema but no rows.
+    let output = run(&["migrate", "up", "--dir", &data]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    let db_path = dir.join("pb_data/data.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM _migrations", []).unwrap();
+    }
+    assert!(stored_migrations(&db_path).is_empty());
+
+    let output = run(&["migrate", "up", "--dir", &data]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "No new migrations to apply.\n");
+    assert_rows_match_expectation(&stored_migrations(&db_path));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn user_migration_files_are_never_marked_applied() {
+    let dir = temp_dir("user-file");
+    let cwd = dir.join("cwd");
+    let migrations = cwd.join("pb_migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(
+        migrations.join("1796034486_add_widgets.rs"),
+        "// inert stub\n",
+    )
+    .unwrap();
+    let data = dir_string(&dir.join("pb_data"));
+
+    let output = run_in(&cwd, &["migrate", "up", "--dir", &data]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    let rows = stored_migrations(&dir.join("pb_data/data.db"));
+    assert_rows_match_expectation(&rows);
+    assert!(
+        rows.iter()
+            .all(|(file, _)| file != "1796034486_add_widgets.rs"),
+        "a migration file on disk must not be recorded as applied: {rows:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

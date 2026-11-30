@@ -8,12 +8,22 @@
 //!
 //! v0.42.3 ships eight Go system migrations (`1640988000_init.go`, the four
 //! `171723355x_v0.23_migrate*.go` rewrites, ...). They have no Rust counterpart
-//! yet because `ferrobase_db::Database::open` creates the bootstrap schema
+//! because `ferrobase_db::Database::open` creates the bootstrap schema
 //! (`_params`, `_collections`, `_migrations`) idempotently and
 //! `ferrobase_core::system::bootstrap` creates the system collections, so a
 //! fresh Ferrobase data directory already matches the schema those migrations
-//! produce. The registry is therefore empty today; it is the extension point
-//! for Ferrobase-specific schema evolution.
+//! produce. To keep that directory openable by Go, bootstrap records the same
+//! eight file names as applied history (see
+//! `ferrobase_db::POCKETBASE_SYSTEM_MIGRATIONS`) instead of registering no-op
+//! Rust migrations here — the registry stays reserved for Ferrobase-native
+//! schema evolution (`.rs` files), which remains opt-in.
+//!
+//! Registering a migration here marks it pending; it is only recorded in
+//! `_migrations` after [`MigrationsRunner::up`] actually runs it. Bootstrap
+//! never inspects `pb_migrations/`, so a user migration file on disk is never
+//! marked applied.
+//!
+//! [`MigrationsRunner::up`]: ferrobase_db::MigrationsRunner::up
 
 use ferrobase_db::MigrationsRunner;
 

@@ -8,7 +8,7 @@
 
 | Surface | Required for “drop-in” | Status |
 |---|---|---|
-| `pb_data/data.db` schema and values | Open an existing PocketBase data dir | ✅ existing Go `pb_data` boots |
+| `pb_data/data.db` schema and values | Open either direction without replaying migrations | ✅ Go `pb_data` boots in Ferrobase; Ferrobase `pb_data` boots in Go (`_migrations` baseline history) |
 | REST paths, status codes, JSON envelopes | Same clients, same SDK | ✅ 140/140 differential cases |
 | Filter DSL, sort, expand, `fields` | Same query strings | ✅ relation joins, time macros, dotted sorts; joined `listRule` constraint still partial |
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ✅ auth/file/MFA tokens |
@@ -56,6 +56,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | `_params` DDL | exact | exact (whitespace/backtick differences only) | ✅ |
 | `_collections` DDL + index | exact | exact | ✅ |
 | `_migrations` DDL | exact | exact | ✅ |
+| `_migrations` rows | 8 built-ins after init, Unix-microsecond `applied` | same 8 names/order after bootstrap | ✅ |
 | `POST /api/health` | `404` resource envelope | `404` resource envelope | ✅ |
 | Bootstrap tables | 9 tables (`_superusers`, `users`, ...) | 9 tables, same columns | ✅ |
 | `_collections` rows | 6 rows, JSON fields/indexes/options | equal (timestamps excluded) | ✅ |
@@ -177,7 +178,7 @@ Known deviations (none block normal BaaS/dashboard use):
 | Collections CRUD | `apis/collection.go` | `ferrobase-core`, `ferrobase-api` | M1 🟡 (basic CRUD; import/scaffolds pending) |
 | Physical schema sync | `core/collection_record_table_sync.go` | `ferrobase-core` | M1 |
 | Settings | `apis/settings.go`, `core/settings_model.go`, `core/settings_query.go` | `ferrobase-core`, `ferrobase-api` | M1/M4/M5 🟢 (GET/PATCH, test/email, test/s3, Apple secret, AES-256-GCM `--encryptionEnv`) |
-| System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 🟡 (runner done) |
+| System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 ✅ (runner + Go v0.42.3 baseline history) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
 | Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, dotted relation/JSON client sorts done, joined `listRule` constraint pending) |
