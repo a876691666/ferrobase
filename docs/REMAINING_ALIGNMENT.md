@@ -27,6 +27,9 @@ the product changes):
 - `ferrobase update` and `migrate down` for Go's built-in JS migrations
   (compile-time Rust migration model).
 - `ferrobase_plugin_api::dbx` not re-exporting internal `BuildContext` helpers.
+- Public plugin record pipeline (`app.Save`/proxy equivalent): Ferrobase's
+  extension contract is compile-time Rust + the frozen dbx subset; it does not
+  expose a dynamic record model, record proxy or JS-style save interception.
 
 Everything else is a work item.
 
@@ -137,8 +140,8 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** ⏳ open (product decision) | Public plugin record pipeline is partial: dbx `Model`/queries/DDL exist, but no `app.Save`-equivalent running validation, rules, files and realtime effects. | If scheduled: public record API with parity tests for validation/rules/files/realtime; otherwise move this row to intentional non-goals in `PARITY_STATUS.md`. | — |
-| **W23** ⏳ open (product decision) | No `Record` proxy/dynamic field access equivalent. | If scheduled: typed proxy with field/file/relation helpers and plugin migration note; otherwise classify as intentional. | W22 |
+| **W22** ✅ intentional non-goal | Public plugin record pipeline (`app.Save` equivalent) is not part of the extension contract. Plugins get the frozen dbx query/model/DDL subset; validation/rules/files/realtime stay in core request handlers. This matches the no-JS-runtime boundary. | Record pipeline only if the product adds a dynamic plugin host. | — |
+| **W23** ✅ intentional non-goal | No `Record` proxy/dynamic field access; plugins use typed `Model`/query rows. A proxy would imply a dynamic record model, which the compile-time ABI deliberately avoids. | Proxy only with a dynamic plugin host. | W22 |
 | **W24** | **Mostly closed 2026-12-01 (`w24-sql-work`).** Record/cascade skeletons now render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. **Open residual:** `view_query.rs` view sampling/file probes plus intentional `RawExpr` wrappers and test helpers. | Every site represented by a dbx expression/helper; no value interpolation; SQL/error-text tests unchanged. | — |
 
 ## P3 — verification gaps
@@ -154,8 +157,7 @@ Closed with evidence: W2, W3, W4, W5, W5b, W6, W7, W9, W10–W19,
 W21, W25, W26. W24 is mostly closed (record/cascade; `view_query.rs` remains).
 W1 is mostly closed (only batch-scope retry remains). W8 is partial by two
 malformed-provider OAuth2 xfails. W20 is partial by OLE
-`SummaryInformation`/infer edge cases. W22/W23 are open product decisions for
-the plugin extension surface.
+`SummaryInformation`/infer edge cases. W22/W23 are intentional non-goals (frozen dbx, no dynamic record proxy).
 
 Final gates on the merged tree: **1738 workspace tests, 0 failed**;
 **520 differential cases, 518 exact + 2 tracked xfail, 0 failed**; clippy

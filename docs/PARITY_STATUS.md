@@ -31,7 +31,7 @@
 | Migrations (`_migrations`, Go history) | ✅ | ✅ Go baseline accepted, Rust migrations compile-time | compat go-boot + CLI tests |
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ replaced by Rust `Plugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🟡 typed dbx reads/writes; no full validation/rule/file/realtime pipeline | [T06a](tickets/dbx-runtime-alignment/T06a-migrate-record-api-paths-to-dbx.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | ❌ by design; plugins use frozen dbx queries/models | [T06a](tickets/dbx-runtime-alignment/T06a-migrate-record-api-paths-to-dbx.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
