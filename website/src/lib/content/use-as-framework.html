@@ -62,16 +62,21 @@ the same priority/tag/error rules.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
 <code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes
 to the expression type or hook payloads. Its non-exhaustive
-<code>HookKind</code> enum declares 23 kinds: <code>Bootstrap</code>,
+<code>HookKind</code> enum declares 36 kinds: <code>Bootstrap</code>,
 <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>,
 <code>BackupCreate</code>, <code>BackupRestore</code>, the three
-<code>Collection*</code> kinds, <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>,
+<code>Collection*</code> kinds, the 13 model kinds
+(<code>ModelValidate</code>, <code>ModelCreate</code> and its execute/after
+variants, the update set and the delete set),
+<code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>,
 the five request kinds <code>RecordCreateRequest</code>/<code>RecordUpdateRequest</code>/<code>RecordDeleteRequest</code>/<code>RecordsListRequest</code>/<code>RecordViewRequest</code>,
 <code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code> and
 <code>RealtimeConnect</code>/<code>RealtimeSubscribe</code>/<code>RealtimeMessageSend</code>.
 The record hooks fire from the shared pipeline for both HTTP and the public
 <code>RecordService</code>, and the request-level <code>OnRecord*Request</code>
-hooks fire at the start of the HTTP REST handlers. The record types/service
+hooks fire at the start of the HTTP REST handlers. Model hooks cover records,
+collection writes and <code>_logs</code> request-activity rows; other arbitrary
+tables have no generic write pipeline yet. The record types/service
 themselves are not re-exported
 through this crate; that re-export is the remaining ABI stage under
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
@@ -96,12 +101,13 @@ handler can hold an <code>Arc</code> without locking the request path.
       <code>on_serve</code> ABI are still in progress
       under <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
   <li>The ABI-v3 hook kinds are lifecycle, settings-reload, backup,
-      collection, record, request-level record, mailer, file and realtime.
+      collection, model, record, request-level record, mailer, file and realtime.
       Record hooks fire from the shared pipeline for both HTTP and
       <code>RecordService</code>, and the mailer/file/realtime/auto-backup hooks
       are wired. The five request-level <code>OnRecord*Request</code> hooks have
-      landed and fire at the start of the HTTP REST handlers; model hooks are
-      not exposed.
+      landed and fire at the start of the HTTP REST handlers; model hooks cover
+      records, collection writes and <code>_logs</code> request-activity rows
+      (no generic write pipeline for other arbitrary tables yet).
       The record types/service are not re-exported through the frozen plugin ABI
       yet.</li>
   <li>Migrations are compile-time functions. <code>migrate create</code> writes a

@@ -2,6 +2,49 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — model hooks now fire for `_logs` request-activity rows
+
+- **Landed on master `122f1f8`:** `App::trigger_other_model_create(table,
+  value)`, `trigger_other_model_create_success(...)` and
+  `trigger_other_model_create_error(...)` fire PocketBase's `OnModelCreate` →
+  `OnModelValidate` → `OnModelCreateExecute` order for a
+  `ModelValue::Other { table, value }`, then
+  `OnModelAfterCreateSuccess` / `OnModelAfterCreateError`; the after hooks are
+  logged-only because the write already happened.
+- **Wiring:** `crates/ferrobase-api/src/request_log.rs::flush_batch` calls the
+  pre-write trigger for every queued `_logs` row before the batch INSERT and
+  the success/error trigger after it. Hooks fire tagged `_logs`. A pre-hook
+  error rejects the batch (warning, rows dropped) like a failed save, while a
+  success/error-hook error is logged and never masks the original write error.
+- **Scope:** model hooks now cover **records**, **collection writes** and
+  **`_logs` request-activity rows**. Other arbitrary tables still have no
+  generic write pipeline.
+- **Tests:** `request_logs_fire_other_model_create_hooks`
+  (`crates/ferrobase-api/src/request_log.rs` unit tests) binds
+  `on_model_create` tagged
+  `_logs`, makes `/api/health`, waits for the row and asserts the hook saw
+  `_logs`. The existing model-hook HTTP order test
+  (`crates/ferrobase-api/tests/model_hooks.rs`) now filters `_logs` events
+  from its record-only assertion because untagged model hooks legitimately
+  observe the logger's rows; the record pipeline itself is unchanged.
+- **Evidence:** workspace **2,052 passed / 0 failed / 9 ignored**; curated
+  oracle **537/537 exact**; clippy/fmt clean. These are reported at `122f1f8`.
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5d` was built and
+  verified **4/4 PASS** at `5e921d2`, before this commit; a rebuild/verify
+  after `122f1f8` is pending. Do not claim a newer archive build.
+- **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, `architecture`, RFC 0003,
+  `release-archives` and the website `rust-event-hooks`, `rust-overview`,
+  `rust-logging`, `rust-miscellaneous`, `rust-database` and `use-as-framework`
+  pages now describe model hooks as records + collections + `_logs` rows.
+- **Remaining (unchanged otherwise):** plugin `RouteSpec`/`Plugin::on_serve`
+  Rust ABI, full `html/template` contextual escaping (attributes/JS/CSS/URL), a
+  generic write pipeline for arbitrary tables beyond `_logs`, plugin-ABI
+  `Record`/`RecordService` re-export plus a transaction/batch handle,
+  caller-supplied TLS configuration (mTLS/custom certificate sources), P0.3
+  real vendor certification, P0.4 72-hour soak and the manual P0.2 GitHub
+  upload. Do not claim any of these.
+
 ## 2026-12-02 — HTML text-context autoescaping landed
 
 - **Landed on master `a121979`:**

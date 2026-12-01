@@ -191,7 +191,10 @@ the generic `500`. Mailer/file/realtime hooks are fired by
 `App::send_mail`, the file endpoints and the SSE stream, and the automatic
 backup cron fires `on_backup_create` through a `Weak<App>` bridge. Model hooks
 are exposed for records and collection writes (collection create/update/delete
-use `ModelValue::Collection`).
+use `ModelValue::Collection`) and for `_logs` request-activity rows
+(`ModelValue::Other`, tagged `_logs`, fired by `request_log::flush_batch`
+before the batch INSERT and after success/error). Other arbitrary tables have
+no generic write pipeline yet.
 
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can

@@ -40,7 +40,7 @@ ACME, backups), **internal** (not observable by clients).
 |---:|---|---|---|---|---|---|
 | 1 | SQL engine + query builder | `core/db*.go`, `core/db_builder.go`; `dbx v1.13.0`; `modernc.org/sqlite v1.62.0` (SQLite 3.54.1) | `ferrobase-db` (pool, transactions, migrations); `rusqlite 0.43.0` + `libsqlite3-sys 0.40.0` (bundled SQLite 3.54.1), `deadpool 0.13.1` | **DR** engine, **MX** production builder (T01 scaffold) | internal / ops | No dbx analogue; pragma, pool and timeout profile differ |
 | 2 | Filter engine | `tools/search/*`; `fexpr v0.7.0` | `ferrobase-filter` (lexer/parser/AST/render/resolver); `ferrobase-schema/src/filter.rs` resolver | **CR** | wire | Custom parser diagnostics; two accepted extensions |
-| 3 | Schema / collections / records | `core/*_model.go`, `collection_query.go`, `record_query*.go`, `collection_record_table_sync.go`; `ozzo-validation v4.4.1`; 88 `On*` hooks | `ferrobase-schema`, `ferrobase-core/{collections,system,view_fields}`, `ferrobase-api/{records,collections,cascade,view_query}` | **CR** | wire / data | 88 PB hooks; ABI v3 exposes lifecycle, settings/backup/collection, model, record, mailer, file and realtime kinds (record and model hooks fire from the shared pipeline for HTTP and `RecordService`; model hooks cover records and collection writes, arbitrary-table models remain); no JSON request/query interception; validation parity asserted, not fully proven |
+| 3 | Schema / collections / records | `core/*_model.go`, `collection_query.go`, `record_query*.go`, `collection_record_table_sync.go`; `ozzo-validation v4.4.1`; 88 `On*` hooks | `ferrobase-schema`, `ferrobase-core/{collections,system,view_fields}`, `ferrobase-api/{records,collections,cascade,view_query}` | **CR** | wire / data | 88 PB hooks; ABI v3 exposes lifecycle, settings/backup/collection, model, record, mailer, file and realtime kinds (record and model hooks fire from the shared pipeline for HTTP and `RecordService`; model hooks cover records, collection writes and `_logs` request-activity rows, while other arbitrary tables have no generic write pipeline yet); no JSON request/query interception; validation parity asserted, not fully proven |
 | 4 | Auth / JWT / crypto / password / OTP / OAuth2 / rate limit | `core/record_tokens.go`, `record_model_auth.go`, `mfa_model.go`, `otp_model.go`; `tools/security/*`; `tools/auth/*`; `golang-jwt/jwt/v5`, `x/crypto` | `ferrobase-auth`, `ferrobase-api/{auth,oauth2,mfa,otp,rate_limit}`, `ferrobase-core/crypto`; `jsonwebtoken 12.0.0`, `bcrypt 0.19.3`, `aes-gcm 0.10.3`, `totp-rs 6.0.0`, `reqwest 0.12.28` | **DR + CR** | wire | JWT string not byte-identical; TOTP is a Ferrobase extension |
 | 5 | Files / S3 / thumbnails / MIME | `tools/filesystem/*`, `apis/file.go`; `imaging v1.6.2`, `x/image`, `mimetype v1.4.16` | `ferrobase-files` (storage, S3, object store, thumbs, codecs, deflate, MIME), `ferrobase-api/files.rs`; `image 0.25.10`, `infer 0.22.0`, `mime_guess 2.0.5`, `reqwest` | **CR + DR** | wire / data / ops | content-only MIME ported from mimetype v1.4.16 (documented exotic fallbacks); thumbnail byte identity is Go/arch-bound |
 | 6 | Realtime SSE / broker | `apis/realtime.go`, `tools/subscriptions/*` | `ferrobase-realtime`, `ferrobase-api/realtime.rs`; `tokio` channels | **CR** | wire | Slow-client default now blocks like PB (drop is opt-in) |
@@ -77,14 +77,15 @@ ACME, backups), **internal** (not observable by clients).
 ### P0 — silent correctness traps
 
 1. **Record hooks — re-added in ABI v3 (supersedes the T08 removal).**
-   `HookKind` now lists the lifecycle, settings/backup/collection, record,
-   request-level record, mailer, file and realtime kinds (23 variants);
+   `HookKind` now lists the lifecycle, settings/backup/collection, model,
+   record, request-level record, mailer, file and realtime kinds (36 variants);
    `AppHooks` has before/success/error record
    slots plus the five `OnRecord*Request` slots, and `ABI_VERSION = 3`. The
    pipeline record hooks fire from the shared pipeline
    (`record_hooks.rs`) for both HTTP and `RecordService`, and the request-level
-   hooks fire at the start of the HTTP REST handlers; no variant is a
-   silent no-op. JavaScript `pb_hooks` request/query interception remains
+   hooks fire at the start of the HTTP REST handlers; model hooks cover
+   records, collection writes and `_logs` request-activity rows; no variant is
+   a silent no-op. JavaScript `pb_hooks` request/query interception remains
    intentionally unsupported, which is why the generic `OnRecords*Query` kinds
    are still absent.
 2. **Notify watcher (resolved by T09).**
@@ -177,8 +178,8 @@ it cannot change the HTTP/SSE API or the on-disk data model.
 - ACME cache incompatibility is inferred from the two libraries' formats, not
   exercised by a test.
 - The 88-hook count comes from Ferrobase's generated tracker, not a parsed
-  PocketBase symbol list; the important fact (23 wired `HookKind` variants,
-  including the five request-level kinds) is verified in
+  PocketBase symbol list; the important fact (36 wired `HookKind` variants,
+  including the 13 model kinds and five request-level kinds) is verified in
   code.
 - `:upper`/`:excerpt` acceptance is confirmed from the filter crate, not from
   a live API case.

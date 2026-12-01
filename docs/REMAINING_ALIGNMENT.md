@@ -18,10 +18,11 @@
 > commit. A `cargo test --workspace` re-run in the docs5 worktree passed
 > **2,026 / 0 failed / 8 ignored**, the staged-upload commit `6e6c39c` passed
 > **2,047 / 0 failed / 9 ignored**, the TLS/HTTPS `OnServe` commit
-> `ace4964` passed **2,048 / 0 failed / 9 ignored**, and the HTML text-context
-> autoescaping commit `a121979` passes **2,051 / 0 failed / 9 ignored** with the
-> curated oracle at **537/537 exact**. Those are reported/re-run evidence, not a
-> new certification.
+> `ace4964` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
+> autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, and
+> the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 / 0 failed / 9
+> ignored** with the curated oracle at **537/537 exact**. Those are
+> reported/re-run evidence, not a new certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -47,7 +48,8 @@
 > API, the fixed mail layout rendered through `ferrobase-template`,
 > startup-applied compiled Rust migrations (one transaction per migration,
 > JavaScript still rejected), collection-delete reference pre-scan,
-> truncate-via-cascade, the record-pipeline model hooks, the W23
+> truncate-via-cascade, the record-pipeline model hooks (records, collection
+> writes and `_logs` request-activity rows), the W23
 > `RecordProxy` derive and staged file uploads in `RecordService`.
 > A later commit (`ace4964`) added the HTTPS CLI adoption: the CLI builds
 > `ServeTls::Local`/`Acme`, binds the HTTPS listener, calls
@@ -62,8 +64,10 @@
 > **Not landed:** the plugin `RouteSpec`/`on_serve` ABI (OnServe callbacks still
 > run in registration order, not PocketBase's priority tiers), a
 > caller-supplied TLS configuration (mTLS, custom certificate sources), full
-> `html/template` contextual escaping (attributes/JS/CSS/URL) and generic
-> arbitrary-table model hooks. Event-hook `Hook`/`AsyncHook` priority ordering is implemented (priority
+> `html/template` contextual escaping (attributes/JS/CSS/URL) and a generic
+> write pipeline for arbitrary tables beyond `_logs` (the `OnModel*` slots
+> cover records, collection writes and `_logs` request-activity rows).
+> Event-hook `Hook`/`AsyncHook` priority ordering is implemented (priority
 > ascending, stable registration order); the CLI-command registry is
 > **N/A / not a PocketBase contract**. Do not describe the program as complete.
 
@@ -271,8 +275,9 @@ pre-scan and truncate-via-cascade are in place
 [RFC 0003](rfc/0003-record-service-and-proxy.md),
 [RFC 0004](rfc/0004-extension-surfaces.md)).
 
-Still open — do not overclaim: generic model hooks for arbitrary tables (the
-`OnModel*` slots cover records and collection writes), the plugin-ABI re-export
+Still open — do not overclaim: a generic write pipeline for arbitrary tables
+beyond `_logs` (the `OnModel*` slots cover records, collection writes and
+`_logs` request-activity rows), the plugin-ABI re-export
 of the record types/service and a transaction handle, the plugin
 `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order,
 not PocketBase's priority tiers), a caller-supplied TLS configuration (mTLS,
@@ -281,21 +286,24 @@ custom certificate sources) and full Go `html/template` contextual escaping
 implemented (priority ascending, stable registration order); the
 CLI-command registry is **N/A / not a PocketBase contract**.
 The W23 `RecordProxy` derive macro, staged file uploads in `save`, the five
-request-level `OnRecord*Request` hooks, the record-pipeline model hooks, HTTPS
-`OnServe` and HTML text-context autoescaping have landed.
+request-level `OnRecord*Request` hooks, the record-pipeline model hooks
+(including `_logs` rows), HTTPS `OnServe` and HTML text-context autoescaping
+have landed.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. Current evidence at `a121979`: `cargo test --workspace`
-**2,051 passed / 0 failed / 9 ignored** and the curated oracle **537/537
+merged-tree gates. Current evidence at `122f1f8`: `cargo test --workspace`
+**2,052 passed / 0 failed / 9 ignored** and the curated oracle **537/537
 exact**. Earlier figures stay historical: the integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
 worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
 staged-upload commit reported **2,045 / 0 / 9**, the staged-upload commit
-`6e6c39c` reported **2,047 / 0 / 9**, and TLS `OnServe` at `ace4964` reported
-**2,048 / 0 / 9**. These are evidence, not a new
+`6e6c39c` reported **2,047 / 0 / 9**, TLS `OnServe` at `ace4964` reported
+**2,048 / 0 / 9**, and HTML autoescaping at `a121979` reported **2,051 / 0 /
+9**. These are evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`5e921d2` (P0.2; four-target verify after TLS `OnServe`). The
+`5e921d2` (P0.2; four-target verify after TLS `OnServe`), built before
+`122f1f8`; a rebuild/verify after that commit is pending. The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).

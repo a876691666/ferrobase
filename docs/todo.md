@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs10` (from `master` `a121979`)
+**HEAD at this pass:** `feat/docs11` (from `master` `122f1f8`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are rebuilt and verified at `5e921d2`
-(P0.2), the
+(P0.2; a rebuild after `122f1f8` is pending), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -19,8 +19,10 @@ record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, HTML text-context autoescaping, startup migrations, delete/truncate
-semantics and the record-pipeline model hooks (`OnModel*`, records only). It is
-**not finished**: generic model hooks for arbitrary tables, the plugin route
+semantics and the record-pipeline model hooks (`OnModel*`, covering records,
+collection writes and `_logs` request-activity rows). It is
+**not finished**: a generic write pipeline for other arbitrary tables beyond
+`_logs`, the plugin route
 ABI and full `html/template` contextual escaping remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
@@ -47,16 +49,17 @@ integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
 the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
 ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
 the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
-commit `ace4964` passed 2,048 / 0 / 9, and the HTML text-context autoescaping
-commit `a121979` passes **2,051 / 0 / 9** with the oracle at **537/537
+commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
+commit `a121979` passed **2,051 / 0 / 9**, and the model-hooks-for-`_logs`
+commit `122f1f8` passes **2,052 / 0 / 9** with the oracle at **537/537
 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `a121979` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `122f1f8` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,051 passing / 0 failed / 9 ignored** at `a121979`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048 |
+| Workspace tests | **2,052 passing / 0 failed / 9 ignored** at `122f1f8`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -87,7 +90,9 @@ checks pass — the local half is done, the clean-CI half is not.
 ### P0.2 Produce and verify release archives
 
 **Status:** **done at `5e921d2`** — four targets packaged, checksummed and
-verified after the TLS `OnServe` landing. GitHub release upload remains the
+verified after the TLS `OnServe` landing. That set predates the
+model-hooks-for-`_logs` commit `122f1f8`; a rebuild/verify after `122f1f8` is
+pending. GitHub release upload remains the
 only manual sub-item
 
 **Owner:** release
@@ -114,7 +119,8 @@ only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The current set in `/tmp/fb-release-r5d` was built at `5e921d2`.
+      The current set in `/tmp/fb-release-r5d` was built at `5e921d2`, before
+      `122f1f8`; rebuild/verify it after `122f1f8` before attaching.
       Archives live outside the repository and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
@@ -245,8 +251,11 @@ is tracked work, not a product boundary:
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
-  `OnRecord*Request` hooks on the HTTP path, and the mailer/file/realtime/
-  auto-backup hooks. Remaining: generic model hooks for arbitrary tables, the
+  `OnRecord*Request` hooks on the HTTP path, the model hooks (records,
+  collection writes and `_logs` request-activity rows), and the
+  mailer/file/realtime/
+  auto-backup hooks. Remaining: a generic write pipeline for arbitrary tables
+  beyond `_logs`, the
   `ferrobase-plugin-api` re-export of
   `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
@@ -268,16 +277,18 @@ is tracked work, not a product boundary:
   and full `html/template` contextual escaping (attributes/JS/CSS/URL), which
   stays a deliberate limit. The CLI-command registry is **N/A / not a
   PocketBase contract**.
-- **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots cover
-  records and collection writes) and the plugin `RouteSpec`/`on_serve` ABI.
+- **Not landed anywhere:** a generic write pipeline for arbitrary tables
+  beyond `_logs` (the `OnModel*` slots cover records, collection writes and
+  `_logs` request-activity rows) and the plugin `RouteSpec`/`on_serve` ABI.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
 commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 `OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
-text-context autoescaping commit `a121979` passes **2,051 / 0 / 9 ignored** with
-the curated oracle at **537/537 exact**.
+text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
+the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 / 0 / 9 ignored**
+with the curated oracle at **537/537 exact**.
 
 ---
 

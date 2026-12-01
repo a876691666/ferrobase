@@ -76,6 +76,17 @@ cadence with
 <code>router_with_request_log(app, Duration::from_millis(50))</code> and call
 <code>flush</code> before asserting, because the default path really does wait
 about three seconds.</p>
+<p><strong>Model hooks.</strong> Before the batch INSERT, the writer calls
+<code>App::trigger_other_model_create("_logs", value)</code> for every queued
+row, which fires <code>OnModelCreate</code> → <code>OnModelValidate</code> →
+<code>OnModelCreateExecute</code> with a <code>ModelValue::Other</code> and the
+tag <code>_logs</code>. After the write it fires
+<code>trigger_other_model_create_success</code> (or
+<code>trigger_other_model_create_error</code> with the failure message). A
+pre-hook error rejects the whole batch with a warning and the rows are dropped,
+matching a failed save; after-hook errors are logged and never mask the
+original write error. The hook receives a JSON snapshot, not a mutable record,
+so it can observe log writes but cannot rewrite the persisted row.</p>
 <h2 id="model">The log row</h2>
 <pre><code>CREATE TABLE IF NOT EXISTS `_logs` (
     `id`      TEXT PRIMARY KEY DEFAULT (&#x27;r&#x27;||lower(hex(randomblob(7)))) NOT NULL,
@@ -190,7 +201,7 @@ exact pagination contract.</p>
   <li><strong>No <code>app.Logger()</code>:</strong> there is no <code>slog</code> logger on <code>App</code>, no <code>With</code>/<code>WithGroup</code> derivative logger, and no DB-backed logger. Use the <code>tracing</code> macros for diagnostics and <code>LogStore</code> for rows.</li>
   <li><strong>No automatic bridge:</strong> nothing copies tracing events, spans or fields into <code>_logs</code>, and <code>settings.logs</code> does not affect console output.</li>
   <li><strong>No <code>app.LogQuery()</code>:</strong> the <code>dbx</code> query builder does not exist. Query <code>_logs</code> with <code>LogStore</code>, SQL, or the HTTP logs API.</li>
-  <li><strong>No model-log hooks:</strong> <code>OnModelCreate(core.LogsTableName)</code>, log mutation before persist and forwarding to an external system cannot be bound; Ferrobase has no model hooks at all.</li>
+  <li><strong>Log model hooks are observe-only:</strong> the request logger calls <code>App::trigger_other_model_create("_logs", value)</code> for every queued row before its batch INSERT, then <code>trigger_other_model_create_success</code>/<code>_error</code> afterwards, so <code>on_model_create</code> (with <code>_logs</code> as the tag) and the other model-create slots do observe <code>OnModelCreate(core.LogsTableName)</code>-style writes. The payload is a <code>serde_json::Value</code> built from the entry; mutating it in a handler does not change the persisted row. A pre-hook error drops the batch with a warning (like a failed save), after-hook errors are logged, and there is no built-in forwarding to an external system.</li>
   <li><strong>No custom handler/sink registration:</strong> the request logger's batching, skip rules, queue size and field set are fixed. An embedding binary may install its own <code>tracing</code> subscriber for console output, which is a separate channel.</li>
   <li><strong>No built-in JSON console format:</strong> the CLI uses the human-readable <code>fmt</code> layer; structured fields are carried on the event, but JSON rendering is the embedder's subscriber choice.</li>
   <li><strong>No JavaScript logger:</strong> <code>$app.logger()</code> and the <code>pb_hooks</code> logging surface do not exist because there is no scripting runtime.</li>

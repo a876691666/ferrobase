@@ -63,8 +63,10 @@
   the integration branch reported **2,016 workspace tests passed / 0 failed /
   8 ignored**, and the request-hooks commit adds **9** tests. The docs5
   worktree re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the
-  HTML text-context autoescaping commit `a121979` passes **2,051 / 0 / 9
-  ignored** with the curated oracle **537/537 exact**. There is **no
+  HTML text-context autoescaping commit `a121979` passed **2,051 / 0 / 9
+  ignored**, and the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 /
+  0 / 9 ignored**, both with the curated oracle **537/537 exact**. There is
+  **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
 
@@ -484,9 +486,10 @@ work and must not be re-opened as unexplained failures:
   merges, the integration branch reported **2,016 passed / 0 failed / 8
   ignored**, and the request-hooks commit adds **9** tests. The docs5 worktree
   re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the HTML
-  text-context autoescaping commit `a121979` passes **2,051 / 0 / 9 ignored**.
+  text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**,
+  and `122f1f8` passes **2,052 / 0 / 9 ignored**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
-  `a121979`; also reported at the request-hooks commit.
+  `a121979` and `122f1f8`; also reported at the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures

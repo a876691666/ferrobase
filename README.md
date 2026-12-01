@@ -14,7 +14,7 @@ same screens and API contract, **without the JavaScript hook runtime**.
   reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
   request hooks, model hooks, typed `RecordProxy` derive, staged file uploads,
   TLS/HTTPS `OnServe` and HTML text-context autoescaping the current `master`
-  suite is **2,051 passed / 0 failed / 9 ignored** at `a121979`, with the
+  suite is **2,052 passed / 0 failed / 9 ignored** at `122f1f8`, with the
   differential oracle **537/537 exact** (historical merged-tree gate: 1,790). See `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
@@ -232,7 +232,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with HTML text-context autoescaping, startup migrations | 🚧 partial — plugin `RouteSpec`/`on_serve`, full `html/template` contextual escaping and generic model hooks for arbitrary tables remain |
+| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with HTML text-context autoescaping, startup migrations | 🚧 partial — plugin `RouteSpec`/`on_serve`, full `html/template` contextual escaping and a generic write pipeline for other arbitrary tables beyond `_logs` remain |
 
 ## Compatibility contract
 
@@ -355,8 +355,9 @@ impl Plugin for DeptScope {
     fn name(&self) -> &'static str { "dept-scope" }
 
     fn register(&self, app: &mut App) -> Result<()> {
-        // Only bootstrap/terminate hooks are exposed; use ferrobase_plugin_api::dbx
-        // for typed record reads/writes.
+        // Hooks cover lifecycle, settings/backup/collection, model, record,
+        // request-level record, mailer, file and realtime; use
+        // ferrobase_plugin_api::dbx for typed record reads/writes.
         app.hooks_mut().on_bootstrap.bind(|_| Ok(()));
         Ok(())
     }

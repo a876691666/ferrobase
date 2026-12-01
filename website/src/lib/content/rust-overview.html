@@ -79,15 +79,21 @@ opaque filter type <code>Expr</code> and the frozen
 <code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>,
 <code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>,
 <code>CollectionCreate</code>, <code>CollectionUpdate</code>,
-<code>CollectionDelete</code>, <code>RecordCreate</code>,
+<code>CollectionDelete</code>, <code>ModelValidate</code>, <code>ModelCreate</code>,
+<code>ModelCreateExecute</code>, <code>ModelAfterCreateSuccess</code>,
+<code>ModelAfterCreateError</code>, <code>ModelUpdate</code>,
+<code>ModelUpdateExecute</code>, <code>ModelAfterUpdateSuccess</code>,
+<code>ModelAfterUpdateError</code>, <code>ModelDelete</code>,
+<code>ModelDeleteExecute</code>, <code>ModelAfterDeleteSuccess</code>,
+<code>ModelAfterDeleteError</code>, <code>RecordCreate</code>,
 <code>RecordUpdate</code>, <code>RecordDelete</code>,
 <code>RecordCreateRequest</code>, <code>RecordUpdateRequest</code>,
 <code>RecordDeleteRequest</code>, <code>RecordsListRequest</code>,
 <code>RecordViewRequest</code>, <code>MailerSend</code>,
 <code>FileDownload</code>, <code>FileToken</code>, <code>RealtimeConnect</code>,
-<code>RealtimeSubscribe</code> and <code>RealtimeMessageSend</code> — 23 kinds,
+<code>RealtimeSubscribe</code> and <code>RealtimeMessageSend</code> — 36 kinds,
 all triggered.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Record hooks are wired for HTTP and the service.</strong> <code>HookKind</code> advertises <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code> and the five request-level <code>RecordCreateRequest</code>/<code>RecordUpdateRequest</code>/<code>RecordDeleteRequest</code>/<code>RecordsListRequest</code>/<code>RecordViewRequest</code> kinds in ABI v3 (23 kinds total), and <code>AppHooks</code> has the matching pipeline before/success/error and request slots. The shared pipeline triggers the pipeline slots for both the HTTP handlers and the public <code>RecordService</code>; the request slots fire at the start of the HTTP REST handlers, before body/query/row work. The record event types and service are not re-exported from <code>ferrobase-plugin-api</code> yet. Mailer, file, realtime and auto-backup hooks are wired, and Ferrobase does not emulate JavaScript <code>pb_hooks</code>.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Record hooks are wired for HTTP and the service.</strong> <code>HookKind</code> advertises <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code> and the five request-level <code>RecordCreateRequest</code>/<code>RecordUpdateRequest</code>/<code>RecordDeleteRequest</code>/<code>RecordsListRequest</code>/<code>RecordViewRequest</code> kinds in ABI v3 (36 kinds total), and <code>AppHooks</code> has the matching pipeline before/success/error and request slots. The shared pipeline triggers the pipeline slots for both the HTTP handlers and the public <code>RecordService</code>; the request slots fire at the start of the HTTP REST handlers, before body/query/row work. Model hooks cover records, collection writes and <code>_logs</code> request-activity rows; other arbitrary tables have no generic write pipeline yet. The record event types and service are not re-exported from <code>ferrobase-plugin-api</code> yet. Mailer, file, realtime and auto-backup hooks are wired, and Ferrobase does not emulate JavaScript <code>pb_hooks</code>.</p></div></div>
 <h2 id="dbx">Public dbx query API</h2>
 <p>Plugins that need typed database access should use
 <code>ferrobase_plugin_api::dbx</code> rather than hand-built SQL. It is the
@@ -106,7 +112,7 @@ rendering helpers such as <code>BuildContext</code> are not re-exported.</p>
 real Rust extension point. Everything below maps a PocketBase doc page to its
 Ferrobase equivalent.</p>
 <div class="table-wrap"><table><thead><tr><th>PocketBase (Go / JS)</th><th>Ferrobase</th></tr></thead><tbody>
-<tr><td>Overview, Event hooks</td><td>Subset: <code>Plugin</code> plus the 23 ABI-v3 hook kinds (lifecycle, settings/backup/collection, pipeline record for HTTP + service, request-level record for HTTP, mailer, file and realtime) in <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
+<tr><td>Overview, Event hooks</td><td>Subset: <code>Plugin</code> plus the 36 ABI-v3 hook kinds (lifecycle, settings/backup/collection, model for records + collections + <code>_logs</code>, pipeline record for HTTP + service, request-level record for HTTP, mailer, file and realtime) in <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
 <tr><td>Database</td><td><code>app.db()</code>: 120 pooled readers, serialized writes, transactions and the public <code>dbx</code> query API in <a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
 <tr><td>Collection operations</td><td>Schema cache plus save/delete/truncate in <a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
 <tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>, see <a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>

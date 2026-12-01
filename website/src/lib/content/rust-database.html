@@ -151,7 +151,7 @@ a plugin should usually map them to an internal error instead.</p>
   <li><strong>Query builder / DAO:</strong> no production dbx integration yet. The <code>ferrobase-dbx</code> scaffold provides expressions/params/placeholders, but no <code>Dao</code>, no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
   <li><strong>Custom drivers:</strong> no <code>DBConnect</code>, no driver registry and no connection-string PRAGMA tuning; SQLite is bundled and fixed.</li>
   <li><strong>Other engines:</strong> no Postgres or MySQL support, and no second database handle.</li>
-  <li><strong>Hooks:</strong> no database or model hooks (<code>OnModelBeforeCreate</code> and friends); a plugin observes changes only through its own code paths.</li>
+  <li><strong>Hooks:</strong> no database/save-pipeline hook at the SQL layer, but the model hooks exist: <code>OnModel*</code> fires for records, collection writes and <code>_logs</code> request-activity rows (ABI v3). Other arbitrary tables have no generic write pipeline yet, so a plugin cannot intercept their SQL through a hook.</li>
   <li><strong>Cancellation:</strong> the query deadline covers reads only; writes and transactions cannot be cancelled per statement.</li>
 </ul>
 <h2 id="dbx">Typed dbx API for plugins</h2>

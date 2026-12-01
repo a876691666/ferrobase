@@ -65,7 +65,9 @@ Landed pieces and remaining work per RFC:
   Staged file uploads in `save` are implemented: bytes attached with
   `StagedFile::with_bytes` go through the same select/validate/store pipeline as
   multipart HTTP on create and update; metadata-only staged files return `400`.
-  The ABI re-export and a transaction handle remain.
+  The record-pipeline model hooks (`OnModel*`) cover records, collection writes
+  and `_logs` request-activity rows; other arbitrary tables have no generic
+  write pipeline yet. The ABI re-export and a transaction handle remain.
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
   through `ferrobase-template`, `TemplateKind::Html` text-context autoescaping
   (Go-compatible `& < > " '` set; `Value::Html` verbatim), startup-applied Rust
@@ -91,8 +93,9 @@ re-run passed **2,026 / 0 / 8 ignored**, and the master tree before the
 staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
 `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS `OnServe` commit
 `ace4964` passed **2,048 / 0 / 9 ignored**. The HTML text-context autoescaping
-commit `a121979` passes **2,051 / 0 / 9 ignored** with the oracle at **537/537
-exact**.
+commit `a121979` passed **2,051 / 0 / 9 ignored**; the model-hooks-for-`_logs`
+commit `122f1f8` passes **2,052 / 0 / 9 ignored**, both with the oracle at
+**537/537 exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
@@ -101,15 +104,16 @@ exact**.
 | Workspace tests (docs5 re-run) | `cargo test --workspace` in `feat/docs5` | **2,026 passed / 0 failed / 8 ignored** — re-run in that worktree (88 test targets), including the nine request-hook tests |
 | Workspace tests (staged uploads) | `cargo test --workspace` at `6e6c39c` | **2,047 passed / 0 failed / 9 ignored** — includes the 13 `record_service.rs` tests (create/update staged uploads) |
 | Workspace tests (TLS `OnServe`) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
-| Workspace tests (current) | `cargo test --workspace` at `a121979` | **2,051 passed / 0 failed / 9 ignored** — adds HTML text-context autoescaping; `ferrobase-template` lib 25 + rendering 28 + doctests |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at the request-hooks and TLS `OnServe` commits |
+| Workspace tests (HTML autoescaping) | `cargo test --workspace` at `a121979` | **2,051 passed / 0 failed / 9 ignored** — adds HTML text-context autoescaping; `ferrobase-template` lib 25 + rendering 28 + doctests |
+| Workspace tests (current) | `cargo test --workspace` at `122f1f8` | **2,052 passed / 0 failed / 9 ignored** — adds model hooks for `_logs` request-activity rows (`request_logs_fire_other_model_create_hooks`) |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at `122f1f8` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d` | 4/4 targets PASS at `5e921d2` (checksum, members, payload, extracted `--version`); health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d` | 4/4 targets PASS at `5e921d2` (checksum, members, payload, extracted `--version`); a rebuild after `122f1f8` is pending; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean on the last recorded tree; not re-run here |
-| Format | `cargo fmt --all -- --check` | clean on the last recorded tree; not re-run here |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `122f1f8`; not re-run here |
+| Format | `cargo fmt --all -- --check` | reported clean at `122f1f8`; not re-run here |
 
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
@@ -157,7 +161,8 @@ documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
 the supported equivalent. The public record model, Rust-native proxy,
 find/save/delete service, the pipeline record hooks, the five request-level
-record hooks and the record/mailer/file/realtime/auto-backup hooks
+record hooks, the model hooks (records, collection writes and `_logs`
+request-activity rows) and the record/mailer/file/realtime/auto-backup hooks
 are implemented, with the hook kinds in ABI v3
 ([RFC 0003](rfc/0003-record-service-and-proxy.md)), and staged file uploads in
 `save` are implemented (create/update through the shared upload pipeline;

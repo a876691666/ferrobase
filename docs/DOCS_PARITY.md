@@ -64,7 +64,7 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 36 `HookKind` variants: lifecycle, settings/backup/collection, model, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 36 `HookKind` variants: lifecycle, settings/backup/collection, model, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Model hooks cover records, collection writes and `_logs` request-activity rows; other arbitrary tables have no generic write pipeline yet. Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
 | Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3 and request-level hooks fire on the HTTP path; staged file uploads in `save` reuse the multipart selection/validation/storage pipeline and metadata-only files return `400`; plugin-ABI re-export and a transaction handle pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
@@ -105,9 +105,11 @@ relevant page rather than hidden:
 - `rust-overview`: routing and record operations now have real embedder APIs
   (`ServerBuilder`, `RecordService`, ABI v3 hook kinds, mailer/file/realtime/
   auto-backup hooks); what remains without a plugin surface is the plugin
-  `RouteSpec`/`on_serve` ABI, full `html/template` contextual escaping, and
-  JS `$http`/JS types. The request-level record hooks have landed on the HTTP
-  path; event-hook `Hook`/`AsyncHook` priority ordering is implemented; the
+  `RouteSpec`/`on_serve` ABI, full `html/template` contextual escaping, a
+  generic write pipeline for arbitrary tables beyond `_logs`, and JS `$http`/JS
+  types. The request-level record hooks have landed on the HTTP path; model
+  hooks cover records, collection writes and `_logs` request-activity rows;
+  event-hook `Hook`/`AsyncHook` priority ordering is implemented; the
   CLI-command registry is not a PocketBase contract. The JS `$http` and types
   surfaces are not planned.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
@@ -136,11 +138,13 @@ in-scope core-alignment records are
 routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
 `RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
 (templates, CLI, migrations, data semantics). The host lifecycle, record
-service/hooks (HTTP + service), request-level record hooks, mailer/file/realtime
-hooks, auto-backup hook, HTML text-context autoescaping,
+service/hooks (HTTP + service), request-level record hooks, model hooks
+(records, collection writes and `_logs` request-activity rows), mailer/file/
+realtime hooks, auto-backup hook, HTML text-context autoescaping,
 template mail layout, startup migrations and delete/truncate semantics have
 landed; the plugin route ABI (OnServe callbacks still run in registration
-order) and full `html/template` contextual escaping are still in progress and
+order), full `html/template` contextual escaping and a generic write pipeline
+for arbitrary tables beyond `_logs` are still in progress and
 are not described as shipped behavior. Event-hook `Hook`/`AsyncHook` priority
 ordering is implemented; the CLI-command registry is **N/A / not a PocketBase
 contract**.
