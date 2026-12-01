@@ -61,12 +61,12 @@ Median paired ratio, Rust/Go (3 rounds, 1/8/32 concurrent clients):
 
 | Workload | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
-| Health | 1.23× | 1.01× | 1.19× |
-| List 50 | 2.35× | 2.56× | 2.85× |
-| Filter + sort | 2.05× | 2.57× | 2.80× |
-| Create | 1.32× | 1.40× | 1.31× |
-| Update | 1.71× | 1.65× | 1.55× |
-| Delete | **0.52×** | **0.28×** | **0.31×** |
+| Health | 1.19× | 1.02× | 1.04× |
+| List 50 | 2.11× | 2.79× | 2.93× |
+| Filter + sort | 1.86× | 2.79× | 2.59× |
+| Create | 1.31× | 1.44× | 1.36× |
+| Update | 1.61× | 1.75× | 1.69× |
+| Delete | **0.54×** | **0.27×** | **0.32×** |
 
 Reads/create/update are faster in this workload; **DELETE is consistently
 slower than Go** and is recorded as an open performance deviation, not hidden.

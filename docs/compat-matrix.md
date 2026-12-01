@@ -224,11 +224,11 @@ servers on fresh data dirs with identical fixtures and the same HTTP client
 
 | Workload | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
-| List 50 records | 2.35× | 2.56× | 2.85× |
-| Filter + sort | 2.05× | 2.57× | 2.80× |
-| Create | 1.32× | 1.40× | 1.31× |
-| Update | 1.71× | 1.65× | 1.55× |
-| **Delete** | **0.52×** | **0.28×** | **0.31×** |
+| List 50 records | 2.11× | 2.79× | 2.93× |
+| Filter + sort | 1.86× | 2.79× | 2.59× |
+| Create | 1.31× | 1.44× | 1.36× |
+| Update | 1.61× | 1.75× | 1.69× |
+| **Delete** | **0.54×** | **0.27×** | **0.32×** |
 
 The Rust server is faster for reads/create/update in this workload; **DELETE is
 slower** (extra record read + dedicated transaction scope per standalone delete

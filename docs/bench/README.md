@@ -31,12 +31,12 @@ npm run bench:compare -- --only delete --rounds 3 --concurrency 1,8,32
 
 | Workload | c=1 | c=8 | c=32 | Reading |
 |---|---:|---:|---:|---|
-| Health | 1.23× | 1.01× | 1.19× | comparable / slightly Rust |
-| List 50 records | 2.35× | 2.56× | 2.85× | Rust faster |
-| Filter + sort list | 2.05× | 2.57× | 2.80× | Rust faster |
-| Create | 1.32× | 1.40× | 1.31× | Rust faster |
-| Update | 1.71× | 1.65× | 1.55× | Rust faster |
-| **Delete** | **0.52×** | **0.28×** | **0.31×** | **Go faster; known gap** |
+| Health | 1.19× | 1.02× | 1.04× | comparable / slightly Rust |
+| List 50 records | 2.11× | 2.79× | 2.93× | Rust faster |
+| Filter + sort list | 1.86× | 2.79× | 2.59× | Rust faster |
+| Create | 1.31× | 1.44× | 1.36× | Rust faster |
+| Update | 1.61× | 1.75× | 1.69× | Rust faster |
+| **Delete** | **0.54×** | **0.27×** | **0.32×** | **Go faster; known gap** |
 
 The machine was busy during the run (load average ~9 → 11); absolute req/s is
 therefore lower than an idle machine. The per-round ratios were consistent in
