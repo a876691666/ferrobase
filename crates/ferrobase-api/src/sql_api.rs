@@ -1274,4 +1274,120 @@ mod tests {
         assert_eq!(go_format_float(f64::INFINITY), "+Inf");
         assert_eq!(go_format_float(f64::NEG_INFINITY), "-Inf");
     }
+
+    /// W2: `/api/sql` writes, standalone DELETEs and a core collection save all
+    /// take the same fair writer gate, so concurrent writers serialize on one
+    /// writer instead of leaking `SQLITE_BUSY`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_sql_write_delete_and_collection_save_share_one_writer() {
+        let (router, app, token) = test_router().await;
+
+        let mut collection = ferrobase_schema::Collection::new_base("gate_records");
+        collection.add_field(ferrobase_schema::Field::text("title"));
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save gate_records collection");
+
+        let seed = (1..=10)
+            .map(|n| format!("('g{n}', 'g{n}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (status, _) = post_query(
+            router.clone(),
+            &token,
+            &format!("INSERT INTO gate_records (id, title) VALUES {seed}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Start the three writers together and let them contend for the gate.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+
+        let sql_task = {
+            let router = router.clone();
+            let token = token.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let mut failures = Vec::new();
+                for n in 1..=10 {
+                    let (status, body) = post_query(
+                        router.clone(),
+                        &token,
+                        &format!("INSERT INTO gate_records (id, title) VALUES ('r{n}', 'r{n}')"),
+                    )
+                    .await;
+                    if status != StatusCode::OK {
+                        failures.push(format!("sql {n}: {status} {body}"));
+                    }
+                }
+                failures
+            })
+        };
+
+        let delete_task = {
+            let router = router.clone();
+            let token = token.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let mut failures = Vec::new();
+                for n in 1..=10 {
+                    let request = HttpRequest::builder()
+                        .method(Method::DELETE)
+                        .uri(format!("/api/collections/gate_records/records/g{n}"))
+                        .header(header::AUTHORIZATION, token.clone())
+                        .body(Body::empty())
+                        .expect("delete request");
+                    let response = router.clone().oneshot(request).await.expect("delete");
+                    if response.status() != StatusCode::NO_CONTENT {
+                        let status = response.status();
+                        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                        failures.push(format!(
+                            "delete {n}: {status} {}",
+                            String::from_utf8_lossy(&bytes)
+                        ));
+                    }
+                }
+                failures
+            })
+        };
+
+        let save_task = {
+            let app = Arc::clone(&app);
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let mut failures = Vec::new();
+                for n in 1..=5 {
+                    let current = app.collection("gate_records").expect("collection");
+                    let old = current.as_ref().clone();
+                    let mut new = old.clone();
+                    if let Err(error) = app.save_collection(&mut new, Some(&old)).await {
+                        failures.push(format!("save {n}: {error}"));
+                    }
+                }
+                failures
+            })
+        };
+
+        let mut failures = Vec::new();
+        failures.extend(sql_task.await.expect("join sql writer"));
+        failures.extend(delete_task.await.expect("join delete writer"));
+        failures.extend(save_task.await.expect("join collection save"));
+        assert!(
+            failures.is_empty(),
+            "concurrent writers must serialize on one writer without SQLITE_BUSY: {failures:#?}"
+        );
+
+        // 10 deletes removed exactly the 10 seeded rows; the SQL inserts stay.
+        let rows: i64 = app
+            .db()
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM gate_records", [], |row| row.get(0))
+            })
+            .await
+            .expect("count gate_records");
+        assert_eq!(rows, 10);
+    }
 }

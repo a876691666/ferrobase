@@ -142,34 +142,35 @@ pub async fn save(
 
     let user_query = collection.view_query().to_owned();
 
-    let saved = db
-        .with_write(move |conn| {
-            // Go's `OnCollectionSaveExecute` runs the upsert and the record
-            // table sync inside one transaction: a failed sync rolls the
-            // `_collections` row back with it. A save that is already nested
-            // in a `TransactionScope` (the collections import or batch
-            // endpoint) leaves the rollback to the outer scope instead, which
-            // is what makes the failed-import cache state match Go.
-            if conn.is_autocommit() {
-                let tx = conn.transaction()?;
-                let result = save_within(&tx, old.as_ref(), &mut new, &user_query);
-                match result {
-                    Ok(()) => {
-                        tx.commit()?;
-                        Ok(new)
-                    }
-                    Err(error) => {
-                        let _ = tx.rollback();
-                        Err(error)
-                    }
-                }
-            } else {
-                save_within(conn, old.as_ref(), &mut new, &user_query)?;
-                Ok(new)
-            }
+    // Go's `OnCollectionSaveExecute` runs the upsert and the record table sync
+    // inside one transaction: a failed sync rolls the `_collections` row back
+    // with it.
+    let saved = if db.in_transaction_scope() {
+        // Nested in a `TransactionScope` (the collections import): participate
+        // in the outer transaction and leave the rollback to the scope owner.
+        // This is deliberate and must not become a savepoint: Go's
+        // failed-first-import cache artifact depends on the failed save's
+        // uncommitted rows still being visible to the in-scope cache reload
+        // (`apply_import`), and a savepoint would roll them back early.
+        db.with_write(move |conn| {
+            save_within(conn, old.as_ref(), &mut new, &user_query)?;
+            Ok(new)
         })
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+    } else {
+        // Top-level: take the shared fair writer gate so a save racing
+        // `/api/sql` or a standalone DELETE waits asynchronously instead of
+        // leaking `SQLITE_BUSY`. The gate is released before a lock retry
+        // sleeps; a retry re-runs the unit from the validated model.
+        db.transaction(|conn| {
+            let mut candidate = new.clone();
+            save_within(conn, old.as_ref(), &mut candidate, &user_query)?;
+            Ok(candidate)
+        })
+        .await
+        .map_err(db_error)?
+    };
 
     *collection = saved;
     Ok(())

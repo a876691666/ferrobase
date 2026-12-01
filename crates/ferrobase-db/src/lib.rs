@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, Transaction, params};
+use rusqlite::{Connection, ErrorCode, params};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -302,6 +302,14 @@ pub const DEFAULT_READ_POOL_SIZE: usize = 120;
 /// follow-up in the core/CLI layer; the constant and the option exist so that
 /// wiring does not need another database-layer change.
 pub const DEFAULT_AUX_READ_POOL_SIZE: usize = 20;
+
+/// Warm connections kept for dedicated `BEGIN IMMEDIATE` transaction scopes.
+///
+/// The fair writer gate already admits one top-level scope at a time, so a
+/// single warm connection is enough to serve the record-delete path; a small
+/// buffer absorbs the commit/recycle hand-off. Connections are fully
+/// configured when opened, so a reused one only pays `BEGIN IMMEDIATE`.
+pub const DEFAULT_TRANSACTION_POOL_SIZE: usize = 4;
 
 /// PocketBase's lock-retry backoff table (`defaultRetryIntervals` in
 /// `core/db_retry.go`), in milliseconds.
@@ -707,6 +715,74 @@ impl DatabaseOptions {
     }
 }
 
+/// Warm pool of fully configured connections for dedicated transaction scopes.
+///
+/// A standalone `BEGIN IMMEDIATE` scope (the record-delete path, batch,
+/// collection import) used to open and configure a fresh SQLite connection per
+/// request. Connections whose transaction committed or rolled back cleanly are
+/// returned here instead, so the next scope skips `Connection::open` plus the
+/// per-connection pragmas/math-function registration. Only autocommit
+/// connections are ever recycled: a live transaction is dropped rather than
+/// reused, so a leaked transaction cannot poison the pool.
+struct TransactionConnections {
+    pool: StdMutex<Vec<Connection>>,
+    /// Set by [`Database::close`]; late scope finishes must not repopulate the
+    /// pool after the database quiesced for a backup restore.
+    closed: AtomicBool,
+    /// Number of physical connections opened for scopes. Test-only evidence
+    /// that reuse actually happens.
+    opened: AtomicUsize,
+}
+
+impl TransactionConnections {
+    fn new() -> Self {
+        Self {
+            pool: StdMutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            opened: AtomicUsize::new(0),
+        }
+    }
+
+    /// Pops a warm connection, or `None` when the pool is empty/closed.
+    fn take(&self) -> Option<Connection> {
+        if self.is_closed() {
+            return None;
+        }
+        self.pool.lock().ok()?.pop()
+    }
+
+    /// Whether [`TransactionConnections::close`] already ran.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Returns a clean connection to the warm pool.
+    fn recycle(&self, connection: Connection) {
+        if self.closed.load(Ordering::SeqCst) || !connection.is_autocommit() {
+            return;
+        }
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < DEFAULT_TRANSACTION_POOL_SIZE
+        {
+            pool.push(connection);
+        }
+    }
+
+    /// Counts one physical connection open (including the initial writer,
+    /// which does not go through this pool, so callers compare deltas).
+    fn record_open(&self) {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks the pool closed and drops every warm connection.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear();
+        }
+    }
+}
+
 /// A clonable SQLite handle with a serialized writer and a read pool.
 #[derive(Clone)]
 pub struct Database {
@@ -723,8 +799,13 @@ pub struct Database {
     read_pool_acquisitions: Arc<AtomicUsize>,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
-    /// Fair async gate for dedicated transaction scopes.
+    /// Fair async gate shared by every write transaction: [`Database::transaction`]
+    /// and top-level [`Database::begin_transaction_scope`] scopes serialize here,
+    /// so a dedicated `BEGIN IMMEDIATE` scope and the writer connection's
+    /// transaction never race on SQLite's write lock.
     transaction_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Warm `BEGIN IMMEDIATE` connections returned by finished scopes.
+    transactions: Arc<TransactionConnections>,
 }
 
 impl std::fmt::Debug for Database {
@@ -825,6 +906,7 @@ impl Database {
             read_pool_acquisitions: Arc::new(AtomicUsize::new(0)),
             write: Arc::new(Mutex::new(Some(write_conn))),
             transaction_gate: Arc::new(tokio::sync::Mutex::new(())),
+            transactions: Arc::new(TransactionConnections::new()),
         })
     }
 
@@ -874,6 +956,9 @@ impl Database {
     /// state.
     pub async fn close(&self) {
         self.read_pool.close();
+        // Quiesce the transaction pool first: a scope that finishes after this
+        // point must not put its connection back into a closed database.
+        self.transactions.close();
         let mut guard = self.write.lock().await;
         *guard = None;
     }
@@ -1154,40 +1239,108 @@ impl Database {
             return Err(Error::Closed);
         }
         // Nested scopes keep the historical behaviour (they are used to test
-        // task-local routing); only top-level scopes take the fair gate.
-        let gate = if self.in_transaction_scope() {
+        // task-local routing): no gate, and a fresh connection instead of the
+        // warm pool, because the outer scope's connection is the one holding
+        // SQLite's write lock. Only top-level scopes take the fair gate. The
+        // gate is shared with `Database::transaction`, so a scope and the
+        // writer connection's transaction never race on SQLite's write lock.
+        let nested = self.in_transaction_scope();
+        let gate = if nested {
             None
         } else {
             Some(Arc::clone(&self.transaction_gate).lock_owned().await)
         };
-        let conn = Connection::open(&self.path)?;
-        configure_transaction(&conn, self.busy_timeout)?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // `close()` may have run while this scope waited for the gate; never
+        // open (or reuse) a connection after the database quiesced.
+        if self.transactions.is_closed() {
+            return Err(Error::Closed);
+        }
+        let connection = self.begin_immediate_connection(!nested)?;
         Ok(TransactionScope {
-            connection: Arc::new(StdMutex::new(conn)),
+            connection: StdMutex::new(Some(Arc::new(StdMutex::new(connection)))),
             gate: StdMutex::new(gate),
+            transactions: Arc::clone(&self.transactions),
         })
+    }
+
+    /// Starts `BEGIN IMMEDIATE` on a warm connection, falling back to a freshly
+    /// opened and configured one.
+    ///
+    /// Reusing the connection skips `Connection::open` plus the per-connection
+    /// pragmas and function registration that a standalone DELETE used to pay
+    /// on every request. A warm connection that fails `BEGIN IMMEDIATE` is
+    /// treated as stale and dropped, never returned to the caller half-started.
+    /// Nested scopes pass `reuse_warm = false`: the outer scope owns the only
+    /// warm connection and would hold SQLite's write lock anyway.
+    fn begin_immediate_connection(&self, reuse_warm: bool) -> Result<Connection> {
+        if reuse_warm && let Some(connection) = self.transactions.take() {
+            match connection.execute_batch("BEGIN IMMEDIATE") {
+                Ok(()) => return Ok(connection),
+                Err(error) => {
+                    tracing::debug!(%error, "discarding stale transaction connection");
+                }
+            }
+        }
+        self.transactions.record_open();
+        let connection = Connection::open(&self.path)?;
+        configure_transaction(&connection, self.busy_timeout)?;
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(connection)
     }
 
     /// Runs a closure inside a transaction on the write connection.
     ///
+    /// The transaction shares the fair writer gate with
+    /// [`Database::begin_transaction_scope`]: an `/api/sql` write script and a
+    /// record-delete/batch scope serialize on the same async gate instead of
+    /// racing `BEGIN IMMEDIATE` for SQLite's write lock. [`Database::with_write`]
+    /// deliberately stays outside the gate — it is a single statement that the
+    /// writer mutex already serializes, and callers rely on a competing scope
+    /// surfacing `SQLITE_BUSY`.
+    ///
     /// The closure returns [`Result`]; an `Err` rolls the transaction back.
+    ///
+    /// When the current task already runs inside a [`TransactionScope`] the
+    /// unit of work is nested as a `SAVEPOINT` on the scope connection. It
+    /// neither takes the gate again (the scope holds it, so waiting would
+    /// deadlock) nor starts a second SQLite transaction. An `Err` rolls back
+    /// only the savepoint; the outer scope still decides whether to commit.
     ///
     /// A `SQLITE_BUSY`/`SQLITE_LOCKED` failure is retried with PocketBase's
     /// schedule ([`lock_retry_delay`], up to [`LOCK_RETRY_MAX_ATTEMPTS`]).
     /// Retrying is safe because the transaction is dropped (and therefore
     /// rolled back) before the backoff sleep, so a failed attempt leaves no
     /// partial write behind; the closure can run more than once and must not
-    /// have non-database side effects. The writer lock is released between
-    /// attempts. A failed `COMMIT` is rolled back by rusqlite's drop handler
-    /// as well, so it is retried as a whole rather than half-applied.
-    pub async fn transaction<T>(
-        &self,
-        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    /// have non-database side effects. The writer lock and the fair gate are
+    /// released between attempts. A failed `COMMIT` is rolled back by
+    /// rusqlite's drop handler as well, so it is retried as a whole rather than
+    /// half-applied.
+    pub async fn transaction<T>(&self, mut f: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+        if self.in_transaction_scope() {
+            let connection = SCOPED_CONNECTION
+                .try_with(Arc::clone)
+                .map_err(|_| Error::Transaction("transaction scope disappeared".to_owned()))?;
+            let mut connection = connection
+                .lock()
+                .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+            let savepoint = connection.savepoint()?;
+            return match f(&savepoint) {
+                Ok(value) => savepoint.commit().map(|()| value).map_err(Error::Sqlite),
+                Err(error) => {
+                    // Dropping the savepoint rolls back to it, leaving the
+                    // surrounding scope's earlier writes untouched.
+                    drop(savepoint);
+                    Err(error)
+                }
+            };
+        }
+
         let mut attempt = 0;
         loop {
             let result = {
+                // Gate first, then the writer mutex everywhere, so the two
+                // transaction paths can never form a lock cycle.
+                let _gate = self.transaction_gate.lock().await;
                 let mut guard = self.write.lock().await;
                 let conn = guard.as_mut().ok_or(Error::Closed)?;
                 let tx = conn.transaction()?;
@@ -1237,11 +1390,17 @@ impl Database {
 /// [`TransactionScope::run`] and the transaction can then be committed or
 /// rolled back explicitly.
 pub struct TransactionScope {
-    connection: Arc<StdMutex<Connection>>,
+    /// `None` once the scope finished; [`TransactionScope::run`] then no longer
+    /// routes the current task through it. Holding the slot in an `Option` is
+    /// what lets commit/rollback/drop hand the connection back to the warm pool
+    /// exactly once.
+    connection: StdMutex<Option<Arc<StdMutex<Connection>>>>,
     /// Released on commit/rollback (and on drop), so only one top-level
     /// dedicated transaction competes for SQLite's write lock at a time.
     /// Nested scopes inside an existing task-local scope skip it.
     gate: StdMutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
+    /// Warm pool the connection returns to after a clean commit/rollback.
+    transactions: Arc<TransactionConnections>,
 }
 
 impl std::fmt::Debug for TransactionScope {
@@ -1253,36 +1412,100 @@ impl std::fmt::Debug for TransactionScope {
 impl TransactionScope {
     /// Runs `future` with all [`Database`] operations of the current task
     /// routed through this scope's connection.
+    ///
+    /// After the scope committed or rolled back there is nothing to route
+    /// through and the future simply runs unscoped.
     pub async fn run<T>(&self, future: impl Future<Output = T>) -> T {
-        SCOPED_CONNECTION
-            .scope(Arc::clone(&self.connection), future)
-            .await
+        let connection = match self.connection.lock() {
+            Ok(slot) => slot.as_ref().map(Arc::clone),
+            Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+        };
+        match connection {
+            Some(connection) => SCOPED_CONNECTION.scope(connection, future).await,
+            None => future.await,
+        }
     }
 
-    /// Commits the transaction.
+    /// Commits the transaction and recycles its connection.
     pub fn commit(&self) -> Result<()> {
-        self.execute("COMMIT")
+        self.finish("COMMIT")
     }
 
-    /// Rolls the transaction back.
+    /// Rolls the transaction back and recycles its connection.
     pub fn rollback(&self) -> Result<()> {
-        self.execute("ROLLBACK")
+        self.finish("ROLLBACK")
     }
 
-    fn execute(&self, sql: &str) -> Result<()> {
-        let conn = self
-            .connection
-            .lock()
-            .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
-        conn.execute_batch(sql)?;
-        if sql == "COMMIT" || sql == "ROLLBACK" {
-            // Release the fair gate as soon as the transaction ends, even if
-            // the scope value is still alive in the caller.
-            if let Ok(mut gate) = self.gate.lock() {
-                gate.take();
+    /// Ends the transaction once, releasing the fair gate as soon as no SQLite
+    /// lock is held anymore (even if the scope value outlives the call).
+    fn finish(&self, sql: &'static str) -> Result<()> {
+        let Some(connection) = self.take_connection() else {
+            return Err(Error::Transaction(
+                "transaction scope already finished".to_owned(),
+            ));
+        };
+        let result = match connection.lock() {
+            Ok(guard) => guard.execute_batch(sql).map_err(Error::Sqlite),
+            Err(_) => Err(Error::Transaction("scoped connection poisoned".to_owned())),
+        };
+        if result.is_err() && sql == "COMMIT" {
+            // A failed COMMIT leaves the transaction open; roll it back so the
+            // connection can still be recycled (otherwise it is dropped).
+            if let Ok(guard) = connection.lock() {
+                let _ = guard.execute_batch("ROLLBACK");
             }
         }
-        Ok(())
+        // Recycle before releasing the gate so the next scope can take the warm
+        // connection immediately; a connection with an open transaction is
+        // dropped by `recycle` instead of being cached.
+        self.recycle(connection);
+        self.release_gate();
+        result
+    }
+
+    fn take_connection(&self) -> Option<Arc<StdMutex<Connection>>> {
+        match self.connection.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    fn release_gate(&self) {
+        if let Ok(mut gate) = self.gate.lock() {
+            gate.take();
+        }
+    }
+
+    fn recycle(&self, connection: Arc<StdMutex<Connection>>) {
+        if let Ok(mutex) = Arc::try_unwrap(connection) {
+            let connection = mutex
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.transactions.recycle(connection);
+        }
+    }
+}
+
+impl Drop for TransactionScope {
+    fn drop(&mut self) {
+        // A scope dropped without commit/rollback must not leak an open
+        // transaction into the warm pool: roll it back first, then recycle the
+        // now-autocommit connection. If another clone still exists (task-local
+        // scope not finished), `recycle` falls back to dropping it, and SQLite
+        // rolls the transaction back on close.
+        let connection = match self.connection.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let Some(connection) = connection else {
+            return;
+        };
+        if let Ok(guard) = connection.lock()
+            && !guard.is_autocommit()
+        {
+            let _ = guard.execute_batch("ROLLBACK");
+        }
+        self.recycle(connection);
     }
 }
 
@@ -1717,6 +1940,357 @@ mod tests {
         assert_eq!(after, 1);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A dedicated transaction scope holds the fair writer gate; a
+    /// [`Database::transaction`] started while it is open must wait on that
+    /// gate (not enter the writer connection's transaction) and then complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transaction_waits_for_the_shared_fair_gate() {
+        let dir = temp_dir("gate-waits");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| conn.execute_batch("CREATE TABLE gate_test (id INTEGER PRIMARY KEY)"))
+            .await
+            .expect("create table");
+
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        scope
+            .run(async {
+                db.with_write(|conn| conn.execute("INSERT INTO gate_test (id) VALUES (1)", []))
+                    .await
+                    .expect("scoped insert");
+            })
+            .await;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let writer = {
+            let db = db.clone();
+            let entered = Arc::clone(&entered);
+            tokio::spawn(async move {
+                db.transaction(move |conn| {
+                    entered.notify_one();
+                    conn.execute("INSERT INTO gate_test (id) VALUES (2)", [])?;
+                    Ok(())
+                })
+                .await
+            })
+        };
+
+        // The closure must not start while the scope owns the gate. Before the
+        // fix the transaction took only the writer mutex (a different
+        // connection), so it entered immediately and then raced BEGIN
+        // IMMEDIATE for SQLite's write lock.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), entered.notified())
+                .await
+                .is_err(),
+            "transaction entered while a transaction scope held the fair gate"
+        );
+
+        scope.commit().expect("commit scope");
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the gated transaction must run after the scope released the gate")
+            .expect("join writer")
+            .expect("writer transaction");
+
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM gate_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count rows");
+        assert_eq!(rows, 2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The reverse order: a writer transaction holds the gate and a scope from
+    /// another task waits for it instead of deadlocking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scope_waits_for_a_writer_transaction_without_deadlock() {
+        let dir = temp_dir("gate-reverse");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| {
+            conn.execute_batch("CREATE TABLE gate_reverse (id INTEGER PRIMARY KEY)")
+        })
+        .await
+        .expect("create table");
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let writer = {
+            let db = db.clone();
+            let entered = Arc::clone(&entered);
+            tokio::spawn(async move {
+                db.transaction(move |conn| {
+                    entered.notify_one();
+                    // Block the closure (and therefore the gate) until the test
+                    // has observed that the competing scope is waiting.
+                    release_rx.recv().expect("release signal");
+                    conn.execute("INSERT INTO gate_reverse (id) VALUES (1)", [])?;
+                    Ok(())
+                })
+                .await
+            })
+        };
+        entered.notified().await;
+
+        let scope_started = Arc::new(tokio::sync::Notify::new());
+        let scope = {
+            let db = db.clone();
+            let scope_started = Arc::clone(&scope_started);
+            tokio::spawn(async move {
+                let scope = db.begin_transaction_scope().await?;
+                scope_started.notify_one();
+                scope
+                    .run(async {
+                        db.with_write(|conn| {
+                            conn.execute("INSERT INTO gate_reverse (id) VALUES (2)", [])
+                        })
+                        .await
+                    })
+                    .await?;
+                scope.commit()
+            })
+        };
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), scope_started.notified())
+                .await
+                .is_err(),
+            "scope started while a writer transaction held the fair gate"
+        );
+
+        release_tx.send(()).expect("release writer");
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer must finish")
+            .expect("join writer")
+            .expect("writer transaction");
+        tokio::time::timeout(Duration::from_secs(5), scope)
+            .await
+            .expect("scope must run after the writer released the gate")
+            .expect("join scope")
+            .expect("scoped write");
+
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM gate_reverse", [], |row| row.get(0))
+            })
+            .await
+            .expect("count rows");
+        assert_eq!(rows, 2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A failed transaction rolls back, and a committed/rolled-back scope
+    /// returns its connection to the warm pool with no open transaction.
+    #[tokio::test]
+    async fn rollback_leaves_no_rows_and_scope_connection_is_reused() {
+        let dir = temp_dir("scope-reuse");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| {
+            conn.execute_batch("CREATE TABLE reuse_test (id INTEGER PRIMARY KEY)")
+        })
+        .await
+        .expect("create table");
+        let opened_before = db.transactions.opened.load(Ordering::SeqCst);
+
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        timeout_scope(&scope, async {
+            db.with_write(|conn| conn.execute("INSERT INTO reuse_test (id) VALUES (1)", []))
+                .await
+                .expect("scoped insert");
+        })
+        .await;
+        scope.rollback().expect("rollback");
+
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM reuse_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count after rollback");
+        assert_eq!(rows, 0, "a rolled-back scope must not persist rows");
+
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        timeout_scope(&scope, async {
+            db.with_write(|conn| conn.execute("INSERT INTO reuse_test (id) VALUES (2)", []))
+                .await
+                .expect("scoped insert");
+        })
+        .await;
+        scope.commit().expect("commit");
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM reuse_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count after commit");
+        assert_eq!(rows, 1);
+
+        // Both scopes reused one physical connection: open + configure is paid
+        // once, not per transaction.
+        assert_eq!(
+            db.transactions.opened.load(Ordering::SeqCst) - opened_before,
+            1,
+            "the second scope must reuse the warm connection"
+        );
+        let pool = db.transactions.pool.lock().expect("pool");
+        assert_eq!(pool.len(), 1, "the committed connection must be warm");
+        assert!(
+            pool.iter().all(Connection::is_autocommit),
+            "a recycled connection must not carry an open transaction"
+        );
+        drop(pool);
+
+        // The warm connection is actually usable for another transaction.
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        timeout_scope(&scope, async {
+            let count: i64 = db
+                .with_conn(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM reuse_test", [], |row| row.get(0))
+                })
+                .await
+                .expect("scoped read");
+            assert_eq!(count, 1);
+        })
+        .await;
+        scope.commit().expect("commit reused connection");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Dropping a scope without commit/rollback rolls the transaction back and
+    /// still recycles a clean connection.
+    #[tokio::test]
+    async fn dropped_scope_rolls_back_and_recycles_a_clean_connection() {
+        let dir = temp_dir("scope-drop");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| conn.execute_batch("CREATE TABLE drop_test (id INTEGER PRIMARY KEY)"))
+            .await
+            .expect("create table");
+
+        {
+            let scope = db.begin_transaction_scope().await.expect("begin scope");
+            timeout_scope(&scope, async {
+                db.with_write(|conn| conn.execute("INSERT INTO drop_test (id) VALUES (1)", []))
+                    .await
+                    .expect("scoped insert");
+            })
+            .await;
+            // No commit/rollback: Drop owns the cleanup.
+        }
+
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM drop_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count after drop");
+        assert_eq!(rows, 0, "a dropped scope must roll its transaction back");
+
+        let pool = db.transactions.pool.lock().expect("pool");
+        assert!(
+            pool.iter().all(Connection::is_autocommit),
+            "a dropped scope must not cache an open transaction"
+        );
+        drop(pool);
+
+        // The recycled connection is usable and the writer is not stuck.
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        timeout_scope(&scope, async {
+            db.with_write(|conn| conn.execute("INSERT INTO drop_test (id) VALUES (2)", []))
+                .await
+                .expect("scoped insert");
+        })
+        .await;
+        scope.commit().expect("commit");
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM drop_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count after reused commit");
+        assert_eq!(rows, 1);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A [`Database::transaction`] nested in a scope must not wait on the gate
+    /// the scope itself holds; it runs as a savepoint so the failed unit rolls
+    /// back alone and the outer transaction can still commit.
+    #[tokio::test]
+    async fn nested_transaction_runs_as_a_savepoint_inside_a_scope() {
+        let dir = temp_dir("nested-savepoint");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+        db.with_write(|conn| {
+            conn.execute_batch("CREATE TABLE nested_test (id INTEGER PRIMARY KEY)")
+        })
+        .await
+        .expect("create table");
+
+        let scope = db.begin_transaction_scope().await.expect("begin scope");
+        let visible = tokio::time::timeout(
+            Duration::from_secs(5),
+            scope.run(async {
+                db.with_write(|conn| conn.execute("INSERT INTO nested_test (id) VALUES (1)", []))
+                    .await
+                    .expect("outer insert");
+                db.transaction(|conn| {
+                    conn.execute("INSERT INTO nested_test (id) VALUES (2)", [])?;
+                    Ok(())
+                })
+                .await
+                .expect("nested transaction");
+
+                let failed = db
+                    .transaction(|conn| {
+                        conn.execute("INSERT INTO nested_test (id) VALUES (3)", [])?;
+                        Err::<(), Error>(Error::Transaction("nested failure".to_owned()))
+                    })
+                    .await;
+                assert!(failed.is_err(), "the nested unit must report its error");
+
+                // The failed savepoint rolled back only id 3.
+                db.with_conn(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM nested_test", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                })
+                .await
+                .expect("scoped read")
+            }),
+        )
+        .await
+        .expect("nested transaction inside a scope must not deadlock");
+        assert_eq!(visible, 2, "savepoint rollback must keep outer rows");
+
+        scope.commit().expect("commit scope");
+        let rows: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM nested_test", [], |row| row.get(0))
+            })
+            .await
+            .expect("count after commit");
+        assert_eq!(rows, 2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Runs a scoped future under a timeout so a gate deadlock fails the test
+    /// instead of hanging the harness.
+    async fn timeout_scope<T>(scope: &TransactionScope, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), scope.run(future))
+            .await
+            .expect("scoped future must not deadlock")
     }
 
     fn create_a(conn: &Connection) -> rusqlite::Result<()> {
