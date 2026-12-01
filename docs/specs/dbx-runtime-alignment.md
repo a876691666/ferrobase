@@ -1,6 +1,6 @@
 # Spec — dbx query layer and PocketBase runtime alignment
 
-- **Status:** ready for implementation; phase 0 (audit + RFC) complete.
+- **Status:** implemented; final validation recorded in T15.
 - **Baseline:** Ferrobase `9e75405`, PocketBase `022d53e` (v0.42.3).
 - **Glossary:** [`CONTEXT.md`](../../CONTEXT.md).
 - **Decision record:** [`docs/adr/0006-dbx-query-layer.md`](../adr/0006-dbx-query-layer.md).
@@ -161,9 +161,15 @@ the ticket explicitly says so.
 
 ## Current state
 
-- Audit, RFC, ADR, spec and ticket files exist.
-- **T00** (five capability pages) and **T01** (`ferrobase-dbx` scaffold,
-  expressions/params/placeholders) are done; T01's 11 tests and clippy pass.
-- **T02** (CRUD query builders and execution) is the next unblocked code
-  ticket.
-- The working tree is intentionally dirty until the first tickets are reviewed.
+- Audit, RFC, ADR, spec and all tickets exist; T00–T14 are marked done.
+- `ferrobase-dbx` provides expressions, `Builder`, `Query`/`SelectQuery`,
+  `DualBuilder`, typed `Model`/`ModelQuery`/derive, DDL helpers and cancellation.
+- `ferrobase-plugin-api::dbx` freezes the public subset; plugin ABI is version 2
+  after removing the never-wired record hook variants.
+- Runtime gaps T09–T14 are implemented (notify watcher, SQLite profile, MIME,
+  ACME cache, realtime backpressure, console logs).
+- T06a is a tested list/read/delete migration slice; the remaining raw record
+  SQL is inventoried in its ticket rather than claimed as migrated.
+- T10's auxiliary pool direct-connection and request-path retry adoption
+  deviations are documented in its ticket.
+- T15 owns the final workspace/site/compat validation record.
