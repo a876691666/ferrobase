@@ -3880,6 +3880,38 @@ mod tests {
         assert_eq!(linked, record_id);
     }
 
+    /// Go's `auth.AuthUser.Expiry` is a `types.DateTime` that always marshals;
+    /// its zero value is an empty string. A provider token response without
+    /// `expires_in` must therefore keep `meta.expiry: ""` instead of dropping
+    /// the key (the differential case `oauth2.missing_expires_in` covers this
+    /// against the Go oracle).
+    #[tokio::test]
+    async fn auth_with_oauth2_without_expires_in_keeps_empty_meta_expiry() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user("43", "noexpiry@example.com", "No Expiry")),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-no-expiry"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("body");
+        assert_eq!(body["meta"]["expiry"], json!(""));
+        assert_eq!(body["meta"]["isNew"], json!(true));
+    }
+
     #[tokio::test]
     async fn auth_with_oauth2_reuses_existing_link() {
         let (app, router) = test_app("users", vec![github_config()]).await;

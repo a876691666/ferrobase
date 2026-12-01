@@ -13,7 +13,14 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **291 cases / 291 exact matches / 0 tracked differences**.
+Current coverage: **339 cases / 337 exact matches / 2 tracked `xfail`
+differences**. The two tracked differences are malformed-provider OAuth2 payloads
+(a non-string OIDC `sub` and a missing provider id); every conforming provider
+payload in the matrix matches exactly. The newest files add the OAuth2 redirect
+and provider matrix (`109_*.json`, `110_*.json`, backed by
+[`fake-oauth2-provider.mjs`](fake-oauth2-provider.mjs)) and the MFA two-step
+flow (`111_*.json`).
+
 The stateful cases (auth, relation expansion/joins, multipart upload, batch,
 file serving, backups, hidden fields, request macros, logs) seed their own
 fixtures twice — once per server — and do not depend on manually created data.
@@ -68,6 +75,7 @@ PASS    filters.relation_rule_restore    200/200     -
 | `tools/compat/go-boot-rust-dir.mjs` | Reverse check: Go PocketBase boots, authenticates and restores a Ferrobase-created data dir (`npm run compat:go-boot`). |
 | `tests/compat/diff-api.mjs` | Dependency-free Node runner (built-in modules only), normalizers and comparison logic (`npm run compat:diff`). |
 | `tests/compat/cases/*.json` | Case definitions plus optional per-file `fixtures` (checked in; one file per feature area). |
+| `tests/compat/fake-oauth2-provider.mjs` | In-process loopback OAuth2/OIDC provider used by the provider matrix. It is started on an ephemeral port only when a loaded case references `${oauth2_base}`; no external network is used. |
 | `tests/compat/golden/*.json` | Captured Go responses for offline drift checks. |
 | `tests/compat/README.md` | This document. |
 | `tests/playwright/` | Optional admin-UI smoke skeleton (see its README). |
@@ -260,6 +268,10 @@ Minimal case:
   - `mask_ids` — 15-char lowercase alphanumeric PocketBase ids → `<id>`.
   - `mask_timestamps` — `YYYY-MM-DD HH:MM:SS.sssZ`, `...T...Z` → `<timestamp>`.
   - `mask_jwt` — three dot-separated segments → `<jwt>`.
+  - `mask_oauth2` — per-call `state=`, `code_challenge=` and `code_verifier=`
+    query values inside OAuth2 provider URLs → `<state>`/`<challenge>`/
+    `<verifier>`. The bare JSON fields are still masked with
+    `normalize_keys: ["state", "codeVerifier", "codeChallenge", ...]`.
   - `mask_file_names` — PocketBase-normalized upload names
     (`<stem>_<10 [a-z0-9]>.<ext>`) → `<file>`.
   - `mask_embedded_file_names` — the same upload-name pattern wherever it is
@@ -293,7 +305,10 @@ and later fixtures/cases reference them as `${name}` in `path`, `headers` and
 server resolves its own variables, so record ids and tokens differ per side
 while the compared responses stay identical. Two builtin variables are always
 available: `${su_email}` and `${su_password}` for the superuser seeded by
-`tools/compat/oracle.mjs`.
+`tools/compat/oracle.mjs`. When any loaded case references `${oauth2_base}`,
+the runner also starts the loopback fake OAuth2 provider and exposes its
+`http://127.0.0.1:<port>` URL as a third builtin variable, so OAuth2 provider
+cases never reach the public network.
 
 ```json
 "fixtures": [

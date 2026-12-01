@@ -102,8 +102,8 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Superuser rule bypass | list/view/create/update/delete ignore rules | works | ✅ |
 | Invalid token writes | rejected before handler | no side effects | ✅ |
 | `PUT /api/collections/import` | upsert + deleteMissing | works (204) | 🟡 |
-| OAuth2 redirect + auth | state/PKCE, links, token envelope | works | 🟡 |
-| MFA password flow | `401 {mfaId}` + second factor | works | 🟡 |
+| OAuth2 redirect + auth | state/PKCE, links, token envelope | works; local-provider matrix (oidc/google/github/notion/twitch/microsoft) plus redirect, token and user-info envelopes | ✅ |
+| MFA password flow | `401 {mfaId}` + second factor | works; full 401 → second factor (OTP) → token flow, expired/unknown/mismatched sessions, wrong code, query-string `mfaId`, binding error | ✅ |
 | Admin UI E2E | login/collections/records/settings/backups/logs/auth | 15/15 at M0; **23/23** on the branded build | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
 | Auth email endpoints | verification/password reset/email change/OTP | works (send + templates + 2 min resend limiter) | ✅ |
@@ -138,8 +138,19 @@ Known deviations (none block normal BaaS/dashboard use):
   or sendmail fallback.
 - **S3** has a working SigV4 client and object store (used by record files and the backups destination), and `settings/test/s3` performs Go's signed upload/list/delete probe. Writes at or above Go's 6 MiB `defaultMinPartSize` use the chunked/multipart path (5 MiB part minimum, abort on failure), transient failures are retried with exponential backoff, and `CopyObject`/`CompleteMultipartUpload` 200-with-`<Error>` bodies are treated as failures.
 - **OAuth2** user-info mapping is generic; avatars are downloaded into mapped
-  `file` fields (validated redirects, image-only); provider-specific edge fields
-  remain partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
+  `file` fields (validated redirects, image-only). The differential suite
+  exercises the real token exchange and user-info fetch against a loopback fake
+  provider for OIDC, Google, GitHub (+ verified `/emails` re-fetch), Notion
+  (`bot.owner.user`), Twitch (`data[0]`) and Microsoft (Graph `mail`), including
+  redirect, token-envelope and mapping failures, and compares
+  `/api/collections/{c}/auth-methods` with the per-call state/PKCE values
+  masked. Two malformed-provider payload deltas stay tracked as `xfail`
+  cases (not produced by conforming providers): a non-string OIDC `sub` is
+  rejected by Go's typed struct but stringified by Ferrobase's shared mapper,
+  and a missing provider id fails Go's transactional external-auth save with
+  `data.providerId` while Ferrobase rejects the user fetch earlier (same 400
+  status, different data envelope). MFA uses v0.42.3's second-auth-method flow
+  (no TOTP endpoint).
 - **Batch** accepts JSON, multipart (`@jsonPayload` plus uploads) and
   `application/x-www-form-urlencoded` bodies. Go's urlencoded binding only
   fills the batch form from the serialized `@jsonPayload` value (its struct
@@ -156,6 +167,7 @@ Known deviations (none block normal BaaS/dashboard use):
   only rejects rows matching its `WHERE` predicate. The differential cases in
   `tests/compat/cases/104_batch_form_and_unique.json` verify all of these
   against the Go oracle.
+
 - **Backup restore** does not expose a cap setting for S3 downloads (20 GiB
   library default).
 - **Import** is transactional; imported view fields are regenerated.
@@ -265,7 +277,7 @@ so use the ratios and methodology, not absolute req/s, for comparison.
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
 | Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction, `batch` rule context; hooks and urlencoded bodies pending) |
 | Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
-| Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 🟡 (primitives done; endpoints pending) |
+| Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 ✅ (password/OTP/OAuth2/MFA endpoints; local-provider differential matrix; 2 tracked malformed-provider payload deltas) |
 | Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟢 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options, token-key/secret revocation, auth lifecycle and commit-deferred batch broadcasts; `?filter=` uses Go's `allowHiddenFields=false` gate) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
