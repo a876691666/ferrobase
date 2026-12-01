@@ -1387,6 +1387,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-testkit"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ferrobase-api",
+ "ferrobase-core",
+ "http",
+ "http-body-util",
+ "reqwest",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "ferrobase-ui"
 version = "0.1.0"
 dependencies = [

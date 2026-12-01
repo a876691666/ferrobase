@@ -14,6 +14,7 @@ members = [
     "crates/ferrobase-realtime",
     "crates/ferrobase-record",
     "crates/ferrobase-schema",
+    "crates/ferrobase-testkit",
     "crates/ferrobase-ui",
     "crates/ferrobase-cli",
 ]

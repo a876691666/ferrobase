@@ -1,0 +1,63 @@
+# Ferrobase HTTP route baseline
+# Source: docs/generated/routes.md (PocketBase v0.42.3 route inventory).
+# Format: METHOD PATH (one registration per line, inventory order).
+# Total: 58 registrations.
+
+GET /_/{path...}
+GET /api/backups
+POST /api/backups
+POST /api/backups/upload
+DELETE /api/backups/{key}
+GET /api/backups/{key}
+POST /api/backups/{key}/restore
+POST /api/batch
+GET /api/collections
+POST /api/collections
+PUT /api/collections/import
+POST /api/collections/meta/dry-run-view
+GET /api/collections/meta/oauth2-providers
+GET /api/collections/meta/scaffolds
+DELETE /api/collections/{collection}
+GET /api/collections/{collection}
+PATCH /api/collections/{collection}
+GET /api/collections/{collection}/auth-methods
+POST /api/collections/{collection}/auth-refresh
+POST /api/collections/{collection}/auth-with-oauth2
+POST /api/collections/{collection}/auth-with-otp
+POST /api/collections/{collection}/auth-with-password
+POST /api/collections/{collection}/confirm-email-change
+POST /api/collections/{collection}/confirm-password-reset
+POST /api/collections/{collection}/confirm-verification
+POST /api/collections/{collection}/impersonate/{id}
+GET /api/collections/{collection}/records
+POST /api/collections/{collection}/records
+DELETE /api/collections/{collection}/records/{id}
+GET /api/collections/{collection}/records/{id}
+PATCH /api/collections/{collection}/records/{id}
+POST /api/collections/{collection}/request-email-change
+POST /api/collections/{collection}/request-otp
+POST /api/collections/{collection}/request-password-reset
+POST /api/collections/{collection}/request-verification
+DELETE /api/collections/{collection}/truncate
+GET /api/crons
+POST /api/crons/{id}
+POST /api/files/token
+GET /api/files/{collection}/{recordId}/{filename}
+GET /api/health
+DELETE /api/logs
+GET /api/logs
+GET /api/logs/stats
+GET /api/logs/{id}
+GET /api/oauth2-redirect
+POST /api/oauth2-redirect
+GET /api/realtime
+POST /api/realtime
+GET /api/settings
+PATCH /api/settings
+POST /api/settings/apple/generate-client-secret
+POST /api/settings/test/email
+POST /api/settings/test/s3
+POST /api/sql
+GET /extensions.js
+GET /extensions/
+GET /files/{path...}
