@@ -1,4 +1,4 @@
-//! SMTP configuration and the `lettre` backed mailer.
+//! SMTP configuration and the PocketBase-compatible mailer.
 //!
 //! The configuration mirrors PocketBase's `Settings.SMTP` (`core/settings_model.go`):
 //!
@@ -18,22 +18,51 @@
 //! `tls: true` means *implicit* TLS (SMTPS, usually port 465), matching
 //! PocketBase's `mailyak.NewWithTLS`; `tls: false` performs a plain connection
 //! that upgrades opportunistically via `STARTTLS` when the server offers it.
+//!
+//! The SMTP dialogue reproduces Go's `net/smtp` + `mailyak` behaviour that
+//! PocketBase relies on:
+//!
+//! - the `AUTH` mechanism configured in the settings is attempted as-is, even
+//!   when the server does not advertise it (Go calls `Client.Auth`
+//!   unconditionally);
+//! - credentials are refused with Go's `unencrypted connection` error when the
+//!   connection is still plaintext and the server is not localhost (Go's
+//!   `smtp.PlainAuth`/`smtpLoginAuth` guard) — no `AUTH` bytes are sent;
+//! - `EHLO` defaults to `localhost` (Go's `net/smtp` default) instead of the OS
+//!   hostname;
+//! - `MAIL FROM` carries `BODY=8BITMIME` when the server advertises it;
+//! - negative replies are reported as Go's `%03d %q`
+//!   (`550 "5.1.1 rejected"`), not as the library's own wording.
+//!
+//! TLS verification uses the platform trust store (via `rustls-native-certs`)
+//! with a fallback to the bundled Mozilla roots, so internal CAs installed on
+//! Linux are honored like in PocketBase. A single extra CA bundle can be
+//! pointed to with the `FERROBASE_SMTP_CA_FILE` environment variable (a
+//! Ferrobase extension; Go only knows the platform store and `SSL_CERT_FILE`).
 
+use std::error::Error as StdError;
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lettre::message::header::{ContentDisposition, ContentType, HeaderName, HeaderValue};
-use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-use lettre::transport::smtp::client::{Tls, TlsParameters};
-use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor};
+use base64::Engine as _;
+use lettre::transport::smtp::Error as SmtpError;
+use lettre::transport::smtp::client::{
+    AsyncSmtpConnection, Certificate, CertificateStore, TlsParameters,
+};
+use lettre::transport::smtp::commands::{Data, Mail, Quit, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{JobsError, Result};
-use crate::mailer::message::{MailAddress, Message};
+use crate::mailer::message::Message;
+
+/// Environment variable with an extra PEM CA bundle for SMTP TLS.
+pub const SMTP_CA_FILE_ENV: &str = "FERROBASE_SMTP_CA_FILE";
 
 /// SMTP authentication mechanism (`"PLAIN"` is PocketBase's default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +86,10 @@ impl SmtpAuthMethod {
 
     /// Parses `"PLAIN"`/`"LOGIN"` (case-insensitive); unknown values fall back
     /// to [`SmtpAuthMethod::Plain`], like PocketBase's `switch` default.
+    ///
+    /// PocketBase validates the value at the settings layer
+    /// (`validation.In(LOGIN, PLAIN)`), so legacy values such as `cram-md5`
+    /// reach the mailer as `PLAIN` on both implementations.
     pub fn from_name(value: &str) -> Self {
         match value.trim().to_ascii_uppercase().as_str() {
             "LOGIN" => Self::Login,
@@ -203,6 +236,14 @@ impl SmtpConfig {
     }
 }
 
+/// Returns `true` for the names Go's `net/smtp.isLocalhost` accepts.
+///
+/// The comparison is deliberately exact (no DNS/IP normalization): Go fails
+/// closed for every other spelling, and so do we.
+pub fn is_localhost(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 /// A mail transport.
 ///
 /// `Mailer` is object safe (`Box<dyn Mailer>` works) so the app can swap the
@@ -218,10 +259,10 @@ pub trait Mailer: Send + Sync + fmt::Debug {
     }
 }
 
-/// Sends messages through an SMTP server using `lettre`.
+/// Sends messages through an SMTP server.
 ///
-/// Construction never touches the network: the transport is created (and
-/// dialed) only inside [`Mailer::send`].
+/// Construction never touches the network: the connection is opened only
+/// inside [`Mailer::send`].
 #[derive(Debug, Clone)]
 pub struct SmtpMailer {
     config: SmtpConfig,
@@ -258,161 +299,261 @@ impl SmtpMailer {
         self.config.enabled
     }
 
-    /// Builds the `lettre` message without sending it.
+    /// Serializes the MIME body without sending it.
     ///
-    /// This is where address parsing, header validation, `Message-ID`
-    /// generation, plain-text fallback and multipart/attachment assembly
-    /// happen; it performs no I/O and is exercised by the tests.
-    pub fn build_message(&self, message: &Message) -> Result<LettreMessage> {
-        build_lettre_message(message)
+    /// This performs address/header validation, `Message-ID` generation,
+    /// quoted-printable encoding and the `multipart/mixed` →
+    /// `multipart/alternative` assembly; it never opens a connection.
+    pub fn build_mime(&self, message: &Message) -> Result<Vec<u8>> {
+        crate::mailer::mime::build(message)
     }
 
-    /// Builds the async SMTP transport.
+    /// The EHLO/HELO name: Go's `net/smtp` defaults to `localhost`.
+    fn client_id(&self) -> ClientId {
+        let name = self
+            .config
+            .local_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("localhost");
+        ClientId::Domain(name.to_string())
+    }
+
+    /// Builds the TLS parameters used for implicit TLS and `STARTTLS`.
     ///
-    /// Created per send: PocketBase's mailyak client connects per message and
-    /// we intentionally avoid a connection pool so configuration changes take
-    /// effect immediately.
-    fn transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
-        if self.config.host.trim().is_empty() {
+    /// Roots come from the platform store (`rustls-native-certs`); when the
+    /// platform store is empty the Mozilla roots bundled with `webpki-roots`
+    /// are used instead. `FERROBASE_SMTP_CA_FILE` adds one extra PEM bundle.
+    fn tls_parameters(&self) -> Result<TlsParameters> {
+        let host = self.config.host.trim();
+        let store = if native_roots_available() {
+            CertificateStore::Default
+        } else {
+            CertificateStore::WebpkiRoots
+        };
+        let mut builder = TlsParameters::builder(host.to_string()).certificate_store(store);
+
+        if let Some(path) = extra_ca_file() {
+            let pem = std::fs::read(&path).map_err(|err| {
+                JobsError::Mail(format!(
+                    "invalid TLS configuration: failed to read {} ({err})",
+                    path.display()
+                ))
+            })?;
+            let certificate = Certificate::from_pem(&pem).map_err(|err| {
+                JobsError::Mail(format!(
+                    "invalid TLS configuration: {} ({err})",
+                    path.display()
+                ))
+            })?;
+            builder = builder.add_root_certificate(certificate);
+        }
+
+        builder
+            .build()
+            .map_err(|err| JobsError::Mail(format!("invalid TLS configuration: {err}")))
+    }
+
+    async fn connect(&self) -> Result<AsyncSmtpConnection> {
+        let host = self.config.host.trim();
+        if host.is_empty() {
             return Err(JobsError::Mail("SMTP host is not configured".to_string()));
         }
 
-        let tls_parameters = TlsParameters::new(self.config.host.clone())
-            .map_err(|err| JobsError::Mail(format!("invalid TLS configuration: {err}")))?;
-        let tls = if self.config.tls {
-            Tls::Wrapper(tls_parameters)
+        let client_id = self.client_id();
+        let implicit_tls = if self.config.tls {
+            Some(self.tls_parameters()?)
         } else {
-            Tls::Opportunistic(tls_parameters)
+            None
         };
 
-        let mut builder =
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(self.config.host.clone())
-                .port(self.config.port)
-                .tls(tls);
+        AsyncSmtpConnection::connect_tokio1(
+            (host, self.config.port),
+            self.timeout,
+            &client_id,
+            implicit_tls,
+            None,
+        )
+        .await
+        .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))
+    }
+
+    /// Runs the SMTP dialogue after the connection/EHLO handshake.
+    async fn dialogue(
+        &self,
+        connection: &mut AsyncSmtpConnection,
+        mime: &[u8],
+        message: &Message,
+    ) -> Result<()> {
+        let client_id = self.client_id();
+
+        // Opportunistic STARTTLS (mailyak tries it before AUTH when the
+        // server advertises it and never falls back to cleartext on failure).
+        if !self.config.tls
+            && connection
+                .server_info()
+                .supports_feature(Extension::StartTls)
+        {
+            connection
+                .starttls(self.tls_parameters()?, &client_id)
+                .await
+                .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))?;
+        }
 
         if self.config.has_credentials() {
-            builder = builder
-                .credentials(Credentials::new(
-                    self.config.username.clone(),
-                    self.config.password.clone(),
-                ))
-                .authentication(vec![match self.config.auth_method {
-                    SmtpAuthMethod::Plain => Mechanism::Plain,
-                    SmtpAuthMethod::Login => Mechanism::Login,
-                }]);
+            // Go's smtp.PlainAuth/smtpLoginAuth guard: never send credentials
+            // over an unencrypted connection that is not localhost. Go has
+            // already sent EHLO at this point and closes with QUIT.
+            if !connection.is_encrypted() && !is_localhost(self.config.host.trim()) {
+                return Err(JobsError::Mail("unencrypted connection".to_string()));
+            }
+            self.authenticate(connection).await?;
         }
 
-        if let Some(local_name) = self.config.local_name.as_ref().filter(|v| !v.is_empty()) {
-            builder = builder.hello_name(ClientId::Domain(local_name.clone()));
-        }
+        let from: lettre::Address = message.from.address.trim().parse().map_err(|err| {
+            JobsError::Mail(format!(
+                "invalid email address {:?}: {err}",
+                message.from.address
+            ))
+        })?;
 
-        if let Some(timeout) = self.timeout {
-            builder = builder.timeout(Some(timeout));
-        }
-
-        Ok(builder.build())
-    }
-}
-
-/// Builds the `lettre` message without sending it.
-///
-/// Shared by the SMTP and sendmail transports so both produce the same
-/// validated MIME body (headers, Message-ID, plain-text fallback,
-/// multipart/attachments). Performs no I/O and never opens a connection.
-pub(crate) fn build_lettre_message(message: &Message) -> Result<LettreMessage> {
-    message.validate_headers()?;
-
-    if message.from.address.trim().is_empty() {
-        return Err(JobsError::Mail(
-            "message From address is required".to_string(),
-        ));
-    }
-    if !message.has_recipients() {
-        return Err(JobsError::Mail(
-            "message must have at least one recipient".to_string(),
-        ));
-    }
-
-    let mut builder = LettreMessage::builder()
-        .from(to_mailbox(&message.from)?)
-        .subject(message.subject.clone());
-
-    for recipient in &message.to {
-        builder = builder.to(to_mailbox(recipient)?);
-    }
-    for recipient in &message.cc {
-        builder = builder.cc(to_mailbox(recipient)?);
-    }
-    for recipient in &message.bcc {
-        builder = builder.bcc(to_mailbox(recipient)?);
-    }
-
-    for (name, value) in &message.headers {
-        let header_name = HeaderName::new_from_ascii(name.clone())
-            .map_err(|_| JobsError::Mail(format!("invalid header name {name:?}")))?;
-        builder = builder.raw_header(HeaderValue::new(header_name, value.clone()));
-    }
-
-    if !message.has_message_id() {
-        // PocketBase adds `<random@from-domain>` when no Message-ID was
-        // supplied (tools/mailer/smtp.go).
-        let domain = message
-            .from
-            .domain()
-            .filter(|domain| !domain.is_empty())
-            .unwrap_or("localhost");
-        builder = builder.message_id(Some(format!("<{}@{}>", random_token(15), domain)));
-    }
-
-    let plain = message.plain_text_body();
-    let alternative = if message.html.is_empty() {
-        None
-    } else {
-        Some(MultiPart::alternative_plain_html(
-            plain.clone(),
-            message.html.clone(),
-        ))
-    };
-
-    let has_attachments = !message.attachments.is_empty() || !message.inline_attachments.is_empty();
-
-    if !has_attachments {
-        return match alternative {
-            Some(part) => builder.multipart(part).map_err(JobsError::mail),
-            None => builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(plain)
-                .map_err(JobsError::mail),
+        let parameters = if connection
+            .server_info()
+            .supports_feature(Extension::EightBitMime)
+        {
+            vec![MailParameter::Body(MailBodyParameter::EightBitMime)]
+        } else {
+            Vec::new()
         };
+        connection
+            .command(Mail::new(Some(from), parameters))
+            .await
+            .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))?;
+
+        for recipient in message
+            .to
+            .iter()
+            .chain(message.cc.iter())
+            .chain(message.bcc.iter())
+        {
+            let address: lettre::Address = recipient.address.trim().parse().map_err(|err| {
+                JobsError::Mail(format!(
+                    "invalid email address {:?}: {err}",
+                    recipient.address
+                ))
+            })?;
+            connection
+                .command(Rcpt::new(address, Vec::new()))
+                .await
+                .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))?;
+        }
+
+        connection
+            .command(Data)
+            .await
+            .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))?;
+        connection
+            .message(mime)
+            .await
+            .map_err(|err| JobsError::Mail(smtp_error_text(&err, &self.config)))?;
+
+        Ok(())
     }
 
-    let mut mixed = MultiPart::mixed().build();
-    mixed = match alternative {
-        Some(part) => mixed.multipart(part),
-        None => mixed.singlepart(SinglePart::plain(plain)),
-    };
+    /// Authenticates with the configured mechanism, exactly like Go.
+    ///
+    /// `net/smtp.Client.Auth` does not consult the advertised `AUTH` list; the
+    /// configured mechanism is always attempted. Negative replies are reported
+    /// with Go's `%03d %q` format.
+    async fn authenticate(&self, connection: &mut AsyncSmtpConnection) -> Result<()> {
+        match self.config.auth_method {
+            SmtpAuthMethod::Plain => {
+                let token = base64::engine::general_purpose::STANDARD.encode(format!(
+                    "\0{}\0{}",
+                    self.config.username, self.config.password
+                ));
+                match connection
+                    .command(RawCommand(format!("AUTH PLAIN {token}")))
+                    .await
+                {
+                    Ok(response) if response.has_code(235) => Ok(()),
+                    Ok(response) if response.has_code(334) => {
+                        // PLAIN has already sent its sole response; Go aborts
+                        // with `unexpected server challenge`.
+                        abort_auth(connection).await;
+                        Err(JobsError::Mail("unexpected server challenge".to_string()))
+                    }
+                    Ok(response) => {
+                        abort_auth(connection).await;
+                        Err(JobsError::Mail(response_error_text(&response)))
+                    }
+                    Err(err) => {
+                        abort_auth(connection).await;
+                        Err(JobsError::Mail(smtp_error_text(&err, &self.config)))
+                    }
+                }
+            }
+            SmtpAuthMethod::Login => {
+                let mut response = match connection
+                    .command(RawCommand("AUTH LOGIN".to_string()))
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        abort_auth(connection).await;
+                        return Err(JobsError::Mail(smtp_error_text(&err, &self.config)));
+                    }
+                };
 
-    for attachment in &message.attachments {
-        let content_type = ContentType::parse(&attachment.content_type)
-            .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
-        mixed = mixed.singlepart(
-            LettreAttachment::new(attachment.name.clone())
-                .body(attachment.data.clone(), content_type),
-        );
+                let mut challenges = 0u8;
+                loop {
+                    if response.has_code(235) {
+                        return Ok(());
+                    }
+                    if !response.has_code(334) {
+                        abort_auth(connection).await;
+                        return Err(JobsError::Mail(response_error_text(&response)));
+                    }
+                    if challenges >= 10 {
+                        abort_auth(connection).await;
+                        return Err(JobsError::Mail(
+                            "Unexpected number of challenges".to_string(),
+                        ));
+                    }
+                    challenges += 1;
+
+                    let Some(line) = response.first_line() else {
+                        // Go's smtpLoginAuth.Next returns nil for an empty
+                        // challenge and net/smtp treats that as completion.
+                        return Ok(());
+                    };
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(line.trim())
+                        .map_err(|err| JobsError::Mail(format!("invalid base64 data: {err}")))?;
+                    let challenge = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
+
+                    let reply = if challenge == "username:" {
+                        base64::engine::general_purpose::STANDARD.encode(&self.config.username)
+                    } else if challenge == "password:" {
+                        base64::engine::general_purpose::STANDARD.encode(&self.config.password)
+                    } else {
+                        // Go treats an unrecognized challenge as success
+                        // without sending another response.
+                        return Ok(());
+                    };
+
+                    response = match connection.command(RawCommand(reply)).await {
+                        Ok(response) => response,
+                        Err(err) => {
+                            abort_auth(connection).await;
+                            return Err(JobsError::Mail(smtp_error_text(&err, &self.config)));
+                        }
+                    };
+                }
+            }
+        }
     }
-
-    for attachment in &message.inline_attachments {
-        let content_type = ContentType::parse(&attachment.content_type)
-            .map_err(|err| JobsError::Mail(format!("invalid attachment MIME type: {err}")))?;
-        mixed = mixed.singlepart(
-            SinglePart::builder()
-                .header(content_type)
-                .header(ContentDisposition::inline_with_name(&attachment.name))
-                .body(attachment.data.clone()),
-        );
-    }
-
-    builder.multipart(mixed).map_err(JobsError::mail)
 }
 
 #[async_trait]
@@ -424,11 +565,12 @@ impl Mailer for SmtpMailer {
             ));
         }
 
-        let built = self.build_message(message)?;
-        let transport = self.transport()?;
-
-        transport.send(built).await.map_err(JobsError::mail)?;
-        Ok(())
+        let mime = self.build_mime(message)?;
+        let mut connection = self.connect().await?;
+        let result = self.dialogue(&mut connection, &mime, message).await;
+        // Go's mailyak always calls Quit after a successful or failed dialogue.
+        let _ = connection.command(Quit).await;
+        result
     }
 
     fn name(&self) -> &'static str {
@@ -436,51 +578,168 @@ impl Mailer for SmtpMailer {
     }
 }
 
-/// Converts a [`MailAddress`] into a `lettre` mailbox, validating the address.
-fn to_mailbox(address: &MailAddress) -> Result<Mailbox> {
-    let email = address.address.trim().parse().map_err(|err| {
-        JobsError::Mail(format!(
-            "invalid email address {:?}: {err}",
-            address.address
-        ))
-    })?;
+/// An out-of-band AUTH continuation (`AUTH PLAIN <b64>`, LOGIN replies, `*`).
+struct RawCommand(String);
 
-    Ok(Mailbox::new(
-        (!address.name.trim().is_empty()).then(|| address.name.clone()),
-        email,
-    ))
+impl fmt::Display for RawCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)?;
+        f.write_str("\r\n")
+    }
 }
 
-/// Generates a short random token for `Message-ID` headers.
-///
-/// Uses the system clock and an atomic counter; good enough for uniqueness,
-/// never used for security.
-fn random_token(length: usize) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// Go's `c.cmd(501, "*")` abort after a failed AUTH exchange.
+async fn abort_auth(connection: &mut AsyncSmtpConnection) {
+    let _ = connection.command(RawCommand("*".to_string())).await;
+}
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Formats a negative reply like Go's `net/textproto.Error`
+/// (`%03d %q`, e.g. `550 "5.1.1 rejected for test"`).
+fn response_error_text(response: &Response) -> String {
+    let code = u16::from(response.code());
+    let message = response.message().collect::<Vec<_>>().join("\n");
+    format!("{code:03} {}", go_quote(&message))
+}
 
-    let mut state = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        | 1;
-
-    let mut token = String::with_capacity(length);
-    for _ in 0..length {
-        // xorshift64
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let nibble = (state & 0xF) as u8;
-        token.push(char::from(b"0123456789abcdef"[nibble as usize]));
+/// Maps library errors to the wording PocketBase surfaces for the same fault.
+fn smtp_error_text(error: &SmtpError, config: &SmtpConfig) -> String {
+    if let Some(code) = error.status() {
+        let message = error.source().map(ToString::to_string).unwrap_or_default();
+        return format!("{:03} {}", u16::from(code), go_quote(&message));
     }
 
-    token
+    if let Some(tls_error) = find_rustls_error(error) {
+        return tls_error_text(tls_error, config.host.trim());
+    }
+    if let Some(io_error) = find_source::<std::io::Error>(error) {
+        return io_error_text(io_error, config);
+    }
+
+    if let Some(source) = error.source()
+        && source.to_string().contains("incomplete response")
+    {
+        // The peer closed the connection before sending the SMTP banner.
+        return "EOF".to_string();
+    }
+
+    error.to_string()
+}
+
+/// Formats a network error, mapping TLS handshake failures embedded in
+/// `io::Error`s (tokio-rustls) to Go's wording.
+fn io_error_text(io_error: &std::io::Error, config: &SmtpConfig) -> String {
+    if let Some(inner) = io_error.get_ref()
+        && let Some(tls_error) = inner.downcast_ref::<rustls::Error>()
+    {
+        return tls_error_text(tls_error, config.host.trim());
+    }
+
+    // Some tokio-rustls versions stringify the rustls error into an io::Error.
+    let display = io_error.to_string();
+    if display.contains("UnknownIssuer") || display.contains("unknown issuer") {
+        return tls_error_text(
+            &rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            config.host.trim(),
+        );
+    }
+    if display.contains("InvalidContentType") {
+        return tls_error_text(
+            &rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+            config.host.trim(),
+        );
+    }
+
+    match io_error.kind() {
+        std::io::ErrorKind::ConnectionRefused => format!(
+            "dial tcp {}: connect: connection refused",
+            config.host_with_port()
+        ),
+        std::io::ErrorKind::TimedOut => {
+            format!("dial tcp {}: i/o timeout", config.host_with_port())
+        }
+        std::io::ErrorKind::ConnectionReset => "read: connection reset by peer".to_string(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe => "EOF".to_string(),
+        _ => display,
+    }
+}
+
+/// Finds a rustls error anywhere in the source chain, including the payload of
+/// an `io::Error` produced by tokio-rustls.
+fn find_rustls_error(error: &SmtpError) -> Option<&rustls::Error> {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(source) = current {
+        if let Some(found) = source.downcast_ref::<rustls::Error>() {
+            return Some(found);
+        }
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_error.get_ref()
+            && let Some(found) = inner.downcast_ref::<rustls::Error>()
+        {
+            return Some(found);
+        }
+        current = source.source();
+    }
+    None
+}
+
+fn tls_error_text(error: &rustls::Error, host: &str) -> String {
+    match error {
+        rustls::Error::InvalidCertificate(certificate) => match certificate {
+            rustls::CertificateError::UnknownIssuer => format!(
+                "tls: failed to verify certificate: x509: “{host}” certificate is not trusted"
+            ),
+            rustls::CertificateError::NotValidForName
+            | rustls::CertificateError::NotValidForNameContext { .. } => format!(
+                "tls: failed to verify certificate: x509: certificate is not valid for {host}"
+            ),
+            other => format!("tls: failed to verify certificate: x509: {other}"),
+        },
+        rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
+            "tls: first record does not look like a TLS handshake".to_string()
+        }
+        other => format!("tls: {other}"),
+    }
+}
+
+fn find_source<'a, T: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a T> {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if let Some(found) = source.downcast_ref::<T>() {
+            return Some(found);
+        }
+        current = source.source();
+    }
+    None
+}
+
+/// Go's `fmt %q` for the SMTP reply text (printable ASCII plus escapes).
+fn go_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `true` when the platform certificate store contains at least one root.
+fn native_roots_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| !rustls_native_certs::load_native_certs().certs.is_empty())
+}
+
+fn extra_ca_file() -> Option<PathBuf> {
+    std::env::var_os(SMTP_CA_FILE_ENV)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 #[cfg(test)]
@@ -532,6 +791,26 @@ mod tests {
         assert_eq!(defaults.port, 587);
         assert_eq!(defaults.auth_method, SmtpAuthMethod::Plain);
         assert_eq!(SmtpAuthMethod::from_name("weird"), SmtpAuthMethod::Plain);
+        // PocketBase normalizes legacy values to PLAIN at the settings layer.
+        assert_eq!(SmtpAuthMethod::from_name("cram-md5"), SmtpAuthMethod::Plain);
+        assert_eq!(SmtpAuthMethod::from_name("login"), SmtpAuthMethod::Login);
+    }
+
+    #[test]
+    fn localhost_guard_matches_go_net_smtp() {
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            assert!(is_localhost(host), "{host}");
+        }
+        for host in [
+            "127.0.0.2",
+            "0.0.0.1",
+            "localhost.",
+            "LOCALHOST",
+            "::ffff:127.0.0.1",
+            "smtp.example.com",
+        ] {
+            assert!(!is_localhost(host), "{host}");
+        }
     }
 
     #[test]
@@ -550,25 +829,26 @@ mod tests {
     fn builds_multipart_message_with_headers_and_attachments() {
         let mailer = SmtpMailer::new(SmtpConfig::new("smtp.example.com", 587));
         let message = attachment_test_message();
-        let built = mailer.build_message(&message).unwrap();
+        let built = mailer.build_mime(&message).unwrap();
 
-        let headers = built.headers();
-        let subject = headers.get_raw("Subject").unwrap_or_default();
-        assert!(subject.contains("Welcome"), "{subject}");
-        assert!(
-            headers.get_raw("Message-ID").is_some(),
-            "a Message-ID must be generated"
-        );
-
-        let formatted = built.formatted();
-        let body = String::from_utf8_lossy(&formatted);
+        let body = String::from_utf8_lossy(&built);
+        assert!(body.contains("Subject: Welcome"), "{body}");
+        assert!(body.contains("Message-ID:"), "{body}");
         assert!(body.contains("readme.txt"), "attachment name missing");
-        assert!(body.contains("text/plain"), "attachment MIME type missing");
+        assert!(body.contains("multipart/mixed"), "mixed wrapper missing");
         assert!(
-            body.contains("inline.png") || body.contains("Content-Disposition: inline"),
+            body.contains("multipart/alternative"),
+            "alternative part missing"
+        );
+        assert!(
+            body.contains("image/png") && body.contains("Content-Disposition: inline"),
             "inline attachment missing"
         );
         assert!(body.contains("Welcome to Acme"), "html part missing");
+        assert!(
+            !body.contains("Cc:"),
+            "no Cc header when there are no cc recipients"
+        );
     }
 
     #[test]
@@ -576,21 +856,21 @@ mod tests {
         let mailer = SmtpMailer::new(SmtpConfig::new("smtp.example.com", 587));
 
         let no_from = Message::new().with_to("user@example.com");
-        assert!(mailer.build_message(&no_from).is_err());
+        assert!(mailer.build_mime(&no_from).is_err());
 
         let no_recipients = Message::new().with_from("support@example.com");
-        assert!(mailer.build_message(&no_recipients).is_err());
+        assert!(mailer.build_mime(&no_recipients).is_err());
 
         let bad_address = Message::new()
             .with_from("support@example.com")
             .with_to("not-an-email");
-        assert!(mailer.build_message(&bad_address).is_err());
+        assert!(mailer.build_mime(&bad_address).is_err());
 
         let bad_header = Message::new()
             .with_from("support@example.com")
             .with_to("user@example.com")
             .with_header("X-Evil", "a\r\nBcc: victim@example.com");
-        assert!(mailer.build_message(&bad_header).is_err());
+        assert!(mailer.build_mime(&bad_header).is_err());
     }
 
     #[test]
@@ -603,8 +883,67 @@ mod tests {
             .with_text("body")
             .with_header("Message-ID", "<explicit@example.com>");
 
-        let built = mailer.build_message(&message).unwrap();
-        let formatted = String::from_utf8_lossy(&built.formatted()).to_string();
+        let built = mailer.build_mime(&message).unwrap();
+        let formatted = String::from_utf8_lossy(&built).to_string();
         assert!(formatted.contains("<explicit@example.com>"));
+    }
+
+    #[test]
+    fn default_ehlo_name_is_localhost() {
+        let mailer = SmtpMailer::new(SmtpConfig::new("smtp.example.com", 587));
+        assert_eq!(mailer.client_id().to_string(), "localhost");
+
+        let mailer = mailer.config.clone().with_local_name("relay.example.com");
+        let mailer = SmtpMailer::new(mailer);
+        assert_eq!(mailer.client_id().to_string(), "relay.example.com");
+
+        let mailer =
+            SmtpMailer::new(SmtpConfig::new("smtp.example.com", 587).with_local_name("   "));
+        assert_eq!(mailer.client_id().to_string(), "localhost");
+    }
+
+    #[test]
+    fn maps_tls_failures_to_go_wording() {
+        let config = SmtpConfig::new("localhost", 587);
+        let unknown_issuer = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert_eq!(
+            io_error_text(&unknown_issuer, &config),
+            "tls: failed to verify certificate: x509: “localhost” certificate is not trusted"
+        );
+
+        let plaintext = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        );
+        assert_eq!(
+            io_error_text(&plaintext, &config),
+            "tls: first record does not look like a TLS handshake"
+        );
+
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            io_error_text(&refused, &SmtpConfig::new("127.0.0.1", 2599)),
+            "dial tcp 127.0.0.1:2599: connect: connection refused"
+        );
+    }
+
+    #[test]
+    fn formats_negative_replies_like_go() {
+        use lettre::transport::smtp::response::{Category, Code, Detail, Severity};
+        let response = Response::new(
+            Code::new(
+                Severity::PermanentNegativeCompletion,
+                Category::MailSystem,
+                Detail::Zero,
+            ),
+            vec!["5.1.1 rejected for test".to_string()],
+        );
+        assert_eq!(
+            response_error_text(&response),
+            "550 \"5.1.1 rejected for test\""
+        );
     }
 }

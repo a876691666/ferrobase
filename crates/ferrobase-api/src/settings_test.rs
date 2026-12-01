@@ -799,6 +799,267 @@ mod tests {
         assert!(message.contains("Verify"), "{message}");
     }
 
+    /// Scriptable ESMTP peer that records the command conversation.
+    async fn spawn_recording_smtp(
+        listener: tokio::net::TcpListener,
+        advertise_auth: bool,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<String>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            writer.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+            let mut reader = BufReader::new(reader);
+            let mut data = String::new();
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    return data;
+                }
+                let command = line.trim_end().to_string();
+                recorded.lock().unwrap().push(command.clone());
+                let upper = command.to_ascii_uppercase();
+
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    if advertise_auth {
+                        writer
+                            .write_all(b"250-mock\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        writer
+                            .write_all(b"250-mock\r\n250-8BITMIME\r\n250 OK\r\n")
+                            .await
+                            .unwrap();
+                    }
+                } else if upper.starts_with("AUTH") {
+                    // Accepts AUTH even when it did not advertise it, like the
+                    // permissive relays Go happily talks to.
+                    writer
+                        .write_all(b"235 2.7.0 Authentication successful\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL") || upper.starts_with("RCPT") {
+                    writer.write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    writer
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut data_line = String::new();
+                        if reader.read_line(&mut data_line).await.unwrap() == 0 {
+                            return data;
+                        }
+                        if data_line.trim_end() == "." {
+                            break;
+                        }
+                        data.push_str(&data_line);
+                    }
+                    writer.write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "QUIT" {
+                    writer.write_all(b"221 Bye\r\n").await.unwrap();
+                    return data;
+                } else if command == "*" {
+                    writer
+                        .write_all(b"501 5.7.0 Authentication aborted\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    writer.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+        });
+        (events, handle)
+    }
+
+    async fn configure_smtp(
+        test: &TestApp,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+        auth_method: &str,
+    ) {
+        test.app.clear_mailer_override();
+        let mut settings = test.app.settings().as_ref().clone();
+        settings.smtp.enabled = true;
+        settings.smtp.host = host.to_owned();
+        settings.smtp.port = i64::from(port);
+        settings.smtp.username = username.to_owned();
+        settings.smtp.password = password.to_owned();
+        settings.smtp.tls = false;
+        settings.smtp.auth_method = auth_method.to_owned();
+        settings.smtp.local_name = String::new();
+        test.app.save_settings(settings).await.unwrap();
+    }
+
+    /// A local, non-loopback IPv4 address (no traffic is sent).
+    fn non_loopback_ipv4() -> Option<String> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:80").ok()?;
+        let address = socket.local_addr().ok()?.ip();
+        (!address.is_loopback()).then(|| address.to_string())
+    }
+
+    async fn post_test_email(test: &TestApp) -> (StatusCode, serde_json::Value) {
+        let response = test
+            .router
+            .clone()
+            .oneshot(post(
+                "/api/settings/test/email",
+                &test.token,
+                r#"{"email":"user@example.com","template":"otp"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    /// A1: credentials to a non-localhost server without TLS must be refused
+    /// before AUTH, with Go's exact raw error.
+    #[tokio::test]
+    async fn smtp_refuses_cleartext_credentials_to_a_remote_host() {
+        let Some(remote_host) = non_loopback_ipv4() else {
+            eprintln!("skipping: no non-loopback IPv4 interface available");
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (events, server) = spawn_recording_smtp(listener, false).await;
+
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        configure_smtp(
+            &test,
+            &remote_host,
+            port,
+            "user@test.local",
+            "secret",
+            "PLAIN",
+        )
+        .await;
+
+        let (status, body) = post_test_email(&test).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "Failed to send the test email. Raw error: \nunencrypted connection."
+        );
+        assert_eq!(body["data"], json!({}));
+
+        let server = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("SMTP mock timed out")
+            .unwrap();
+        let events = events.lock().unwrap().clone();
+        assert_eq!(events.first().map(String::as_str), Some("EHLO localhost"));
+        assert_eq!(events.last().map(String::as_str), Some("QUIT"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_ascii_uppercase().starts_with("AUTH")),
+            "no AUTH bytes may be sent: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_ascii_uppercase().starts_with("MAIL")),
+            "no envelope may be sent: {events:?}"
+        );
+        assert!(server.is_empty());
+    }
+
+    /// A2: the configured mechanism is attempted even when the server hides it.
+    #[tokio::test]
+    async fn smtp_attempts_configured_auth_without_advertisement() {
+        for method in ["PLAIN", "LOGIN"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (events, server) = spawn_recording_smtp(listener, false).await;
+
+            let test = test_app(Arc::new(MemoryMailer::new())).await;
+            configure_smtp(
+                &test,
+                "127.0.0.1",
+                port,
+                "user@test.local",
+                "secret",
+                method,
+            )
+            .await;
+
+            let (status, body) = post_test_email(&test).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{method}: {body}");
+
+            let _ = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("SMTP mock timed out")
+                .unwrap();
+            let events = events.lock().unwrap().clone();
+            assert!(
+                events.iter().any(|event| event == &format!("AUTH {method}")
+                    || event.starts_with(&format!("AUTH {method} "))),
+                "{method} must be attempted: {events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.starts_with("MAIL FROM:<support@example.com>")),
+                "{method}: envelope missing: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| event.contains("BODY=8BITMIME")),
+                "{method}: 8BITMIME parameter missing: {events:?}"
+            );
+        }
+    }
+
+    /// A3: `localName` selects EHLO; empty means Go's `localhost`.
+    #[tokio::test]
+    async fn smtp_ehlo_uses_local_name_or_localhost() {
+        for (local_name, expected) in [
+            ("", "EHLO localhost"),
+            ("relay.example.com", "EHLO relay.example.com"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (events, server) = spawn_recording_smtp(listener, true).await;
+
+            let test = test_app(Arc::new(MemoryMailer::new())).await;
+            test.app.clear_mailer_override();
+            let mut settings = test.app.settings().as_ref().clone();
+            settings.smtp.enabled = true;
+            settings.smtp.host = "127.0.0.1".to_owned();
+            settings.smtp.port = i64::from(port);
+            settings.smtp.username.clear();
+            settings.smtp.password.clear();
+            settings.smtp.tls = false;
+            settings.smtp.local_name = local_name.to_owned();
+            test.app.save_settings(settings).await.unwrap();
+
+            let (status, _) = post_test_email(&test).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let _ = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("SMTP mock timed out")
+                .unwrap();
+            let events = events.lock().unwrap().clone();
+            assert_eq!(
+                events.first().map(String::as_str),
+                Some(expected),
+                "{events:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn smtp_failure_returns_raw_error_envelope() {
         let mailer = Arc::new(MemoryMailer::new());

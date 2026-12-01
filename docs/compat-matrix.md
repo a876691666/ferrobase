@@ -225,7 +225,7 @@ Known deviations (none block normal BaaS/dashboard use):
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |
 | Backups | `apis/backup*.go`, `core/backup*.go` | `ferrobase-jobs` | M4 |
-| Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (lettre SMTP + sendmail fallback; settings test email; auth verification/reset/email-change/OTP mails) |
+| Mailer | `mails/`, `tools/mailer` | `ferrobase-jobs::mailer` | M4 🟢 (Go-compatible SMTP client + sendmail fallback; settings test email; auth verification/reset/email-change/OTP mails — see [smtp.md](smtp.md)) |
 | SQL endpoint | `apis/sql.go` | `ferrobase-api` | M4 |
 | S3 | `core/s3.go` | `ferrobase-files` | M5 🟡 (SigV4 client + `S3ObjectStore` + signed `test/s3` PUT/list/delete + multipart ≥6 MiB with 5 MiB parts and abort + transient retries; no upload resume) |
 | Thumbnails | `tools/filesystem` + imaging | `ferrobase-files` | M5 |

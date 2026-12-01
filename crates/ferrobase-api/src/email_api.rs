@@ -1627,7 +1627,7 @@ mod tests {
         assert_eq!(message.from.name, "Support");
         assert_eq!(message.from.address, "support@example.com");
         assert_eq!(message.subject, "Verify your Acme email");
-        assert!(message.html.starts_with("<!DOCTYPE html"));
+        assert!(message.html.starts_with("\n<!DOCTYPE html"));
         assert!(
             message
                 .html
