@@ -9,7 +9,7 @@
 | Milestone | Verdict | Why |
 |---|---|---|
 | **Release candidate (RC)** | **YES** | All code gates pass on the recorded baseline (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
-| **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) and the GitHub release artifact upload are also still unverified/manual. |
+| **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
 production-ready until P0.3 and P0.4 close. Do not describe the archives as
@@ -39,7 +39,7 @@ oracle was not re-run.
 | 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS** — `/api/health` and `/_/` on all four targets |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
-| 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **UNVERIFIED** — not run; the first local attempt failed fetching the `docker.io` frontend |
+| 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
 | 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |
 | 11 | Security review (P0.4) | [audit/security-review.md](audit/security-review.md) | **PASS** — 0 open high/critical |
 | 12 | Restore drill (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — 72/72 checks + API restore |

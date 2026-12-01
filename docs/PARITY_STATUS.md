@@ -88,7 +88,7 @@ the oracle was not.
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
 | Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | 4/4 targets PASS (checksum, members, payload, `--version`, health/dashboard smoke) — [release-archives.md](release-archives.md) |
-| Docker image | `docker build -t ferrobase:local .` + container smoke | **local PASS; clean CI unverified** (P0.1) |
+| Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean on the last recorded tree; not re-run here |
 | Format | `cargo fmt --all -- --check` | clean on the last recorded tree; not re-run here |
