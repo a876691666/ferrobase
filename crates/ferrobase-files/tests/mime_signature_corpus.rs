@@ -93,7 +93,7 @@ fn binary_signature_corpus_matches_go() {
     let expected_types = assert_corpus_matches("binary", &cases);
     assert_eq!(
         cases.len(),
-        6240,
+        6242,
         "the corpus changed; regenerate it instead of editing the expectation"
     );
     assert_eq!(

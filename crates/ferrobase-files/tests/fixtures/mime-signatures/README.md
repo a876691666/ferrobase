@@ -12,7 +12,7 @@ payloads.
 
 | File | Subtree | Cases | Distinct types |
 | --- | --- | --- | --- |
-| `corpus.jsonl.gz` | binary signatures | 6240 | 158 |
+| `corpus.jsonl.gz` | binary signatures | 6242 | 158 |
 | `text-corpus.jsonl.gz` | text subtree (JSON/NDJSON, CSV/TSV, HTML/XML charset, shebang, ...) | 3148 | 58 |
 
 ## What is covered
@@ -24,10 +24,11 @@ payloads.
   nodes that table does not exercise directly. Together they cover every one of
   the 157 binary nodes of `mimetype`'s tree plus the `application/octet-stream`
   fallback.
-- 6240 cases in total. 155 distinct strings are the unique binary types behind
+- 6242 cases in total. 155 distinct strings are the unique binary types behind
   the 157 tree nodes (a few nodes share a string, e.g. `.mdb`/`.accdb`); the
   other three are `text/plain` variants produced when a binary seed is
-  truncated to zero/ASCII bytes.
+  truncated to zero/ASCII bytes. The last two cases are hand-added regression
+  payloads (see below).
 
 ### `text-corpus.jsonl.gz` — text subtree
 
@@ -41,6 +42,31 @@ payloads.
   5338 from binary seeds + 3148 from text seeds). The binary half of that run
   is a subset of `corpus.jsonl.gz`, which additionally contains the 18 extra
   binary payloads above.
+
+### Hand-added regression cases
+
+`regression|ole-ppt-wide-marker-shift|full` (expected
+`application/x-ole-storage`) reproduces a Rust-only over-match found by
+randomized differential fuzzing: `mimetype`'s testcase `cdf-ppt` payload with
+the four bytes `<!--` inserted at offset 105 (so the CDF directory/FAT pointers
+become stale and Go's CDF parser degrades to `CDFTypeGeneric`). Go's
+`magic.Ppt` then falls back to searching for the byte literal
+`P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 D\x00o\x00c\x00u\x00m\x00e\x00n\x00t`,
+which is *not* UTF-16LE (`\x00` between the space and `D` is missing), so a
+well-formed wide `PowerPoint Document` stream is not matched and the type stays
+`application/x-ole-storage`. The Rust port had used the well-formed encoding and
+reported `application/vnd.ms-powerpoint`. Both directions are also pinned by
+`ole_ppt_wide_marker_matches_go_literal_not_utf16` in `src/mime.rs`.
+
+`regression|ole-empty-sat-installer|full` (expected
+`application/x-ole-storage`) came out of a focused OLE fuzz round after that
+fix: a mutated `cdf-ppt` header whose first FAT sector id is negative, so Go's
+`computeSATLen` yields zero SAT entries and `readLong` refuses to read the
+directory chain at all. The Rust chain reader used to read the first sector
+before consulting the FAT, found a directory entry whose root CLSID is the
+Microsoft Installer one, and reported `application/x-ms-installer`. The chain
+reader now requires `sector_id < fat.len()` before reading a sector, matching
+Go's `satLen` guard (see `ole_chain_requires_a_sat_entry` in `src/mime.rs`).
 
 ### Variant recipe (both corpora)
 

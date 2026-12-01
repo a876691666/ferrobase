@@ -1787,9 +1787,18 @@ const PPT_SUBHEADERS: [&[u8]; 3] = [
 /// The UTF-16LE `WksSSWorkBook` marker `mimetype` searches from offset 1152.
 const XLS_WIDE_MARKER: &[u8] = b"W\x00k\x00s\x00S\x00S\x00W\x00o\x00r\x00k\x00B\x00o\x00o\x00k";
 
-/// The UTF-16LE `PowerPoint Document` marker searched from offset 1152.
+/// The `PowerPoint Document` marker searched from offset 1152.
+///
+/// This is copied byte-for-byte from `magic.Ppt`'s Go string literal, which is
+/// *not* the UTF-16LE encoding: after `t\x00` it continues with ` \x00D`
+/// (space, NUL, `D`), i.e. the `\x00` between the space and the `D` is missing.
+/// The malformed marker therefore only matches this exact byte sequence and
+/// never a proper UTF-16LE `PowerPoint Document` stream. Matching the literal
+/// as written (instead of the well-formed encoding) is required: a valid CDF
+/// whose directory parsing degrades to generic but that contains a well-formed
+/// wide PowerPoint stream is `application/x-ole-storage` in Go, not PowerPoint.
 const PPT_WIDE_MARKER: &[u8] =
-    b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t";
+    b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 D\x00o\x00c\x00u\x00m\x00e\x00n\x00t";
 
 /// Directory names of the property-set streams `mimetype` inspects first.
 const SUMMARY_INFORMATION: &[u8] = b"\x05SummaryInformation";
@@ -2375,12 +2384,18 @@ fn read_ole_sector_id(sector: &[u8], index: usize) -> i32 {
 }
 
 /// Reads an OLE2 sector chain, stopping on an invalid/negative sector id.
+///
+/// Go's `readLong` requires every chain sector to have a SAT entry
+/// (`int(sid) < c.satLen()`) *before* reading it; a chain that starts at an id
+/// beyond the SAT yields no bytes. Checking `fat.len()` here matters when the
+/// SAT itself is empty or truncated: without it a mutated header can make the
+/// first sector look like a directory/storage that Go never inspects.
 fn read_ole_chain(bytes: &[u8], sector_size: usize, fat: &[i32], start: i32) -> Vec<u8> {
     let max_sectors = bytes.len() / sector_size + 1;
     let mut out = Vec::new();
     let mut sector_id = start;
     let mut visited = 0;
-    while sector_id >= 0 && visited <= max_sectors {
+    while sector_id >= 0 && (sector_id as usize) < fat.len() && visited <= max_sectors {
         let Some(sector) = ole_sector(bytes, sector_size, sector_id) else {
             break;
         };
@@ -5519,6 +5534,51 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    /// Go's `readLong` requires `int(sid) < c.satLen()` before reading a
+    /// sector. An empty or truncated SAT therefore yields no chain bytes, even
+    /// when the sector itself is inside the file. Without this guard a mutated
+    /// header could expose a fake root directory entry (e.g. the MSI CLSID)
+    /// that Go never sees.
+    #[test]
+    fn ole_chain_requires_a_sat_entry() {
+        let bytes = vec![0u8; 1024];
+        assert!(read_ole_chain(&bytes, 512, &[], 0).is_empty());
+        assert!(read_ole_chain(&bytes, 512, &[-1], 1).is_empty());
+        assert_eq!(read_ole_chain(&bytes, 512, &[-1], 0).len(), 512);
+    }
+
+    /// Go's `magic.Ppt` searches for a malformed byte literal: after
+    /// `t\x00` it continues with ` \x00D` (space, NUL, `D`), so a well-formed
+    /// UTF-16LE `PowerPoint Document` stream is *not* matched. A CDF whose
+    /// directory parsing degrades to generic but that contains a proper wide
+    /// PowerPoint marker therefore stays `application/x-ole-storage` in Go.
+    /// The byte sequence spelled exactly like the Go literal still matches.
+    #[test]
+    fn ole_ppt_wide_marker_matches_go_literal_not_utf16() {
+        fn generic_cdf_with_marker(marker: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![0u8; 1200];
+            bytes[..8].copy_from_slice(&OLE_MAGIC);
+            // A sector shift above 20 makes the CDF parser report "generic",
+            // leaving the PPT fallback heuristics as the only detector.
+            bytes[30..32].copy_from_slice(&21u16.to_le_bytes());
+            bytes[48..52].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+            bytes[1156..1156 + marker.len()].copy_from_slice(marker);
+            bytes
+        }
+
+        let utf16 = b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t";
+        assert_eq!(
+            detect_content_type(&generic_cdf_with_marker(utf16)),
+            "application/x-ole-storage"
+        );
+        // Byte-for-byte the Go literal (the missing NUL after the space).
+        assert_eq!(
+            detect_content_type(&generic_cdf_with_marker(PPT_WIDE_MARKER)),
+            "application/vnd.ms-powerpoint"
+        );
+        assert_ne!(PPT_WIDE_MARKER, utf16);
     }
 
     #[test]
