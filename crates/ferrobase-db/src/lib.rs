@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -1373,7 +1373,38 @@ impl Database {
     /// released between attempts. A failed `COMMIT` is rolled back by
     /// rusqlite's drop handler as well, so it is retried as a whole rather than
     /// half-applied.
-    pub async fn transaction<T>(&self, mut f: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+    pub async fn transaction<T>(&self, f: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+        self.transaction_with_behavior(TransactionBehavior::Deferred, f)
+            .await
+    }
+
+    /// Runs a multi-statement unit of work in a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Behaves like [`Database::transaction`] (retry/rollback/`TransactionScope`
+    /// nesting are identical), but takes SQLite's write lock up front instead of
+    /// lazily on the first write. That makes a read-then-write sequence atomic
+    /// against other connections: a deferred transaction that has already read
+    /// cannot be upgraded safely when another connection commits in between
+    /// (`SQLITE_BUSY_SNAPSHOT`), and even when it can, the check and the write
+    /// may no longer describe the same database state. Use this for
+    /// check-then-insert/update units of work such as migration bookkeeping.
+    ///
+    /// A competing writer waits up to the configured `busy_timeout` (10 s by
+    /// default) before failing; `SQLITE_BUSY`/`SQLITE_LOCKED` retries follow the
+    /// same schedule as [`Database::transaction`].
+    pub async fn transaction_immediate<T>(
+        &self,
+        f: impl FnMut(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction_with_behavior(TransactionBehavior::Immediate, f)
+            .await
+    }
+
+    async fn transaction_with_behavior<T>(
+        &self,
+        behavior: TransactionBehavior,
+        mut f: impl FnMut(&Connection) -> Result<T>,
+    ) -> Result<T> {
         if self.in_transaction_scope() {
             let connection = SCOPED_CONNECTION
                 .try_with(Arc::clone)
@@ -1381,6 +1412,8 @@ impl Database {
             let mut connection = connection
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+            // Savepoints inherit the surrounding transaction's mode, so the
+            // requested behavior is irrelevant while a scope is active.
             let savepoint = connection.savepoint()?;
             return match f(&savepoint) {
                 Ok(value) => savepoint.commit().map(|()| value).map_err(Error::Sqlite),
@@ -1401,7 +1434,7 @@ impl Database {
                 let _gate = self.transaction_gate.lock().await;
                 let mut guard = self.write.lock().await;
                 let conn = guard.as_mut().ok_or(Error::Closed)?;
-                let tx = conn.transaction()?;
+                let tx = conn.transaction_with_behavior(behavior)?;
                 match f(&tx) {
                     Ok(value) => tx.commit().map(|()| value).map_err(Error::Sqlite),
                     Err(error) => {
@@ -1635,39 +1668,47 @@ impl MigrationsRunner {
 
     /// Applies all pending migrations in a single transaction per migration.
     ///
-    /// Returns the file names that were applied.
+    /// The `_migrations` lookup, the migration function and the history insert
+    /// run inside one `BEGIN IMMEDIATE` transaction per migration, so two
+    /// concurrent runners apply each migration exactly once instead of checking
+    /// a stale snapshot and racing the insert.
+    ///
+    /// Returns the file names that were applied. A failing migration is rolled
+    /// back (its DDL and its history row) and reported with its file name;
+    /// migrations committed by earlier iterations stay applied.
     pub async fn up(&self, db: &Database) -> Result<Vec<String>> {
         let mut applied_names = Vec::new();
         for migration in &self.migrations {
-            let exists: Option<i64> = db
-                .with_conn(|conn| {
-                    conn.query_row(
-                        &format!("SELECT applied FROM {MIGRATIONS_TABLE} WHERE file = ?1"),
-                        [migration.file],
-                        |row| row.get(0),
-                    )
-                    .map(Some)
-                    .or_else(|err| match err {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        other => Err(other),
-                    })
+            // `IMMEDIATE` serializes the "is it applied?" check with every
+            // other writer, so a second process cannot act on a pre-commit
+            // snapshot. The closure may run again after a lock retry, which is
+            // safe: the whole transaction (DDL + history row) was rolled back.
+            let applied = db
+                .transaction_immediate(|tx| {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            &format!("SELECT applied FROM {MIGRATIONS_TABLE} WHERE file = ?1"),
+                            [migration.file],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_some() {
+                        return Ok(false);
+                    }
+
+                    (migration.up)(tx)?;
+                    tx.execute(
+                        &format!("INSERT INTO {MIGRATIONS_TABLE} (file, applied) VALUES (?1, ?2)"),
+                        params![migration.file, now_unix_micros()],
+                    )?;
+                    Ok(true)
                 })
-                .await?;
+                .await
+                .map_err(|error| Error::Migration(format!("{}: {error}", migration.file)))?;
 
-            if exists.is_some() {
-                continue;
+            if applied {
+                applied_names.push(migration.file.to_owned());
             }
-
-            db.transaction(|tx| {
-                (migration.up)(tx)?;
-                tx.execute(
-                    &format!("INSERT INTO {MIGRATIONS_TABLE} (file, applied) VALUES (?1, ?2)"),
-                    params![migration.file, now_unix_micros()],
-                )?;
-                Ok(())
-            })
-            .await?;
-            applied_names.push(migration.file.to_owned());
         }
         Ok(applied_names)
     }
