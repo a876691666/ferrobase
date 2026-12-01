@@ -96,6 +96,8 @@ struct CachedStorage {
 pub struct App {
     config: Config,
     db: Option<Database>,
+    /// Pooled auxiliary database (`auxiliary.db`, 20 readers like PocketBase).
+    aux_db: Option<Database>,
     plugins: Vec<Arc<dyn Plugin>>,
     hooks: AppHooks,
     settings: Arc<ArcSwap<Settings>>,
@@ -128,6 +130,7 @@ impl App {
         Self {
             config,
             db: None,
+            aux_db: None,
             plugins: Vec::new(),
             hooks: AppHooks::default(),
             settings: Arc::new(ArcSwap::from_pointee(Settings::default())),
@@ -292,6 +295,16 @@ impl App {
         db.ping().await?;
         self.db = Some(db);
 
+        // PocketBase opens both data.db and auxiliary.db through the same
+        // builder; the auxiliary pool is capped at 20 readers (T10).
+        let aux_db = Database::open_with_options(
+            self.config.data_dir.join("auxiliary.db"),
+            DatabaseOptions::auxiliary(),
+        )
+        .await?;
+        aux_db.ping().await?;
+        self.aux_db = Some(aux_db);
+
         // PocketBase's jsvm plugin refreshes `<dataDir>/types.d.ts` on every
         // bootstrap. The declaration file is part of `pb_data`, so backups must
         // contain it too; a failure is only a warning upstream.
@@ -312,7 +325,7 @@ impl App {
         // PocketBase's bootstrap calls `ReloadSettings`, whose
         // `OnSettingsReload` hook purges logs that no longer match
         // `logs.maxDays` / `logs.minLevel`.
-        self.apply_log_retention(&settings);
+        self.apply_log_retention(&settings).await;
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
 
@@ -381,6 +394,7 @@ impl App {
             tracing::warn!(error = %err, "terminate hook failed");
         }
         self.remove_notify_markers();
+        self.aux_db = None;
         self.db = None;
     }
 
@@ -394,6 +408,18 @@ impl App {
     #[must_use]
     pub fn db(&self) -> &Database {
         self.db
+            .as_ref()
+            .expect("app accessed before bootstrap completed")
+    }
+
+    /// Returns the pooled auxiliary database (`auxiliary.db`).
+    ///
+    /// PocketBase uses a 20-connection pool for auxiliary data; logs and
+    /// retention use this handle instead of opening a fresh SQLite connection
+    /// per request.
+    #[must_use]
+    pub fn aux_db(&self) -> &Database {
+        self.aux_db
             .as_ref()
             .expect("app accessed before bootstrap completed")
     }
@@ -618,7 +644,7 @@ impl App {
         let settings = Arc::new(
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?,
         );
-        self.apply_log_retention(&settings);
+        self.apply_log_retention(&settings).await;
         self.settings.store(Arc::clone(&settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
@@ -651,7 +677,7 @@ impl App {
         // PocketBase's `App.Save(settings)` -> `OnModelAfterUpdateSuccess` ->
         // `ReloadSettings()` -> `__pbAppLoggerOnSettingsReload__`, which deletes
         // the existing rows that the new `logs` config excludes.
-        self.apply_log_retention(&settings);
+        self.apply_log_retention(&settings).await;
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
@@ -668,8 +694,7 @@ impl App {
     ///
     /// followed by an `AuxVacuum()` when `maxDays == 0` (no logs are allowed).
     /// Failures only log a warning, exactly like PocketBase.
-    fn apply_log_retention(&self, settings: &Settings) {
-        let path = self.config.data_dir.join("auxiliary.db");
+    async fn apply_log_retention(&self, settings: &Settings) {
         let max_days = settings.logs.max_days;
         let min_level =
             i32::try_from(settings.logs.min_level).unwrap_or(if settings.logs.min_level < 0 {
@@ -678,32 +703,36 @@ impl App {
                 i32::MAX
             });
 
-        let result = (|| -> ferrobase_jobs::Result<()> {
-            let connection = rusqlite::Connection::open(&path)?;
-            let store = LogStore::new(&connection);
-            store.ensure_schema()?;
+        let result = self
+            .aux_db()
+            .with_conn_result(|connection| -> ferrobase_jobs::Result<()> {
+                let store = LogStore::new(connection);
+                store.ensure_schema()?;
 
-            let now = Utc::now();
-            if max_days <= 0 {
-                store.delete_created_before(now)?;
-            } else if let Some(days) = chrono::Duration::try_days(max_days)
-                && let Some(before) = now.checked_sub_signed(days)
-            {
-                store.delete_created_before(before)?;
-            }
-            store.delete_below_level(min_level)?;
+                let now = Utc::now();
+                if max_days <= 0 {
+                    store.delete_created_before(now)?;
+                } else if let Some(days) = chrono::Duration::try_days(max_days)
+                    && let Some(before) = now.checked_sub_signed(days)
+                {
+                    store.delete_created_before(before)?;
+                }
+                store.delete_below_level(min_level)?;
 
-            // No logs are allowed -> try to free the unused disk space.
-            if max_days == 0
-                && let Err(error) = store.vacuum()
-            {
-                tracing::warn!(%error, "Failed to VACUUM auxiliary database");
-            }
-            Ok(())
-        })();
+                // No logs are allowed -> try to free the unused disk space.
+                if max_days == 0
+                    && let Err(error) = store.vacuum()
+                {
+                    tracing::warn!(%error, "Failed to VACUUM auxiliary database");
+                }
+                Ok(())
+            })
+            .await;
 
-        if let Err(error) = result {
-            tracing::warn!(%error, "Failed to cleanup old logs");
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Failed to cleanup old logs"),
+            Err(error) => tracing::warn!(%error, "Failed to cleanup old logs"),
         }
     }
 
@@ -1027,6 +1056,12 @@ mod tests {
         let db = app.try_db().expect("bootstrapped database");
         assert_eq!(db.busy_timeout(), ferrobase_db::DEFAULT_BUSY_TIMEOUT);
         assert_eq!(db.query_timeout(), Some(app.config().query_timeout));
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+        assert_eq!(
+            app.aux_db().busy_timeout(),
+            ferrobase_db::DEFAULT_BUSY_TIMEOUT
+        );
+        assert!(dir.join("auxiliary.db").exists());
         assert_eq!(app.settings().meta.app_name, "Acme");
         assert_eq!(app.collections().len(), 6);
         assert!(app.collection("_superusers").is_some());

@@ -64,7 +64,7 @@ pub(crate) async fn item(
         return ApiError::not_found().into_response();
     }
 
-    match with_store(&app, |store| store.find(&id)) {
+    match with_store(&app, |store| store.find(&id)).await {
         Ok(Some(entry)) => Json(entry).into_response(),
         // Go's `FindLogById` returns `sql.ErrNoRows`, which the request log
         // records as the raw 404 detail.
@@ -223,7 +223,9 @@ async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
         } else {
             Ok((Some(store.count(&query)?), store.list(&query)?))
         }
-    }) {
+    })
+    .await
+    {
         Ok(result) => result,
         Err(error) => return error.into_response(),
     };
@@ -272,7 +274,7 @@ async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
             }
         }
     }
-    match with_store(&app, |store| store.stats(&query)) {
+    match with_store(&app, |store| store.stats(&query)).await {
         Ok(stats) => Json(stats).into_response(),
         Err(_) => {
             tracing::warn!("log stats failed");
@@ -283,7 +285,7 @@ async fn stats(State(app): State<Arc<App>>, request: Request) -> Response {
 }
 
 async fn truncate(State(app): State<Arc<App>>, _request: Request) -> Response {
-    match with_store(&app, |store| store.truncate()) {
+    match with_store(&app, |store| store.truncate()).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => {
             tracing::warn!("log truncate failed");
@@ -372,19 +374,31 @@ fn log_json_path(identifier: &str) -> Option<String> {
     Some(path)
 }
 
-fn with_store<T>(
+async fn with_store<T>(
     app: &App,
     operation: impl FnOnce(&LogStore<'_>) -> ferrobase_jobs::Result<T>,
 ) -> Result<T, ApiError> {
-    let path = app.config().data_dir.join("auxiliary.db");
-    let connection = rusqlite::Connection::open(&path)
-        .map_err(|_| ApiError::internal("Failed to open logs database."))?;
-    let store = LogStore::new(&connection);
-    store
-        .ensure_schema()
-        .map_err(|_| ApiError::internal("Failed to initialize logs database."))?;
-    operation(&store)
-        .map_err(|_| ApiError::internal("Something went wrong while processing your request."))
+    let result = app
+        .aux_db()
+        .with_conn_result(|connection| {
+            let store = LogStore::new(connection);
+            store.ensure_schema()?;
+            operation(&store)
+        })
+        .await;
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "logs database operation failed");
+            Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "logs database unavailable");
+            Err(ApiError::internal("Failed to open logs database."))
+        }
+    }
 }
 
 fn param(query: &str, name: &str) -> Option<String> {

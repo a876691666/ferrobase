@@ -137,16 +137,38 @@ Bootstrap tests assert the fixed 10-second `busy_timeout` and the independent
 
 ## Deviations / follow-ups
 
-1. **Auxiliary database:** `auxiliary.db` is still opened as short-lived direct
-   `rusqlite` connections by the log/retention paths (no pool). The 20-reader
-   `DatabaseOptions::auxiliary()` profile exists for a future pooled handle;
-   the direct connections already inherit the same pragmas from SQLite's WAL
-   database, but there is no 20-connection pool to assert.
-2. **Request-path retry adoption:** the retry helpers
-   (`with_conn_retry`/`with_write_retry`/`transaction`) are implemented and
-   tested, but the record/collection layers still call
-   `with_conn`/`with_write` in most places. Moving each hot path to the retry
-   variant is incremental and does not change the configured profile; T06a/b
-   document which paths were migrated.
+1. **Auxiliary pool:** `App` now opens `auxiliary.db` at bootstrap with
+   `DatabaseOptions::auxiliary()` (20 readers, fixed 10 s busy timeout) and
+   exposes `App::aux_db()`. Logs list/stats/delete/item and settings-driven log
+   retention use that pool; a bootstrap test asserts the 20-reader size and the
+   same busy timeout as `data.db`.
+2. **Request-log writer:** the background writer deliberately keeps one
+   dedicated `rusqlite::Connection` open across batches on its blocking thread
+   (same shape as PocketBase's batch logger). It is not a per-request
+   connection and is documented in `request_log.rs`; moving it onto the pool
+   would add contention without changing the observable log rows.
+3. **Cron/auxiliary backup paths:** `cron.rs` and the backup upload path still
+   open short-lived auxiliary connections for one-shot maintenance/VACUUM and
+   file upload. These are control-plane operations, not request reads; they are
+   documented as exceptions rather than pooled.
+4. **Request-path retry:** record list/view/auth-column/existence/rule reads
+   now use `Database::with_conn_retry` (12-attempt PocketBase schedule). Writes
+   still use `with_write`/transactions because a record write spans multiple
+   statements; retrying a single statement would be incorrect. A multi-statement
+   `transaction` retry wrapper already exists for future adoption.
+5. **Live contention test:** retry policy is covered by unit tests; the API
+   suite exercises the retry call sites without inducing a real 10 s lock.
 
 These are recorded here rather than silently claimed as full parity.
+
+## T10 completion notes
+
+- `crates/ferrobase-db/src/lib.rs`: added `with_conn_result` bridge for the
+  auxiliary/log store error type.
+- `crates/ferrobase-core/src/app.rs`: pooled `aux_db`, bootstrap/shutdown,
+  async retention through the pool.
+- `crates/ferrobase-api/src/logs_api.rs`: all log handlers use the aux pool.
+- `crates/ferrobase-api/src/records.rs`: production read paths use
+  `with_conn_retry`; test-only closures stay on `with_conn`.
+- Validation: `cargo test -p ferrobase-core --lib` 98 passed;
+  `cargo test -p ferrobase-api --lib` 580 passed.

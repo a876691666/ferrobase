@@ -889,6 +889,19 @@ impl Database {
         with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn))
     }
 
+    /// Runs a read whose closure returns a non-`rusqlite` error.
+    ///
+    /// The pool/deadline errors stay in [`Error`]; errors produced by the
+    /// closure are returned unchanged in the inner `Result`. This is the
+    /// bridge used by the auxiliary/log layer, whose store API has its own
+    /// error type.
+    pub async fn with_conn_result<T, E>(
+        &self,
+        f: impl FnOnce(&Connection) -> std::result::Result<T, E>,
+    ) -> Result<std::result::Result<T, E>> {
+        self.with_conn(|conn| Ok(f(conn))).await
+    }
+
     /// Runs a read with PocketBase's busy/locked retry loop.
     ///
     /// This is [`Database::with_conn`] plus the application-level retry from

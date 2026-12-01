@@ -438,7 +438,7 @@ async fn list(
     let collection_for_query = Arc::clone(&collection);
     let result = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let total: i64 = if skip_total {
                 -1
             } else {
@@ -577,7 +577,7 @@ async fn view(
     let collection_for_query = Arc::clone(&collection);
     let result = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             query_one(
                 conn,
                 &statement.sql,
@@ -902,7 +902,7 @@ async fn update(
     let collection_for_query = Arc::clone(&collection);
     let existing = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             query_one(
                 conn,
                 &statement.sql,
@@ -1337,7 +1337,7 @@ async fn load_raw_auth_columns(
     let values = dbx_bind_values(&statement);
     let sql = statement.sql;
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             conn.query_row(&sql, params_from_iter(values.iter()), |row| {
                 Ok(RawAuthColumns {
                     password: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
@@ -1435,7 +1435,7 @@ pub(crate) async fn update_record_internal(
     let collection_for_query = Arc::new(collection.clone());
     let existing = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             query_one(
                 conn,
                 &statement.sql,
@@ -1621,7 +1621,7 @@ pub(crate) async fn record_exists(app: &App, collection: &Collection, id: &str) 
     let values = dbx_bind_values(&statement);
     let sql = statement.sql;
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             conn.query_row(&sql, params_from_iter(values.iter()), |_| Ok(()))
                 .map(|_| true)
                 .or_else(|error| match error {
@@ -1693,7 +1693,7 @@ async fn delete(
     let collection_for_query = Arc::clone(&collection);
     let existing = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             query_one(
                 conn,
                 &statement.sql,
@@ -1836,7 +1836,7 @@ async fn ensure_create_rule(
     let sql = statement.sql;
     let matched = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             conn.query_row(&sql, params_from_iter(values.iter()), |row| {
                 row.get::<_, i64>(0)
             })
@@ -1988,7 +1988,7 @@ pub(crate) async fn managed_record_ids(
     let sql = statement.sql;
 
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
                 row.get::<_, String>(0)
@@ -2100,7 +2100,7 @@ async fn record_satisfies_expression(
     let values = dbx_bind_values(&statement);
     let sql = statement.sql;
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             conn.query_row(&sql, params_from_iter(values.iter()), |row| {
                 row.get::<_, i64>(0)
             })
