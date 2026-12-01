@@ -98,7 +98,7 @@ checks pass — the local half is done, the clean-CI half is not.
 ### P0.2 Produce and verify release archives
 
 **Status:** **4/4 PASS at `efa77ed`** — four targets packaged, checksummed and
-verified after the HTML attribute/script context escaping (`r5g`). That set
+verified after the API-level `RoutePlugin` (`r5h`). That set
 predates `2221f4d`; a rebuild after the API-level `RoutePlugin` commit is
 **pending**, and no newer build is claimed. GitHub release upload remains the
 only manual sub-item
@@ -112,28 +112,28 @@ only manual sub-item
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current `r5g` set built at `efa77ed`):
+      (current `r5h` set built at `2221f4d`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,246,044 | `48326046c5c23fb2d9db34c9b25bccbbea4c4eb0640ca253ee00ca34bc547807` |
-| `aarch64-unknown-linux-gnu` | 10,761,568 | `155e6c394d6ee10a33b7ca65b413f907b9c1341018414c99c383b649bc323f29` |
-| `aarch64-apple-darwin` | 10,035,770 | `92d1b4ba732a985892120756be2e16078195417051c3ed1c4f00f5fff692a9a0` |
-| `x86_64-apple-darwin` | 10,715,703 | `8a7d527eaf6f43b8f1b85e1e174b7c4bd6d673989c09a984adf2b6bbbaaa2dbf` |
+| `x86_64-unknown-linux-gnu` | 11,247,183 | `0835fde052e81d081d4510e4f0457180fb282274bc43d5bb31c7c86dff5c5848` |
+| `aarch64-unknown-linux-gnu` | 10,761,870 | `224d3fd3856786fc1dd454880ffec052ee6bcdd212d66895f35dc8b0b54c7d69` |
+| `aarch64-apple-darwin` | 10,035,852 | `f3448bd0b8ad31b315097f77077224380c7638da7dffce2d13b7c4cab69b1545` |
+| `x86_64-apple-darwin` | 10,716,072 | `d39b824891c16e582c325a7cd4839d6116898b5cf634d9cf2e1b1b4ef736b909` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
 - [x] Historical four-target clean-dir smoke passed (see
-      [release-archives.md](release-archives.md)). For the current `r5g` set,
+      [release-archives.md](release-archives.md)). For the current `r5h` set,
       `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` were extracted into
       an empty data/migrations directory and served: `/api/health` and `/_/`
       both returned `200`; the other two targets pass extracted `--version`.
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The `r5g` set in `/tmp/fb-release-r5g` was built at `efa77ed`. Archives live outside the repository
+      The `r5h` set in `/tmp/fb-release-r5h` was built at `2221f4d`. Archives live outside the repository
       and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met for `efa77ed`.
+smoke test — met for `2221f4d`.
 Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations

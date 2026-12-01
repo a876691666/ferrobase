@@ -8,12 +8,12 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,056 tests, 537/537 differential, clippy/fmt); the four release archives in `/tmp/fb-release-r5g` are 4/4 PASS at `efa77ed`, and a rebuild after `2221f4d` is pending. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,056 tests, 537/537 differential, clippy/fmt); the four release archives in `/tmp/fb-release-r5h` are rebuilt and 4/4 PASS at `2221f4d`. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
 production-ready until P0.3 and P0.4 close. Do not describe the archives as
-“published”: they live in `/tmp/fb-release-r5g` and the upload step was not
+“published”: they live in `/tmp/fb-release-r5h` and the upload step was not
 run.
 
 The gate rows below are the **recorded RC baseline** (1,790 workspace tests,
@@ -48,8 +48,8 @@ archives.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5g` | **PASS at `efa77ed`** — 4/4 targets rebuilt and verified after HTML attribute/script context escaping: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `48326046…`, `aarch64-unknown-linux-gnu` `155e6c39…`, `aarch64-apple-darwin` `92d1b4ba…`, `x86_64-apple-darwin` `8a7d527e…`). A rebuild after `2221f4d` is **pending**; no newer build is claimed. |
-| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (current, 2/4)** — the `r5g` `aarch64-apple-darwin` archive ran natively and the `x86_64-unknown-linux-gnu` archive ran in `debian:bookworm-slim`; both `/api/health` and `/_/` returned `200` from a clean data/migrations dir. The other two targets pass extracted `--version`; historical four-target smoke remains in [release-archives.md](release-archives.md) |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | **PASS at `2221f4d`** — 4/4 targets rebuilt and verified after the API-level `RoutePlugin`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `0835fde0…`, `aarch64-unknown-linux-gnu` `224d3fd3…`, `aarch64-apple-darwin` `f3448bd0…`, `x86_64-apple-darwin` `d39b8248…`). |
+| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (current, 2/4)** — the `r5h` `aarch64-apple-darwin` archive ran natively and the `x86_64-unknown-linux-gnu` archive ran in `debian:bookworm-slim` (`linux/amd64`); both `/api/health` and `/_/` returned `200` from a clean data/migrations dir. The other two targets pass extracted `--version`; historical four-target smoke remains in [release-archives.md](release-archives.md) |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
 | 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |
@@ -83,11 +83,10 @@ archives.
 - **P0.1 — clean-CI Docker build.** Re-run the official workflow (or an
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
-- **P0.2 — rebuild and publish.** The four archives in `/tmp/fb-release-r5g`
-  are **4/4 PASS at `efa77ed`** (checksum, exact members, payload, extracted
-  `--version`); rebuild after `2221f4d` is pending. Attach them and their
-  `.sha256` files to a `v0.1.0` GitHub release once a tag exists. Until then
-  they are build artifacts, not a release.
+- **P0.2 — publish.** The four archives in `/tmp/fb-release-r5h` are **4/4 PASS
+  at `2221f4d`** (checksum, exact members, payload, extracted `--version`).
+  Attach them and their `.sha256` files to a `v0.1.0` GitHub release once a tag
+  exists. Until then they are build artifacts, not a release.
 
 ## Known residuals (accepted; not GA blockers by themselves)
 

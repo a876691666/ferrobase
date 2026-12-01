@@ -29,11 +29,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Evidence:** workspace **2,056 passed / 0 failed / 9 ignored** at `2221f4d`;
   curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
   `efa77ed`'s 2,055 is the one above.
-- **P0.2 archives:** the `r5g` four-target set is **4/4 PASS at `efa77ed`**;
+- **P0.2 archives:** the `r5h` four-target set is **4/4 PASS at `2221f4d`**;
   current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
-  `x86_64-unknown-linux-gnu` in a Linux x64 container, both `/api/health` and
-  `/_/` `200`). A rebuild after `2221f4d` is **pending**; no newer build is
-  claimed.
+  `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
+  and `/_/` `200`).
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002/RFC 0004 (plus
   RFC 0003's evidence line), `release-archives` and the website `rust-routing`,
