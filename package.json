@@ -17,6 +17,7 @@
     "compat:diff": "node tests/compat/diff-api.mjs",
     "compat:oracle": "node tools/compat/oracle.mjs",
     "compat:go-boot": "node tools/compat/go-boot-rust-dir.mjs",
+    "bench:compare": "node tools/bench/compare.mjs",
     "test:playwright": "node tests/playwright/run-local.mjs",
     "soak": "node tools/soak/soak.mjs",
     "soak:72h": "node tools/soak/run-72h.mjs",
