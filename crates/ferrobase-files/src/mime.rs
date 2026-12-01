@@ -152,10 +152,11 @@ const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 /// The remaining gaps are deliberately explicit so a future ticket can close
 /// an entry:
 ///
-/// - OLE2 detection ports the directory/CLSID and stream-name checks but not
-///   `mimetype`'s `SummaryInformation` `NameOfApplication` fallback, so an
-///   installer or Office document that only identifies itself through that
-///   property stream stays `application/x-ole-storage`.
+/// - OLE2 detection ports `mimetype`'s directory/CLSID, stream-name and
+///   `SummaryInformation` checks, including the `NameOfApplication` fallback
+///   for installer/Office files whose only identification is a property
+///   stream (`SummaryInformation` / `DocumentSummaryInformation`, VT_LPSTR and
+///   VT_LPWSTR values).
 /// - `infer` is still the matcher for the binary formats `mimetype` supports
 ///   (images, audio, video, archives, executables, ...). The gate guarantees
 ///   the *set* of reachable types matches `mimetype`, but an individual magic
@@ -958,6 +959,39 @@ const XLS_WIDE_MARKER: &[u8] = b"W\x00k\x00s\x00S\x00S\x00W\x00o\x00r\x00k\x00B\
 const PPT_WIDE_MARKER: &[u8] =
     b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t";
 
+/// Directory names of the property-set streams `mimetype` inspects first.
+const SUMMARY_INFORMATION: &[u8] = b"\x05SummaryInformation";
+const DOCUMENT_SUMMARY_INFORMATION: &[u8] = b"\x05DocumentSummaryInformation";
+
+/// `mimetype`'s `SummaryInformation` property-set layout.
+const SUMMARY_SECTION_DECL_OFFSET: usize = 0x1c;
+const SUMMARY_PROPERTY_NAME_OF_APPLICATION: u32 = 0x12;
+const SUMMARY_TYPE_MASK: u32 = 0x0fff;
+const SUMMARY_TYPE_VECTOR: u32 = 0x1000;
+const SUMMARY_TYPE_STRING_ASCII: u32 = 0x1e;
+const SUMMARY_TYPE_STRING_WIDE: u32 = 0x1f;
+
+/// `NameOfApplication` substrings -> OLE document type (`app2type`).
+const OLE_APPLICATION_PATTERNS: [(&[u8], OleDocumentType); 8] = [
+    (b"WORD", OleDocumentType::Doc),
+    (b"EXCEL", OleDocumentType::Xls),
+    (b"POWERPOINT", OleDocumentType::Ppt),
+    (b"ADVANCED INSTALLER", OleDocumentType::Installer),
+    (b"INSTALLSHIELD", OleDocumentType::Installer),
+    (b"MICROSOFT PATCH COMPILER", OleDocumentType::Installer),
+    (b"NANT", OleDocumentType::Installer),
+    (b"WINDOWS INSTALLER", OleDocumentType::Installer),
+];
+
+/// Root-child name substrings -> OLE document type (`name2type`).
+const OLE_STREAM_NAME_PATTERNS: [(&[u8], OleDocumentType); 5] = [
+    (b"BOOK", OleDocumentType::Xls),
+    (b"WORKBOOK", OleDocumentType::Xls),
+    (b"WORDDOCUMENT", OleDocumentType::Doc),
+    (b"POWERPOINT", OleDocumentType::Ppt),
+    (b"DIGITALSIGNATURE", OleDocumentType::Installer),
+];
+
 /// The type `mimetype`'s CDF parser narrows an OLE2 file down to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OleDocumentType {
@@ -969,8 +1003,17 @@ enum OleDocumentType {
     Msg,
 }
 
-/// Root storage and direct children of an OLE2 directory.
-struct OleDirectory {
+/// A parsed OLE2 directory plus the sectors needed to read stream contents.
+struct OleDirectory<'a> {
+    bytes: &'a [u8],
+    sector_size: usize,
+    mini_sector_size: usize,
+    mini_stream_cutoff: usize,
+    fat: Vec<i32>,
+    /// Sector ids of the mini-stream FAT (Go's `ssatSecs`).
+    mini_fat_sectors: Vec<i32>,
+    root_stream_first: i32,
+    root_stream_size: u32,
     root_uuid: [u8; 16],
     children: Vec<OleDirectoryEntry>,
 }
@@ -978,29 +1021,272 @@ struct OleDirectory {
 struct OleDirectoryEntry {
     name: Vec<u8>,
     kind: u8,
+    stream_first: i32,
+    stream_size: u32,
 }
 
-impl OleDirectory {
-    /// Ported `mimetype/internal/cdf.(*cdf).detect`, minus the
-    /// `SummaryInformation` `NameOfApplication` fallback (documented as a
-    /// remaining deviation).
+impl OleDirectory<'_> {
+    /// Ported `mimetype/internal/cdf.(*cdf).detect`, including the
+    /// `SummaryInformation` `NameOfApplication` fallback.
     fn detect(&self) -> OleDocumentType {
+        for stream_name in [SUMMARY_INFORMATION, DOCUMENT_SUMMARY_INFORMATION] {
+            if let Some(detected) = self.detect_from_summary(stream_name) {
+                return detected;
+            }
+        }
+        self.children
+            .iter()
+            .find_map(ole_section_type)
+            .unwrap_or(OleDocumentType::Generic)
+    }
+
+    /// Ported `detectFromSummary`: root CLSID, then the property stream's
+    /// `NameOfApplication`, then the names of sibling root streams.
+    ///
+    /// `None` means the stream is absent, so the next summary stream is
+    /// inspected. A present but unrecognized stream returns `Generic` and
+    /// short-circuits the exact section-name fallback, exactly like Go.
+    fn detect_from_summary(&self, stream_name: &[u8]) -> Option<OleDocumentType> {
         if self.root_uuid == MSI_ROOT_CLSID {
-            return OleDocumentType::Installer;
+            return Some(OleDocumentType::Installer);
+        }
+        let raw = self.user_stream(stream_name)?;
+        let app = ole_summary_app_name(&raw);
+        if !app.is_empty()
+            && let Some(detected) = ole_lookup_pattern(&app, &OLE_APPLICATION_PATTERNS)
+        {
+            return Some(detected);
         }
         for entry in &self.children {
-            let detected = match (entry.kind, entry.name.as_slice()) {
-                (OLE_USER_STREAM, b"Book" | b"Workbook") => OleDocumentType::Xls,
-                (OLE_USER_STREAM, b"WordDocument") => OleDocumentType::Doc,
-                (OLE_USER_STREAM, b"PowerPoint Document") => OleDocumentType::Ppt,
-                (OLE_USER_STREAM, b"__properties_version1.0") => OleDocumentType::Msg,
-                (OLE_USER_STORAGE, b"__recip_version1.0_#00000000") => OleDocumentType::Msg,
-                _ => continue,
-            };
-            return detected;
+            if entry.name.is_empty() {
+                continue;
+            }
+            if let Some(detected) = ole_lookup_pattern(&entry.name, &OLE_STREAM_NAME_PATTERNS) {
+                return Some(detected);
+            }
         }
-        OleDocumentType::Generic
+        Some(OleDocumentType::Generic)
     }
+
+    /// Ported `(*cdf).userStream`: a root-level user stream's bytes.
+    fn user_stream(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let entry = self
+            .children
+            .iter()
+            .find(|entry| entry.kind == OLE_USER_STREAM && entry.name == name)?;
+        Some(self.read_chain(entry.stream_first, entry.stream_size))
+    }
+
+    /// Ported `(*cdf).readChain`: short streams live in the root storage's
+    /// mini-stream pool; long streams are ordinary sector chains.
+    fn read_chain(&self, first: i32, size: u32) -> Vec<u8> {
+        if size < self.mini_stream_cutoff as u32 && self.root_stream_first >= 0 {
+            self.read_short_chain(first, size)
+        } else {
+            self.read_long_chain(first, size)
+        }
+    }
+
+    /// Ported `(*cdf).readLong`: a sector chain truncated to `length`.
+    fn read_long_chain(&self, first: i32, length: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let max_sectors = self.bytes.len() / self.sector_size + 1;
+        let mut sector_id = first;
+        let mut visited = 0;
+        while sector_id >= 0 && visited <= max_sectors {
+            let Some(sector) = ole_sector(self.bytes, self.sector_size, sector_id) else {
+                break;
+            };
+            out.extend_from_slice(sector);
+            sector_id = self.fat.get(sector_id as usize).copied().unwrap_or(-1);
+            visited += 1;
+        }
+        truncate_ole_stream(out, length)
+    }
+
+    /// Ported `(*cdf).readShort`: a chain of mini sectors in the pool.
+    fn read_short_chain(&self, first: i32, length: u32) -> Vec<u8> {
+        let pool = self.short_stream();
+        if pool.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut sector_id = first;
+        while sector_id >= 0 {
+            let Ok(sector_start) = usize::try_from(sector_id) else {
+                break;
+            };
+            let Some(offset) = sector_start.checked_mul(self.mini_sector_size) else {
+                break;
+            };
+            let Some(end) = offset.checked_add(self.mini_sector_size) else {
+                break;
+            };
+            if end > pool.len() {
+                break;
+            }
+            out.extend_from_slice(&pool[offset..end]);
+            if length > 0 && out.len() >= length as usize {
+                break;
+            }
+            if out.len() >= pool.len() {
+                break;
+            }
+            sector_id = self.mini_fat_entry(sector_id);
+        }
+        truncate_ole_stream(out, length)
+    }
+
+    /// The root storage's mini-stream pool (Go's `shortStream`).
+    fn short_stream(&self) -> Vec<u8> {
+        if self.root_stream_first < 0 {
+            return Vec::new();
+        }
+        self.read_long_chain(self.root_stream_first, self.root_stream_size)
+    }
+
+    /// Ported `(*cdf).ssatAt`: one mini-FAT entry, or -1 past the chain end.
+    fn mini_fat_entry(&self, index: i32) -> i32 {
+        if index < 0 {
+            return -1;
+        }
+        let per_sector = self.sector_size / 4;
+        let sector_index = index as usize / per_sector;
+        let Some(&sector_id) = self.mini_fat_sectors.get(sector_index) else {
+            return -1;
+        };
+        let Some(sector) = ole_sector(self.bytes, self.sector_size, sector_id) else {
+            return -1;
+        };
+        read_ole_sector_id(sector, index as usize % per_sector)
+    }
+}
+
+/// Ported `lookupSection`: an exact (directory name, storage type) match.
+fn ole_section_type(entry: &OleDirectoryEntry) -> Option<OleDocumentType> {
+    match (entry.kind, entry.name.as_slice()) {
+        (OLE_USER_STREAM, b"Book" | b"Workbook") => Some(OleDocumentType::Xls),
+        (OLE_USER_STREAM, b"WordDocument") => Some(OleDocumentType::Doc),
+        (OLE_USER_STREAM, b"PowerPoint Document") => Some(OleDocumentType::Ppt),
+        (OLE_USER_STREAM, b"__properties_version1.0") => Some(OleDocumentType::Msg),
+        (OLE_USER_STORAGE, b"__recip_version1.0_#00000000") => Some(OleDocumentType::Msg),
+        _ => None,
+    }
+}
+
+/// Truncate a chain read to the stream's declared length (Go's `length > 0`).
+fn truncate_ole_stream(mut bytes: Vec<u8>, length: u32) -> Vec<u8> {
+    if length > 0 && (length as usize) < bytes.len() {
+        bytes.truncate(length as usize);
+    }
+    bytes
+}
+
+/// Ported `lookupSubstring`: first case-insensitive substring match wins.
+fn ole_lookup_pattern(
+    value: &[u8],
+    patterns: &[(&[u8], OleDocumentType)],
+) -> Option<OleDocumentType> {
+    patterns.iter().find_map(|(needle, detected)| {
+        value
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+            .then_some(*detected)
+    })
+}
+
+/// Ported `summaryAppName`: the printable `NameOfApplication` (0x12) value of
+/// a `(Doc)SummaryInformation` property-set stream.
+///
+/// Only this one property is ever consulted; every malformed layout yields an
+/// empty value so detection falls through to the stream-name scan like Go.
+fn ole_summary_app_name(stream: &[u8]) -> Vec<u8> {
+    if stream.len() < SUMMARY_SECTION_DECL_OFFSET + 20 {
+        return Vec::new();
+    }
+    let Some(section_start) = read_u32_le(stream, SUMMARY_SECTION_DECL_OFFSET + 16)
+        .and_then(|offset| usize::try_from(offset).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(section_end) = section_start.checked_add(8) else {
+        return Vec::new();
+    };
+    if section_end > stream.len() {
+        return Vec::new();
+    }
+    let section = &stream[section_start..];
+    let (Some(section_len), Some(property_count)) =
+        (read_u32_le(section, 0), read_u32_le(section, 4))
+    else {
+        return Vec::new();
+    };
+    let section_len = section_len as usize;
+    if section_len > section.len()
+        || property_count > 1 << 16
+        || 8 + 8 * u64::from(property_count) > section_len as u64
+    {
+        return Vec::new();
+    }
+
+    for index in 0..property_count {
+        let base = 8 + 8 * index as usize;
+        let Some(id) = read_u32_le(section, base) else {
+            return Vec::new();
+        };
+        if id != SUMMARY_PROPERTY_NAME_OF_APPLICATION {
+            continue;
+        }
+        let Some(offset) = read_u32_le(section, base + 4).and_then(|off| usize::try_from(off).ok())
+        else {
+            return Vec::new();
+        };
+        let Some(value_end) = offset.checked_add(8) else {
+            return Vec::new();
+        };
+        if value_end > section_len {
+            return Vec::new();
+        }
+        let Some(kind) = read_u32_le(section, offset) else {
+            return Vec::new();
+        };
+        if kind & SUMMARY_TYPE_VECTOR != 0 {
+            return Vec::new();
+        }
+        let step = match kind & SUMMARY_TYPE_MASK {
+            SUMMARY_TYPE_STRING_ASCII => 1,
+            SUMMARY_TYPE_STRING_WIDE => 2,
+            _ => return Vec::new(),
+        };
+        let Some(string_len) = read_u32_le(section, offset + 4) else {
+            return Vec::new();
+        };
+        let start = offset + 8;
+        let end = start as u64 + u64::from(string_len) * step as u64;
+        if end > section_len as u64 {
+            return Vec::new();
+        }
+        return ole_printable_low_bytes(&section[start..end as usize], step);
+    }
+
+    Vec::new()
+}
+
+/// Ported `printableLowBytes`: keep printable lower bytes, stop at a NUL.
+fn ole_printable_low_bytes(bytes: &[u8], step: usize) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len() / step);
+    let mut index = 0;
+    while index + step <= bytes.len() {
+        let value = bytes[index];
+        if value == 0 {
+            break;
+        }
+        if (0x20..0x7f).contains(&value) {
+            output.push(value);
+        }
+        index += step;
+    }
+    output
 }
 
 fn is_ole(bytes: &[u8]) -> bool {
@@ -1102,7 +1388,7 @@ fn ole_contains_wide_marker(bytes: &[u8], marker: &[u8]) -> bool {
 }
 
 /// Minimal CDF directory reader (ported from `mimetype/internal/cdf`).
-fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory> {
+fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory<'_>> {
     if bytes.len() < 512 || !is_ole(bytes) {
         return None;
     }
@@ -1112,14 +1398,18 @@ fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory> {
         return None;
     }
     let sector_size = 1usize << sector_shift;
+    let mini_sector_size = 1usize << mini_sector_shift;
     if sector_size < OLE_DIR_ENTRY_SIZE {
         return None;
     }
+    let mini_stream_cutoff = read_u32_le(bytes, 56)? as usize;
     let first_dir = read_u32_le(bytes, 48)? as i32;
+    let first_mini_fat = read_u32_le(bytes, 60)? as i32;
     let first_msat = read_u32_le(bytes, 68)? as i32;
     let msat_sectors = read_u32_le(bytes, 72)?;
     let fat_sectors = read_ole_difat(bytes, sector_size, first_msat, msat_sectors);
     let fat = read_ole_fat(bytes, sector_size, &fat_sectors);
+    let mini_fat_sectors = read_ole_mini_fat(bytes, sector_size, &fat, first_mini_fat);
     let dir_raw = read_ole_chain(bytes, sector_size, &fat, first_dir);
     let count = dir_raw.len() / OLE_DIR_ENTRY_SIZE;
     if count == 0 {
@@ -1127,6 +1417,8 @@ fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory> {
     }
     let mut root_uuid = [0u8; 16];
     let mut root_child = None;
+    let mut root_stream_first = -1;
+    let mut root_stream_size = 0;
     for index in 0..count {
         let entry = &dir_raw[index * OLE_DIR_ENTRY_SIZE..][..OLE_DIR_ENTRY_SIZE];
         if entry[66] != OLE_ROOT_STORAGE {
@@ -1134,14 +1426,45 @@ fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory> {
         }
         root_uuid.copy_from_slice(&entry[80..96]);
         root_child = Some(read_u32_le(entry, 76)? as i32);
+        let stream_first = read_u32_le(entry, 116)? as i32;
+        if stream_first >= 0 {
+            root_stream_first = stream_first;
+            root_stream_size = read_u32_le(entry, 120)?;
+        }
         break;
     }
     let root_child = root_child?;
     let children = read_ole_children(&dir_raw, count, root_child);
     Some(OleDirectory {
+        bytes,
+        sector_size,
+        mini_sector_size,
+        mini_stream_cutoff,
+        fat,
+        mini_fat_sectors,
+        root_stream_first,
+        root_stream_size,
         root_uuid,
         children,
     })
+}
+
+/// Ported `(*cdf).buildSSAT`: sector ids of the mini-stream FAT chain.
+fn read_ole_mini_fat(bytes: &[u8], sector_size: usize, fat: &[i32], first: i32) -> Vec<i32> {
+    let mut sector_ids = Vec::new();
+    let max_ids = bytes.len() / sector_size + 1;
+    let mut sector_id = first;
+    while sector_id >= 0 {
+        if sector_id as usize >= fat.len() || sector_ids.len() > max_ids {
+            break;
+        }
+        if ole_sector(bytes, sector_size, sector_id).is_none() {
+            break;
+        }
+        sector_ids.push(sector_id);
+        sector_id = fat.get(sector_id as usize).copied().unwrap_or(-1);
+    }
+    sector_ids
 }
 
 /// Ported `mimetype` `buildSAT` DIFAT walk (header block plus any extension).
@@ -1298,6 +1621,8 @@ fn ole_directory_entry(raw: &[u8]) -> OleDirectoryEntry {
     OleDirectoryEntry {
         name,
         kind: raw[66],
+        stream_first: read_u32_le(raw, 116).unwrap_or(0xffff_fffe) as i32,
+        stream_size: read_u32_le(raw, 120).unwrap_or(0),
     }
 }
 
@@ -3502,5 +3827,123 @@ mod tests {
             encode_rfc5987_filename("photos/été.png"),
             "UTF-8''photos%2F%C3%A9t%C3%A9%2Epng"
         );
+    }
+
+    /// Builds a minimal `(Doc)SummaryInformation` stream with one
+    /// `NameOfApplication` value of `kind` from the raw property bytes.
+    fn summary_stream(kind: u32, value: &[u8]) -> Vec<u8> {
+        let string_len = if kind == SUMMARY_TYPE_STRING_WIDE {
+            value.len() / 2
+        } else {
+            value.len()
+        } as u32;
+        let mut value_buf = Vec::with_capacity(8 + value.len());
+        value_buf.extend_from_slice(&kind.to_le_bytes());
+        value_buf.extend_from_slice(&string_len.to_le_bytes());
+        value_buf.extend_from_slice(value);
+
+        let section_len = 8 + 8 + value_buf.len();
+        let mut section = Vec::with_capacity(section_len);
+        section.extend_from_slice(&(section_len as u32).to_le_bytes());
+        section.extend_from_slice(&1u32.to_le_bytes());
+        section.extend_from_slice(&SUMMARY_PROPERTY_NAME_OF_APPLICATION.to_le_bytes());
+        section.extend_from_slice(&16u32.to_le_bytes()); // property offset
+        section.extend_from_slice(&value_buf);
+
+        let mut stream = vec![0u8; SUMMARY_SECTION_DECL_OFFSET + 20];
+        stream[44..48].copy_from_slice(&48u32.to_le_bytes());
+        stream.extend_from_slice(&section);
+        stream
+    }
+
+    fn ascii_summary_stream(app: &str) -> Vec<u8> {
+        let mut value = app.as_bytes().to_vec();
+        value.push(0);
+        summary_stream(SUMMARY_TYPE_STRING_ASCII, &value)
+    }
+
+    fn wide_summary_stream(app: &str) -> Vec<u8> {
+        let mut value: Vec<u8> = app.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        value.extend_from_slice(&[0, 0]);
+        summary_stream(SUMMARY_TYPE_STRING_WIDE, &value)
+    }
+
+    #[test]
+    fn ole_summary_name_of_application_parses_ascii_and_wide_values() {
+        assert_eq!(
+            ole_summary_app_name(&ascii_summary_stream("Microsoft Excel 16.0")),
+            b"Microsoft Excel 16.0"
+        );
+        // The wide (VT_LPWSTR) branch keeps only the low byte of each unit.
+        assert_eq!(
+            ole_summary_app_name(&wide_summary_stream("Microsoft Word")),
+            b"Microsoft Word"
+        );
+        // Malformed layouts yield no value instead of panicking.
+        assert!(ole_summary_app_name(&[]).is_empty());
+        assert!(
+            ole_summary_app_name(&summary_stream(
+                SUMMARY_TYPE_STRING_ASCII | SUMMARY_TYPE_VECTOR,
+                b"x\0"
+            ))
+            .is_empty()
+        );
+        assert!(ole_summary_app_name(&summary_stream(0x02, b"x\0")).is_empty());
+    }
+
+    #[test]
+    fn ole_application_patterns_match_go_app2type() {
+        let cases: &[(&str, OleDocumentType)] = &[
+            ("Microsoft Word", OleDocumentType::Doc),
+            ("Microsoft Excel", OleDocumentType::Xls),
+            ("Microsoft PowerPoint", OleDocumentType::Ppt),
+            ("Advanced Installer 19.0", OleDocumentType::Installer),
+            ("InstallShield", OleDocumentType::Installer),
+            ("Microsoft Patch Compiler", OleDocumentType::Installer),
+            ("NAnt", OleDocumentType::Installer),
+            ("Windows Installer", OleDocumentType::Installer),
+            // Case-insensitive substring matching, like Go's strcasestr.
+            ("microsoft excel for mac", OleDocumentType::Xls),
+            ("unknown application", OleDocumentType::Generic),
+        ];
+        for (app, expected) in cases {
+            let detected = ole_lookup_pattern(app.as_bytes(), &OLE_APPLICATION_PATTERNS);
+            match expected {
+                OleDocumentType::Generic => assert_eq!(detected, None, "{app}"),
+                expected => assert_eq!(detected, Some(*expected), "{app}"),
+            }
+        }
+        // Parsed property bytes reach the same table.
+        let stream = ascii_summary_stream("Windows Installer");
+        assert_eq!(
+            ole_lookup_pattern(&ole_summary_app_name(&stream), &OLE_APPLICATION_PATTERNS),
+            Some(OleDocumentType::Installer)
+        );
+    }
+
+    #[test]
+    fn ole_stream_name_patterns_match_go_name2type() {
+        let cases: &[(&[u8], Option<OleDocumentType>)] = &[
+            (b"DigitalSignature", Some(OleDocumentType::Installer)),
+            (b"Book", Some(OleDocumentType::Xls)),
+            (b"my workbook copy", Some(OleDocumentType::Xls)),
+            (b"wOrDdOcUmEnT", Some(OleDocumentType::Doc)),
+            (b"PowerPoint Document", Some(OleDocumentType::Ppt)),
+            (b"__properties_version1.0", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                ole_lookup_pattern(name, &OLE_STREAM_NAME_PATTERNS),
+                *expected,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ole_printable_low_bytes_stops_at_nul_and_keeps_printables() {
+        assert_eq!(ole_printable_low_bytes(b"A\x01B\0C", 1), b"AB");
+        assert_eq!(ole_printable_low_bytes(&[b'W', 0, b'o', 0, 0, 0], 2), b"Wo");
+        assert!(ole_printable_low_bytes(&[0, 0], 2).is_empty());
     }
 }

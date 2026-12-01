@@ -76,6 +76,177 @@ function ole(clsid, childName) {
   return Buffer.concat([header, fat, dir]);
 }
 
+// CDF (compound file) sentinels.
+const CDF_ENDOFCHAIN = 0xfffffffe;
+const CDF_FREE = 0xffffffff;
+const CDF_FATSECT = 0xfffffffd;
+
+// Writes one 128-byte CDF directory entry. `right` chains the sibling tree
+// the same way the os/Windows writers do (left pointers stay unused).
+function cdfEntry(dir, index, { name, kind, right = CDF_FREE, child = CDF_FREE, streamFirst = CDF_ENDOFCHAIN, size = 0, clsid }) {
+  const entry = dir.subarray(index * 128, (index + 1) * 128);
+  const nameBuf = Buffer.from(`${name}\0`, 'utf16le');
+  nameBuf.copy(entry, 0, 0, Math.min(nameBuf.length, 64));
+  entry.writeUInt16LE(Math.min(Math.max(nameBuf.length - 2, 0), 62), 64);
+  entry[66] = kind;
+  entry[67] = 1;
+  entry.writeUInt32LE(CDF_FREE, 68); // left sibling
+  entry.writeUInt32LE(right >>> 0, 72);
+  entry.writeUInt32LE(child >>> 0, 76);
+  if (clsid) Buffer.from(clsid).copy(entry, 80);
+  entry.writeUInt32LE(streamFirst >>> 0, 116);
+  entry.writeUInt32LE(size, 120);
+}
+
+// Minimal CDF with root-storage child streams. `short: true` stores the
+// stream bytes in the root storage's mini-stream pool (the layout real Office
+// property sets use); otherwise every stream is a long sector chain.
+function oleWithStreams({ clsid = new Array(16).fill(0), short = true, streams = [] }) {
+  const sector = 512;
+  const mini = 64;
+  const n = streams.length;
+
+  // Mini-stream pool and its (mini) FAT chain.
+  const miniChunks = [];
+  const miniFat = [];
+  const miniFirst = [];
+  let miniSector = 0;
+  for (const stream of streams) {
+    miniFirst.push(miniSector);
+    const sectors = Math.max(1, Math.ceil(stream.data.length / mini));
+    for (let i = 0; i < sectors; i++) {
+      const chunk = Buffer.alloc(mini);
+      stream.data.copy(chunk, 0, i * mini, Math.min((i + 1) * mini, stream.data.length));
+      miniChunks.push(chunk);
+      miniFat.push(i === sectors - 1 ? CDF_ENDOFCHAIN : miniSector + 1);
+      miniSector++;
+    }
+  }
+  const pool = Buffer.concat(miniChunks);
+
+  // Long-stream sectors (used when `short` is false).
+  const longFirst = [];
+  const longChunks = [];
+  let nextSector = 1 + Math.max(1, Math.ceil((1 + n) * 128 / sector));
+  for (const stream of streams) {
+    longFirst.push(nextSector);
+    const sectors = Math.max(1, Math.ceil(stream.data.length / sector));
+    for (let i = 0; i < sectors; i++) {
+      const chunk = Buffer.alloc(sector);
+      stream.data.copy(chunk, 0, i * sector, Math.min((i + 1) * sector, stream.data.length));
+      longChunks.push(chunk);
+      nextSector++;
+    }
+  }
+
+  const dirSectors = Math.max(1, Math.ceil((1 + n) * 128 / sector));
+  const dirStart = 1;
+  const poolStart = dirStart + dirSectors;
+  const poolSectors = short ? Math.ceil(pool.length / sector) : longChunks.length;
+  const poolPadded = short ? pad(pool, poolSectors * sector) : Buffer.alloc(0);
+  const miniFatStart = short ? poolStart + poolSectors : CDF_ENDOFCHAIN;
+
+  const fat = Buffer.alloc(sector * Math.max(1, Math.ceil(dirSectors / 128)), 0xff);
+  const fatSet = (index, value) => fat.writeUInt32LE(value >>> 0, index * 4);
+  fatSet(0, CDF_FATSECT);
+  for (let i = 0; i < dirSectors; i++) {
+    fatSet(dirStart + i, i === dirSectors - 1 ? CDF_ENDOFCHAIN : dirStart + i + 1);
+  }
+  if (short) {
+    for (let i = 0; i < poolSectors; i++) {
+      fatSet(poolStart + i, i === poolSectors - 1 ? CDF_ENDOFCHAIN : poolStart + i + 1);
+    }
+    fatSet(miniFatStart, CDF_ENDOFCHAIN);
+  } else {
+    for (let i = 0; i < longChunks.length; i++) {
+      fatSet(poolStart + i, CDF_ENDOFCHAIN);
+    }
+  }
+
+  const header = Buffer.alloc(512);
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(header, 0);
+  header.writeUInt16LE(0x003e, 24);
+  header.writeUInt16LE(0x0003, 26);
+  header.writeUInt16LE(0xfffe, 28);
+  header.writeUInt16LE(9, 30);
+  header.writeUInt16LE(6, 32);
+  header.writeUInt32LE(0, 40); // directory sectors (v3)
+  header.writeUInt32LE(1, 44); // FAT sectors
+  header.writeUInt32LE(dirStart, 48);
+  header.writeUInt32LE(4096, 56); // mini-stream cutoff
+  header.writeUInt32LE(miniFatStart, 60);
+  header.writeUInt32LE(short ? 1 : 0, 64);
+  header.writeUInt32LE(CDF_ENDOFCHAIN, 68); // first DIFAT
+  header.writeUInt32LE(0, 72);
+  header.writeUInt32LE(0, 76); // DIFAT[0] = FAT sector
+  header.fill(0xff, 80, 512);
+
+  const dir = Buffer.alloc(dirSectors * sector);
+  cdfEntry(dir, 0, {
+    name: 'Root Entry',
+    kind: 5,
+    child: n > 0 ? 1 : CDF_FREE,
+    streamFirst: short ? poolStart : CDF_ENDOFCHAIN,
+    size: poolPadded.length,
+    clsid,
+  });
+  for (let i = 0; i < n; i++) {
+    cdfEntry(dir, 1 + i, {
+      name: streams[i].name,
+      kind: 2,
+      right: i + 1 < n ? 2 + i : CDF_FREE,
+      streamFirst: short ? miniFirst[i] : longFirst[i],
+      size: streams[i].data.length,
+    });
+  }
+
+  const miniFatSector = Buffer.alloc(sector, 0xff);
+  for (let i = 0; i < miniFat.length; i++) miniFatSector.writeUInt32LE(miniFat[i] >>> 0, i * 4);
+
+  return Buffer.concat([
+    header,
+    fat,
+    dir,
+    ...(short ? [poolPadded, miniFatSector] : longChunks),
+  ]);
+}
+
+// A (Doc)SummaryInformation property-set stream carrying `entries`. Only the
+// header's section-declaration offset and the property list matter to Go's
+// CDF detector, which reads NameOfApplication (0x12) and ignores the rest.
+function summaryPropertyStream(entries) {
+  const values = [];
+  const props = [];
+  let valueOffset = 8 + 8 * entries.length;
+  for (const { id, type, value } of entries) {
+    const data = type === 0x1f ? Buffer.from(`${value}\0`, 'utf16le') : Buffer.from(`${value}\0`, 'latin1');
+    const unit = type === 0x1f ? 2 : 1;
+    const valueBuf = Buffer.alloc(8 + data.length);
+    valueBuf.writeUInt32LE(type, 0);
+    valueBuf.writeUInt32LE(data.length / unit, 4);
+    data.copy(valueBuf, 8);
+    values.push(valueBuf);
+    props.push({ id, offset: valueOffset });
+    valueOffset += valueBuf.length;
+  }
+  const sectionLen = 8 + 8 * entries.length + values.reduce((sum, buf) => sum + buf.length, 0);
+  const section = Buffer.alloc(sectionLen);
+  section.writeUInt32LE(sectionLen, 0);
+  section.writeUInt32LE(entries.length, 4);
+  props.forEach((prop, index) => {
+    section.writeUInt32LE(prop.id, 8 + 8 * index);
+    section.writeUInt32LE(prop.offset, 12 + 8 * index);
+  });
+  let offset = 8 + 8 * entries.length;
+  for (const value of values) {
+    value.copy(section, offset);
+    offset += value.length;
+  }
+  const header = Buffer.alloc(48);
+  header.writeUInt32LE(48, 0x1c + 16); // section declaration offset
+  return Buffer.concat([header, section]);
+}
+
 const byId = {
   // ZIP + OpenDocument/OpenRaster signature at offset 30.
   'openraster.ora': (() => {
@@ -128,6 +299,30 @@ const byId = {
   'ole-book.bin': ole(new Array(16).fill(0), 'Book'),
   'ole-powerpoint-document.bin': ole(new Array(16).fill(0), 'PowerPoint Document'),
   'ole-properties-msg.bin': ole(new Array(16).fill(0), '__properties_version1.0'),
+
+  // OLE SummaryInformation NameOfApplication fallback (mimetype v1.4.16).
+  'ole-summary-app-excel.bin': oleWithStreams({
+    streams: [{ name: '\x05SummaryInformation', data: summaryPropertyStream([{ id: 0x12, type: 0x1e, value: 'Microsoft Excel 16.0' }]) }],
+  }),
+  'ole-summary-app-installer.bin': oleWithStreams({
+    streams: [{ name: '\x05SummaryInformation', data: summaryPropertyStream([{ id: 0x12, type: 0x1e, value: 'Windows Installer' }]) }],
+  }),
+  'ole-doc-summary-app-word.bin': oleWithStreams({
+    short: false,
+    streams: [{ name: '\x05DocumentSummaryInformation', data: summaryPropertyStream([{ id: 0x12, type: 0x1f, value: 'Microsoft Word' }]) }],
+  }),
+  'ole-summary-name-fallback.bin': oleWithStreams({
+    streams: [
+      { name: '\x05SummaryInformation', data: summaryPropertyStream([]) },
+      { name: 'DigitalSignature', data: Buffer.from([1, 2, 3]) },
+    ],
+  }),
+  'ole-summary-unknown-shortcircuit.bin': oleWithStreams({
+    streams: [
+      { name: '\x05SummaryInformation', data: summaryPropertyStream([{ id: 0x12, type: 0x1e, value: 'FooBar' }]) },
+      { name: '__properties_version1.0', data: Buffer.from([0, 0]) },
+    ],
+  }),
 
   // XML sub-types.
   'rss.xml': ascii('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>t</title></channel></rss>\n'),

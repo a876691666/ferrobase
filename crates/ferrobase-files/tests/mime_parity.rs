@@ -119,6 +119,14 @@ fn corpus_covers_the_documented_exotic_formats() {
                 "ole-book.bin",
                 "ole-powerpoint-document.bin",
                 "ole-properties-msg.bin",
+                // `SummaryInformation` NameOfApplication fallback: short and
+                // long property streams, both stream names, the sibling-name
+                // scan, and the present-but-unrecognized short-circuit.
+                "ole-summary-app-excel.bin",
+                "ole-summary-app-installer.bin",
+                "ole-doc-summary-app-word.bin",
+                "ole-summary-name-fallback.bin",
+                "ole-summary-unknown-shortcircuit.bin",
             ],
         ),
         (

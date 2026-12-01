@@ -1,6 +1,6 @@
 # T06a — Migrate record API paths to dbx
 
-- **Status:** done (2026-12-01) — production record/cascade SQL migrated; trusted structural skeletons inventoried below. **2026-12-01 (`w24-sql-work`):** list page/count, `SELECT 1`, `COUNT(*)`, `json_each` EXISTS, no-op update and both installer `_superusers` deletes now render through dbx helpers (`ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql`, `json_each_exists`); view/file SQL remains listed below.
+- **Status:** done (2026-12-01) — production record/cascade SQL migrated; trusted structural skeletons inventoried below. **2026-12-01 (`w24-sql-work`):** list page/count, `SELECT 1`, `COUNT(*)`, `json_each` EXISTS, no-op update and both installer `_superusers` deletes now render through dbx helpers (`ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql`, `json_each_exists`). **2026-12-01 (`w20b-mime-work`):** the remaining `view_query.rs` sites are closed too — `Query::sample_subquery`, `SelectQuery`, and `ListQuery`/`Join::inner` with `json_each_source`; all bounds are bound.
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
@@ -89,10 +89,9 @@ unchanged, and the focused tests pin the rendered SQL and bound values.
 
 ### Remaining raw SQL outside this slice (documented)
 
-- `crates/ferrobase-api/src/view_query.rs`: view sampling
-  (`SELECT * FROM (<view>) LIMIT <sample>`), the file-field `json_each` join and
-  the single-field probe. These are view/file paths, not the record list/count
-  shapes covered here.
+- `crates/ferrobase-api/src/view_query.rs`: closed by `w20b-mime-work` (view
+  sampling, the file-field `json_each` join and the single-field probe now
+  render through dbx; `LIMIT` is bound like the other paging probes).
 - Filter/resolver fragments still enter as `RawExpr`/`RawExpr`-like anonymous
   `?` SQL by design (`compile_rule`, `compile_client_filter`, sort constraints);
   every value is bound and rebased into the enclosing statement.

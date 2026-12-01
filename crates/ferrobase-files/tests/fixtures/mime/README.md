@@ -32,6 +32,9 @@ See `corpus_covers_the_documented_exotic_formats` in
 - formats where the two libraries spell the same type differently (CR2 is
   matched by `mimetype`'s broader TIFF signature, Unix `ar` is
   `application/x-archive`, OpenRaster is a ZIP, Ogg Opus is `audio/ogg`);
-- OLE2 subtypes (MSI/Outlook/Publisher/Word/Excel/PowerPoint + generic OLE);
+- OLE2 subtypes (MSI/Outlook/Publisher/Word/Excel/PowerPoint + generic OLE),
+  including the `SummaryInformation` `NameOfApplication` fallback (short and
+  long property streams, `DocumentSummaryInformation`, the root-name scan and
+  the present-but-unrecognized short-circuit);
 - the `mimetype` XML and JSON subtrees, Netpbm, RFC 822 and GEDCOM;
 - representative anchors (PNG, PDF, ZIP, text, plain JSON).
