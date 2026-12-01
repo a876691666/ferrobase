@@ -342,6 +342,17 @@ pub enum S3Error {
         /// Maximum number of bytes the caller allowed.
         max: u64,
     },
+    /// An operation on one object failed; wrapped with Go's
+    /// `[key: <object>]` prefix (`tools/filesystem/blob/bucket.go`'s
+    /// `wrapError`).
+    #[error("[key: {key}] {source}")]
+    Key {
+        /// The object key the failed operation targeted.
+        key: String,
+        /// The underlying driver error.
+        #[source]
+        source: Box<S3Error>,
+    },
 }
 
 impl S3Error {
@@ -351,6 +362,7 @@ impl S3Error {
     /// `NotFound` as `blob.ErrNotFound`.
     pub fn is_not_found(&self) -> bool {
         match self {
+            S3Error::Key { source, .. } => source.is_not_found(),
             S3Error::Response(error) => {
                 error.status == 404
                     || matches!(
@@ -372,6 +384,7 @@ impl S3Error {
     /// retried.
     pub fn is_transient(&self) -> bool {
         match self {
+            S3Error::Key { source, .. } => source.is_transient(),
             S3Error::Transport(_) => true,
             S3Error::TooLarge { .. } => false,
             S3Error::Response(error) => {
@@ -1061,7 +1074,15 @@ impl S3Client {
 
         let mut deleted = Vec::new();
         for object in self.list_objects(prefix).await? {
-            self.delete_object(&object.key).await?;
+            // Go's `filesystem.System.DeletePrefix` deletes each object through
+            // `blob.Bucket.Delete`, which wraps a failure with the object key;
+            // the settings S3 probe surfaces that text verbatim.
+            self.delete_object(&object.key)
+                .await
+                .map_err(|source| S3Error::Key {
+                    key: object.key.clone(),
+                    source: Box::new(source),
+                })?;
             if is_prefix_dir && let Some(index) = object.key.rfind('/') {
                 dirs.insert(object.key[..index].to_owned());
             }
@@ -2847,6 +2868,23 @@ mod tests {
                 .to_string(),
             "500 S3ResponseError"
         );
+
+        // The per-object key wrapper is transparent for classification and
+        // renders exactly like Go's `[key: <object>]` prefix.
+        let keyed = S3Error::Key {
+            key: "a.txt".to_owned(),
+            source: Box::new(S3Error::Transport("connection reset".to_owned())),
+        };
+        assert!(keyed.is_transient());
+        assert_eq!(keyed.to_string(), "[key: a.txt] connection reset");
+        let keyed_missing = S3Error::Key {
+            key: "a.txt".to_owned(),
+            source: Box::new(S3Error::Response(S3ResponseError::from_body(
+                StatusCode::NOT_FOUND,
+                String::new(),
+            ))),
+        };
+        assert!(keyed_missing.is_not_found());
     }
 
     #[tokio::test]
@@ -2976,6 +3014,49 @@ mod tests {
             }
         });
         (handler, objects)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn object_store_wraps_per_object_errors_with_the_key() {
+        let server = spawn_mock(Arc::new(|request| {
+            if request.method == "GET" && request.query().contains("list-type=2") {
+                MockResponse::xml(
+                    200,
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                     <Contents><Key>coll/rec/a.txt</Key><Size>1</Size></Contents>\
+                     </ListBucketResult>"
+                        .to_owned(),
+                )
+            } else {
+                MockResponse::xml(
+                    500,
+                    "<Error><Code>InternalError</Code><Message>boom</Message></Error>".to_owned(),
+                )
+            }
+        }))
+        .await;
+        let store =
+            crate::S3ObjectStore::new(test_config(server.endpoint.clone(), true)).expect("store");
+
+        let errors = [
+            store.read("coll/rec/a.txt").unwrap_err(),
+            store.open("coll/rec/a.txt").unwrap_err(),
+            store.open_range("coll/rec/a.txt", 1).unwrap_err(),
+            store
+                .read_to_writer("coll/rec/a.txt", std::io::sink(), 0)
+                .unwrap_err(),
+            store.attributes("coll/rec/a.txt").unwrap_err(),
+            store.exists("coll/rec/a.txt").unwrap_err(),
+            store.delete("coll/rec/a.txt").unwrap_err(),
+            store.delete_prefix("coll/rec").unwrap_err(),
+        ];
+        for error in errors {
+            let text = error.to_string();
+            assert!(
+                text.contains("[key: coll/rec/a.txt]"),
+                "missing Go key prefix: {text}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

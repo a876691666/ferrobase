@@ -621,23 +621,28 @@ const MISSING_BACKUP_MESSAGE: &str = "Missing or invalid backup file.";
 ///
 /// # Safety
 ///
-/// The running process owns open SQLite pools, so the background task
-/// **quiesces** before touching the data directory:
+/// The running process owns open SQLite pools, so the destructive part of the
+/// restore only starts after the archive has been fully staged:
 ///
 /// 1. reserve the operation slot synchronously (so concurrent restores and
 ///    backups answer `400` immediately instead of racing);
 /// 2. wait [`RESTORE_RESPONSE_GRACE`] so the `204` reaches the client;
-/// 3. stop the cron ticker and close the SQLite writer/read pool
+/// 3. **stage** the archive from `ferrobase-jobs`: for S3 it is streamed into
+///    a temporary file inside `.pb_temp_to_delete`, extracted and validated
+///    (`data.db` must exist). The app keeps serving during the download.
+///    A download or extraction failure stops here: the old data directory is
+///    untouched, the failure is logged, and the process keeps running
+///    (PocketBase's `RestoreBackup` returns the error to the same
+///    fire-and-forget caller and also keeps serving);
+/// 4. stop the cron ticker and close the SQLite writer/read pool
 ///    ([`App::quiesce_for_restore`]);
-/// 4. run the restore from `ferrobase-jobs`: for an S3 backups filesystem the
-///    archive is streamed into a temporary file inside `.pb_temp_to_delete`
-///    first, then extracted, the old content is moved aside and the extracted
-///    content moved in (reverting on failure);
-/// 5. re-execute the server binary with the same arguments and environment
+/// 5. commit the staged restore: the old content is moved aside and the
+///    extracted content moved in (reverting on failure);
+/// 6. re-execute the server binary with the same arguments and environment
 ///    (`core/backup_restore.go`'s `App.Restart`). The new process bootstraps
 ///    from the restored directory and removes the temporary old-data folder.
 ///
-/// Between steps 3 and 5 the app cannot serve database-backed requests; that
+/// Between steps 4 and 6 the app cannot serve database-backed requests; that
 /// window is a few milliseconds. A request that was already inside the
 /// database layer keeps using the old inode (on Unix), so it cannot corrupt the
 /// restored files. Windows is refused with a documented `400` before any file
@@ -709,31 +714,57 @@ pub(crate) async fn backup_restore(
         let _guard = guard;
 
         tokio::time::sleep(RESTORE_RESPONSE_GRACE).await;
-        tracing::info!(backup = %key, "live backup restore started; quiescing the process");
+
+        // Stage first: S3 download + extraction + `data.db` validation happen
+        // while the database pools are still open, so a bad archive cannot
+        // force a process restart. The blocking work runs off the async
+        // workers (Go does the same in a goroutine).
+        tracing::info!(backup = %key, "live backup restore started; staging the archive");
+        let stage_manager = manager.clone();
+        let stage_key = key.clone();
+        let staged = match tokio::task::spawn_blocking(move || {
+            stage_manager.stage_restore_reserved(&stage_key)
+        })
+        .await
+        {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(error)) => {
+                // Go: `Failed to restore backup` with the underlying
+                // `[key: <object>] ...` driver error; it keeps serving.
+                tracing::error!(backup = %key, %error, "Failed to restore backup");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(backup = %key, %error, "Failed to restore backup");
+                return;
+            }
+        };
+
+        // Only a fully staged archive may quiesce the process.
+        tracing::info!(backup = %key, "backup archive staged; quiescing the process");
         restore_app.quiesce_for_restore().await;
 
-        // The S3 download and the archive extraction are blocking file/HTTP work;
-        // keep them off the async workers (Go does the same in a goroutine).
-        let restore_key = key.clone();
-        let outcome =
-            match tokio::task::spawn_blocking(move || manager.restore_reserved(&restore_key)).await
-            {
-                Ok(Ok(report)) => RestoreOutcome::Restored(report),
-                Ok(Err(error)) => {
-                    tracing::error!(backup = %key, %error, "live backup restore failed");
-                    RestoreOutcome::Failed {
-                        backup: key.clone(),
-                        error: error.to_string(),
-                    }
+        let outcome = match tokio::task::spawn_blocking(move || {
+            manager.commit_staged_restore(staged)
+        })
+        .await
+        {
+            Ok(Ok(report)) => RestoreOutcome::Restored(report),
+            Ok(Err(error)) => {
+                tracing::error!(backup = %key, %error, "live backup restore failed");
+                RestoreOutcome::Failed {
+                    backup: key.clone(),
+                    error: error.to_string(),
                 }
-                Err(error) => {
-                    tracing::error!(backup = %key, %error, "live backup restore task failed");
-                    RestoreOutcome::Failed {
-                        backup: key.clone(),
-                        error: error.to_string(),
-                    }
+            }
+            Err(error) => {
+                tracing::error!(backup = %key, %error, "live backup restore task failed");
+                RestoreOutcome::Failed {
+                    backup: key.clone(),
+                    error: error.to_string(),
                 }
-            };
+            }
+        };
 
         restore_app.restart_after_restore(&outcome);
     });
@@ -1862,6 +1893,108 @@ mod tests {
         panic!("the backup restore did not finish");
     }
 
+    /// Process-wide tracing capture used by the restore regression tests.
+    ///
+    /// A test binary can install one global subscriber; the first test that
+    /// needs it installs the capture and every later test reuses the same
+    /// buffer. Events from parallel tests are filtered by key/message.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install() -> Self {
+            static INSTALLED: std::sync::OnceLock<CapturedLogs> = std::sync::OnceLock::new();
+            INSTALLED
+                .get_or_init(|| {
+                    let logs = CapturedLogs::default();
+                    let subscriber = LogCaptureSubscriber {
+                        logs: std::sync::Arc::clone(&logs.0),
+                    };
+                    let _ = tracing::subscriber::set_global_default(subscriber);
+                    logs
+                })
+                .clone()
+        }
+
+        fn snapshot(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct LogCaptureSubscriber {
+        logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for LogCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Visitor(Vec<String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push(format!("{}={:?}", field.name(), value));
+                }
+            }
+
+            let mut visitor = Visitor(Vec::new());
+            event.record(&mut visitor);
+            self.logs.lock().unwrap().push(format!(
+                "{} {}",
+                event.metadata().level(),
+                visitor.0.join(" ")
+            ));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Waits for the background restore failure log for `key` and returns it.
+    async fn wait_for_restore_failure_log(logs: &CapturedLogs, key: &str) -> String {
+        for _ in 0..800 {
+            if let Some(line) = logs
+                .snapshot()
+                .into_iter()
+                .find(|line| line.contains("Failed to restore backup") && line.contains(key))
+            {
+                return line;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "no restore failure log for {key:?}; captured: {:?}",
+            logs.snapshot()
+        );
+    }
+
+    async fn wait_for_idle_backups(app: &App) {
+        for _ in 0..800 {
+            if app.backups().active_operation().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the backup slot was not released; active: {:?}",
+            app.backups().active_operation()
+        );
+    }
+
     async fn create_s3_backup(router: &Router, token: &str, name: &str) {
         let (status, _, _) = send_body(
             router,
@@ -1976,12 +2109,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backups_restore_s3_download_failure_keeps_old_data() {
+    async fn backups_restore_s3_download_failure_keeps_serving_without_restart() {
         let (app, router) = test_app().await;
         let token = superuser_token(&app).await;
         let server = S3Mock::start();
         enable_backups_s3(&app, server.config()).await;
-        create_s3_backup(&router, &token, "restore_fail.zip").await;
+        let key = format!("restore_fail_{}.zip", next_id());
+        create_s3_backup(&router, &token, &key).await;
 
         // A file that is not part of the backup proves the data directory was
         // never swapped by the failed restore.
@@ -1991,30 +2125,64 @@ mod tests {
         server.fail_downloads();
         let (handler, outcome) = recording_restart();
         app.set_restart_handler(handler);
+        let logs = CapturedLogs::install();
 
-        let (status, _) = send(
+        let (status, body) = send(
             &router,
             Method::POST,
-            "/api/backups/restore_fail.zip/restore",
+            &format!("/api/backups/{key}/restore"),
             Some(&token),
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
 
-        let outcome = wait_for_restore(&outcome).await;
-        match outcome {
-            ferrobase_core::RestoreOutcome::Failed { backup, error } => {
-                assert_eq!(backup, "restore_fail.zip");
-                assert!(
-                    error.contains("download failed") || error.contains("500"),
-                    "unexpected error: {error}"
-                );
-            }
-            other => panic!("expected a failed outcome, got {other:?}"),
-        }
+        // The background staging failure is logged with Go's
+        // `[key: <object>]` driver prefix, exactly like PocketBase.
+        let line = wait_for_restore_failure_log(&logs, &key).await;
+        assert!(
+            line.contains(&format!("[key: {key}]")),
+            "missing Go-style key prefix: {line}"
+        );
+        assert!(
+            line.contains("500") && line.contains("download failed"),
+            "unexpected driver error: {line}"
+        );
 
-        // The background failure is not destructive: old data and files stay,
-        // and no leftover download/rollback directory remains.
+        // The failure happens before quiescing: no restart handler ran, the
+        // database pools stay open and the server keeps answering requests.
+        // (A re-exec would close the listener and drop in-flight requests.)
+        assert!(
+            outcome.lock().unwrap().is_none(),
+            "a download failure must not restart the process"
+        );
+        wait_for_idle_backups(&app).await;
+        assert!(
+            !app.db().is_closed().await,
+            "the database pools were closed before the download failed"
+        );
+        let captured = logs.snapshot();
+        assert!(
+            !captured.iter().any(|line| {
+                (line.contains("backup archive staged") || line.contains("quiescing the process"))
+                    && line.contains(&key)
+            }),
+            "a failed download must not reach the quiesce step: {captured:?}"
+        );
+        let (health_status, _) = send(&router, Method::GET, "/api/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+        let (list_status, list_body) =
+            send(&router, Method::GET, "/api/backups", Some(&token)).await;
+        assert_eq!(list_status, StatusCode::OK, "{list_body}");
+        assert!(
+            list_body
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["key"] == key)),
+            "the server must still serve database-backed requests: {list_body}"
+        );
+
+        // The failure is not destructive: old data and files stay, and no
+        // leftover download/stage/rollback directory remains.
         assert_eq!(
             std::fs::read(data_dir.join("sentinel.txt")).unwrap(),
             b"old-data"
@@ -2028,10 +2196,88 @@ mod tests {
             "partial archive not removed: {leftovers:?}"
         );
         assert!(
+            !leftovers.iter().any(|name| name.starts_with("pb_restore_")),
+            "staged restore left behind: {leftovers:?}"
+        );
+        assert!(
             !leftovers
                 .iter()
                 .any(|name| name.starts_with("old_pb_data_")),
             "the data directory was swapped despite the download failure: {leftovers:?}"
+        );
+
+        // Exactly one `GET Object`: the default has no retry loop.
+        let downloads = server
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method == "GET" && request.path() == format!("/test-bucket/{key}")
+            })
+            .count();
+        assert_eq!(downloads, 1, "unexpected S3 download count");
+        assert!(server.object(&key).is_some(), "the archive must stay in S3");
+    }
+
+    #[tokio::test]
+    async fn backups_restore_invalid_local_archive_keeps_serving_without_restart() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+        let data_dir = app.config().data_dir.clone();
+        let backups_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let key = format!("broken_{}.zip", next_id());
+        std::fs::write(backups_dir.join(&key), b"this is not a zip archive").unwrap();
+        std::fs::write(data_dir.join("sentinel.txt"), b"old-data").unwrap();
+
+        let (handler, outcome) = recording_restart();
+        app.set_restart_handler(handler);
+        let logs = CapturedLogs::install();
+
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            &format!("/api/backups/{key}/restore"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // The extraction failure is async (like Go) and must not restart.
+        let line = wait_for_restore_failure_log(&logs, &key).await;
+        assert!(
+            line.contains("error=") && line.contains(&key),
+            "unexpected failure log: {line}"
+        );
+        assert!(
+            outcome.lock().unwrap().is_none(),
+            "an invalid archive must not restart the process"
+        );
+        wait_for_idle_backups(&app).await;
+        assert!(
+            !app.db().is_closed().await,
+            "the database pools were closed before the archive was validated"
+        );
+        assert!(
+            !logs.snapshot().iter().any(|line| {
+                (line.contains("backup archive staged") || line.contains("quiescing the process"))
+                    && line.contains(&key)
+            }),
+            "an invalid archive must not reach the quiesce step"
+        );
+        let (health_status, _) = send(&router, Method::GET, "/api/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+
+        assert_eq!(
+            std::fs::read(data_dir.join("sentinel.txt")).unwrap(),
+            b"old-data"
+        );
+        assert!(data_dir.join("data.db").is_file());
+        let leftovers = dir_names(&data_dir.join(".pb_temp_to_delete"));
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("pb_restore_") || name.starts_with("old_pb_data_")),
+            "invalid archive left scratch directories: {leftovers:?}"
         );
     }
 

@@ -2,6 +2,35 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — Restore stages before quiescing (REPORT.md B1/B2)
+
+- B1 (HIGH, availability): a failed S3 download during
+  `POST /api/backups/{key}/restore` used to quiesce the database pools first
+  and then re-exec to recover, dropping the listener and any in-flight
+  requests (and leaving the server down if the restart itself failed). Restore
+  is now split into a non-destructive `stage_restore_reserved` (bounded
+  `GET Object`, extraction, `data.db` validation in
+  `.pb_temp_to_delete`) and a `commit_staged_restore` swap that runs only
+  after `quiesce_for_restore`. Download/extraction/invalid-zip failures answer
+  `204` (async, unchanged), log `Failed to restore backup` with the driver
+  error, keep the database pools open and do **not** re-exec; the success
+  path still swaps and re-execs exactly as before.
+- B2 (LOW): S3 per-object failures now carry Go's `[key: <object>]` prefix
+  (`blob.Bucket.wrapError`) for `read`/`read_to_writer`/`attributes`/
+  `exists`/`delete`, and `delete_prefix` wraps each object delete (settings
+  `test/s3` delete errors and restore logs now match Go). List-level failures
+  stay unwrapped, like Go.
+- Tests: new API regressions assert S3 `GET` `500` → `204`, captured log
+  `[key: …]` prefix, no restart handler call, open database pools, healthy
+  `/api/health` + `/api/backups`, old data intact and no scratch leftovers;
+  invalid local zip takes the same no-restart path. `ferrobase-jobs` covers
+  stage-does-not-touch-live-data, uncommitted-stage cleanup and staging
+  failure cleanup; `ferrobase-files` covers the key prefix on every
+  per-object S3 error.
+- Verification: `cargo test -p ferrobase-api -p ferrobase-jobs`,
+  `cargo test -p ferrobase-files`, `cargo fmt --all --check`, differential
+  272/272.
+
 ## 2026-11-30 — M0 baseline
 
 - Rust workspace (12 crates), bootstrap, SQLite bootstrap schema, typed hooks.

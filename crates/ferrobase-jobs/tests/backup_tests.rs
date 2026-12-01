@@ -318,6 +318,67 @@ fn restore_round_trip_recovers_the_backed_up_state() {
 }
 
 #[test]
+fn stage_restore_does_not_touch_live_data_and_commit_swaps_it() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+    manager.create(Some("t1.zip")).unwrap();
+
+    fs::write(temp.path().join("data.db"), b"mutated").unwrap();
+    fs::write(temp.path().join("later.txt"), b"later").unwrap();
+
+    let guard = manager.begin_operation("t1.zip").unwrap();
+    let staged = manager.stage_restore_reserved("t1.zip").unwrap();
+    assert_eq!(staged.backup(), "t1.zip");
+    assert!(staged.staged_dir().join("data.db").is_file());
+
+    // Staging only reads the live data directory; the download/extract phase
+    // can fail without forcing a restart, so it must not modify it.
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"mutated");
+    assert!(temp.path().join("later.txt").is_file());
+
+    // Dropping an uncommitted staged restore cleans up its scratch dirs.
+    let staged_dir = staged.staged_dir().to_path_buf();
+    drop(staged);
+    assert!(!staged_dir.exists(), "uncommitted stage was not cleaned");
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"mutated");
+
+    let staged = manager.stage_restore_reserved("t1.zip").unwrap();
+    let report = manager.commit_staged_restore(staged).unwrap();
+    assert_eq!(report.backup, "t1.zip");
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+    assert!(
+        !temp.path().join("later.txt").exists(),
+        "commit must replace the live content"
+    );
+    drop(guard);
+}
+
+#[test]
+fn stage_restore_failure_leaves_data_untouched_and_no_scratch() {
+    let temp = sample_data_dir();
+    let manager = BackupManager::new(temp.path());
+    fs::write(temp.path().join("backups/broken.zip"), b"not a zip archive").unwrap();
+
+    let guard = manager.begin_operation("broken.zip").unwrap();
+    let error = manager.stage_restore_reserved("broken.zip").unwrap_err();
+    assert!(matches!(error, JobsError::Zip(_)), "unexpected: {error:?}");
+    drop(guard);
+
+    // The live data is intact and the staged/rollback directories are gone.
+    assert_eq!(fs::read(temp.path().join("data.db")).unwrap(), b"v1");
+    let leftovers: Vec<String> = fs::read_dir(manager.temp_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !leftovers
+            .iter()
+            .any(|name| name.starts_with("pb_restore_") || name.starts_with("old_pb_data_")),
+        "scratch directories survived a staging failure: {leftovers:?}"
+    );
+}
+
+#[test]
 fn restore_reserved_uses_a_pre_reserved_slot() {
     let temp = sample_data_dir();
     let activity = BackupActivity::new();

@@ -3,14 +3,18 @@
 //! PocketBase restores a backup by moving the `pb_data` content aside, moving
 //! the extracted archive into place and then restarting the process
 //! (`core/backup_restore.go` + `BaseApp.Restart`). Ferrobase keeps the same
-//! two-phase rename (implemented in `ferrobase-jobs`) but, unlike Go, first
-//! **quiesces** the running process:
+//! two-phase rename (implemented in `ferrobase-jobs`) but splits it around a
+//! quiesce step:
 //!
-//! 1. stop the cron ticker so no automatic backup/cleanup starts mid-restore;
-//! 2. close the SQLite writer and read pool ([`crate::App::quiesce_for_restore`])
-//!    so no new connection can be opened against the directory being swapped;
-//! 3. run the restore (`BackupManager::restore_reserved`);
-//! 4. re-execute the current binary with the same arguments and environment.
+//! 1. **stage** the archive (S3 download, extraction, `data.db` validation)
+//!    while the process keeps serving; a staging failure is logged and the
+//!    process stays up, matching Go's download/extract failure path;
+//! 2. stop the cron ticker so no automatic backup/cleanup starts mid-restore;
+//! 3. close the SQLite writer and read pool
+//!    ([`crate::App::quiesce_for_restore`]) so no new connection can be opened
+//!    against the directory being swapped;
+//! 4. commit the staged restore (`BackupManager::commit_staged_restore`);
+//! 5. re-execute the current binary with the same arguments and environment.
 //!
 //! On Unix an open SQLite connection keeps the old inode alive even after its
 //! file was renamed, so a request that was already in flight cannot corrupt the
@@ -23,8 +27,10 @@
 //! Windows has no equivalent of the rename-while-open dance; the API refuses a
 //! live restore there before touching the data directory.
 //!
-//! The restart step is pluggable ([`RestartHandler`]) so tests can observe a
-//! successful restore without replacing the test process.
+//! Only a successful stage leads to quiesce/restart, so an unavailable S3
+//! object or a corrupt archive cannot drop the listener. The restart step is
+//! pluggable ([`RestartHandler`]) so tests can observe a successful restore
+//! without replacing the test process.
 
 use std::sync::Arc;
 
