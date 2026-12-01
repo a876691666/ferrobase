@@ -979,6 +979,8 @@ impl Collection {
 
         // indexes
         if self.is_view() && !self.indexes.is_empty() {
+            // Go's `checkIndexes` returns this single error immediately, so the
+            // per-index parsing/duplicate checks below never run for views.
             errors.push(
                 ValidationError::new(
                     "validation_indexes_not_supported",
@@ -986,53 +988,8 @@ impl Collection {
                 )
                 .at("indexes"),
             );
-        }
-        let mut index_names: Vec<String> = Vec::new();
-        let mut index_definitions: Vec<String> = Vec::new();
-        for (index, raw) in self.indexes.iter().enumerate() {
-            let parsed = IndexExpr::parse(raw);
-            if !parsed.is_valid() {
-                errors.push(
-                    ValidationError::new(
-                        "validation_invalid_index_expression",
-                        "Invalid CREATE INDEX expression.",
-                    )
-                    .at(format!("indexes.{index}")),
-                );
-                break;
-            }
-            let name_lower = parsed.index_name.to_lowercase();
-            if index_names.contains(&name_lower) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_duplicated_index_name",
-                        "The index name already exists.",
-                    )
-                    .at(format!("indexes.{index}")),
-                );
-                break;
-            }
-            index_names.push(name_lower);
-
-            // Go resets the schema/index/table names before comparing, so two
-            // differently named indexes over the same columns (or one whose
-            // table name was only partially modified) are duplicates.
-            let mut normalized = parsed.clone();
-            normalized.schema_name = "validator".to_owned();
-            normalized.index_name = "validator".to_owned();
-            normalized.table_name = "validator".to_owned();
-            let definition = normalized.build();
-            if index_definitions.contains(&definition) {
-                errors.push(
-                    ValidationError::new(
-                        "validation_duplicated_index_definition",
-                        "The index definition already exists.",
-                    )
-                    .at(format!("indexes.{index}")),
-                );
-                break;
-            }
-            index_definitions.push(definition);
+        } else {
+            self.collect_index_errors(&mut errors);
         }
 
         // view rules must be null
@@ -1080,6 +1037,60 @@ impl Collection {
         }
 
         errors
+    }
+
+    /// Go's `checkIndexes` parsing/duplicate loop.
+    ///
+    /// Go returns on the first failing index, so only one `indexes.<i>` error
+    /// is ever reported (and views never reach this loop).
+    fn collect_index_errors(&self, errors: &mut Vec<ValidationError>) {
+        let mut index_names: Vec<String> = Vec::new();
+        let mut index_definitions: Vec<String> = Vec::new();
+        for (index, raw) in self.indexes.iter().enumerate() {
+            let parsed = IndexExpr::parse(raw);
+            if !parsed.is_valid() {
+                errors.push(
+                    ValidationError::new(
+                        "validation_invalid_index_expression",
+                        "Invalid CREATE INDEX expression.",
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+                return;
+            }
+            let name_lower = parsed.index_name.to_lowercase();
+            if index_names.contains(&name_lower) {
+                errors.push(
+                    ValidationError::new(
+                        "validation_duplicated_index_name",
+                        "The index name already exists.",
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+                return;
+            }
+            index_names.push(name_lower);
+
+            // Go resets the schema/index/table names before comparing, so two
+            // differently named indexes over the same columns (or one whose
+            // table name was only partially modified) are duplicates.
+            let mut normalized = parsed.clone();
+            normalized.schema_name = "validator".to_owned();
+            normalized.index_name = "validator".to_owned();
+            normalized.table_name = "validator".to_owned();
+            let definition = normalized.build();
+            if index_definitions.contains(&definition) {
+                errors.push(
+                    ValidationError::new(
+                        "validation_duplicated_index_definition",
+                        "The index definition already exists.",
+                    )
+                    .at(format!("indexes.{index}")),
+                );
+                return;
+            }
+            index_definitions.push(definition);
+        }
     }
 
     fn collect_auth_field_errors(&self, errors: &mut Vec<ValidationError>) {
@@ -1344,6 +1355,11 @@ impl Collection {
         let update_rule = take_rule(&mut map, "updateRule")?;
         let delete_rule = take_rule(&mut map, "deleteRule")?;
 
+        // Go's `Collection.UnmarshalJSON` starts a blank/new model from
+        // `NewCollection(type, name)`, so an omitted `fields` key keeps the
+        // factory scaffold (the base `id` field for base **and unknown**
+        // types). An explicitly submitted `null`/`[]` still replaces it.
+        let fields_provided = map.contains_key("fields");
         let fields: Vec<Field> = match map.remove("fields") {
             Some(Value::Array(items)) => items
                 .into_iter()
@@ -1437,7 +1453,7 @@ impl Collection {
             CollectionType::Other(_) => CollectionOptions::Other(Value::Object(options_map)),
         };
 
-        Ok(Self {
+        let mut collection = Self {
             id,
             system,
             collection_type,
@@ -1452,7 +1468,18 @@ impl Collection {
             options,
             created,
             updated,
-        })
+        };
+        // Go's `NewCollection` has no case for unknown types and falls back to
+        // the base factory (which initializes the `id` field). The auth/view
+        // scaffolds are added by `prepare_for_save`/the view derivation.
+        if merge_auth_defaults
+            && !fields_provided
+            && matches!(collection.collection_type, CollectionType::Other(_))
+            && collection.fields.is_empty()
+        {
+            collection.ensure_id_field();
+        }
+        Ok(collection)
     }
 }
 

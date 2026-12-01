@@ -105,7 +105,8 @@ pub use options::{
 pub use sync::{
     ColumnInfo, SyncOperation, SyncReport, TableIndexInfo, create_table_sql, delete_table,
     has_records_table, is_supported_field_type, materialize_view_fields, quote_identifier,
-    sync_table, table_columns, table_exists, table_indexes, truncate_table,
+    quote_table_name, sqlite_error_message, sync_table, table_columns, table_exists, table_indexes,
+    truncate_table,
 };
 pub use util::{is_valid_timestamp, now_timestamp};
 pub use value::{

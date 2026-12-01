@@ -53,19 +53,60 @@ pub async fn save(
 
     let saved = db
         .with_write(move |conn| {
-            sync_table(conn, old.as_ref(), &new).map_err(schema_to_sqlite)?;
-            if new.is_view()
-                && let Ok(options) = new.view_options_mut()
-            {
-                options.view_query = user_query;
+            // Go's `OnCollectionSaveExecute` runs the upsert and the record
+            // table sync inside one transaction: a failed sync rolls the
+            // `_collections` row back with it. A save that is already nested
+            // in a `TransactionScope` (the collections import or batch
+            // endpoint) leaves the rollback to the outer scope instead, which
+            // is what makes the failed-import cache state match Go.
+            if conn.is_autocommit() {
+                let tx = conn.transaction()?;
+                let result = save_within(&tx, old.as_ref(), &mut new, &user_query);
+                match result {
+                    Ok(()) => {
+                        tx.commit()?;
+                        Ok(new)
+                    }
+                    Err(error) => {
+                        let _ = tx.rollback();
+                        Err(error)
+                    }
+                }
+            } else {
+                save_within(conn, old.as_ref(), &mut new, &user_query)?;
+                Ok(new)
             }
-            upsert(conn, &new)?;
-            Ok(new)
         })
         .await
         .map_err(db_error)?;
 
     *collection = saved;
+    Ok(())
+}
+
+/// The physical save: `_collections` upsert (Go's `e.Next()`) plus the record
+/// table/index sync.
+///
+/// Go measures the row insert **before** syncing the record table (base/auth)
+/// and after creating the view (view collections); the order decides which raw
+/// error a failing import reports, so it is reproduced here.
+fn save_within(
+    conn: &Connection,
+    old: Option<&Collection>,
+    new: &mut Collection,
+    user_query: &str,
+) -> rusqlite::Result<()> {
+    if new.is_view() {
+        sync_table(conn, old, new).map_err(schema_to_sqlite)?;
+        if let Ok(options) = new.view_options_mut() {
+            options.view_query = user_query.to_owned();
+        }
+        upsert(conn, new)?;
+        return Ok(());
+    }
+
+    upsert(conn, new)?;
+    sync_table(conn, old, new).map_err(schema_to_sqlite)?;
     Ok(())
 }
 

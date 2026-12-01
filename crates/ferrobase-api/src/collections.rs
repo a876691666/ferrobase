@@ -25,7 +25,7 @@ pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Respo
     }
 
     match *request.method() {
-        Method::GET => list(&app, request.uri().query().unwrap_or_default()),
+        Method::GET => list(&app, request.uri().query().unwrap_or_default()).await,
         Method::POST => create(State(app), request).await,
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
@@ -84,7 +84,7 @@ pub(crate) async fn truncate(
     }
 }
 
-fn list(app: &App, query: &str) -> Response {
+async fn list(app: &App, query: &str) -> Response {
     let mut page = 1usize;
     let mut per_page = DEFAULT_PER_PAGE;
     let mut sort: Vec<(String, bool)> = Vec::new();
@@ -106,7 +106,16 @@ fn list(app: &App, query: &str) -> Response {
         }
     }
 
-    let mut collections = app.collections().as_ref().clone();
+    // Go's `collectionsList` runs `CollectionQuery()` against `_collections`
+    // (the cache is only used by the by-name lookup), so a stale cache entry
+    // never shows up here.
+    let mut collections = match ferrobase_core::system::load(app.db()).await {
+        Ok(collections) => collections,
+        Err(error) => {
+            tracing::warn!(%error, "failed to load collections for list");
+            return ApiError::bad_request("").into_response();
+        }
+    };
     if !sort.is_empty() {
         collections.sort_by(|left, right| {
             for (field, descending) in &sort {
@@ -354,7 +363,12 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     let mut base = old.to_api_value();
     merge_json(&mut base, patch.clone());
 
-    let mut collection = match Collection::from_api_value(base) {
+    // Go binds the patch on top of the *loaded* collection, so omitted auth
+    // options keep their stored values. A base collection has no auth options
+    // at all, which is why switching its type to `auth` validates a fully
+    // zeroed options struct (`validation_required` on every token/template)
+    // next to the type-change error.
+    let mut collection = match Collection::from_api_value_without_defaults(base) {
         Ok(collection) => collection,
         Err(_) => {
             return ApiError::bad_request(
@@ -622,7 +636,11 @@ fn collection_error(message: &str, error: ferrobase_core::Error, _app: &App) -> 
     if let ferrobase_core::Error::Validation(errors) = error {
         return collection_validation_error(message, errors);
     }
-    ApiError::bad_request(message)
+    // Go: `BadRequestError("Failed to create/update collection. Raw error: \n"+err.Error(), nil)`.
+    ApiError::bad_request(format!(
+        "{message} Raw error: \n{}",
+        go_error_message(&error)
+    ))
 }
 
 /// Builds PocketBase's nested `data` object from dotted validation paths.
@@ -1143,8 +1161,9 @@ pub(crate) async fn oauth2_providers(State(_app): State<Arc<App>>, request: Requ
 ///
 /// Like Go's `ImportCollections`, all deletes and saves run inside one
 /// transaction (a [`ferrobase_db::TransactionScope`]): if a later collection
-/// fails to save, the earlier deletes/saves are rolled back and the in-memory
-/// collections cache is left at the last committed state.
+/// fails to save, the earlier deletes/saves are rolled back. The in-memory
+/// collections cache follows Go's observable behavior, including the stale
+/// entry that a failed *first* save leaves behind (see [`ImportAbort`]).
 pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Response {
     if request.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
@@ -1212,10 +1231,11 @@ struct PlannedImport {
 
 /// Validates the whole payload and plans the import without writing anything.
 ///
-/// Matching, merging, field extension, validation and the rename collision
-/// check happen before the transaction starts so a bad payload never touches
-/// the database (and the error envelopes stay identical to the previous
-/// non-transactional implementation).
+/// Matching, merging, field extension and the row-uniqueness checks happen
+/// before the transaction starts so a bad payload with a duplicate id/name
+/// never touches the database. Table/index failures are *not* pre-simulated:
+/// [`apply_import`] lets the real save report them, which keeps the failure
+/// ordering (insert row -> create table -> create indexes) identical to Go.
 async fn import_collections(
     app: &App,
     raw_items: Vec<Value>,
@@ -1223,14 +1243,10 @@ async fn import_collections(
 ) -> Result<(), Response> {
     let mut planned = plan_import(app, raw_items, delete_missing).await?;
 
-    // The whole apply phase runs on one transaction-scoped connection: a later
-    // failure rolls back the earlier deletes and saves. `App::save_collection`
-    // and `App::delete_collection` are deliberately not used here because they
-    // reload/publish the in-memory collections cache after every write; inside
-    // the scope the cache would expose uncommitted rows and would keep them
-    // after a rollback. Their `*_without_cache` variants leave the cache
-    // untouched and it is reloaded only after the commit (or, defensively,
-    // after a rollback/failed commit) below.
+    // The whole apply phase runs on one transaction-scoped connection so a
+    // later failure rolls back the earlier deletes and saves. The write
+    // helpers are the `*_without_cache` variants: this function owns the cache
+    // publication point, mirroring PocketBase's hooks (see `ImportAbort`).
     let transaction = match app.db().begin_transaction_scope().await {
         Ok(transaction) => transaction,
         Err(error) => return Err(import_failure(raw_import_error(&error))),
@@ -1238,8 +1254,13 @@ async fn import_collections(
 
     match transaction
         .run(async {
-            apply_import(app, &mut planned).await?;
-            validate_planned_import(app, &planned)
+            match apply_import(app, &mut planned).await {
+                Ok(()) => validate_planned_import(app, &planned).map_err(|response| ImportAbort {
+                    response,
+                    keep_uncommitted_cache: false,
+                }),
+                Err(abort) => Err(abort),
+            }
         })
         .await
     {
@@ -1266,13 +1287,17 @@ async fn import_collections(
                 Err(import_failure(raw_import_error(&error)))
             }
         },
-        Err(response) => {
+        Err(ImportAbort {
+            response,
+            keep_uncommitted_cache,
+        }) => {
             if let Err(error) = transaction.rollback() {
                 tracing::warn!(%error, "failed to roll back collections import");
             }
-            // The cache was not published inside the scope; reload anyway so it
-            // can never drift from the committed database state.
-            if let Err(error) = app.reload_collections().await {
+            // When the very first write failed there is no "after success"
+            // callback to reload the committed state, so PocketBase keeps the
+            // uncommitted rows its failed save published.
+            if !keep_uncommitted_cache && let Err(error) = app.reload_collections().await {
                 tracing::warn!(%error, "failed to reload collections cache after import");
             }
             Err(response)
@@ -1280,16 +1305,37 @@ async fn import_collections(
     }
 }
 
+/// A failed import: the HTTP response plus whether the in-memory collections
+/// cache must keep the uncommitted (rolled back) rows.
+///
+/// PocketBase reloads the cache in two places while an import runs: the
+/// per-save `defer` (on the transaction connection, so it sees the imported
+/// rows) and the `OnModelAfterCreateSuccess` callback registered by the
+/// transaction, which runs after a *successful* save when the transaction
+/// completes. On a rollback those callbacks reload from the committed
+/// database and clear the cache, unless the first save already failed: then no
+/// callback was registered and the stale row stays visible through
+/// `GET /api/collections/{name}` until the next collection save.
+struct ImportAbort {
+    response: Response,
+    keep_uncommitted_cache: bool,
+}
+
 /// Applies the planned deletes and saves on the scoped transaction connection.
-async fn apply_import(app: &App, planned: &mut PlannedImport) -> Result<(), Response> {
+async fn apply_import(app: &App, planned: &mut PlannedImport) -> Result<(), ImportAbort> {
     // The view field derivation needs the schema as it exists inside the
     // transaction; the in-memory cache is still pre-import here.
     let mut schema = app.collections().as_ref().clone();
+    let mut writes = 0usize;
 
     for collection in &planned.to_delete {
         if let Err(error) = app.delete_collection_without_cache(collection).await {
-            return Err(import_failure(raw_import_error(&error)));
+            return Err(ImportAbort {
+                response: import_failure(raw_import_error(&go_error_message(&error))),
+                keep_uncommitted_cache: false,
+            });
         }
+        writes += 1;
         schema.retain(|existing| existing.id != collection.id);
     }
 
@@ -1300,7 +1346,7 @@ async fn apply_import(app: &App, planned: &mut PlannedImport) -> Result<(), Resp
         if planned_collection.collection.name.is_empty() {
             continue;
         }
-        if let Err(error) = app
+        match app
             .save_collection_with_schema(
                 &mut planned_collection.collection,
                 planned_collection.original.as_ref(),
@@ -1308,23 +1354,42 @@ async fn apply_import(app: &App, planned: &mut PlannedImport) -> Result<(), Resp
             )
             .await
         {
-            // Go wraps every `SaveNoValidate` failure as
-            // `failed to save collection "<name>": <raw db error>`.
-            let message = match &error {
-                ferrobase_core::Error::Schema(message) => message.clone(),
-                other => other.to_string(),
-            };
-            return Err(import_failure(format!(
-                "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: {message}",
-                planned_collection.collection.name
-            )));
-        }
-        // Save derives the view fields in place; validation and the following
-        // saves must see the saved model (Go's `cv.new`).
-        let saved = planned_collection.collection.clone();
-        match schema.iter_mut().find(|existing| existing.id == saved.id) {
-            Some(existing) => *existing = saved,
-            None => schema.push(saved),
+            Ok(()) => {
+                writes += 1;
+                // Save derives the view fields in place; validation and the
+                // following saves must see the saved model (Go's `cv.new`).
+                let saved = planned_collection.collection.clone();
+                match schema.iter_mut().find(|existing| existing.id == saved.id) {
+                    Some(existing) => *existing = saved,
+                    None => schema.push(saved),
+                }
+            }
+            Err(error) => {
+                // A failed `createCollectionIndexes` surfaces as the bare
+                // validation errors (`data.indexes`) because Go unwraps the
+                // `failed to save collection ...` wrapper via `errors.As`.
+                let response = match &error {
+                    ferrobase_core::Error::Validation(errors) => {
+                        import_save_validation_failure(errors)
+                    }
+                    other => import_failure(format!(
+                        "Failed to import the collections configuration. Raw error:\nfailed to save collection {:?}: {}",
+                        planned_collection.collection.name,
+                        go_error_message(other)
+                    )),
+                };
+                // PocketBase's failed save published the uncommitted rows and
+                // there is no completion callback to undo it when nothing was
+                // written before.
+                let keep_uncommitted_cache = writes == 0;
+                if keep_uncommitted_cache && let Err(reload) = app.reload_collections().await {
+                    tracing::warn!(%reload, "failed to reload collections cache after import");
+                }
+                return Err(ImportAbort {
+                    response,
+                    keep_uncommitted_cache,
+                });
+            }
         }
     }
 
@@ -1394,6 +1459,32 @@ fn validate_planned_import(app: &App, planned: &PlannedImport) -> Result<(), Res
 
 fn raw_import_error(error: &impl std::fmt::Display) -> String {
     format!("Failed to import the collections configuration. Raw error:\n{error}")
+}
+
+/// Renders a collection save error the way PocketBase's `SaveNoValidate` path
+/// does: SQLite failures keep the Go driver's `SQL logic error: ... (N)` text
+/// (the Rust DB wrapper prefixes them with `sqlite error:`).
+fn go_error_message(error: &ferrobase_core::Error) -> String {
+    match error {
+        ferrobase_core::Error::Db(ferrobase_db::Error::Sqlite(sqlite)) => {
+            ferrobase_schema::sqlite_error_message(sqlite)
+        }
+        ferrobase_core::Error::Db(other) => other.to_string(),
+        ferrobase_core::Error::Schema(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The import response for validation errors raised *while saving* a collection
+/// (Go's `createCollectionIndexes` failures): the errors are top-level
+/// (`data.indexes`) and rendered by the regular API error renderer.
+fn import_save_validation_failure(errors: &[ferrobase_schema::ValidationError]) -> Response {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "Failed to import collections.",
+        validation_error_data(errors),
+    )
+    .into_response()
 }
 
 // `Response` is axum's own (large) type and is already what every API handler
@@ -1552,18 +1643,6 @@ async fn plan_import(
         .filter(|collection| !updated_ids.contains(collection.id.as_str()))
         .map(|collection| collection.name.clone())
         .collect();
-    let mut live_indexes: Vec<String> = existing
-        .iter()
-        .filter(|collection| !deleted_ids.contains(collection.id.as_str()))
-        .filter(|collection| !updated_ids.contains(collection.id.as_str()))
-        .flat_map(|collection| {
-            collection
-                .indexes
-                .iter()
-                .map(|raw| ferrobase_schema::IndexExpr::parse(raw).index_name)
-                .collect::<Vec<_>>()
-        })
-        .collect();
 
     for planned in &mut planned {
         if planned.original.is_none() {
@@ -1612,116 +1691,12 @@ async fn plan_import(
         }
         saved_names.push(planned.collection.name.clone());
         live_tables.push(planned.collection.name.clone());
-
-        // `createCollectionIndexes` runs inside the save transaction.
-        if let Some(response) = import_index_sync_error(&planned.collection, &live_indexes) {
-            return Err(response);
-        }
-        live_indexes.extend(planned.collection.indexes.iter().filter_map(|raw| {
-            let parsed = ferrobase_schema::IndexExpr::parse(raw);
-            parsed.is_valid().then_some(parsed.index_name)
-        }));
     }
 
     Ok(PlannedImport {
         to_delete,
         to_save: planned,
     })
-}
-
-/// Emulates the `createCollectionIndexes` validation that Go runs while saving
-/// an imported collection (before the collection validator). Its errors are
-/// surfaced at the top level (`data.indexes`) because the handler unwraps the
-/// `failed to save collection ...` wrapper via `errors.As`.
-fn import_index_sync_error(
-    collection: &Collection,
-    existing_index_names: &[String],
-) -> Option<Response> {
-    let mut names: Vec<String> = existing_index_names.to_vec();
-    for (index, raw) in collection.indexes.iter().enumerate() {
-        let parsed = ferrobase_schema::IndexExpr::parse(raw);
-        if !parsed.is_valid() {
-            return Some(import_index_error(
-                index,
-                "validation_invalid_index_expression",
-                "Invalid CREATE INDEX expression.",
-            ));
-        }
-        let name_lower = parsed.index_name.to_lowercase();
-        if names.iter().any(|name| name.to_lowercase() == name_lower) {
-            return Some(import_index_error(
-                index,
-                "validation_invalid_index_expression",
-                &format!(
-                    "Failed to create index {} - SQL logic error: index {} already exists (1).",
-                    parsed.index_name, parsed.index_name
-                ),
-            ));
-        }
-        names.push(parsed.index_name.clone());
-
-        // A valid expression can still reference a column that the collection
-        // does not have; SQLite reports that only when the index is created.
-        if let Some(column) = missing_index_column(&parsed, collection) {
-            return Some(import_index_error(
-                index,
-                "validation_invalid_index_expression",
-                &format!(
-                    "Failed to create index {} - SQL logic error: no such column: {column} (1).",
-                    parsed.index_name
-                ),
-            ));
-        }
-    }
-    None
-}
-
-fn missing_index_column(
-    parsed: &ferrobase_schema::IndexExpr,
-    collection: &Collection,
-) -> Option<String> {
-    for column in &parsed.columns {
-        let name = column.name.trim();
-        if name.is_empty() || name.contains('(') || name.contains('\'') || name.contains('"') {
-            return None;
-        }
-        let known = collection
-            .fields
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case(name));
-        if !known {
-            return Some(unquote_index_identifier(name).to_owned());
-        }
-    }
-    None
-}
-
-fn unquote_index_identifier(name: &str) -> &str {
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'`' | b'"' | b'\'')
-        && bytes[bytes.len() - 1] == bytes[0]
-    {
-        &name[1..name.len() - 1]
-    } else {
-        name
-    }
-}
-
-fn import_index_error(index: usize, code: &str, message: &str) -> Response {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "Failed to import collections.",
-        json!({
-            "indexes": {
-                index.to_string(): {
-                    "code": code,
-                    "message": message,
-                }
-            }
-        }),
-    )
-    .into_response()
 }
 
 /// Merges the existing fields into the imported collection like
@@ -1848,7 +1823,7 @@ fn insert_import_validation_error(
 /// version; `ImportCollections` embeds the *raw* `Error()` strings, which are
 /// lowercase and unpunctuated for the built-in rules.
 fn go_raw_validation_message(code: &str, message: &str) -> String {
-    const BUILT_INS: [&str; 11] = [
+    const BUILT_INS: [&str; 13] = [
         "validation_required",
         "validation_length_out_of_range",
         "validation_not_in_invalid",
@@ -1860,6 +1835,10 @@ fn go_raw_validation_message(code: &str, message: &str) -> String {
         "validation_nil",
         "validation_empty",
         "validation_invalid_regex",
+        // ozzo-validation `NilOrNotEmpty` ("cannot be blank") and `is.Domain`
+        // ("must be a valid domain").
+        "validation_nil_or_not_empty_required",
+        "validation_is_domain",
     ];
     // Custom errors whose Go message keeps the capital letter but has no
     // trailing period.
@@ -3421,6 +3400,472 @@ mod tests {
         assert!(app.collection("rollback_broken_view").is_none());
         assert!(app.collection("rollback_keep").is_some());
         assert_cache_matches_database(&app).await;
+    }
+
+    /// Go's failed-collection-import cache artifact: when the *first* save of
+    /// an import fails, PocketBase leaves the uncommitted row in its in-memory
+    /// cache (the reload that runs on a successful save never fires). The row
+    /// itself is rolled back, so `GET /api/collections/{name}` (cache) returns
+    /// 200 while the list endpoint (database) does not include it.
+    #[tokio::test]
+    async fn failed_first_import_save_leaves_go_cache_phantom() {
+        let (router, app, token) = test_router().await;
+
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "phantom_idx",
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}],
+                    "indexes": ["CREATE INDEX `ibad` ON `phantom_idx` (`missing`)"]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // The index failure is a save-time validation error, reported bare.
+        assert_eq!(
+            body["data"]["indexes"]["0"]["code"],
+            "validation_invalid_index_expression"
+        );
+        assert_eq!(
+            body["message"], "Failed to import collections.",
+            "the failed-save wrapper must not leak into the envelope"
+        );
+
+        // The database is rolled back...
+        let (tables, rows) = app
+            .db()
+            .with_conn(|conn| {
+                let tables: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM _collections WHERE name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((tables, rows))
+            })
+            .await
+            .expect("rollback state");
+        assert_eq!((tables, rows), (0, 0));
+
+        // ...but the stale cache entry is observable through the by-name GET.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "Go serves the phantom from cache");
+        assert_eq!(body["name"], "phantom_idx");
+        assert_eq!(
+            body["indexes"][0],
+            "CREATE INDEX `ibad` ON `phantom_idx` (`missing`)"
+        );
+
+        // The list endpoint queries the database and never shows it.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections?perPage=200",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .any(|item| item["name"] == "phantom_idx"),
+            "{body}"
+        );
+
+        // The next successful collection save reloads the cache like Go.
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "phantom_clear", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(app.collection("phantom_idx").is_none());
+        let (status, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_cache_matches_database(&app).await;
+    }
+
+    /// A failed save *after* an earlier successful one reloads the committed
+    /// state (Go's transaction completion callback runs the reload), so no
+    /// phantom survives that case.
+    #[tokio::test]
+    async fn failed_import_after_a_successful_save_has_no_phantom() {
+        let (router, app, token) = test_router().await;
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({"collections": [{"name": "phantom_pre", "type": "base"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [
+                    {"name": "phantom_first", "type": "base"},
+                    {"name": "phantom_second", "type": "view", "viewQuery": "select id from phantom_missing"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        for name in ["phantom_first", "phantom_second"] {
+            let (status, _) = send(
+                &router,
+                Method::GET,
+                &format!("/api/collections/{name}"),
+                Some(&token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name} must not linger");
+        }
+        assert_cache_matches_database(&app).await;
+    }
+
+    /// Import-time index failures come from the real save (`createIndexes`), so
+    /// the error keeps Go's ordering and `data.indexes` envelope.
+    #[tokio::test]
+    async fn import_index_failure_reports_data_indexes() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "import_bad_idx",
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}],
+                    "indexes": [
+                        "CREATE INDEX `iok` ON `import_bad_idx` (`title`)",
+                        "CREATE INDEX `ibad` ON `import_bad_idx` (`nope`)"
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["indexes"]["1"]["code"],
+            "validation_invalid_index_expression"
+        );
+        assert!(
+            body["data"]["indexes"]["0"].is_null(),
+            "Go reports the first failing index only: {body}"
+        );
+    }
+
+    /// Base -> auth PATCH: Go binds the patch onto the stored base collection,
+    /// whose auth options were never initialized, so the validator reports the
+    /// zeroed token/template options next to the type-change error.
+    #[tokio::test]
+    async fn update_base_to_auth_reports_zeroed_auth_options() {
+        let (router, _app, token) = test_router().await;
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "patch_base", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/patch_base",
+            Some(&token),
+            Some(json!({"type": "auth"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["type"]["code"],
+            "validation_collection_type_change"
+        );
+        for key in [
+            "authToken",
+            "emailChangeToken",
+            "fileToken",
+            "passwordResetToken",
+            "verificationToken",
+        ] {
+            assert_eq!(
+                body["data"][key]["secret"]["code"], "validation_required",
+                "{key}.secret: {body}"
+            );
+            assert_eq!(body["data"][key]["secret"]["message"], "Cannot be blank.");
+            assert_eq!(
+                body["data"][key]["duration"]["code"], "validation_required",
+                "{key}.duration: {body}"
+            );
+        }
+        for key in ["authAlert", "otp"] {
+            assert_eq!(
+                body["data"][key]["emailTemplate"]["subject"]["code"], "validation_required",
+                "{key}: {body}"
+            );
+        }
+        for key in [
+            "verificationTemplate",
+            "resetPasswordTemplate",
+            "confirmEmailChangeTemplate",
+        ] {
+            assert_eq!(
+                body["data"][key]["subject"]["code"], "validation_required",
+                "{key}: {body}"
+            );
+            assert_eq!(
+                body["data"][key]["body"]["code"], "validation_required",
+                "{key}: {body}"
+            );
+        }
+        assert!(
+            body["data"]["options"].is_null(),
+            "auth options are flattened into the data keys: {body}"
+        );
+    }
+
+    /// Raw SQLite failures keep the Go driver text in the response message.
+    #[tokio::test]
+    async fn create_collection_raw_error_matches_go_text() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "sqlite_sequence", "type": "base"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Failed to create collection. Raw error: \nSQL logic error: object name reserved for internal use: sqlite_sequence (1)."
+        );
+    }
+
+    #[tokio::test]
+    async fn import_raw_error_matches_go_text() {
+        let (router, _app, token) = test_router().await;
+        // A dotted name is quoted as `<schema>.<table>`, so SQLite reports the
+        // (missing) attached database instead of a CREATE TABLE failure.
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "pdot.",
+                    "type": "base",
+                    "fields": [{"name": "a", "type": "text"}],
+                    "indexes": ["CREATE INDEX `i1` ON `pdot.` (`a`)"]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["collections"]["message"],
+            "Failed to import the collections configuration. Raw error:\nfailed to save collection \"pdot.\": SQL logic error: unknown database `pdot` (1)."
+        );
+    }
+
+    /// The import validation report renders the raw ozzo messages (lowercase,
+    /// no trailing period), not the API-rendered `Cannot be blank.`.
+    #[tokio::test]
+    async fn import_validation_report_uses_raw_message_case() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{"name": "case_rule", "type": "auth", "manageRule": ""}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["data"]["collections"]["message"]
+            .as_str()
+            .expect("message");
+        assert!(
+            message.contains("\"manageRule\": \"cannot be blank\""),
+            "{message}"
+        );
+        assert!(!message.contains("Cannot be blank."), "{message}");
+    }
+
+    /// Field-setting errors use the Go codes/messages introduced by
+    /// `ozzo-validation`'s `is.Domain` and the thumb blacklist.
+    #[tokio::test]
+    async fn field_setting_errors_use_go_codes_and_messages() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "go_field_codes",
+                "type": "base",
+                "fields": [
+                    {"name": "doc", "type": "file", "thumbs": ["0x0", "bad"]},
+                    {"name": "email", "type": "email", "exceptDomains": ["not a domain"]}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["fields"]["1"]["thumbs"]["0"]["code"],
+            "validation_not_in_invalid"
+        );
+        assert_eq!(
+            body["data"]["fields"]["1"]["thumbs"]["0"]["message"],
+            "Must not be in list."
+        );
+        assert_eq!(
+            body["data"]["fields"]["1"]["thumbs"]["1"]["code"],
+            "validation_match_invalid"
+        );
+        assert_eq!(
+            body["data"]["fields"]["2"]["exceptDomains"]["0"]["code"],
+            "validation_is_domain"
+        );
+        assert_eq!(
+            body["data"]["fields"]["2"]["exceptDomains"]["0"]["message"],
+            "Must be a valid domain."
+        );
+    }
+
+    /// Unknown collection types fall back to Go's base factory scaffold, so an
+    /// omitted `fields` key keeps the `id` field and only the type error is
+    /// reported.
+    #[tokio::test]
+    async fn create_unknown_type_reports_only_the_type_error() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "unknown_type_1", "type": "bogus"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["type"]["code"], "validation_in_invalid");
+        assert!(
+            body["data"]["fields"].is_null(),
+            "the id scaffold must keep `fields` valid: {body}"
+        );
+
+        // An explicit empty `fields` list replaces the scaffold.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({"name": "unknown_type_2", "type": "bogus", "fields": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["fields"]["code"], "validation_required");
+    }
+
+    /// View collections never parse their indexes: Go returns a single
+    /// `validation_indexes_not_supported` error before the per-index checks.
+    #[tokio::test]
+    async fn view_update_reports_only_indexes_not_supported() {
+        let (router, _app, token) = test_router().await;
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "view_src",
+                "type": "base",
+                "fields": [{"name": "title", "type": "text"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(&token),
+            Some(json!({
+                "name": "view_idx_only",
+                "type": "view",
+                "viewQuery": "select id from view_src"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/view_idx_only",
+            Some(&token),
+            Some(
+                json!({"indexes": ["not an index", "CREATE INDEX `i` ON `view_idx_only` (`id`)"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["indexes"]["code"],
+            "validation_indexes_not_supported"
+        );
+        assert!(
+            body["data"]["indexes"]["0"].is_null(),
+            "no per-index parse error for views: {body}"
+        );
     }
 
     #[tokio::test]

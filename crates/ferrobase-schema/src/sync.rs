@@ -33,21 +33,55 @@ use crate::util::pseudorandom_string;
 const MAX_INDEX_NAME_LENGTH: usize = 64;
 
 /// Formats a SQLite failure the way Go's `modernc.org/sqlite` driver renders
-/// it (`SQL logic error: no such column: nope (1)`), so the index validation
-/// error body matches PocketBase byte for byte.
-fn sqlite_error_message(error: &rusqlite::Error) -> String {
+/// it (`SQL logic error: no such column: nope (1)`), so the error bodies match
+/// PocketBase byte for byte.
+///
+/// `ToSqlConversionFailure` is how the schema layer forwards a
+/// [`SchemaError`] through `rusqlite`, so it is unwrapped here (a nested
+/// SQLite error keeps its driver rendering, any other schema error keeps its
+/// own message).
+#[must_use]
+pub fn sqlite_error_message(error: &rusqlite::Error) -> String {
     match error {
-        rusqlite::Error::SqliteFailure(failure, Some(message)) => {
-            format!("SQL logic error: {message} ({})", failure.extended_code)
-        }
+        rusqlite::Error::SqliteFailure(failure, Some(message)) => format!(
+            "SQL logic error: {} ({})",
+            normalize_sqlite_message(message),
+            failure.extended_code
+        ),
         // SQLite with `SQLITE_ENABLE_ERROR_OFFSET` (the bundled build) reports
         // the failing token, SQL and offset; Go only prints the raw message
         // plus the result code.
-        rusqlite::Error::SqlInputError { error, msg, .. } => {
-            format!("SQL logic error: {msg} ({})", error.extended_code)
-        }
+        rusqlite::Error::SqlInputError { error, msg, .. } => format!(
+            "SQL logic error: {} ({})",
+            normalize_sqlite_message(msg),
+            error.extended_code
+        ),
+        rusqlite::Error::ToSqlConversionFailure(boxed) => match boxed.downcast_ref::<SchemaError>()
+        {
+            Some(SchemaError::Sqlite(inner)) => sqlite_error_message(inner),
+            Some(other) => other.to_string(),
+            None => format!("SQL logic error: {boxed}"),
+        },
         other => format!("SQL logic error: {other}"),
     }
+}
+
+/// Normalizes the few messages on which the bundled SQLite build and Go's
+/// `modernc.org/sqlite` driver disagree.
+///
+/// Both report an unknown schema-qualified table, but modernc wraps the
+/// database name in backticks (`unknown database `x``) while SQLite itself
+/// uses double quotes or no quotes at all.
+fn normalize_sqlite_message(message: &str) -> String {
+    if let Some(rest) = message.strip_prefix("unknown database") {
+        let name = rest
+            .trim_start_matches([':', ' '])
+            .trim_matches(['"', '\'', '`']);
+        if !name.is_empty() {
+            return format!("unknown database `{name}`");
+        }
+    }
+    message.to_owned()
 }
 
 /// A schema-mutation transaction that can be nested inside an outer one.
@@ -248,9 +282,26 @@ pub fn quote_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+/// Quotes a **table** name the way PocketBase's `dbx.QuoteTableName` does.
+///
+/// A dot is treated as a `schema.table` separator (the same rule the Go
+/// driver applies for every table reference), which is why an imported
+/// collection named `foo.` fails with `unknown database \`foo\`` instead of
+/// creating a table.
+#[must_use]
+pub fn quote_table_name(name: &str) -> String {
+    if name.contains('(') || name.contains("{{") || !name.contains('.') {
+        return quote_identifier(name);
+    }
+    name.split('.')
+        .map(quote_identifier)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Ensures that `name` is a non-empty identifier suitable for a table name.
 pub fn validate_identifier(name: &str) -> Result<(), SchemaError> {
-    if name.is_empty() || name.contains('\0') || name.contains('.') {
+    if name.is_empty() || name.contains('\0') {
         return Err(SchemaError::InvalidIdentifier(name.to_owned()));
     }
     Ok(())
@@ -273,11 +324,10 @@ pub fn sync_table(
         return sync_view(conn, old, new);
     }
 
-    if !new.collection_type.is_known() {
-        return Err(SchemaError::UnknownCollectionType(
-            new.collection_type.to_string(),
-        ));
-    }
+    // Note: an unknown collection type is intentionally accepted here. Go's
+    // `SaveNoValidate` persists the `_collections` row and creates the record
+    // table for any type; the validator reports `validation_in_invalid` later
+    // (the import path and `POST /api/collections` rely on that ordering).
 
     // PocketBase rejects field type changes during validation; detect them here
     // as well so we never silently leave a stale column type behind.
@@ -424,13 +474,6 @@ fn create_table(
     collection: &Collection,
     report: &mut SyncReport,
 ) -> Result<(), SchemaError> {
-    if collection.fields.is_empty() {
-        return Err(SchemaError::InvalidCollection(format!(
-            "cannot create table {:?}: collection has no fields",
-            collection.name
-        )));
-    }
-
     let mut columns: Vec<(&str, String)> = Vec::with_capacity(collection.fields.len());
     for field in &collection.fields {
         columns.push((field.name.as_str(), field.column_type()?));
@@ -443,9 +486,13 @@ fn create_table(
         .collect::<Vec<_>>()
         .join(", ");
 
+    // Go builds `CREATE TABLE <quoted> (<columns>)` even when the collection
+    // has no fields (e.g. an unknown type without the `id` scaffold field),
+    // which SQLite rejects with `near ")": syntax error`. Executing the same
+    // statement keeps the raw import error identical.
     let sql = format!(
         "CREATE TABLE {} ({})",
-        quote_identifier(&collection.name),
+        quote_table_name(&collection.name),
         definitions
     );
     tx.execute_batch(&sql)?;

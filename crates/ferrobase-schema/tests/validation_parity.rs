@@ -279,7 +279,7 @@ fn autodate_drops_help_required_and_unknown_options() {
 #[test]
 fn length_errors_use_go_out_of_range_code_and_params() {
     // collection name
-    let collection = Collection::new_base(&"a".repeat(256));
+    let collection = Collection::new_base("a".repeat(256));
     let errors = collection.validate().unwrap_err().validation_errors();
     let error = error_of(&errors, "name", "validation_length_out_of_range");
     assert_eq!(error.params.get("min"), Some(&json!(1)));
@@ -548,4 +548,95 @@ fn index_with_empty_table_name_is_still_valid() {
     collection
         .validate()
         .expect("an index with an empty table name is valid in Go");
+}
+
+#[test]
+fn view_with_bad_index_reports_only_the_not_supported_error() {
+    // Go's `checkIndexes` returns `validation_indexes_not_supported` before it
+    // parses a single expression, so a view with an unparsable index must not
+    // also report `indexes.0`.
+    let mut view = Collection::new_view("view_bad_idx");
+    view.options = ferrobase_schema::CollectionOptions::View(ferrobase_schema::ViewOptions {
+        view_query: "SELECT id FROM base".to_owned(),
+        ..Default::default()
+    });
+    view.indexes = vec![
+        "not a valid index".to_owned(),
+        "CREATE INDEX `dup` ON `view_bad_idx` (`id`)".to_owned(),
+        "CREATE INDEX `dup` ON `view_bad_idx` (`id`)".to_owned(),
+    ];
+    let errors = view.validate().unwrap_err().validation_errors();
+    error_of(&errors, "indexes", "validation_indexes_not_supported");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+}
+
+#[test]
+fn file_thumbs_use_go_not_in_then_match_codes() {
+    // Go validates `Each(NotIn("0x0","0x0t","0x0b","0x0f"), Match(ThumbSizeRegex))`.
+    let mut collection = Collection::new_base("thumb_codes");
+    collection.add_field(
+        serde_json::from_value(json!({
+            "name": "f",
+            "type": "file",
+            "thumbs": ["0x0", "bad", "100x0t", "0x0f"]
+        }))
+        .expect("file field"),
+    );
+    let errors = collection.validate().unwrap_err().validation_errors();
+    let reserved = error_of(&errors, "fields.1.thumbs.0", "validation_not_in_invalid");
+    assert_eq!(reserved.message, "Must not be in list.");
+    let malformed = error_of(&errors, "fields.1.thumbs.1", "validation_match_invalid");
+    assert_eq!(malformed.message, "Must be in a valid format.");
+    // "100x0t" is a valid thumb, "0x0f" hits the blacklist.
+    assert!(!errors.iter().any(|error| error.path == "fields.1.thumbs.2"));
+    error_of(&errors, "fields.1.thumbs.3", "validation_not_in_invalid");
+}
+
+#[test]
+fn domain_lists_use_go_is_domain_code() {
+    let mut collection = Collection::new_base("domain_codes");
+    collection.add_field(
+        serde_json::from_value(json!({
+            "name": "email",
+            "type": "email",
+            "exceptDomains": ["ok.com", "not a domain"]
+        }))
+        .expect("email field"),
+    );
+    let errors = collection.validate().unwrap_err().validation_errors();
+    let error = error_of(&errors, "fields.1.exceptDomains.1", "validation_is_domain");
+    assert_eq!(error.message, "Must be a valid domain.");
+
+    let mut collection = Collection::new_base("domain_codes_only");
+    collection.add_field(
+        serde_json::from_value(json!({
+            "name": "url",
+            "type": "url",
+            "onlyDomains": ["bad_domain"]
+        }))
+        .expect("url field"),
+    );
+    let errors = collection.validate().unwrap_err().validation_errors();
+    error_of(&errors, "fields.1.onlyDomains.0", "validation_is_domain");
+}
+
+#[test]
+fn unknown_type_create_keeps_the_base_scaffold_without_fields() {
+    // Go's `NewCollection` has no unknown-type branch and falls back to the
+    // base factory, so an omitted `fields` key keeps the `id` field.
+    let collection =
+        Collection::from_api_value(json!({"name": "unknown_no_fields", "type": "bogus"}))
+            .expect("collection");
+    assert!(matches!(collection.collection_type, CollectionType::Other(ref t) if t == "bogus"));
+    assert_eq!(collection.fields.len(), 1, "{:#?}", collection.fields);
+    assert_eq!(collection.fields[0].name, "id");
+
+    // An explicit `fields` key (even null/[]) replaces the scaffold.
+    for fields in [json!([]), json!(null)] {
+        let collection = Collection::from_api_value(
+            json!({"name": "unknown_with_fields", "type": "bogus", "fields": fields}),
+        )
+        .expect("collection");
+        assert!(collection.fields.is_empty(), "{:#?}", collection.fields);
+    }
 }
