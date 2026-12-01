@@ -1548,3 +1548,9 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
 - **Final probes**: records 311/311 semantic, integrity 92/92, files 103/3/0,
   ops non-JS 53/53, interop 0 deterministic diffs, SDK 46/46, Playwright 23/23,
   curated differential 272/272.
+
+- **Realtime abort boundary**: unsupported/missing Content-Type now follows
+  Go's exact 4096-byte head rule (3988→400 / 3989→reset for the audited head),
+  19/19 size/status/body cases match; 76/76 realtime scenarios match. The only
+  difference is the client errno (EOF vs ECONNRESET); TLS/chunked/keep-alive
+  edge keeps the 400+close fallback.

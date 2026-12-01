@@ -83,34 +83,39 @@ execution are **excluded by design**, so their probes are not part of the score.
 6. **Panic stack in one log row.** Both return 500 with the same
    `[PANIC RECOVER] … nil pointer dereference`; Go appends a goroutine stack,
    Ferrobase stops after the stable message.
+7. **Realtime socket abort errno.** Status/body/bytes are now identical
+   (unsupported bodies above the 4 KiB head boundary produce no HTTP response
+   on both; 12 MB JSON is the same 400). The client error is usually clean EOF
+   in Rust vs `ECONNRESET` in Go; the TLS listener and chunked/keep-alive edge
+   keep the older 400+close fallback. Not observable in status/body.
 
 ### Operational
 
-7. **JS migrations are refused loudly.** A stock Go deployment whose sibling
+8. **JS migrations are refused loudly.** A stock Go deployment whose sibling
    `pb_migrations/` contains `.js`/`.ts` cannot boot Ferrobase; it is redirected
    to port the migration or run PocketBase once. Deliberate, excluded from the
    non-JS score, but the main day-one friction for existing projects.
-8. **Public external integrations are not certified.** Public CA/ACME, real
+9. **Public external integrations are not certified.** Public CA/ACME, real
    OAuth providers and real SMTP relays were exercised with mocks/private CAs
    and MinIO, not production vendors. S3 5xx/403 injection used a proxy.
-9. **Zip64 (>4 GiB or >65,535 entries)** archives are valid and verified, but
+10. **Zip64 (>4 GiB or >65,535 entries)** archives are valid and verified, but
    the zip64 fallback is not Go's byte layout (normal archives are exact).
-10. **S3 wire shape.** Fewer requests in some ranges (Rust ranged GET vs Go
+11. **S3 wire shape.** Fewer requests in some ranges (Rust ranged GET vs Go
     full+ranged), different thumbnail-read composition, and concurrent part
     order. Status, bytes and cleanup results match.
-11. **Async record-dir cleanup.** Go removes the empty record directory ~25–30 ms
+12. **Async record-dir cleanup.** Go removes the empty record directory ~25–30 ms
     after `204`; Ferrobase does it synchronously. Final state is identical.
-12. **Data-dir side files.** `_logs`/auxiliary WAL/SHM file presence depends on
+13. **Data-dir side files.** `_logs`/auxiliary WAL/SHM file presence depends on
     SQLite journal state; no logical data difference.
-13. **Installer launch.** Ferrobase creates the installer row and `.notify/` but
+14. **Installer launch.** Ferrobase creates the installer row and `.notify/` but
     does not open a browser URL (PocketBase's installer convenience).
-14. **`--automigrate`/`migrate collections`/`history-sync`/`update`** remain
+15. **`--automigrate`/`migrate collections`/`history-sync`/`update`** remain
     unimplemented (JS migration or online self-update surfaces).
 
 ## Verdict
 
 - **Audited non-JS observable parity: ~99.5 %.**
-- **Strict byte/contract parity: ~99 %** (remaining: 5 order-only queries,
+- **Strict byte/contract parity: ~99.5 %** (remaining: 5 order-only queries,
   1 transport reset, SMTP text, panic stack, zip64).
 - **Production readiness: ~95 %** (core data/auth/files/realtime/admin/ops are
   solid; external vendor certification and the JS migration boot policy are the
