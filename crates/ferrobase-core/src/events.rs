@@ -142,20 +142,24 @@ pub enum RecordAction {
     Delete,
 }
 
-/// Event fired around a record save/delete through
-/// [`ferrobase_api::record_service::RecordService`].
+/// Event fired around a record create/update/delete through the shared record
+/// pipeline (HTTP record endpoints, internal writes and
+/// [`ferrobase_api::record_service::RecordService`]).
 ///
 /// The same payload is used for the before hook and the after-success hook;
 /// the slot that ran identifies the phase. `record` is the submitted record for
-/// the before hook and the hydrated stored record for the success hook.
+/// the before hook and the hydrated stored record (including `expand`) for the
+/// success hook.
 #[derive(Debug, Clone)]
 pub struct RecordEvent {
     /// The record the operation is about.
     pub record: Record,
     /// Authenticated actor, `None` for an anonymous caller.
     pub actor: Option<Actor>,
-    /// Request metadata. There is no HTTP request on the service path, so this
-    /// is the default context (PocketBase's `@request.context = default`).
+    /// Request metadata. For HTTP requests it is built from the request method,
+    /// context, headers and submitted body; the service path has no HTTP
+    /// request, so it uses the default context (PocketBase's
+    /// `@request.context = default`).
     pub context: RequestContext,
     /// The lifecycle action.
     pub action: RecordAction,

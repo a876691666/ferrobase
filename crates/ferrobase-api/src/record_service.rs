@@ -46,15 +46,18 @@
 //!
 //! # Hooks
 //!
-//! `save` and `delete` are the trigger points for the core record hooks
+//! `save` and `delete` go through the same shared pipeline as the HTTP record
+//! handlers, so the core record hooks
 //! ([`ferrobase_core::AppHooks::on_record_create`] and the matching
-//! update/delete/success/error slots). The before slot runs after the service's
-//! own view/staged-file checks but **before** the shared pipeline's rules and
-//! validation (PocketBase's `OnRecordCreate`/`OnRecordUpdate` stage); the
-//! success slot runs after the row and realtime broadcast exist; the error slot
-//! runs for every failure after the before hook. This commit deliberately wires
-//! the hooks only through this service seam: the HTTP create/update/delete
-//! handlers still bypass them and keep their byte-identical behavior.
+//! update/delete/success/error slots) fire exactly once on both paths. The
+//! before slot runs after the service's own view/staged-file checks but
+//! **before** the shared pipeline's rule check and validation (PocketBase's
+//! `OnRecordCreate`/`OnRecordUpdate` stage); the success slot runs after the row
+//! and realtime broadcast exist; the error slot runs for every failure after
+//! the before hook. The trigger points live in
+//! [`crate::records::create_record_internal`],
+//! [`crate::records::update_record_with_rules`] and
+//! [`crate::records::delete_record_with_rules`], not in this facade.
 //!
 //! # Example
 //!
@@ -74,8 +77,8 @@
 
 use std::sync::Arc;
 
-use ferrobase_core::{App, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent};
-use ferrobase_record::{Actor, ProxyRecord, Record, RequestContext};
+use ferrobase_core::App;
+use ferrobase_record::{ProxyRecord, Record};
 use ferrobase_schema::Collection;
 use serde_json::{Map, Value};
 
@@ -234,52 +237,11 @@ impl<'a> RecordService<'a> {
 
         let data = record.json().as_object().cloned().unwrap_or_else(Map::new);
         let creating = record.id().is_empty() || record.original_id().is_empty();
-        let action = if creating {
-            RecordAction::Create
-        } else {
-            RecordAction::Update
-        };
 
-        let actor_model = actor_from_auth(actor);
-        let context = record_context(actor_model.as_ref());
-        let tag = collection.name.clone();
-        let hooks = self.app.hooks();
-        let (before, success, error_hook) = if creating {
-            (
-                &hooks.on_record_create,
-                &hooks.on_record_create_success,
-                &hooks.on_record_create_error,
-            )
-        } else {
-            (
-                &hooks.on_record_update,
-                &hooks.on_record_update_success,
-                &hooks.on_record_update_error,
-            )
-        };
-
-        // PocketBase's `OnRecordCreate`/`OnRecordUpdate` stage: the service's
-        // local checks ran, the pipeline's rule/validation steps run next. A
-        // hook failure aborts before anything is written and fires the error
-        // hook, mirroring Go's trigger return value.
-        let mut event =
-            RecordEvent::new(record.clone(), actor_model.clone(), context.clone(), action);
-        if let Err(hook_error) = before.trigger_tagged(&tag, &mut event).await {
-            let failure = ApiError::internal("Something went wrong while processing your request.");
-            trigger_record_error(
-                error_hook,
-                &tag,
-                record,
-                actor_model,
-                context,
-                action,
-                failure.message.clone(),
-            )
-            .await;
-            tracing::warn!(%hook_error, "record save before hook failed");
-            return Err(failure);
-        }
-
+        // The record hooks fire inside the shared pipeline
+        // (`create_record_internal` / `update_record_with_rules`), so the HTTP
+        // handlers and this service share one trigger point and never fire
+        // twice.
         let saved = if creating {
             create_record_internal(self.app, &collection, data, actor, None).await
         } else {
@@ -299,48 +261,9 @@ impl<'a> RecordService<'a> {
                 false,
             )
             .await
-        };
+        }?;
 
-        let saved = match saved {
-            Ok(saved) => saved,
-            Err(error) => {
-                trigger_record_error(
-                    error_hook,
-                    &tag,
-                    record,
-                    actor_model,
-                    context,
-                    action,
-                    error.message.clone(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-
-        let saved = match hydrate(record, saved) {
-            Ok(saved) => saved,
-            Err(error) => {
-                trigger_record_error(
-                    error_hook,
-                    &tag,
-                    record,
-                    actor_model,
-                    context,
-                    action,
-                    error.message.clone(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-
-        let mut event = RecordEvent::new(saved.clone(), actor_model, context, action);
-        if let Err(hook_error) = success.trigger_tagged(&tag, &mut event).await {
-            // The row is already committed: an after-success hook cannot roll
-            // it back, so the error is logged and the save still succeeds.
-            tracing::warn!(%hook_error, "record save success hook failed");
-        }
+        let saved = hydrate(record, saved)?;
 
         Ok(SaveOutcome {
             record: saved,
@@ -365,111 +288,9 @@ impl<'a> RecordService<'a> {
         record: &Record,
         actor: Option<&AuthContext>,
     ) -> Result<(), ApiError> {
-        let actor_model = actor_from_auth(actor);
-        let context = record_context(actor_model.as_ref());
-        let tag = record.collection().name.clone();
-        let hooks = self.app.hooks();
-
-        // PocketBase's `OnRecordDelete` stage: fires before the rule check and
-        // the write. A hook failure aborts the delete and fires the error hook.
-        let mut event = RecordEvent::new(
-            record.clone(),
-            actor_model.clone(),
-            context.clone(),
-            RecordAction::Delete,
-        );
-        if let Err(hook_error) = hooks
-            .on_record_delete
-            .trigger_tagged(&tag, &mut event)
-            .await
-        {
-            let failure = ApiError::internal("Something went wrong while processing your request.");
-            trigger_record_error(
-                &hooks.on_record_delete_error,
-                &tag,
-                record,
-                actor_model,
-                context,
-                RecordAction::Delete,
-                failure.message.clone(),
-            )
-            .await;
-            tracing::warn!(%hook_error, "record delete before hook failed");
-            return Err(failure);
-        }
-
-        match delete_record_with_rules(self.app, record.collection(), record.id(), actor, None)
-            .await
-        {
-            Ok(()) => {
-                let mut event =
-                    RecordEvent::new(record.clone(), actor_model, context, RecordAction::Delete);
-                if let Err(hook_error) = hooks
-                    .on_record_delete_success
-                    .trigger_tagged(&tag, &mut event)
-                    .await
-                {
-                    tracing::warn!(%hook_error, "record delete success hook failed");
-                }
-                Ok(())
-            }
-            Err(error) => {
-                trigger_record_error(
-                    &hooks.on_record_delete_error,
-                    &tag,
-                    record,
-                    actor_model,
-                    context,
-                    RecordAction::Delete,
-                    error.message.clone(),
-                )
-                .await;
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Maps the API auth context onto the record crate's plain actor.
-///
-/// `ferrobase-record` must not depend on `ferrobase-api` (or `ferrobase-auth`),
-/// so the record event carries the neutral [`Actor`] shape.
-fn actor_from_auth(auth: Option<&AuthContext>) -> Option<Actor> {
-    auth.map(|context| Actor {
-        id: context.record.id.clone(),
-        collection: context.record.collection_name.clone(),
-        is_superuser: context.record.is_superuser(),
-    })
-}
-
-/// Builds the request metadata for a service call.
-///
-/// There is no HTTP request on the service path, so PocketBase's
-/// `@request.context` stays `default`; only the actor is propagated.
-fn record_context(actor: Option<&Actor>) -> RequestContext {
-    RequestContext {
-        actor: actor.cloned(),
-        ..RequestContext::default()
-    }
-}
-
-/// Fires an `on_record_*_error` hook and logs a handler failure.
-///
-/// Called on every failure path after the before hook (rule denial, validation,
-/// database error, hydration error). The error hook cannot change the returned
-/// [`ApiError`], matching PocketBase's after-error stage.
-async fn trigger_record_error(
-    hook: &AsyncHook<RecordErrorEvent>,
-    tag: &str,
-    record: &Record,
-    actor: Option<Actor>,
-    context: RequestContext,
-    action: RecordAction,
-    message: String,
-) {
-    let mut event = RecordErrorEvent::new(record.clone(), actor, context, action, message);
-    if let Err(error) = hook.trigger_tagged(tag, &mut event).await {
-        tracing::warn!(%error, "record error hook failed");
+        // The delete hooks fire inside `delete_record_with_rules`, the same
+        // trigger point the HTTP handler uses.
+        delete_record_with_rules(self.app, record.collection(), record.id(), actor, None).await
     }
 }
 

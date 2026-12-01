@@ -5,20 +5,18 @@
 //! priorities. [`RecordingHooks`] binds lightweight handlers that append their
 //! event name to an [`EventLog`], making that ordering observable in tests.
 //!
-//! # Record/model hooks (integration point)
+//! # Record/model hooks
 //!
 //! [`ferrobase_core::AppHooks`] exposes the async record slots
-//! (`on_record_create`/`_success`/`_error` and the update/delete variants), but
-//! they only fire through
-//! `ferrobase_api::record_service::RecordService`, not the HTTP handlers.
-//! [`RecordingHooks::bind_record_hooks`] remains the integration point for a
-//! recorder wired into that service path; tests that need a record-ordering
-//! checkpoint can still call [`RecordingHooks::record`] manually from a
-//! route/plugin shim, without changing this type's storage model.
+//! (`on_record_create`/`_success`/`_error` and the update/delete variants); they
+//! fire from the shared record pipeline, so both the HTTP record endpoints and
+//! `ferrobase_api::record_service::RecordService` are observable.
+//! [`RecordingHooks::bind_record_hooks`] records them as
+//! `on_record_{create,update,delete}:{before,success,error}:<collection>`.
 
 use std::sync::{Arc, Mutex};
 
-use ferrobase_core::AppHooks;
+use ferrobase_core::{AppHooks, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent};
 
 /// Append-only, thread-safe event recorder used by [`RecordingHooks`].
 ///
@@ -193,17 +191,64 @@ impl RecordingHooks {
         self.bind_named(&mut hooks.on_terminate, "on_terminate");
     }
 
-    /// Integration point for record/model hooks.
+    /// Binds every async record hook slot to this recorder.
     ///
-    /// TODO(core-hooks): bind the async `on_record_*` slots here once a server
-    /// path triggers them (the current commit only fires them through
-    /// `ferrobase_api::record_service::RecordService`). The expected names are
-    /// `on_record_{create,update,delete}:{before,success,error}:<collection>`.
-    /// Keeping the storage as `Mutex<Vec<String>>` means the future binding
-    /// only adds closures; assertions do not change.
-    pub fn bind_record_hooks(&self, _hooks: &mut AppHooks) {
-        // Intentionally empty until the typed record hooks are merged.
+    /// Recorded names are
+    /// `on_record_{create,update,delete}:{before,success,error}:<collection>`,
+    /// which lets a test assert both the phase order and the collection tag.
+    /// Bind before the operation (binding after bootstrap is fine: the slots
+    /// are triggered per request/operation).
+    pub fn bind_record_hooks(&self, hooks: &mut AppHooks) {
+        bind_record_event(&self.log, &mut hooks.on_record_create, "before");
+        bind_record_event(&self.log, &mut hooks.on_record_create_success, "success");
+        bind_record_error_event(&self.log, &mut hooks.on_record_create_error);
+        bind_record_event(&self.log, &mut hooks.on_record_update, "before");
+        bind_record_event(&self.log, &mut hooks.on_record_update_success, "success");
+        bind_record_error_event(&self.log, &mut hooks.on_record_update_error);
+        bind_record_event(&self.log, &mut hooks.on_record_delete, "before");
+        bind_record_event(&self.log, &mut hooks.on_record_delete_success, "success");
+        bind_record_error_event(&self.log, &mut hooks.on_record_delete_error);
     }
+}
+
+fn record_action_name(action: RecordAction) -> &'static str {
+    match action {
+        RecordAction::Create => "create",
+        RecordAction::Update => "update",
+        RecordAction::Delete => "delete",
+    }
+}
+
+fn bind_record_event(log: &EventLog, hook: &mut AsyncHook<RecordEvent>, phase: &'static str) {
+    let log = log.clone();
+    hook.bind(move |event| {
+        let log = log.clone();
+        let name = format!(
+            "on_record_{}:{phase}:{}",
+            record_action_name(event.action),
+            event.record.collection().name
+        );
+        Box::pin(async move {
+            log.push(name);
+            Ok(())
+        })
+    });
+}
+
+fn bind_record_error_event(log: &EventLog, hook: &mut AsyncHook<RecordErrorEvent>) {
+    let log = log.clone();
+    hook.bind(move |event| {
+        let log = log.clone();
+        let name = format!(
+            "on_record_{}:error:{}",
+            record_action_name(event.action),
+            event.record.collection().name
+        );
+        Box::pin(async move {
+            log.push(name);
+            Ok(())
+        })
+    });
 }
 
 #[cfg(test)]

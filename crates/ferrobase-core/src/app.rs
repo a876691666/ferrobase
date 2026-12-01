@@ -136,33 +136,52 @@ pub struct AppHooks {
     /// logged; like PocketBase's `OnCollectionAfterDeleteSuccess`, the delete
     /// cannot be rolled back at this point.
     pub on_collection_delete: AsyncHook<CollectionEvent>,
-    /// Runs before `RecordService::save` executes a create, after the
-    /// service's own type/staged-file checks.
+    /// Runs before a record create is written by the shared record pipeline
+    /// (HTTP `POST .../records`, the internal create and
+    /// `RecordService::save`).
     ///
-    /// This is PocketBase's `OnRecordCreate` stage: the pipeline's rule,
-    /// preparation and validation steps still run afterwards. A handler error
-    /// aborts the save and fires `on_record_create_error`.
+    /// This is PocketBase's `OnRecordCreate` stage: the submitted data is
+    /// prepared and has an id, while the pipeline's rule check and validation
+    /// still run afterwards. A handler error aborts the write with the generic
+    /// `500` envelope and fires `on_record_create_error`.
     pub on_record_create: AsyncHook<RecordEvent>,
-    /// Runs after a create through `RecordService::save` succeeded.
+    /// Runs after a record create succeeded.
     ///
-    /// The event carries the hydrated stored record. Handler errors are logged;
-    /// the row already exists.
+    /// The event carries the hydrated stored record (including `expand` when
+    /// the request asked for it), after the row was committed and the realtime
+    /// event broadcast. Handler errors are logged; the row already exists.
     pub on_record_create_success: AsyncHook<RecordEvent>,
-    /// Runs after a create through `RecordService::save` failed.
+    /// Runs after a record create failed, for any failure after
+    /// [`AppHooks::on_record_create`]. The event carries the attempted record
+    /// and the prepared API error message. Handler errors are logged and never
+    /// mask the original failure.
     pub on_record_create_error: AsyncHook<RecordErrorEvent>,
-    /// Runs before `RecordService::save` executes an update (see
-    /// [`AppHooks::on_record_create`] for the stage and error semantics).
+    /// Runs before a record update is written by the shared record pipeline
+    /// (HTTP record update and `RecordService::save`).
+    ///
+    /// Fires after the `nil`-rule gate and before the update rule, form
+    /// preparation and validation; see [`AppHooks::on_record_create`] for the
+    /// abort/error semantics.
     pub on_record_update: AsyncHook<RecordEvent>,
-    /// Runs after an update through `RecordService::save` succeeded.
+    /// Runs after a record update succeeded (see
+    /// [`AppHooks::on_record_create_success`]).
     pub on_record_update_success: AsyncHook<RecordEvent>,
-    /// Runs after an update through `RecordService::save` failed.
+    /// Runs after a record update failed (see
+    /// [`AppHooks::on_record_create_error`]).
     pub on_record_update_error: AsyncHook<RecordErrorEvent>,
-    /// Runs before `RecordService::delete` executes the delete (after the
-    /// service's collection/rule checks).
+    /// Runs before a record delete by the shared record pipeline (HTTP
+    /// `DELETE` and `RecordService::delete`), after the `nil`-rule gate and
+    /// before the delete rule check.
+    ///
+    /// The before/error event initially carries only the target id (the row is
+    /// loaded after the rule); later failures and the success event carry the
+    /// stored record.
     pub on_record_delete: AsyncHook<RecordEvent>,
-    /// Runs after a delete through `RecordService::delete` succeeded.
+    /// Runs after a record delete succeeded, after the relation cascade
+    /// committed and the realtime effects were dispatched.
     pub on_record_delete_success: AsyncHook<RecordEvent>,
-    /// Runs after a delete through `RecordService::delete` failed.
+    /// Runs after a record delete failed (see
+    /// [`AppHooks::on_record_create_error`]).
     pub on_record_delete_error: AsyncHook<RecordErrorEvent>,
 }
 

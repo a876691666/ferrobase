@@ -34,6 +34,7 @@ mod pick_fields;
 mod public_static;
 pub mod rate_limit;
 pub mod realtime;
+mod record_hooks;
 mod record_mails;
 pub mod record_service;
 mod record_visibility;

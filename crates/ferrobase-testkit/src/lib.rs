@@ -9,23 +9,24 @@
 //!   and exposes an in-process [`TestApp::oneshot`] request helper.
 //! * [`TestServer`] serves the real router over loopback for tests that need a
 //!   base URL (multipart, streaming, file downloads, realtime).
-//! * [`EventLog`]/[`RecordingHooks`] record lifecycle (and, once the core API
-//!   exists, record/model) hook ordering.
+//! * [`EventLog`]/[`RecordingHooks`] record lifecycle and record/model hook
+//!   ordering.
 //! * [`request`] plus [`assert_envelope`], [`assert_json_eq`] and
 //!   [`assert_no_open_write_txn`] cover the common HTTP/envelope/DB assertions.
 //!
 //! # Unmerged core APIs
 //!
-//! Two helpers are deliberately partial until the related core work lands:
+//! One helper is deliberately partial until the related core work lands:
 //!
 //! * **`ServerBuilder`** does not exist yet. [`TestServer`] therefore starts the
 //!   existing [`ferrobase_api::router()`] with `axum::serve` (and the production
 //!   [`ferrobase_api::abort_aware_make_service`], so connection aborts and
 //!   `ConnectInfo` behave like `serve`). When a core `ServerBuilder` is merged,
 //!   [`TestServer::start`] is the single place to switch.
-//! * **Record/model hooks** are not exposed by [`ferrobase_core::AppHooks`] yet
-//!   (only `on_bootstrap`/`on_terminate` are typed). [`RecordingHooks`] binds
-//!   the lifecycle hooks today and documents the record-hook integration point.
+//!
+//! [`RecordingHooks::bind_record_hooks`] now records the async `on_record_*`
+//! slots fired by the shared record pipeline (HTTP record endpoints and
+//! `RecordService`).
 //!
 //! # Example
 //!

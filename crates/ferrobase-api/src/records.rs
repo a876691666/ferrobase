@@ -8,7 +8,7 @@ use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::{App, RecordAction};
 use ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS;
 use ferrobase_dbx::{
     And, Builder, Expression, HashExp, Join, ListQuery, Query, RawExpr, SelectQuery, SqlExpr,
@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::AuthContext;
 use crate::error::ApiError;
 use crate::pick_fields::pick_fields;
+use crate::record_hooks;
 
 /// Go's `recordDelete` fallback message for a rejected/failed delete.
 const DELETE_FAILED_MESSAGE: &str = "Failed to delete record. Make sure that the record is not part of a required relation reference.";
@@ -704,177 +705,228 @@ async fn create(
     {
         return ApiError::bad_request("Failed to create record.").into_response();
     }
-    let outcome = match apply_uploads(
-        &app,
-        &collection,
-        &record_id,
-        &raw,
-        &mut data,
-        uploads,
-        &[],
-        "Failed to create record.",
-        true,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => return error.into_response(),
-    };
-    let saved_files = outcome.saved;
-    // Go's `recordCreate` checks the request and record data against the create
-    // rule right after the form is loaded (before `created`/`updated` are set)
-    // and before the record is inserted.
-    if let Err(error) = ensure_create_rule(
-        &app,
-        &collection,
-        &data,
-        submitted_id.as_deref(),
-        auth.as_ref(),
-        Some(&request_info),
-    )
-    .await
-    {
-        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-        return error.into_response();
-    }
-    // `RecordUpsert.Submit` validates the special password fields before the
-    // record fields (create requires both `password` and `passwordConfirm`).
-    let password_form_errors =
-        auth_password_form_errors(&collection, &auth_form, true, superuser, None, &data, None);
-    if !password_form_errors.is_empty() {
-        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-        return ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Failed to create record.",
-            Value::Object(password_form_errors),
+    // PocketBase's `OnRecordCreate` stage: the submitted data has been loaded
+    // and prepared (including the generated id) but the create rule and the
+    // field validation have not run yet. The hook sees the submitted record and
+    // a hook error aborts before anything is uploaded or written.
+    let hook_actor = record_hooks::actor_from_auth(auth.as_ref());
+    let hook_context = record_hooks::request_context(auth.as_ref(), Some(&request_info));
+    let mut hook_record = record_hooks::submitted_record(&collection, &data);
+    if let Some(record) = hook_record.as_ref()
+        && let Err(error) = record_hooks::trigger_before(
+            &app,
+            RecordAction::Create,
+            &collection.name,
+            record.clone(),
+            hook_actor.clone(),
+            hook_context.clone(),
         )
-        .into_response();
-    }
-    force_superuser_verified(&collection, &mut data);
-    populate_autodate_values(&collection, &mut data, true);
-
-    let mut errors = collection
-        .validate_record_values(&data)
-        .err()
-        .unwrap_or_default();
-    // Go's `Record.Validate` runs every field validator and collects all of
-    // their errors, so relation existence (a field validator) is reported
-    // alongside e.g. a text length error.
-    errors.extend(validate_storage_constraints(&app, &collection, &data, None).await);
-    if !outcome.errors.is_empty() {
-        errors = combine_upload_errors(outcome.errors, Some(errors));
-    }
-    if !errors.is_empty() {
-        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-        return validation_errors(errors, "Failed to create record.").into_response();
-    }
-    // Hash only after validation succeeded; a hash error must abort before the
-    // write so a plain-text password can never be persisted. Every
-    // `password`-type field is hashed, not just the auth `password` column.
-    let submitted_passwords = submitted_password_fields(&collection, &data);
-    if let Err(error) = hash_password_fields_before_write(
-        &collection,
-        &mut data,
-        &submitted_passwords,
-        "Failed to create record.",
-    ) {
-        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+        .await
+    {
         return error.into_response();
     }
 
-    let statement = match insert_statement(&collection, &data) {
-        Ok(statement) => statement,
-        Err(error) => {
-            tracing::warn!(%error, "create record query build failed");
+    let created: Result<Map<String, Value>, ApiError> = async {
+        let outcome = match apply_uploads(
+            &app,
+            &collection,
+            &record_id,
+            &raw,
+            &mut data,
+            uploads,
+            &[],
+            "Failed to create record.",
+            true,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(error),
+        };
+        let saved_files = outcome.saved;
+        // Go's `recordCreate` checks the request and record data against the create
+        // rule right after the form is loaded (before `created`/`updated` are set)
+        // and before the record is inserted.
+        if let Err(error) = ensure_create_rule(
+            &app,
+            &collection,
+            &data,
+            submitted_id.as_deref(),
+            auth.as_ref(),
+            Some(&request_info),
+        )
+        .await
+        {
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            return Err(error);
         }
-    };
-    let values = dbx_bind_values(&statement);
-    let sql = statement.sql;
-    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
-    // as soon as a real superuser is created
-    // (`core/record_model_superusers.go`).
-    let delete_installer = collection.name == "_superusers"
-        && data
-            .get("email")
-            .and_then(Value::as_str)
-            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
-    let installer_cleanup = if delete_installer {
-        match installer_cleanup_statement() {
-            Ok(statement) => Some(statement),
-            Err(error) => {
-                tracing::warn!(%error, "installer cleanup statement build failed");
-                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-                return ApiError::internal("Something went wrong while processing your request.")
-                    .into_response();
-            }
+        // `RecordUpsert.Submit` validates the special password fields before the
+        // record fields (create requires both `password` and `passwordConfirm`).
+        let password_form_errors =
+            auth_password_form_errors(&collection, &auth_form, true, superuser, None, &data, None);
+        if !password_form_errors.is_empty() {
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Failed to create record.",
+                Value::Object(password_form_errors),
+            ));
         }
-    } else {
-        None
-    };
-    let collection_for_query = Arc::clone(&collection);
-    let id_for_query = record_id.clone();
-    let result = app
-        .db()
-        .with_write_transaction(move |conn| {
-            conn.execute(&sql, params_from_iter(values.iter()))?;
-            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
-                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
-            }
-            query_one_by_id(conn, &collection_for_query, &id_for_query)
-        })
-        .await;
+        force_superuser_verified(&collection, &mut data);
+        populate_autodate_values(&collection, &mut data, true);
 
-    match result {
-        Ok(Some(mut record)) => {
-            record.insert("collectionId".to_owned(), json!(collection.id));
-            record.insert("collectionName".to_owned(), json!(collection.name));
-            if let Some(spec) = expand_spec.as_deref() {
-                expand_record(
+        let mut errors = collection
+            .validate_record_values(&data)
+            .err()
+            .unwrap_or_default();
+        // Go's `Record.Validate` runs every field validator and collects all of
+        // their errors, so relation existence (a field validator) is reported
+        // alongside e.g. a text length error.
+        errors.extend(validate_storage_constraints(&app, &collection, &data, None).await);
+        if !outcome.errors.is_empty() {
+            errors = combine_upload_errors(outcome.errors, Some(errors));
+        }
+        if !errors.is_empty() {
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return Err(validation_errors(errors, "Failed to create record."));
+        }
+        // Hash only after validation succeeded; a hash error must abort before the
+        // write so a plain-text password can never be persisted. Every
+        // `password`-type field is hashed, not just the auth `password` column.
+        let submitted_passwords = submitted_password_fields(&collection, &data);
+        if let Err(error) = hash_password_fields_before_write(
+            &collection,
+            &mut data,
+            &submitted_passwords,
+            "Failed to create record.",
+        ) {
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return Err(error);
+        }
+
+        let statement = match insert_statement(&collection, &data) {
+            Ok(statement) => statement,
+            Err(error) => {
+                tracing::warn!(%error, "create record query build failed");
+                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+                return Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR));
+            }
+        };
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+        // as soon as a real superuser is created
+        // (`core/record_model_superusers.go`).
+        let delete_installer = collection.name == "_superusers"
+            && data
+                .get("email")
+                .and_then(Value::as_str)
+                .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+        let installer_cleanup = if delete_installer {
+            match installer_cleanup_statement() {
+                Ok(statement) => Some(statement),
+                Err(error) => {
+                    tracing::warn!(%error, "installer cleanup statement build failed");
+                    cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+                    return Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR));
+                }
+            }
+        } else {
+            None
+        };
+        let collection_for_query = Arc::clone(&collection);
+        let id_for_query = record_id.clone();
+        let result = app
+            .db()
+            .with_write_transaction(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                    conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
+                }
+                query_one_by_id(conn, &collection_for_query, &id_for_query)
+            })
+            .await;
+
+        match result {
+            Ok(Some(mut record)) => {
+                record.insert("collectionId".to_owned(), json!(collection.id));
+                record.insert("collectionName".to_owned(), json!(collection.name));
+                if let Some(spec) = expand_spec.as_deref() {
+                    expand_record(
+                        &app,
+                        &collection,
+                        &mut record,
+                        spec,
+                        auth.as_ref(),
+                        Some(&request_info),
+                    )
+                    .await;
+                }
+                broadcast_record(
                     &app,
                     &collection,
-                    &mut record,
-                    spec,
-                    auth.as_ref(),
-                    Some(&request_info),
+                    &record,
+                    ferrobase_realtime::RecordAction::Create,
+                )
+                .await;
+                Ok(record)
+            }
+            Ok(None) => Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR)),
+            Err(error) => {
+                tracing::warn!(%error, "create record failed");
+                if error.is_lock_error() {
+                    note_lock_contention();
+                }
+                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+                let unique_errors = normalize_unique_constraint_error(&error, &collection);
+                if unique_errors.is_empty() {
+                    Err(ApiError::bad_request("Failed to create record."))
+                } else {
+                    Err(validation_errors(unique_errors, "Failed to create record."))
+                }
+            }
+        }
+    }
+    .await;
+
+    let record = match created {
+        Ok(record) => record,
+        Err(error) => {
+            if let Some(hook_record) = hook_record.take() {
+                record_hooks::trigger_error(
+                    &app,
+                    RecordAction::Create,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                    error.message.clone(),
                 )
                 .await;
             }
-            broadcast_record(
-                &app,
-                &collection,
-                &record,
-                ferrobase_realtime::RecordAction::Create,
-            )
-            .await;
-            let record = crate::record_visibility::visible_record(
-                &app,
-                &collection,
-                &record,
-                auth.as_ref(),
-                Some(&request_info),
-            )
-            .await;
-            Json(Value::Object(record)).into_response()
+            return error.into_response();
         }
-        Ok(None) => ApiError::internal("Something went wrong while processing your request.")
-            .into_response(),
-        Err(error) => {
-            tracing::warn!(%error, "create record failed");
-            if error.is_lock_error() {
-                note_lock_contention();
-            }
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            let unique_errors = normalize_unique_constraint_error(&error, &collection);
-            if unique_errors.is_empty() {
-                ApiError::bad_request("Failed to create record.").into_response()
-            } else {
-                validation_errors(unique_errors, "Failed to create record.").into_response()
-            }
-        }
+    };
+    if let Some(hook_record) = record_hooks::stored_record(&collection, &record) {
+        record_hooks::trigger_success(
+            &app,
+            RecordAction::Create,
+            &collection.name,
+            hook_record,
+            hook_actor,
+            hook_context,
+        )
+        .await;
     }
+    let record = crate::record_visibility::visible_record(
+        &app,
+        &collection,
+        &record,
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await;
+    Json(Value::Object(record)).into_response()
 }
 
 async fn update(
@@ -953,6 +1005,12 @@ async fn update(
 /// pass; the HTTP handler applies
 /// [`crate::record_visibility::visible_record`] to keep the wire output
 /// unchanged.
+///
+/// The `on_record_update*` hooks fire here (see [`crate::record_hooks`]): the
+/// before slot after the `nil`-rule gate and before the update rule, the
+/// success slot after the row is broadcast, and the error slot on every later
+/// failure. Both HTTP and [`crate::record_service::RecordService`] callers get
+/// the same trigger points and never fire twice.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_record_with_rules(
     app: &App,
@@ -973,243 +1031,303 @@ pub(crate) async fn update_record_with_rules(
         return Err(only_superusers());
     }
 
-    let statement = record_by_id_select(collection, id).map_err(|error| {
-        tracing::warn!(%error, "load record query build failed");
-        ApiError::internal("Something went wrong while processing your request.")
-    })?;
-    let collection_for_query = Arc::new(collection.clone());
-    let existing = app
-        .db()
-        .with_conn_retry(move |conn| {
-            query_one(
-                conn,
-                &statement.sql,
-                &dbx_bind_values(&statement),
-                &collection_for_query,
-            )
-        })
-        .await;
-
-    let existing = match existing {
-        Ok(Some(record)) => record,
-        Ok(None) => return Err(ApiError::not_found_row()),
-        Err(error) => {
-            tracing::warn!(%error, "load record failed");
-            return Err(record_fetch_db_error(error));
-        }
-    };
-
-    if !superuser
-        && let Some(rule) = collection
-            .update_rule
-            .as_deref()
-            .filter(|rule| !rule.is_empty())
-    {
-        match record_satisfies_rule(app, collection, id, rule, auth, request).await {
-            Ok(true) => {}
-            Ok(false) => return Err(ApiError::not_found()),
-            Err(error) => return Err(ApiError::bad_request(error)),
-        }
-    }
-
-    let (raw, mut patch) = if form_patch {
-        let raw = prepare_input(collection, data, superuser);
-        if !superuser {
-            uploads.retain(|part| !is_hidden_upload(collection, &part.field));
-        }
-        // Go resolves the `field+`/`+field`/`field-` form modifiers against
-        // the already loaded record before the patch is applied.
-        let patch = resolve_modifiers(collection, &existing, raw.clone());
-        (raw, patch)
-    } else {
-        (data.clone(), data)
-    };
-    prepare_record_values(collection, &mut patch);
-    // `forms.RecordUpsert` reads the special auth password fields from the
-    // submitted data (not from the merged record).
-    let auth_form = take_auth_password_form(collection, &mut patch);
-    // Password values submitted by the client: the merged record also contains
-    // restored (already hashed) columns that must not be hashed again.
-    let submitted_passwords = submitted_password_fields(collection, &patch);
-
-    let original_record = existing.clone();
-    let submitted_id = patch.get("id").cloned();
-    let existing_email = existing
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let existing_files = record_file_names(collection, &existing);
-    let mut merged = existing;
-    for (key, value) in patch {
-        merged.insert(key, value);
-    }
-    sanitize_input(&mut merged);
-    // A PATCH with an explicit `null` was already coerced to the field's zero
-    // value by `prepare_record_values` (Go's `PrepareValue`).
-    // `query_one` hides the auth `password`/`tokenKey` columns, but Go keeps
-    // the loaded model values through the partial-update validation pass.
-    // Restore them so an update without a password does not fail the required
-    // check; `prepare_auth_values` keeps an existing hash untouched.
-    let raw_auth = restore_raw_auth_columns(app, collection, id, &mut merged).await;
-    prepare_auth_values(collection, &mut merged, false);
-    if let Some(raw) = &raw_auth {
-        refresh_token_key_on_auth_change(collection, raw, &mut merged);
-    }
-    merged.insert("id".to_owned(), json!(id));
-    populate_autodate_values(collection, &mut merged, false);
-
-    // `RecordUpsert.Submit` validates the special password fields before the
-    // record fields. `oldPassword` is only required for a self-service change:
-    // superusers and records satisfying `manageRule` may set it directly.
-    let has_manage_access =
-        superuser || auth_has_manage_access(app, collection, id, auth, request).await;
-    let password_form_errors = auth_password_form_errors(
-        collection,
-        &auth_form,
-        false,
-        has_manage_access,
-        raw_auth.as_ref().map(|raw| raw.password.as_str()),
-        &merged,
-        Some(&original_record),
-    );
-    if !password_form_errors.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Failed to update record.",
-            Value::Object(password_form_errors),
-        ));
-    }
-
-    let outcome = apply_uploads(
-        app,
-        collection,
-        id,
-        &raw,
-        &mut merged,
-        uploads,
-        &existing_files,
-        "Failed to update record.",
-        false,
-    )
-    .await?;
-    let saved_files = outcome.saved;
-
-    let mut schema_errors = collection.validate_record_values(&merged).err();
-    // Go's `TextField.ValidateValue` rejects any PK change on an existing
-    // record (`validation_pk_change`), including an empty/numeric/`null` id
-    // (`PrepareValue` casts the raw value to string first; the submitted `id`
-    // reaches the model through `Record.Load`).
-    if let Some(submitted_id) = submitted_id.as_ref()
-        && cast_to_string(submitted_id) != id
-    {
-        let error = ferrobase_schema::ValidationError::new(
-            "validation_pk_change",
-            "The record primary key cannot be changed.",
+    // PocketBase's `OnRecordUpdate` stage: fires after the local gates and
+    // before the update rule, form preparation and validation. The event record
+    // carries the submitted patch (plus the target id); a hook error aborts
+    // before anything is loaded or written.
+    let hook_actor = record_hooks::actor_from_auth(auth);
+    let hook_context = record_hooks::request_context(auth, request);
+    let mut hook_values = data.clone();
+    hook_values
+        .entry("id".to_owned())
+        .or_insert_with(|| json!(id));
+    let mut hook_record = record_hooks::submitted_record(collection, &hook_values);
+    if let Some(record) = hook_record.as_ref()
+        && let Err(error) = record_hooks::trigger_before(
+            app,
+            RecordAction::Update,
+            &collection.name,
+            record.clone(),
+            hook_actor.clone(),
+            hook_context.clone(),
         )
-        .at("id");
-        schema_errors.get_or_insert_with(Vec::new).insert(0, error);
-    }
-    let mut errors = schema_errors.unwrap_or_default();
-    errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
-    if !outcome.errors.is_empty() {
-        errors = combine_upload_errors(outcome.errors, Some(errors));
-    }
-    if !errors.is_empty() {
-        cleanup_uploads(app, collection, id, &saved_files).await;
-        return Err(validation_errors(errors, "Failed to update record."));
-    }
-    // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
-    // the email changes so previously issued JWTs (REST and realtime) die.
-    if collection.collection_type == ferrobase_schema::CollectionType::Auth {
-        let password_changed = !auth_form.password().is_empty();
-        let email_changed =
-            merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
-        if password_changed || email_changed {
-            merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
-        }
-    }
-    if let Err(error) = hash_password_fields_before_write(
-        collection,
-        &mut merged,
-        &submitted_passwords,
-        "Failed to update record.",
-    ) {
-        cleanup_uploads(app, collection, id, &saved_files).await;
+        .await
+    {
         return Err(error);
     }
 
-    let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
-        merged
-            .get("tokenKey")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            != raw.token_key
-    });
+    let updated: Result<Map<String, Value>, ApiError> = async {
+        let statement = record_by_id_select(collection, id).map_err(|error| {
+            tracing::warn!(%error, "load record query build failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+        let collection_for_query = Arc::new(collection.clone());
+        let existing = app
+            .db()
+            .with_conn_retry(move |conn| {
+                query_one(
+                    conn,
+                    &statement.sql,
+                    &dbx_bind_values(&statement),
+                    &collection_for_query,
+                )
+            })
+            .await;
 
-    let statement = match update_statement(collection, &merged, id) {
-        Ok(statement) => statement,
-        Err(error) => {
-            tracing::warn!(%error, "update record query build failed");
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            return Err(ApiError::internal(
-                "Something went wrong while processing your request.",
+        let existing = match existing {
+            Ok(Some(record)) => record,
+            Ok(None) => return Err(ApiError::not_found_row()),
+            Err(error) => {
+                tracing::warn!(%error, "load record failed");
+                return Err(record_fetch_db_error(error));
+            }
+        };
+
+        if !superuser
+            && let Some(rule) = collection
+                .update_rule
+                .as_deref()
+                .filter(|rule| !rule.is_empty())
+        {
+            match record_satisfies_rule(app, collection, id, rule, auth, request).await {
+                Ok(true) => {}
+                Ok(false) => return Err(ApiError::not_found()),
+                Err(error) => return Err(ApiError::bad_request(error)),
+            }
+        }
+
+        let (raw, mut patch) = if form_patch {
+            let raw = prepare_input(collection, data, superuser);
+            if !superuser {
+                uploads.retain(|part| !is_hidden_upload(collection, &part.field));
+            }
+            // Go resolves the `field+`/`+field`/`field-` form modifiers against
+            // the already loaded record before the patch is applied.
+            let patch = resolve_modifiers(collection, &existing, raw.clone());
+            (raw, patch)
+        } else {
+            (data.clone(), data)
+        };
+        prepare_record_values(collection, &mut patch);
+        // `forms.RecordUpsert` reads the special auth password fields from the
+        // submitted data (not from the merged record).
+        let auth_form = take_auth_password_form(collection, &mut patch);
+        // Password values submitted by the client: the merged record also contains
+        // restored (already hashed) columns that must not be hashed again.
+        let submitted_passwords = submitted_password_fields(collection, &patch);
+
+        let original_record = existing.clone();
+        let submitted_id = patch.get("id").cloned();
+        let existing_email = existing
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let existing_files = record_file_names(collection, &existing);
+        let mut merged = existing;
+        for (key, value) in patch {
+            merged.insert(key, value);
+        }
+        sanitize_input(&mut merged);
+        // A PATCH with an explicit `null` was already coerced to the field's zero
+        // value by `prepare_record_values` (Go's `PrepareValue`).
+        // `query_one` hides the auth `password`/`tokenKey` columns, but Go keeps
+        // the loaded model values through the partial-update validation pass.
+        // Restore them so an update without a password does not fail the required
+        // check; `prepare_auth_values` keeps an existing hash untouched.
+        let raw_auth = restore_raw_auth_columns(app, collection, id, &mut merged).await;
+        prepare_auth_values(collection, &mut merged, false);
+        if let Some(raw) = &raw_auth {
+            refresh_token_key_on_auth_change(collection, raw, &mut merged);
+        }
+        merged.insert("id".to_owned(), json!(id));
+        populate_autodate_values(collection, &mut merged, false);
+
+        // `RecordUpsert.Submit` validates the special password fields before the
+        // record fields. `oldPassword` is only required for a self-service change:
+        // superusers and records satisfying `manageRule` may set it directly.
+        let has_manage_access =
+            superuser || auth_has_manage_access(app, collection, id, auth, request).await;
+        let password_form_errors = auth_password_form_errors(
+            collection,
+            &auth_form,
+            false,
+            has_manage_access,
+            raw_auth.as_ref().map(|raw| raw.password.as_str()),
+            &merged,
+            Some(&original_record),
+        );
+        if !password_form_errors.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Failed to update record.",
+                Value::Object(password_form_errors),
             ));
         }
-    };
-    let values = dbx_bind_values(&statement);
-    let sql = statement.sql;
-    let collection_for_query = Arc::new(collection.clone());
-    let id_for_query = id.to_owned();
-    let otp_collection_id = collection.id.clone();
-    let result = app
-        .db()
-        .with_write_transaction(move |conn| {
-            conn.execute(&sql, params_from_iter(values.iter()))?;
-            if token_key_rotated {
-                // Go deletes every pending OTP of the record in the same
-                // onRecordUpdateExecute hook that observes the key change.
-                delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
-            }
-            query_one_by_id(conn, &collection_for_query, &id_for_query)
-        })
-        .await;
 
-    match result {
-        Ok(Some(mut record)) => {
-            record.insert("collectionId".to_owned(), json!(collection.id));
-            record.insert("collectionName".to_owned(), json!(collection.name));
-            cleanup_replaced_files(app, collection, id, &existing_files, &record).await;
-            // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
-            // broadcast hook: a rotated token key detaches the record's live
-            // clients, so they no longer receive auth-gated events.
-            if token_key_rotated {
-                unset_clients_auth_for_record(app, collection, id);
-            }
-            if let Some(spec) = expand_spec {
-                expand_record(app, collection, &mut record, spec, auth, request).await;
-            }
-            broadcast_record(
-                app,
-                collection,
-                &record,
-                ferrobase_realtime::RecordAction::Update,
+        let outcome = apply_uploads(
+            app,
+            collection,
+            id,
+            &raw,
+            &mut merged,
+            uploads,
+            &existing_files,
+            "Failed to update record.",
+            false,
+        )
+        .await?;
+        let saved_files = outcome.saved;
+
+        let mut schema_errors = collection.validate_record_values(&merged).err();
+        // Go's `TextField.ValidateValue` rejects any PK change on an existing
+        // record (`validation_pk_change`), including an empty/numeric/`null` id
+        // (`PrepareValue` casts the raw value to string first; the submitted `id`
+        // reaches the model through `Record.Load`).
+        if let Some(submitted_id) = submitted_id.as_ref()
+            && cast_to_string(submitted_id) != id
+        {
+            let error = ferrobase_schema::ValidationError::new(
+                "validation_pk_change",
+                "The record primary key cannot be changed.",
             )
+            .at("id");
+            schema_errors.get_or_insert_with(Vec::new).insert(0, error);
+        }
+        let mut errors = schema_errors.unwrap_or_default();
+        errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
+        if !outcome.errors.is_empty() {
+            errors = combine_upload_errors(outcome.errors, Some(errors));
+        }
+        if !errors.is_empty() {
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            return Err(validation_errors(errors, "Failed to update record."));
+        }
+        // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
+        // the email changes so previously issued JWTs (REST and realtime) die.
+        if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+            let password_changed = !auth_form.password().is_empty();
+            let email_changed =
+                merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
+            if password_changed || email_changed {
+                merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+            }
+        }
+        if let Err(error) = hash_password_fields_before_write(
+            collection,
+            &mut merged,
+            &submitted_passwords,
+            "Failed to update record.",
+        ) {
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            return Err(error);
+        }
+
+        let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
+            merged
+                .get("tokenKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != raw.token_key
+        });
+
+        let statement = match update_statement(collection, &merged, id) {
+            Ok(statement) => statement,
+            Err(error) => {
+                tracing::warn!(%error, "update record query build failed");
+                cleanup_uploads(app, collection, id, &saved_files).await;
+                return Err(ApiError::internal(
+                    "Something went wrong while processing your request.",
+                ));
+            }
+        };
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        let collection_for_query = Arc::new(collection.clone());
+        let id_for_query = id.to_owned();
+        let otp_collection_id = collection.id.clone();
+        let result = app
+            .db()
+            .with_write_transaction(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                if token_key_rotated {
+                    // Go deletes every pending OTP of the record in the same
+                    // onRecordUpdateExecute hook that observes the key change.
+                    delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+                }
+                query_one_by_id(conn, &collection_for_query, &id_for_query)
+            })
             .await;
+
+        match result {
+            Ok(Some(mut record)) => {
+                record.insert("collectionId".to_owned(), json!(collection.id));
+                record.insert("collectionName".to_owned(), json!(collection.name));
+                cleanup_replaced_files(app, collection, id, &existing_files, &record).await;
+                // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
+                // broadcast hook: a rotated token key detaches the record's live
+                // clients, so they no longer receive auth-gated events.
+                if token_key_rotated {
+                    unset_clients_auth_for_record(app, collection, id);
+                }
+                if let Some(spec) = expand_spec {
+                    expand_record(app, collection, &mut record, spec, auth, request).await;
+                }
+                broadcast_record(
+                    app,
+                    collection,
+                    &record,
+                    ferrobase_realtime::RecordAction::Update,
+                )
+                .await;
+                Ok(record)
+            }
+            Ok(None) => Err(ApiError::not_found()),
+            Err(error) => {
+                tracing::warn!(%error, "update record failed");
+                if error.is_lock_error() {
+                    note_lock_contention();
+                }
+                cleanup_uploads(app, collection, id, &saved_files).await;
+                let unique_errors = normalize_unique_constraint_error(&error, collection);
+                if unique_errors.is_empty() {
+                    Err(ApiError::bad_request("Failed to update record."))
+                } else {
+                    Err(validation_errors(unique_errors, "Failed to update record."))
+                }
+            }
+        }
+    }
+    .await;
+
+    match updated {
+        Ok(record) => {
+            if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
+                record_hooks::trigger_success(
+                    app,
+                    RecordAction::Update,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                )
+                .await;
+            }
             Ok(record)
         }
-        Ok(None) => Err(ApiError::not_found()),
         Err(error) => {
-            tracing::warn!(%error, "update record failed");
-            if error.is_lock_error() {
-                note_lock_contention();
+            if let Some(hook_record) = hook_record.take() {
+                record_hooks::trigger_error(
+                    app,
+                    RecordAction::Update,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                    error.message.clone(),
+                )
+                .await;
             }
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            let unique_errors = normalize_unique_constraint_error(&error, collection);
-            if unique_errors.is_empty() {
-                Err(ApiError::bad_request("Failed to update record."))
-            } else {
-                Err(validation_errors(unique_errors, "Failed to update record."))
-            }
+            Err(error)
         }
     }
 }
@@ -1224,6 +1342,12 @@ pub(crate) async fn update_record_with_rules(
 /// "superusers only". Field validation errors keep the regular
 /// `Failed to create record.` envelope and the realtime `create` event is
 /// broadcast.
+///
+/// The `on_record_create*` hooks fire here (see [`crate::record_hooks`]): the
+/// before slot after the submitted data is prepared and has an id, the success
+/// slot after the row is broadcast, and the error slot on every later failure.
+/// The HTTP create handler wires the same trigger points into its own inline
+/// pipeline, so both paths fire exactly once.
 pub(crate) async fn create_record_internal(
     app: &App,
     collection: &Collection,
@@ -1260,119 +1384,174 @@ pub(crate) async fn create_record_internal(
             ..RequestInfo::default()
         })
         .with_body(body);
-    ensure_create_rule(
-        app,
-        collection,
-        &data,
-        submitted_id.as_deref(),
-        auth,
-        Some(&request_info),
-    )
-    .await?;
-    // Go's OAuth2 internal create runs the real `recordCreate` handler, so the
-    // create-time password/confirmation rules apply here as well.
-    let password_form_errors =
-        auth_password_form_errors(collection, &auth_form, true, false, None, &data, None);
-    if !password_form_errors.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Failed to create record.",
-            Value::Object(password_form_errors),
-        ));
-    }
-    force_superuser_verified(collection, &mut data);
-    // Same create-rule dummy-export error as the HTTP create path (the OAuth2
-    // internal create runs the real `recordCreate` handler).
-    if !is_superuser(auth)
-        && let Some(password) = data.get("password").and_then(Value::as_str)
-        && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
+    // PocketBase's `OnRecordCreate` stage for the internal create: the data is
+    // prepared and has an id, but the create rule and validation have not run
+    // yet. A hook error aborts before anything is written.
+    let hook_actor = record_hooks::actor_from_auth(auth);
+    let hook_context = record_hooks::request_context(auth, Some(&request_info));
+    let mut hook_record = record_hooks::submitted_record(collection, &data);
+    if let Some(record) = hook_record.as_ref()
+        && let Err(error) = record_hooks::trigger_before(
+            app,
+            RecordAction::Create,
+            &collection.name,
+            record.clone(),
+            hook_actor.clone(),
+            hook_context.clone(),
+        )
+        .await
     {
-        return Err(ApiError::bad_request("Failed to create record."));
+        return Err(error);
     }
 
-    populate_autodate_values(collection, &mut data, true);
+    let created: Result<Map<String, Value>, ApiError> = async {
+        ensure_create_rule(
+            app,
+            collection,
+            &data,
+            submitted_id.as_deref(),
+            auth,
+            Some(&request_info),
+        )
+        .await?;
+        // Go's OAuth2 internal create runs the real `recordCreate` handler, so the
+        // create-time password/confirmation rules apply here as well.
+        let password_form_errors =
+            auth_password_form_errors(collection, &auth_form, true, false, None, &data, None);
+        if !password_form_errors.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Failed to create record.",
+                Value::Object(password_form_errors),
+            ));
+        }
+        force_superuser_verified(collection, &mut data);
+        // Same create-rule dummy-export error as the HTTP create path (the OAuth2
+        // internal create runs the real `recordCreate` handler).
+        if !is_superuser(auth)
+            && let Some(password) = data.get("password").and_then(Value::as_str)
+            && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
+        {
+            return Err(ApiError::bad_request("Failed to create record."));
+        }
 
-    let mut errors = collection
-        .validate_record_values(&data)
-        .err()
-        .unwrap_or_default();
-    errors.extend(validate_storage_constraints(app, collection, &data, None).await);
-    if !errors.is_empty() {
-        return Err(validation_errors(errors, "Failed to create record."));
-    }
-    let submitted_passwords = submitted_password_fields(collection, &data);
-    hash_password_fields_before_write(
-        collection,
-        &mut data,
-        &submitted_passwords,
-        "Failed to create record.",
-    )?;
+        populate_autodate_values(collection, &mut data, true);
 
-    let statement = insert_statement(collection, &data).map_err(|error| {
-        tracing::warn!(%error, "internal record create query build failed");
-        ApiError::internal("Something went wrong while processing your request.")
-    })?;
-    let values = dbx_bind_values(&statement);
-    let sql = statement.sql;
-    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
-    // as soon as a real superuser is created
-    // (`core/record_model_superusers.go`). Doing it in the same write keeps
-    // `_superusers` from ever exposing both accounts, even transiently.
-    let delete_installer = collection.name == "_superusers"
-        && data
-            .get("email")
-            .and_then(Value::as_str)
-            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
-    let installer_cleanup = if delete_installer {
-        match installer_cleanup_statement() {
-            Ok(statement) => Some(statement),
+        let mut errors = collection
+            .validate_record_values(&data)
+            .err()
+            .unwrap_or_default();
+        errors.extend(validate_storage_constraints(app, collection, &data, None).await);
+        if !errors.is_empty() {
+            return Err(validation_errors(errors, "Failed to create record."));
+        }
+        let submitted_passwords = submitted_password_fields(collection, &data);
+        hash_password_fields_before_write(
+            collection,
+            &mut data,
+            &submitted_passwords,
+            "Failed to create record.",
+        )?;
+
+        let statement = insert_statement(collection, &data).map_err(|error| {
+            tracing::warn!(%error, "internal record create query build failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+        // as soon as a real superuser is created
+        // (`core/record_model_superusers.go`). Doing it in the same write keeps
+        // `_superusers` from ever exposing both accounts, even transiently.
+        let delete_installer = collection.name == "_superusers"
+            && data
+                .get("email")
+                .and_then(Value::as_str)
+                .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+        let installer_cleanup = if delete_installer {
+            match installer_cleanup_statement() {
+                Ok(statement) => Some(statement),
+                Err(error) => {
+                    tracing::warn!(%error, "internal installer cleanup build failed");
+                    return Err(ApiError::internal(
+                        "Something went wrong while processing your request.",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let collection_for_query = Arc::new(collection.clone());
+        let id_for_query = record_id.clone();
+        let result = app
+            .db()
+            .with_write_transaction(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                    conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
+                }
+                query_one_by_id(conn, &collection_for_query, &id_for_query)
+            })
+            .await;
+
+        match result {
+            Ok(Some(mut record)) => {
+                record.insert("collectionId".to_owned(), json!(collection.id));
+                record.insert("collectionName".to_owned(), json!(collection.name));
+                broadcast_record(
+                    app,
+                    collection,
+                    &record,
+                    ferrobase_realtime::RecordAction::Create,
+                )
+                .await;
+                Ok(record)
+            }
+            Ok(None) => Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            )),
             Err(error) => {
-                tracing::warn!(%error, "internal installer cleanup build failed");
-                return Err(ApiError::internal(
-                    "Something went wrong while processing your request.",
-                ));
+                tracing::warn!(%error, "internal record create failed");
+                let unique_errors = normalize_unique_constraint_error(&error, collection);
+                if unique_errors.is_empty() {
+                    Err(ApiError::bad_request("Failed to create record."))
+                } else {
+                    Err(validation_errors(unique_errors, "Failed to create record."))
+                }
             }
         }
-    } else {
-        None
-    };
-    let collection_for_query = Arc::new(collection.clone());
-    let id_for_query = record_id.clone();
-    let result = app
-        .db()
-        .with_write_transaction(move |conn| {
-            conn.execute(&sql, params_from_iter(values.iter()))?;
-            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
-                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
-            }
-            query_one_by_id(conn, &collection_for_query, &id_for_query)
-        })
-        .await;
+    }
+    .await;
 
-    match result {
-        Ok(Some(mut record)) => {
-            record.insert("collectionId".to_owned(), json!(collection.id));
-            record.insert("collectionName".to_owned(), json!(collection.name));
-            broadcast_record(
-                app,
-                collection,
-                &record,
-                ferrobase_realtime::RecordAction::Create,
-            )
-            .await;
+    match created {
+        Ok(record) => {
+            if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
+                record_hooks::trigger_success(
+                    app,
+                    RecordAction::Create,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                )
+                .await;
+            }
             Ok(record)
         }
-        Ok(None) => Err(ApiError::internal(
-            "Something went wrong while processing your request.",
-        )),
         Err(error) => {
-            tracing::warn!(%error, "internal record create failed");
-            let unique_errors = normalize_unique_constraint_error(&error, collection);
-            if unique_errors.is_empty() {
-                Err(ApiError::bad_request("Failed to create record."))
-            } else {
-                Err(validation_errors(unique_errors, "Failed to create record."))
+            if let Some(hook_record) = hook_record.take() {
+                record_hooks::trigger_error(
+                    app,
+                    RecordAction::Create,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                    error.message.clone(),
+                )
+                .await;
             }
+            Err(error)
         }
     }
 }
@@ -1747,6 +1926,12 @@ async fn delete(
 /// The HTTP handler keeps its early `nil`-rule gate and the `is_view` check so
 /// the wire ordering (403 before any lookup) stays byte-identical; the
 /// duplicate checks here make the service enforce the same contract.
+///
+/// The `on_record_delete*` hooks fire here (see [`crate::record_hooks`]): the
+/// before slot after the local gates and before the delete rule check, the
+/// success slot after the cascade committed and the realtime effects were
+/// dispatched, and the error slot on every later failure. Both HTTP and
+/// [`crate::record_service::RecordService`] callers share this trigger point.
 pub(crate) async fn delete_record_with_rules(
     app: &App,
     collection: &Collection,
@@ -1761,106 +1946,160 @@ pub(crate) async fn delete_record_with_rules(
         return Err(only_superusers());
     }
 
-    if !is_superuser(auth)
-        && let Some(rule) = collection
-            .delete_rule
-            .as_deref()
-            .filter(|rule| !rule.is_empty())
-    {
-        match record_satisfies_rule(app, collection, id, rule, auth, request).await {
-            Ok(true) => {}
-            // Go loads the record with the rule as a query filter, so the raw
-            // error still distinguishes "row missing" (`sql.ErrNoRows`) from
-            // "row exists but is not deletable" (nil raw data).
-            Ok(false) => {
-                return Err(if record_exists(app, collection, id).await {
-                    ApiError::not_found()
-                } else {
-                    ApiError::not_found_row()
-                });
-            }
-            Err(error) => return Err(ApiError::bad_request(error)),
-        }
-    }
+    // PocketBase's `OnRecordDelete` stage: fires after the local gates and
+    // before the delete rule check. Only the target id is known here (the rule
+    // is evaluated before the row is loaded), so the before/error event carries
+    // that id; it is replaced with the stored row as soon as it is loaded.
+    let hook_actor = record_hooks::actor_from_auth(auth);
+    let hook_context = record_hooks::request_context(auth, request);
+    let mut hook_record =
+        ferrobase_record::Record::with_id(Arc::new(collection.clone()), id.to_owned());
+    record_hooks::trigger_before(
+        app,
+        RecordAction::Delete,
+        &collection.name,
+        hook_record.clone(),
+        hook_actor.clone(),
+        hook_context.clone(),
+    )
+    .await?;
 
-    let statement = record_by_id_select(collection, id).map_err(|error| {
-        tracing::warn!(%error, "load record for delete query build failed");
-        ApiError::internal("Something went wrong while processing your request.")
-    })?;
-    let collection_for_query = Arc::new(collection.clone());
-    let existing = app
-        .db()
-        .with_conn_retry(move |conn| {
-            query_one(
-                conn,
-                &statement.sql,
-                &dbx_bind_values(&statement),
-                &collection_for_query,
-            )
-        })
-        .await;
-    let existing = match existing {
-        Ok(Some(record)) => record,
-        Ok(None) => return Err(ApiError::not_found_row()),
-        Err(error) => {
-            tracing::warn!(%error, "load record for delete failed");
-            return Err(record_fetch_db_error(error));
-        }
-    };
-
-    // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
-    // relation cascade inside one transaction. A batch item already runs in
-    // the batch transaction (and buffers its realtime effects there), so only
-    // a standalone DELETE opens its own scope. A busy/locked failure retries
-    // the whole unit with PocketBase's `execLockRetry` schedule: the failed
-    // scope is rolled back before the backoff, so nothing is half-deleted.
-    let in_scope = app.db().in_transaction_scope();
-    let mut attempt = 0;
-    let outcome = loop {
-        let result = if in_scope {
-            crate::cascade::delete_record(app, collection, &existing).await
-        } else {
-            delete_in_own_transaction(app, collection, &existing).await
-        };
-        match result {
-            Ok(effects) => break Ok(effects),
-            Err(error) => {
-                // A nested batch transaction is retried by the batch owner, so
-                // only a standalone delete owns its retry budget.
-                if !in_scope && error.is_lock_error() && attempt < LOCK_RETRY_MAX_ATTEMPTS {
-                    attempt += 1;
-                    tokio::time::sleep(ferrobase_db::lock_retry_delay(attempt)).await;
-                    continue;
+    let deleted: Result<(), ApiError> = async {
+        if !is_superuser(auth)
+            && let Some(rule) = collection
+                .delete_rule
+                .as_deref()
+                .filter(|rule| !rule.is_empty())
+        {
+            match record_satisfies_rule(app, collection, id, rule, auth, request).await {
+                Ok(true) => {}
+                // Go loads the record with the rule as a query filter, so the raw
+                // error still distinguishes "row missing" (`sql.ErrNoRows`) from
+                // "row exists but is not deletable" (nil raw data).
+                Ok(false) => {
+                    return Err(if record_exists(app, collection, id).await {
+                        ApiError::not_found()
+                    } else {
+                        ApiError::not_found_row()
+                    });
                 }
-                break Err(error);
+                Err(error) => return Err(ApiError::bad_request(error)),
             }
         }
-    };
 
-    let effects = match outcome {
-        Ok(effects) => effects,
+        let statement = record_by_id_select(collection, id).map_err(|error| {
+            tracing::warn!(%error, "load record for delete query build failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+        let collection_for_query = Arc::new(collection.clone());
+        let existing = app
+            .db()
+            .with_conn_retry(move |conn| {
+                query_one(
+                    conn,
+                    &statement.sql,
+                    &dbx_bind_values(&statement),
+                    &collection_for_query,
+                )
+            })
+            .await;
+        let existing = match existing {
+            Ok(Some(record)) => record,
+            Ok(None) => return Err(ApiError::not_found_row()),
+            Err(error) => {
+                tracing::warn!(%error, "load record for delete failed");
+                return Err(record_fetch_db_error(error));
+            }
+        };
+        // From here on the stored row is known, so the success and late error
+        // events see the full record instead of just its id.
+        if let Some(record) = record_hooks::stored_record(collection, &existing) {
+            hook_record = record;
+        }
+
+        // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
+        // relation cascade inside one transaction. A batch item already runs in
+        // the batch transaction (and buffers its realtime effects there), so only
+        // a standalone DELETE opens its own scope. A busy/locked failure retries
+        // the whole unit with PocketBase's `execLockRetry` schedule: the failed
+        // scope is rolled back before the backoff, so nothing is half-deleted.
+        let in_scope = app.db().in_transaction_scope();
+        let mut attempt = 0;
+        let outcome = loop {
+            let result = if in_scope {
+                crate::cascade::delete_record(app, collection, &existing).await
+            } else {
+                delete_in_own_transaction(app, collection, &existing).await
+            };
+            match result {
+                Ok(effects) => break Ok(effects),
+                Err(error) => {
+                    // A nested batch transaction is retried by the batch owner, so
+                    // only a standalone delete owns its retry budget.
+                    if !in_scope && error.is_lock_error() && attempt < LOCK_RETRY_MAX_ATTEMPTS {
+                        attempt += 1;
+                        tokio::time::sleep(ferrobase_db::lock_retry_delay(attempt)).await;
+                        continue;
+                    }
+                    break Err(error);
+                }
+            }
+        };
+
+        let effects = match outcome {
+            Ok(effects) => effects,
+            Err(error) => {
+                // Go maps every delete/cascade error to the same 400 envelope.
+                if error.is_lock_error() {
+                    note_lock_contention();
+                }
+                tracing::warn!(%error, "delete record failed");
+                return Err(ApiError::bad_request(DELETE_FAILED_MESSAGE));
+            }
+        };
+
+        if realtime_effects_active() {
+            // Inside `POST /api/batch` the effects are buffered and only applied
+            // after the batch transaction commits (or dropped on rollback).
+            for effect in effects {
+                dispatch_realtime_effect(app, effect);
+            }
+        } else {
+            for effect in effects {
+                apply_realtime_effect(app, effect).await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match deleted {
+        Ok(()) => {
+            record_hooks::trigger_success(
+                app,
+                RecordAction::Delete,
+                &collection.name,
+                hook_record,
+                hook_actor,
+                hook_context,
+            )
+            .await;
+            Ok(())
+        }
         Err(error) => {
-            // Go maps every delete/cascade error to the same 400 envelope.
-            if error.is_lock_error() {
-                note_lock_contention();
-            }
-            tracing::warn!(%error, "delete record failed");
-            return Err(ApiError::bad_request(DELETE_FAILED_MESSAGE));
-        }
-    };
-
-    if realtime_effects_active() {
-        // Inside `POST /api/batch` the effects are buffered and only applied
-        // after the batch transaction commits (or dropped on rollback).
-        for effect in effects {
-            dispatch_realtime_effect(app, effect);
-        }
-    } else {
-        for effect in effects {
-            apply_realtime_effect(app, effect).await;
+            record_hooks::trigger_error(
+                app,
+                RecordAction::Delete,
+                &collection.name,
+                hook_record,
+                hook_actor,
+                hook_context,
+                error.message.clone(),
+            )
+            .await;
+            Err(error)
         }
     }
-    Ok(())
 }
 
 /// Runs one standalone DELETE inside its own `BEGIN IMMEDIATE` scope.
