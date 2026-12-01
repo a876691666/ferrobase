@@ -70,7 +70,10 @@ Operational rules:
   which ignores everything except `.js`/`.ts`. This is intentional: booting
   without the JS migrations would silently serve a schema that was never
   applied. Port the migrations to compiled Rust (`ferrobase migrate create`) or
-  run PocketBase for that step before switching binaries.
+  run PocketBase for that step before switching binaries. There is no
+  JS→Rust migration runner and none is planned
+  ([ADR 0005](adr/0005-no-js-migrations.md)): JS-migration projects are not
+  adopted as-is.
 
 ## 3. First run and superusers
 

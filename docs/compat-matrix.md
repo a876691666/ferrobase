@@ -19,7 +19,7 @@
 | Admin UI assets (embedded dashboard) | Same dashboard features, routes and API calls | ✅ Ferrobase-branded build: 97 files / 3,042,315 B, **not byte-identical by design**; 23/23 Playwright |
 | CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir` accepted (empty/non-JS), `.js`/`.ts` migrations rejected loudly |
 | TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
-| JS hooks / `pb_hooks` | — | ❌ intentionally removed |
+| JS hooks / `pb_hooks` / JS migrations | — | ❌ intentionally removed; no JS→Rust migration runner planned ([ADR 0005](adr/0005-no-js-migrations.md)) |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
 
 ## 2. Inventory (generated from the Go tree)

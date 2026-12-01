@@ -143,8 +143,13 @@ migrations ran:
   a Rust stub there and never a JavaScript file.
 
 This is deliberate: silently booting without the JS migrations would serve a
-schema that was never applied. Port the migrations to compiled Rust migrations
-(or run PocketBase for that migration step) before switching binaries.
+schema that was never applied.
+
+No JS→Rust migration runner is provided or planned
+([ADR 0005](docs/adr/0005-no-js-migrations.md)). A project whose schema lives
+only in `pb_migrations/*.js` is not adopted as-is: run PocketBase once for that
+migration step, then express the schema as compiled Rust migrations before
+switching binaries.
 
 Because migration bodies live in the binary, `down` only reverts migrations the
 binary knows about. Go system migrations found in a real PocketBase `pb_data`

@@ -1,14 +1,16 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-01  
-**HEAD:** `be23104`  
+**HEAD:** `98f6cc7`  
 **Status:** core non-JS functionality complete; remaining work is release
-engineering, external certification, migration tooling and a small set of
-documented edge differences.
+engineering, external certification and a small set of documented edge
+differences. The JS-migration path is **decided, not open**: no runner, new
+projects only ([ADR 0005](adr/0005-no-js-migrations.md)).
 
 Related evidence:
 
 - [Audit scoreboard](audit/after.md)
+- [ADR 0005 — no JS migrations, no runner](adr/0005-no-js-migrations.md)
 - [Query fuzz semantic report](audit/query-fuzz-semantic.md)
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
@@ -80,28 +82,7 @@ smoke test.
 **Done when:** each integration has a dated, reproducible test against a real
 vendor, including at least one failure path.
 
-### P0.4 Decide and implement the JS-migration path
-
-**Status:** `.js`/`.ts` migrations are refused loudly; no replacement tool  
-**Owner:** migration / product decision
-
-Existing PocketBase projects usually contain `pb_migrations/*.js`. Today
-Ferrobase refuses to boot rather than silently skipping them. Choose one:
-
-- [ ] **Option A — new projects only:** document that Ferrobase cannot adopt a
-      JS-migration project; no code change.
-- [ ] **Option B — one-time runner:** provide a tool that runs PocketBase once,
-      exports the resulting schema, and tells the user which migrations were
-      applied.
-- [ ] **Option C — port/assist:** generate a Rust/DDL migration skeleton from
-      the applied JS history and require manual review.
-- [ ] Add the chosen behavior to [production.md](production.md) and the dashboard
-      docs page.
-
-**Done when:** a user with a stock `pb_migrations/` directory has a documented,
-tested path forward.
-
-### P0.5 Security review, soak and disaster recovery
+### P0.4 Security review, soak and disaster recovery
 
 **Status:** functional tests and differential fuzzing only  
 **Owner:** security / ops
@@ -118,7 +99,7 @@ tested path forward.
 **Done when:** findings are triaged, no open high/critical issue remains, and a
 restore drill has a dated record.
 
-### P0.6 Complete the Rust dependency license bundle
+### P0.5 Complete the Rust dependency license bundle
 
 **Status:** PocketBase, dashboard and bundled frontend libraries covered  
 **Owner:** release / legal
@@ -133,7 +114,7 @@ restore drill has a dated record.
 **Done when:** a formal distribution contains the complete Rust dependency
 notice bundle.
 
-### P0.7 Resolve the SDK package name
+### P0.6 Resolve the SDK package name
 
 **Status:** dashboard examples use `ferrobase`; the package is not published  
 **Owner:** SDK / docs
@@ -171,7 +152,10 @@ These are either explicitly excluded by the product decision or not required for
 the current single-node BaaS target:
 
 - JavaScript hooks, JSVM and `pb_hooks/*.js`.
-- JavaScript migration execution.
+- JavaScript migration execution **and any JS→Rust migration runner or port
+  tool**. Decided 2026-12-01: new projects only, no tool
+  ([ADR 0005](adr/0005-no-js-migrations.md)). Existing JS-migration projects
+  run PocketBase once and port the schema to compiled Rust migrations.
 - `--automigrate`, `migrate collections`, `history-sync` and Go migration rollback.
 - `update` online self-update (replace the binary instead).
 - Installer auto-opening a browser URL (installer row and `.notify/` are implemented).
@@ -184,23 +168,22 @@ the current single-node BaaS target:
 
 ## Open product decisions
 
-1. **JS migration policy**: new projects only, one-time PocketBase runner, or
-   assisted port? This is the biggest adoption blocker for existing PocketBase
-   users.
-2. **SDK identity**: publish `ferrobase`, or keep `pocketbase` imports until a
+1. **SDK identity**: publish `ferrobase`, or keep `pocketbase` imports until a
    real package exists.
-3. **Windows**: in scope or not?
-4. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
+2. **Windows**: in scope or not?
+3. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
    “valid/restorable and normal ZIP byte-identical” sufficient?
+
+*(The JS-migration policy is no longer open: new projects only, no runner — see
+[ADR 0005](adr/0005-no-js-migrations.md).)*
 
 ---
 
 ## Suggested order
 
 1. Docker + release archives (P0.1, P0.2).
-2. SDK package/name (P0.7).
+2. SDK package/name (P0.6).
 3. Real ACME/OAuth/SMTP/S3 certification (P0.3).
-4. JS migration decision/tool (P0.4).
-5. Security review, soak and restore drill (P0.5).
-6. Rust dependency license bundle (P0.6).
-7. P1 items as needed; leave P2 excluded unless the product scope changes.
+4. Security review, soak and restore drill (P0.4).
+5. Rust dependency license bundle (P0.5).
+6. P1 items as needed; leave P2 excluded unless the product scope changes.

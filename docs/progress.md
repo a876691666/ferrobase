@@ -2,6 +2,22 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — JS migration decided: not doing
+
+- Product decision recorded in [ADR 0005](adr/0005-no-js-migrations.md):
+  Ferrobase ships no JavaScript migration execution **and no JS→Rust migration
+  runner or port tool**; only new projects are adopted as-is. A project whose
+  schema lives only in `pb_migrations/*.js` runs PocketBase once for that step,
+  then keeps the schema as compiled Rust migrations.
+- No code change was needed: the CLI already fails with exit 1 and names every
+  offending file (`crates/ferrobase-cli/src/migrate.rs`, covered by
+  `crates/ferrobase-cli/tests/ops_compat_cli.rs`). This closes the open item as
+  a documentation/product-scope decision.
+- Updated [todo.md](todo.md) (dropped from the P0 required list, spelled out as
+  an explicit P2 exclusion, open-decisions list reduced), README,
+  [production.md](production.md) and the generated site (homepage bullet,
+  how-to-use, rust-migrations and going-to-production pages).
+
 ## 2026-12-01 — Restore stages before quiescing (REPORT.md B1/B2)
 
 - B1 (HIGH, availability): a failed S3 download during
