@@ -43,7 +43,7 @@ ACME, backups), **internal** (not observable by clients).
 | 3 | Schema / collections / records | `core/*_model.go`, `collection_query.go`, `record_query*.go`, `collection_record_table_sync.go`; `ozzo-validation v4.4.1`; 88 `On*` hooks | `ferrobase-schema`, `ferrobase-core/{collections,system,view_fields}`, `ferrobase-api/{records,collections,cascade,view_query}` | **CR** | wire / data | 88 hooks → 2 wired; validation parity asserted, not fully proven |
 | 4 | Auth / JWT / crypto / password / OTP / OAuth2 / rate limit | `core/record_tokens.go`, `record_model_auth.go`, `mfa_model.go`, `otp_model.go`; `tools/security/*`; `tools/auth/*`; `golang-jwt/jwt/v5`, `x/crypto` | `ferrobase-auth`, `ferrobase-api/{auth,oauth2,mfa,otp,rate_limit}`, `ferrobase-core/crypto`; `jsonwebtoken 12.0.0`, `bcrypt 0.19.3`, `aes-gcm 0.10.3`, `totp-rs 6.0.0`, `reqwest 0.12.28` | **DR + CR** | wire | JWT string not byte-identical; TOTP is a Ferrobase extension |
 | 5 | Files / S3 / thumbnails / MIME | `tools/filesystem/*`, `apis/file.go`; `imaging v1.6.2`, `x/image`, `mimetype v1.4.16` | `ferrobase-files` (storage, S3, object store, thumbs, codecs, deflate, MIME), `ferrobase-api/files.rs`; `image 0.25.10`, `infer 0.22.0`, `mime_guess 2.0.5`, `reqwest` | **CR + DR** | wire / data / ops | MIME signature DB differs; thumbnail byte identity is Go/arch-bound |
-| 6 | Realtime SSE / broker | `apis/realtime.go`, `tools/subscriptions/*` | `ferrobase-realtime`, `ferrobase-api/realtime.rs`; `tokio` channels | **CR** | wire | Slow-client policy drops where PB blocks |
+| 6 | Realtime SSE / broker | `apis/realtime.go`, `tools/subscriptions/*` | `ferrobase-realtime`, `ferrobase-api/realtime.rs`; `tokio` channels | **CR** | wire | Slow-client default now blocks like PB (drop is opt-in) |
 | 7 | Mail / SMTP / templates | `tools/mailer/*`, `mails/*`, `tools/template/*`; `mailyak/v3`, `x/net` | `ferrobase-jobs/mailer/*`, `ferrobase-api/{mail_templates,record_mails,email_api}`; `lettre 0.11.24` for SMTP primitives | **CR** | wire / ops | Hand-built MIME; no general template engine |
 | 8 | Cron / backups / ZIP / logs / settings | `tools/cron/*`, `core/backup*.go`, `tools/archive/*`, `tools/logger/*`, `core/settings_model.go` | `ferrobase-jobs/{cron,backup,logs}`, `ferrobase-core/{cron,backup,restore,settings,store}`, `ferrobase-api/{ops,logs,settings,request_log}`; `zip`, `crc32fast`, `md-5`, `chrono-tz` | **CR** | data / ops | No notify watcher; console log format differs |
 | 9 | TLS / ACME / HTTP middleware / CORS / limits | `apis/serve.go`, `apis/middlewares*.go`; Go `net/http`, `x/crypto/acme/autocert` | `ferrobase-cli/{tls,main}`, `ferrobase-api/{router,body_limit,rate_limit,connection,request_log}`; `axum`, `axum-server`, `rustls`, `rustls-acme`, `rcgen`, `tower-http` | **DR + CR** | wire / ops | ACME cache format; streamed 413 behaviour |
@@ -82,10 +82,11 @@ ACME, backups), **internal** (not observable by clients).
    `on_terminate` (`crates/ferrobase-core/src/app.rs`). A plugin can compile
    against a hook that never runs. This must be fixed before advertising a
    public plugin API, or the variants must be removed.
-2. **No notify watcher.**
+2. **Notify watcher (resolved by T09).**
    PocketBase watches `<dataDir>/.notify/` and reloads settings/collections
-   when another process writes them. Ferrobase creates the directory for
-   filesystem parity but never watches it. Out-of-band CLI changes are not
+   when another process writes them. Ferrobase now watches the same directory
+   with the `notify` crate and writes the matching marker files from
+   `save_settings`/collection saves, so out-of-band CLI/API changes are
    hot-reloaded.
 3. **SQLite operating profile differs.**
    Missing `journal_size_limit(200000000)`, `cache_size(-32000)` and
@@ -104,9 +105,14 @@ ACME, backups), **internal** (not observable by clients).
 5. **ACME cache format.** Both use `<dataDir>/.autocert_cache`, but the
    `rustls-acme` directory format is not Go `autocert.DirCache`. Switching
    binaries may force re-issuance.
-6. **Realtime slow clients.** PocketBase's channel is unbuffered/blocking;
-   Ferrobase uses a bounded 64-slot channel with drop-by-default. Messages can
-   be lost under backpressure where PocketBase would stall.
+6. **Realtime slow clients — resolved (T13).** PocketBase's channel is
+   unbuffered/blocking; Ferrobase now defaults to the same
+   blocking/backpressure delivery (no deadline, no silent drop). The previous
+   bounded/drop policy remains an explicit opt-in
+   (`Broker::with_policy(SlowClientPolicy::Drop)`), and an optional wait
+   deadline (`Broker::with_wait_timeout`) bounds the stall for operators who
+   need it. Deliberate deviations (64-slot burst buffer, concurrent per-client
+   fan-out) are documented in `crates/ferrobase-realtime/src/broker.rs`.
 7. **Filter parser diagnostics.** Semantics are covered; exact error text and
    positions are not. `:upper` and `:excerpt` are accepted Ferrobase
    extensions that PocketBase rejects.

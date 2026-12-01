@@ -18,11 +18,11 @@ its docs claim matches the code.
 | [T06c](T06c-migrate-schema-sync-ddl-to-dbx.md) | dbx | todo | T05 |
 | [T07](T07-freeze-and-re-export-the-public-dbx-api.md) | dbx | todo | T03, T04, T05 |
 | [T08](T08-wire-or-remove-declared-record-hooks.md) | runtime | todo | T06a, T07 |
-| [T09](T09-add-notify-watcher-for-cross-process-reload.md) | runtime | in progress | — |
+| [T09](T09-add-notify-watcher-for-cross-process-reload.md) | runtime | done | — |
 | [T10](T10-match-pocketbase-sqlite-operating-profile.md) | runtime | in progress (db layer) | — |
 | [T11](T11-align-mime-detection-with-pocketbase.md) | runtime | in progress | — |
 | [T12](T12-acme-cache-compatibility-with-go-autocert.md) | runtime | in progress | — |
-| [T13](T13-make-realtime-slow-client-behavior-strict-pb-by-default.md) | runtime | in progress | — |
+| [T13](T13-make-realtime-slow-client-behavior-strict-pb-by-default.md) | runtime | done | — |
 | [T14](T14-align-console-log-output-with-pocketbase.md) | runtime | todo | — |
 | [T15](T15-final-docs-parity-map-and-full-validation.md) | Docs | todo | all |
 
