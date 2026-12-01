@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::{StatusCode, header};
-use ferrobase_api::server::{RouteAuth, ServeError, ServeEvent, ServerBuilder};
+use ferrobase_api::server::{RouteAuth, ServeError, ServeEvent, ServeTls, ServerBuilder};
 use ferrobase_core::{App, Config};
 use tokio::sync::{Notify, oneshot};
 
@@ -369,4 +369,44 @@ async fn listener_factory_error_is_typed_and_terminates() {
 
     assert!(matches!(result, Err(ServeError::ListenerFactory(_))));
     assert_eq!(terminated.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_with_listener_runs_tls_on_serve_and_returns_router() {
+    let app = test_app("prepare-tls").await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+
+    let mut builder = ServerBuilder::new(Arc::clone(&app));
+    builder.tls(ServeTls::Acme {
+        domains: vec!["example.test".to_owned()],
+    });
+    builder.on_serve(move |event: &mut ServeEvent<'_>| {
+        assert_eq!(event.local_addr(), Some(addr));
+        assert!(matches!(
+            event.tls,
+            Some(ServeTls::Acme { domains }) if domains == &["example.test".to_owned()]
+        ));
+        event
+            .routes
+            .get("/custom/prepared-tls", || async { "prepared" });
+        Ok(())
+    });
+
+    let (router, request_log, listener) = builder
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare listener");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let response = reqwest::get(format!("http://{addr}/custom/prepared-tls"))
+        .await
+        .expect("request prepared router");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.expect("body"), "prepared");
+
+    server.abort();
+    request_log.shutdown().await;
+    app.terminate().await;
 }

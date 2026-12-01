@@ -261,6 +261,71 @@ impl crate::server::ServerBuilder {
         result.map_err(ServeError::Server)
     }
 
+    /// Prepares a router for a caller-owned listener without accepting.
+    ///
+    /// This is the TLS/embedder counterpart of [`Self::serve`]: the caller
+    /// binds the listener (TLS or plain), then this method reserves built-in
+    /// routes, runs `OnServe` with the real address and optional
+    /// [`ServeTls`] metadata, validates the final route table and freezes the
+    /// router. The returned listener still needs `accept`/`serve`; it is
+    /// returned already set to non-blocking so it can be passed to
+    /// `axum_server::from_tcp` or a Tokio listener.
+    ///
+    /// Any failure tears the app down exactly like [`Self::serve`].
+    pub async fn prepare_with_listener(
+        mut self,
+        listener: std::net::TcpListener,
+    ) -> Result<
+        (
+            axum::Router,
+            crate::request_log::RequestLogState,
+            std::net::TcpListener,
+        ),
+        ServeError,
+    > {
+        super::reserve_builtin_routes(&mut self.routes);
+        if let Err(error) = self.routes.validate() {
+            Self::teardown(self.app.as_ref(), None).await;
+            return Err(ServeError::Build(error));
+        }
+        if let Err(error) = self.fire_hooks(&listener) {
+            drop(listener);
+            Self::teardown(self.app.as_ref(), None).await;
+            return Err(error);
+        }
+        if let Err(error) = self.routes.validate() {
+            drop(listener);
+            Self::teardown(self.app.as_ref(), None).await;
+            return Err(ServeError::Build(error));
+        }
+
+        let app = Arc::clone(&self.app);
+        let routes = std::mem::take(&mut self.routes);
+        let built = match crate::router::build_router(&app, Some(routes)) {
+            Ok(router) => router,
+            Err(error) => {
+                drop(listener);
+                Self::teardown(self.app.as_ref(), None).await;
+                return Err(ServeError::Build(error));
+            }
+        };
+        let (router, request_log) = crate::router::freeze_router(app, built, self.flush_interval);
+
+        if let Err(error) = listener.local_addr() {
+            drop(listener);
+            request_log.shutdown().await;
+            Self::teardown(self.app.as_ref(), None).await;
+            return Err(ServeError::Listener(error));
+        }
+        if let Err(error) = listener.set_nonblocking(true) {
+            drop(listener);
+            request_log.shutdown().await;
+            Self::teardown(self.app.as_ref(), None).await;
+            return Err(ServeError::Listener(error));
+        }
+        Ok((router, request_log, listener))
+    }
+
     /// Binds using the listener factory, explicit address, or app config.
     fn bind(&mut self) -> Result<std::net::TcpListener, ServeError> {
         if let Some(factory) = self.listener_factory.take() {

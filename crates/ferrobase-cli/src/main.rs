@@ -554,9 +554,36 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
             Ok(())
         }
         Some(plan) => {
-            let (router, request_log) =
-                builder.build_with_request_log(ferrobase_api::request_log::LOG_FLUSH_INTERVAL)?;
-            run_until_shutdown(&app, &request_log, http_addr, &data_dir, Some(plan), router).await
+            // The HTTPS path now uses the same prepare/OnServe/freeze order as
+            // plain HTTP. The caller owns the bound listener because TLS
+            // termination happens after `prepare_with_listener`.
+            let (tls_meta, certificate) = match &plan.certificate {
+                tls::CertificatePlan::Local { hosts } => {
+                    let certificate = tls::ensure_local_certificate(&data_dir, hosts)?;
+                    (
+                        ferrobase_api::server::ServeTls::Local {
+                            cert_path: certificate.cert_path.clone(),
+                            key_path: certificate.key_path.clone(),
+                        },
+                        Some(certificate),
+                    )
+                }
+                tls::CertificatePlan::Acme { domains } => (
+                    ferrobase_api::server::ServeTls::Acme {
+                        domains: domains.clone(),
+                    },
+                    None,
+                ),
+            };
+            builder.tls(tls_meta);
+            let listener = std::net::TcpListener::bind(plan.https_addr).map_err(|error| {
+                anyhow::anyhow!("failed to listen on https {}: {error}", plan.https_addr)
+            })?;
+            listener.set_nonblocking(true)?;
+            let (router, request_log, listener) = builder.prepare_with_listener(listener).await?;
+            let result = serve_tls(plan, certificate, &data_dir, router, listener).await;
+            teardown(&app, &request_log).await;
+            result
         }
     }
 }
@@ -570,24 +597,23 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
 /// [`teardown`] runs before it is returned, so a bind failure still fires the
 /// lifecycle hooks. Request logs are flushed before the app teardown, matching
 /// PocketBase's `OnBootstrapClear` -> `ClearBootstrap` order.
+#[cfg(test)]
 async fn run_until_shutdown(
     app: &App,
     request_log: &ferrobase_api::request_log::RequestLogState,
     http_addr: SocketAddr,
     data_dir: &std::path::Path,
-    tls_plan: Option<tls::TlsPlan>,
     router: axum::Router,
 ) -> anyhow::Result<()> {
-    let result = match tls_plan {
-        Some(plan) => serve_tls(plan, data_dir, router).await,
-        None => serve_http(http_addr, router).await,
-    };
+    let _ = data_dir;
+    let result = serve_http(http_addr, router).await;
 
     teardown(app, request_log).await;
     result
 }
 
 /// Runs the plain HTTP listener until a shutdown signal or a server error.
+#[cfg(test)]
 async fn serve_http(http_addr: SocketAddr, router: axum::Router) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -631,22 +657,23 @@ async fn teardown(app: &App, request_log: &ferrobase_api::request_log::RequestLo
 /// `net.Listen` error path.
 async fn serve_tls(
     plan: tls::TlsPlan,
+    certificate: Option<tls::LocalCertificate>,
     data_dir: &std::path::Path,
     router: axum::Router,
+    listener: std::net::TcpListener,
 ) -> anyhow::Result<()> {
     tls::install_crypto_provider();
 
     let router = tls::with_www_redirects(router, plan.www_redirects.clone());
     let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
-
-    let listener = std::net::TcpListener::bind(plan.https_addr)
-        .map_err(|err| anyhow::anyhow!("failed to listen on https {}: {err}", plan.https_addr))?;
-    listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
 
     match &plan.certificate {
         tls::CertificatePlan::Local { hosts } => {
-            let certificate = tls::ensure_local_certificate(data_dir, hosts)?;
+            let certificate = match certificate {
+                Some(certificate) => certificate,
+                None => tls::ensure_local_certificate(data_dir, hosts)?,
+            };
             let config = tls::local_server_config(&certificate)?;
             tracing::info!(
                 address = %plan.base_url,
@@ -1794,7 +1821,7 @@ mod tests {
         // is the production situation that made `try_unwrap` fail.
         let extra_holder = Arc::clone(&app);
 
-        let result = run_until_shutdown(&app, &request_log, busy_addr, &dir, None, router).await;
+        let result = run_until_shutdown(&app, &request_log, busy_addr, &dir, router).await;
 
         assert!(result.is_err(), "a busy port must fail the serve command");
         assert_eq!(terminated.load(Ordering::SeqCst), 1);
