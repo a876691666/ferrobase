@@ -187,6 +187,54 @@ impl RecordEvent {
     }
 }
 
+/// Event fired around an API record request, before the handler runs its
+/// body parsing / query / row load.
+///
+/// This is PocketBase's API-layer request hook family
+/// (`OnRecordCreateRequest`, `OnRecordUpdateRequest`, `OnRecordDeleteRequest`,
+/// `OnRecordsListRequest`, `OnRecordViewRequest`), distinct from the model
+/// lifecycle events ([`RecordEvent`] / [`RecordErrorEvent`]) that fire inside
+/// the shared record pipeline. The slot that fired identifies the operation.
+///
+/// `record` is `None` for a list request and for a create request (no row
+/// exists yet); for update/delete/view it carries the target id when the path
+/// was already parsed. `collection` is the resolved collection the request
+/// addressed and `context` is built from the HTTP request metadata. A handler
+/// error aborts the request before any body is parsed, query executed or row
+/// loaded; the API maps it to PocketBase's generic `500` envelope.
+#[derive(Debug, Clone)]
+pub struct RecordRequestEvent {
+    /// The resolved collection the request addressed.
+    pub collection: Collection,
+    /// Known target record, or `None` when no row is identified yet.
+    pub record: Option<Record>,
+    /// Authenticated actor, `None` for an anonymous caller.
+    pub actor: Option<Actor>,
+    /// Request metadata (method, context, headers, submitted body).
+    pub context: RequestContext,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl RecordRequestEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(
+        collection: Collection,
+        record: Option<Record>,
+        actor: Option<Actor>,
+        context: RequestContext,
+    ) -> Self {
+        Self {
+            collection,
+            record,
+            actor,
+            context,
+            at: Utc::now(),
+        }
+    }
+}
+
 /// Event fired after a record save/delete failed.
 ///
 /// `error` is the already-prepared API error message. The record is the value
@@ -529,6 +577,30 @@ mod tests {
         assert_eq!(event.action, RecordAction::Create);
         assert_eq!(event.actor, Some(Actor::superuser()));
         assert_eq!(event.context, context);
+    }
+
+    #[test]
+    fn record_request_event_carries_collection_actor_and_context() {
+        let mut collection = Collection::new_base("posts");
+        collection.add_field(Field::text("title"));
+        let mut record = Record::new(Arc::new(collection.clone()));
+        record.set_id("post1");
+        let context = RequestContext::new("PATCH", "/api/collections/posts/records/post1");
+        let event = RecordRequestEvent::new(
+            collection.clone(),
+            Some(record),
+            Some(Actor::superuser()),
+            context.clone(),
+        );
+
+        assert_eq!(event.collection.name, "posts");
+        assert_eq!(
+            event.record.as_ref().map(|record| record.id()),
+            Some("post1")
+        );
+        assert_eq!(event.actor, Some(Actor::superuser()));
+        assert_eq!(event.context.method, "PATCH");
+        assert_eq!(event.context.path, "/api/collections/posts/records/post1");
     }
 
     #[test]

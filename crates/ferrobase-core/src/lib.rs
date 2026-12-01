@@ -36,7 +36,7 @@ pub use error::{Error, Result};
 pub use events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, FileRef, MailerEvent,
     RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RecordAction,
-    RecordErrorEvent, RecordEvent, SettingsEvent, SettingsReloadSource,
+    RecordErrorEvent, RecordEvent, RecordRequestEvent, SettingsEvent, SettingsReloadSource,
 };
 pub use hooks::{Handler, Hook};
 pub use restore::{RestartHandler, RestoreOutcome};

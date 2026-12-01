@@ -22,18 +22,20 @@ pub use ferrobase_filter::Expr;
 /// core now actually triggers, plus the mailer/file/realtime kinds
 /// (`MailerSend`, `FileDownload`, `FileToken`, `RealtimeConnect`,
 /// `RealtimeSubscribe`, `RealtimeMessageSend`) wired through the same lifecycle
-/// slots. The variants are additive, but the contract version is bumped because
-/// a plugin may want to assert the new events exist.
+/// slots, and the API request kinds (`RecordCreateRequest`,
+/// `RecordUpdateRequest`, `RecordDeleteRequest`, `RecordsListRequest`,
+/// `RecordViewRequest`). The variants are additive, but the contract version is
+/// bumped because a plugin may want to assert the new events exist.
 pub const ABI_VERSION: u32 = 3;
 
 /// The lifecycle points a plugin can observe.
 ///
-/// Only hooks that are actually triggered are listed. List-query and request
-/// hooks (`OnRecordsListQuery`, `OnRecordCreateRequest`, ...) stay absent:
-/// Ferrobase has no JavaScript runtime and does not emulate `pb_hooks` request
-/// interception, so exposing those variants would compile a plugin against a
-/// hook that never fires. The enum is deliberately non-exhaustive so new,
-/// implemented events can be added without breaking downstream matches.
+/// Only hooks that are actually triggered are listed. The record model hooks
+/// (`RecordCreate`, ...) and the API request hooks (`RecordCreateRequest`,
+/// `RecordsListRequest`, ...) are distinct layers: the first fire inside the
+/// shared record pipeline, the second at the start of the HTTP record handlers.
+/// The enum is deliberately non-exhaustive so new, implemented events can be
+/// added without breaking downstream matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum HookKind {
@@ -72,6 +74,23 @@ pub enum HookKind {
     /// Fired around a record delete through the Rust `RecordService`
     /// (`on_record_delete*`).
     RecordDelete,
+    /// Fired at the start of an HTTP record create request, before the body is
+    /// parsed (`on_record_create_request`, PocketBase's
+    /// `OnRecordCreateRequest`).
+    RecordCreateRequest,
+    /// Fired at the start of an HTTP record update request, before the body is
+    /// parsed (`on_record_update_request`, PocketBase's
+    /// `OnRecordUpdateRequest`).
+    RecordUpdateRequest,
+    /// Fired at the start of an HTTP record delete request
+    /// (`on_record_delete_request`, PocketBase's `OnRecordDeleteRequest`).
+    RecordDeleteRequest,
+    /// Fired at the start of an HTTP records list request
+    /// (`on_records_list_request`, PocketBase's `OnRecordsListRequest`).
+    RecordsListRequest,
+    /// Fired at the start of an HTTP record view request
+    /// (`on_record_view_request`, PocketBase's `OnRecordViewRequest`).
+    RecordViewRequest,
     /// Fired before an outgoing mail message reaches the transport
     /// (`on_mailer_send`, PocketBase's `OnMailerSend`).
     MailerSend,
@@ -121,6 +140,26 @@ mod tests {
         assert_eq!(format!("{:?}", HookKind::RecordCreate), "RecordCreate");
         assert_eq!(format!("{:?}", HookKind::RecordUpdate), "RecordUpdate");
         assert_eq!(format!("{:?}", HookKind::RecordDelete), "RecordDelete");
+        assert_eq!(
+            format!("{:?}", HookKind::RecordCreateRequest),
+            "RecordCreateRequest"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RecordUpdateRequest),
+            "RecordUpdateRequest"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RecordDeleteRequest),
+            "RecordDeleteRequest"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RecordsListRequest),
+            "RecordsListRequest"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RecordViewRequest),
+            "RecordViewRequest"
+        );
         assert_eq!(format!("{:?}", HookKind::MailerSend), "MailerSend");
         assert_eq!(format!("{:?}", HookKind::FileDownload), "FileDownload");
         assert_eq!(format!("{:?}", HookKind::FileToken), "FileToken");
@@ -171,6 +210,11 @@ mod tests {
             HookKind::RecordCreate,
             HookKind::RecordUpdate,
             HookKind::RecordDelete,
+            HookKind::RecordCreateRequest,
+            HookKind::RecordUpdateRequest,
+            HookKind::RecordDeleteRequest,
+            HookKind::RecordsListRequest,
+            HookKind::RecordViewRequest,
             HookKind::MailerSend,
             HookKind::FileDownload,
             HookKind::FileToken,

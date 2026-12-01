@@ -17,6 +17,7 @@ use ferrobase_dbx::{
 use ferrobase_filter::{
     FilterError, RelationConstraint, RelationJoin, quote_identifier as quote_order_identifier,
 };
+use ferrobase_record::Record;
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 #[cfg(test)]
 use ferrobase_schema::quote_identifier;
@@ -281,13 +282,28 @@ async fn list(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // PocketBase's `OnRecordsListRequest` stage: the collection and auth are
+    // resolved, but no query parameter was parsed and no row was loaded. A
+    // handler error aborts the request with the generic 500 envelope.
+    if let Err(error) = record_hooks::trigger_request(
+        &app,
+        record_hooks::RequestAction::List,
+        &collection,
+        || None,
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
     if let Err(error) = require_rule(&collection, collection.list_rule.as_deref(), auth.as_ref()) {
         return error.into_response();
     }
 
     let query = request.uri().query().unwrap_or_default();
     let params = query_pairs(query);
-    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     // Go's `search.Provider.Parse` uses `strconv.ParseBool` for `skipTotal`;
     // anything else (`maybe`, `2`, `-1`, ...) fails the whole list request.
     let skip_total = match go_parse_bool(param(&params, "skipTotal")) {
@@ -537,11 +553,26 @@ async fn view(
     request: Request,
 ) -> Response {
     let auth = auth_context(&request);
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // PocketBase's `OnRecordViewRequest` stage: the collection and auth are
+    // resolved, but the row has not been loaded. The event carries the target
+    // id; a handler error aborts with the generic 500 envelope.
+    if let Err(error) = record_hooks::trigger_request(
+        &app,
+        record_hooks::RequestAction::View,
+        &collection,
+        || Some(Record::with_id(Arc::clone(&collection), id.clone())),
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
     if collection.view_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
     }
 
-    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let expand_spec = query_param(&request, "expand");
     let fields_spec = query_param(&request, "fields");
     let (rule_sql, rule_params) = if is_superuser(auth.as_ref()) {
@@ -643,6 +674,21 @@ async fn create(
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // PocketBase's `OnRecordCreateRequest` stage: collection and auth are
+    // resolved, but the body has not been parsed and no row exists. A handler
+    // error aborts before parsing or writing with the generic 500 envelope.
+    if let Err(error) = record_hooks::trigger_request(
+        &app,
+        record_hooks::RequestAction::Create,
+        &collection,
+        || Some(Record::new(Arc::clone(&collection))),
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
     // Go's `recordCreate` calls `e.RequestInfo()` (which binds and therefore
     // parses the request body) before the nil-rule gate and before the form is
     // loaded. A malformed body is consequently a generic 400 even for guests
@@ -943,6 +989,21 @@ async fn update(
     let expand_spec = query_param(&request, "expand");
     let superuser = is_superuser(auth.as_ref());
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // PocketBase's `OnRecordUpdateRequest` stage: collection, auth and the
+    // target id are known, but the body has not been parsed and the row has not
+    // been loaded. A handler error aborts with the generic 500 envelope.
+    if let Err(error) = record_hooks::trigger_request(
+        &app,
+        record_hooks::RequestAction::Update,
+        &collection,
+        || Some(Record::with_id(Arc::clone(&collection), id.clone())),
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
     // Go's `recordUpdate` resolves `e.RequestInfo()` (body parse) before the
     // nil update-rule gate, so malformed bodies win over the 403.
     let (raw, uploads) = match read_record_body(request, &collection).await {
@@ -1900,11 +1961,25 @@ async fn delete(
         return ApiError::bad_request("Unsupported collection type.").into_response();
     }
     let auth = auth_context(&request);
+    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
+    // PocketBase's `OnRecordDeleteRequest` stage: collection, auth and the
+    // target id are known, but the row has not been loaded. A handler error
+    // aborts before the delete pipeline runs and maps to the generic 500.
+    if let Err(error) = record_hooks::trigger_request(
+        &app,
+        record_hooks::RequestAction::Delete,
+        &collection,
+        || Some(Record::with_id(Arc::clone(&collection), id.clone())),
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await
+    {
+        return error.into_response();
+    }
     if collection.delete_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
     }
-
-    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
 
     match delete_record_with_rules(&app, &collection, &id, auth.as_ref(), Some(&request_info)).await
     {

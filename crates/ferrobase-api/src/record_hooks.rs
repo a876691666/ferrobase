@@ -47,7 +47,9 @@
 
 use std::sync::Arc;
 
-use ferrobase_core::{App, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent};
+use ferrobase_core::{
+    App, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent, RecordRequestEvent,
+};
 use ferrobase_record::{Actor, Record, RequestContext};
 use ferrobase_schema::Collection;
 use serde_json::{Map, Value};
@@ -244,5 +246,69 @@ pub(crate) async fn trigger_error(
     let mut event = RecordErrorEvent::new(record, actor, context, action, message);
     if let Err(error) = hook.trigger_tagged(collection, &mut event).await {
         tracing::warn!(%error, ?action, collection, "record error hook failed");
+    }
+}
+
+/// The API-layer record request hooks.
+///
+/// These are PocketBase's `OnRecord*Request` / `OnRecordsListRequest` events.
+/// They fire at the start of the HTTP record handlers, before body parsing,
+/// query parsing or row loading, and are independent from the model lifecycle
+/// [`RecordAction`] hooks above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestAction {
+    /// `POST /api/collections/{collection}/records`.
+    Create,
+    /// `PATCH /api/collections/{collection}/records/{id}`.
+    Update,
+    /// `DELETE /api/collections/{collection}/records/{id}`.
+    Delete,
+    /// `GET /api/collections/{collection}/records`.
+    List,
+    /// `GET /api/collections/{collection}/records/{id}`.
+    View,
+}
+
+pub(crate) fn request_hook(app: &App, action: RequestAction) -> &AsyncHook<RecordRequestEvent> {
+    let hooks = app.hooks();
+    match action {
+        RequestAction::Create => &hooks.on_record_create_request,
+        RequestAction::Update => &hooks.on_record_update_request,
+        RequestAction::Delete => &hooks.on_record_delete_request,
+        RequestAction::List => &hooks.on_records_list_request,
+        RequestAction::View => &hooks.on_record_view_request,
+    }
+}
+
+/// Triggers an API request hook before the handler parses or loads anything.
+///
+/// The record payload is built lazily, so the no-handler path keeps its exact
+/// pre-hook cost. A handler error aborts the request: the caller turns it into
+/// PocketBase's generic `500` envelope without parsing the body, running the
+/// query or loading the row.
+pub(crate) async fn trigger_request(
+    app: &App,
+    action: RequestAction,
+    collection: &Collection,
+    record: impl FnOnce() -> Option<Record>,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> Result<(), ApiError> {
+    let hook = request_hook(app, action);
+    if hook.is_empty() {
+        return Ok(());
+    }
+    let mut event = RecordRequestEvent::new(
+        collection.clone(),
+        record(),
+        actor_from_auth(auth),
+        request_context(auth, request),
+    );
+    match hook.trigger_tagged(&collection.name, &mut event).await {
+        Ok(()) => Ok(()),
+        Err(hook_error) => {
+            tracing::warn!(%hook_error, ?action, collection = %collection.name, "record request hook failed");
+            Err(ApiError::internal(GENERIC_INTERNAL_ERROR))
+        }
     }
 }

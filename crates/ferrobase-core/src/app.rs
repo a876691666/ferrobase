@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, MailerEvent,
     RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RecordErrorEvent,
-    RecordEvent, SettingsEvent, SettingsReloadSource,
+    RecordEvent, RecordRequestEvent, SettingsEvent, SettingsReloadSource,
 };
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
@@ -190,6 +190,42 @@ pub struct AppHooks {
     /// Runs after a record delete failed (see
     /// [`AppHooks::on_record_create_error`]).
     pub on_record_delete_error: AsyncHook<RecordErrorEvent>,
+    /// Runs at the start of an HTTP `POST /api/collections/{collection}/records`
+    /// request, before the request body is parsed.
+    ///
+    /// This is PocketBase's `OnRecordCreateRequest` API-layer hook, distinct
+    /// from the model-stage [`AppHooks::on_record_create`]. The collection is
+    /// resolved and the event carries it with the actor and request context; no
+    /// record exists yet. A handler error aborts the request with the generic
+    /// `500` envelope before any body parsing or write happens.
+    pub on_record_create_request: AsyncHook<RecordRequestEvent>,
+    /// Runs at the start of an HTTP record update request, before the body is
+    /// parsed.
+    ///
+    /// PocketBase's `OnRecordUpdateRequest`. The event carries the resolved
+    /// collection, the target id and the request metadata. A handler error
+    /// aborts before parsing, rule evaluation or the pipeline call.
+    pub on_record_update_request: AsyncHook<RecordRequestEvent>,
+    /// Runs at the start of an HTTP record delete request.
+    ///
+    /// PocketBase's `OnRecordDeleteRequest`. The event carries the resolved
+    /// collection, the target id and the request metadata. A handler error
+    /// aborts before the pipeline loads or deletes the row.
+    pub on_record_delete_request: AsyncHook<RecordRequestEvent>,
+    /// Runs at the start of an HTTP records list request, before the query
+    /// parameters are parsed and before any row is loaded.
+    ///
+    /// PocketBase's `OnRecordsListRequest`. The event carries the resolved
+    /// collection and the request metadata (no record). A handler error aborts
+    /// the request with the generic `500` envelope.
+    pub on_records_list_request: AsyncHook<RecordRequestEvent>,
+    /// Runs at the start of an HTTP record view request, after collection/auth
+    /// resolution and before the row is loaded.
+    ///
+    /// PocketBase's `OnRecordViewRequest`. The event carries the resolved
+    /// collection, the target id and the request metadata. A handler error
+    /// aborts the request with the generic `500` envelope.
+    pub on_record_view_request: AsyncHook<RecordRequestEvent>,
     /// Runs before an outgoing mail message is handed to the transport.
     ///
     /// Fired exactly once per [`App::send_mail`] call (PocketBase registers
