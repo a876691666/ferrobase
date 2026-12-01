@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Rebrand the vendored PocketBase dashboard for Ferrobase.
+
+The dashboard is a pre-built Vite bundle (no Svelte sources in this repo), so
+branding is applied as a deterministic rewrite of the shipped HTML/JS strings.
+Technical compatibility identifiers are rewritten too, except where doing so
+would silently change persisted state: `pocketbase_auth` becomes
+`ferrobase_auth` and existing sessions are intentionally not migrated.
+
+Run from the repository root after refreshing `crates/ferrobase-ui/assets/ui`
+from upstream:
+
+    python3 scripts/brand-ui.py
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+UI = ROOT / "crates/ferrobase-ui/assets/ui"
+
+
+def rewrite(path: pathlib.Path) -> bool:
+    text = path.read_text(encoding="utf-8")
+    original = text
+    # Longest/most specific first, before the generic lowercase rename.
+    text = text.replace("https://pocketbase.io", "https://ferrobase.dev")
+    text = text.replace("https://ganigeorgiev.com/pocketbase", "https://ferrobase.dev")
+    text = text.replace("PocketBase", "Ferrobase")
+    text = text.replace("pocketbase", "ferrobase")
+    if text != original:
+        path.write_text(text, encoding="utf-8")
+        return True
+    return False
+
+
+def main() -> int:
+    changed = 0
+    for path in sorted(UI.rglob("*")):
+        if path.is_file() and path.suffix in {".html", ".js", ".css", ".json", ".svg"}:
+            changed += rewrite(path)
+    print(f"rebranded {changed} file(s) under {UI}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,22 +17,22 @@ function e(e){let n=app.utils.getApiExampleURL(),r=e.deleteRule===null,i=[{title
               "data": {}
             }
         `}),t.div({pbEvent:`apiPreviewDelete`,className:`content`},t.p(null,`Delete a single ${e.name} record.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import PocketBase from 'pocketbase';
+                        import Ferrobase from 'ferrobase';
 
-                        const pb = new PocketBase('${n}');
-
-                        ...
-
-                        await pb.collection('${e.name}').delete('RECORD_ID');
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ganigeorgiev.com/pocketbase/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:pocketbase/pocketbase.dart';
-
-                        final pb = PocketBase('${n}');
+                        const pb = new Ferrobase('${n}');
 
                         ...
 
                         await pb.collection('${e.name}').delete('RECORD_ID');
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ganigeorgiev.com/pocketbase/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                        import 'package:ferrobase/ferrobase.dart';
+
+                        final pb = Ferrobase('${n}');
+
+                        ...
+
+                        await pb.collection('${e.name}').delete('RECORD_ID');
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         curl -X DELETE \\
                           -H 'Authorization:TOKEN' \\
                           '${n}/api/collections/${e.name}/records/RECORD_ID'

@@ -96,7 +96,7 @@ async fn index_is_served_at_mount_root() {
         assert_eq!(reply.content_length(), Some(index.len()), "uri {uri}");
         assert_eq!(reply.body, index.bytes.to_vec(), "uri {uri}");
         assert!(
-            reply.text().contains("<title>PocketBase</title>"),
+            reply.text().contains("<title>Ferrobase</title>"),
             "uri {uri} body is not the dashboard shell"
         );
     }
@@ -796,7 +796,7 @@ async fn pocketbase_policy_matches_go_without_validators() {
 #[tokio::test]
 async fn asset_inventory_is_the_full_pocketbase_build() {
     assert_eq!(Assets::count(), 97);
-    assert_eq!(Assets::total_bytes(), 3_038_676);
+    assert_eq!(Assets::total_bytes(), 3_041_284);
 
     let mut paths: Vec<&str> = Assets::paths().collect();
     let count = paths.len();
