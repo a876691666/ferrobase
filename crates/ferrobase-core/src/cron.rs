@@ -18,6 +18,11 @@
 //! applies `Settings.Backups.CronMaxKeep` (`0` = unlimited) to the generated
 //! backups, newest first.
 //!
+//! A successful automatic backup also fires `on_backup_create` like the manual
+//! API endpoint. The scheduler cannot reach [`crate::AppHooks`] without a
+//! dependency cycle, so [`CronRuntime::with_backup_created`] installs the
+//! success observer and the app/CLI forwards the archive key to the hook.
+//!
 //! [`CronRuntime`] owns the handles a job body needs ([`Database`] for
 //! `data.db`, the pooled auxiliary [`Database`] for `auxiliary.db`, the shared
 //! settings snapshot and the collection cache).
@@ -89,6 +94,14 @@ pub const DEFAULT_JOBS: [(&str, &str); 4] = [
 /// SQL PocketBase's `__pbDBOptimize__` runs on the main and auxiliary DBs.
 const OPTIMIZE_SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;";
 
+/// Success observer for [`CronRuntime::run_auto_backup`].
+///
+/// Receives the archive key (the generated `@auto_pb_backup_*.zip` name) after
+/// the archive was stored. The core crate cannot call [`crate::AppHooks`]
+/// directly without a dependency cycle, so the app/CLI bridge supplies this
+/// callback and forwards the key to `on_backup_create`.
+pub type BackupCreatedCallback = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Runtime state captured by the default cron job bodies.
 ///
 /// All fields are cheap, shared handles: the app keeps ownership and the
@@ -106,6 +119,8 @@ pub struct CronRuntime {
     data_dir: PathBuf,
     auxiliary_path: PathBuf,
     backup_activity: BackupActivity,
+    /// Optional `on_backup_create` bridge for successful automatic backups.
+    backup_created: Option<BackupCreatedCallback>,
 }
 
 impl CronRuntime {
@@ -130,6 +145,7 @@ impl CronRuntime {
             data_dir: data_dir.to_path_buf(),
             auxiliary_path,
             backup_activity: BackupActivity::new(),
+            backup_created: None,
         }
     }
 
@@ -141,6 +157,27 @@ impl CronRuntime {
     #[must_use]
     pub fn with_activity(mut self, activity: BackupActivity) -> Self {
         self.backup_activity = activity;
+        self
+    }
+
+    /// Registers a success observer for the automatic backup job.
+    ///
+    /// PocketBase triggers `OnBackupCreate` from the create step and applies
+    /// `CronMaxKeep` afterwards, so the callback runs **once per stored
+    /// archive, before the prune pass**: a handler always observes the key
+    /// before any archive is removed by retention. Retention is a separate,
+    /// best-effort step: a failed or skipped prune never suppresses the
+    /// callback, and a `cron_max_keep = 0` configuration (no explicit limit,
+    /// retention skipped) still reports the archive it created.
+    ///
+    /// Failed runs (manager initialization or archive creation) never invoke
+    /// the callback, because no archive exists to report.
+    #[must_use]
+    pub fn with_backup_created<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        self.backup_created = Some(Arc::new(callback));
         self
     }
 
@@ -172,6 +209,12 @@ impl CronRuntime {
     /// Failures are logged and swallowed (the scheduler's fire-and-forget
     /// contract must never surface a panic); retention still runs after a
     /// failed creation, matching `core/backup.go`.
+    ///
+    /// On success the configured [`BackupCreatedCallback`] fires with the
+    /// archive key immediately after the create step and **before** retention,
+    /// mirroring PocketBase's create hook -> prune order. The callback is
+    /// skipped for failed runs (no archive) and is not tied to the retention
+    /// early return for `cron_max_keep = 0`.
     async fn run_auto_backup(&self) {
         let manager = match self.backup_manager() {
             Ok(manager) => manager,
@@ -213,6 +256,14 @@ impl CronRuntime {
         match created {
             Ok(info) => {
                 tracing::debug!(name = %info.key, size = info.size, "automatic backup created");
+                // PocketBase's `OnBackupCreate` is part of the create step, so
+                // it fires before `CronMaxKeep` retention below. Reporting the
+                // key even when retention deletes it is intentional: the
+                // archive did exist and the hook describes the creation, not
+                // the surviving set.
+                if let Some(callback) = &self.backup_created {
+                    callback(info.key.clone());
+                }
             }
             Err(error) => {
                 tracing::error!(%error, name, "Failed to create automatic backup");
@@ -1019,6 +1070,179 @@ mod tests {
             "30 4 * * *"
         );
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Builds an isolated runtime over `data_dir` with its own settings
+    /// snapshot, so a test can force a create failure (bogus data dir) without
+    /// touching the app's real one.
+    fn hook_runtime(
+        app: &App,
+        data_dir: &Path,
+        cron: &str,
+        max_keep: i64,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Arc<CronRuntime> {
+        let mut settings = (*app.settings()).clone();
+        settings.backups.cron = cron.to_owned();
+        settings.backups.cron_max_keep = max_keep;
+        Arc::new(
+            CronRuntime::new(
+                app.db().clone(),
+                app.aux_db().clone(),
+                Arc::new(ArcSwap::from_pointee(settings)),
+                Arc::new(CollectionsCache::new()),
+                data_dir,
+            )
+            .with_activity(app.backups().activity().clone())
+            .with_backup_created(move |key| seen.lock().unwrap().push(key)),
+        )
+    }
+
+    /// The automatic backup job reports the stored archive to the success
+    /// callback exactly once, with the generated key, and does so before the
+    /// retention pass (PocketBase's `OnBackupCreate` -> `CronMaxKeep` order).
+    #[tokio::test]
+    async fn autobackup_fires_the_success_callback_once_with_the_stored_key() {
+        let (app, dir) = test_app("autobackup-hook").await;
+        // An old archive makes the retention pass observable: with max_keep=1
+        // it is removed, while the fresh key must still have been reported.
+        let seeded = seed_auto_backup(&dir, 0);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = hook_runtime(&app, &dir, "0 * * * *", 1, Arc::clone(&seen));
+        let scheduler = Scheduler::new();
+        register_autobackup_job(&scheduler, runtime);
+
+        scheduler
+            .get(AUTO_BACKUP_JOB)
+            .expect("registered autobackup job")
+            .run()
+            .await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "callback must fire exactly once: {seen:?}");
+        let key = &seen[0];
+        assert!(
+            key.starts_with(&format!("{AUTO_BACKUP_NAME_PREFIX}acme_")),
+            "unexpected key: {key}"
+        );
+        assert!(key.ends_with(".zip"), "unexpected key: {key}");
+
+        // Retention still ran: only the fresh backup survives max_keep=1.
+        let remaining = auto_backup_keys(&dir);
+        assert_eq!(remaining, vec![key.clone()]);
+        assert!(!remaining.contains(&seeded));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A failed automatic backup has no archive to report, so the success
+    /// callback must not fire (and nothing may be pruned into a phantom hook).
+    #[tokio::test]
+    async fn autobackup_success_callback_does_not_fire_when_creation_fails() {
+        let (app, dir) = test_app("autobackup-hook-fail").await;
+        // A file (not a directory) makes `BackupManager::create` fail before it
+        // writes an archive.
+        let blocked = dir.join("not-a-directory");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = hook_runtime(&app, &blocked, "0 * * * *", 3, Arc::clone(&seen));
+        let scheduler = Scheduler::new();
+        register_autobackup_job(&scheduler, runtime);
+
+        scheduler
+            .get(AUTO_BACKUP_JOB)
+            .expect("registered autobackup job")
+            .run()
+            .await;
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a failed create must not report a key"
+        );
+        assert!(auto_backup_keys(&dir).is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `cron_max_keep = 0` only skips the prune pass (retention semantics are
+    /// unchanged); the archive was still created, so the success callback
+    /// reports it exactly once.
+    #[tokio::test]
+    async fn autobackup_reports_the_archive_when_retention_is_unlimited() {
+        let (app, dir) = test_app("autobackup-hook-unlimited").await;
+        let seeded = seed_auto_backup(&dir, 0);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = hook_runtime(&app, &dir, "0 * * * *", 0, Arc::clone(&seen));
+        let scheduler = Scheduler::new();
+        register_autobackup_job(&scheduler, runtime);
+
+        scheduler
+            .get(AUTO_BACKUP_JOB)
+            .expect("registered autobackup job")
+            .run()
+            .await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let keys = auto_backup_keys(&dir);
+        assert_eq!(keys.len(), 2, "no retention limit: {keys:?}");
+        assert!(keys.contains(&seeded));
+        assert!(keys.contains(&seen[0]));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// End-to-end through the scheduler: a due `__pbAutoBackup__` job feeds the
+    /// app-owned bridge, which fires `on_backup_create` once. `save_settings`
+    /// re-registers the runtime, so this also guards the reload path against a
+    /// callback-less [`CronRuntime`].
+    #[tokio::test]
+    async fn scheduler_driven_automatic_backup_fires_the_app_bridge_once() {
+        let (mut app, dir) = test_app("autobackup-bridge").await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        app.hooks_mut().on_backup_create.bind(move |event| {
+            let recorded = Arc::clone(&recorded);
+            let name = event.name.clone();
+            Box::pin(async move {
+                recorded.lock().unwrap().push(name);
+                Ok(())
+            })
+        });
+
+        let app = Arc::new(app);
+        app.start_backup_hook_bridge();
+
+        // `* * * * *` is due on every scheduler tick; saving settings also
+        // rebuilds the `__pbAutoBackup__` runtime through `cron_runtime`.
+        configure_backups(&app, "* * * * *", 3).await;
+        let due = app.cron().run_due_and_wait(Utc::now()).await;
+        assert!(due >= 1, "the autobackup job must be due");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the bridge must fire on_backup_create");
+        // Give a (wrong) second delivery a chance to show up.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one hook per automatic backup");
+        assert!(seen[0].starts_with(&format!("{AUTO_BACKUP_NAME_PREFIX}acme_")));
+        assert_eq!(auto_backup_keys(&dir).len(), 1);
+
+        drop(seen);
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

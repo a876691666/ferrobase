@@ -21,6 +21,8 @@ use ferrobase_jobs::mailer::{
 };
 use ferrobase_realtime::Broker;
 use ferrobase_schema::{Collection, Field};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::async_hooks::AsyncHook;
 use crate::config::Config;
@@ -108,9 +110,11 @@ pub struct AppHooks {
     ///
     /// Fired by the API create endpoint and by [`App::trigger_backup_create`]
     /// callers after the archive is stored (the manager's active-operation slot
-    /// is released by then, so a handler may start another backup). Handler
-    /// errors are logged and do not fail the completed operation. The automatic
-    /// backup cron is not wired to this slot in this stage.
+    /// is released by then, so a handler may start another backup). The
+    /// automatic `__pbAutoBackup__` cron reports through the same slot via
+    /// [`App::start_backup_hook_bridge`], so both paths fire exactly once per
+    /// archive. Handler errors are logged and do not fail the completed
+    /// operation.
     pub on_backup_create: AsyncHook<BackupEvent>,
     /// Runs after a backup archive was committed by a live restore, before the
     /// process restart.
@@ -292,6 +296,18 @@ pub struct App {
     notify_instance_id: String,
     /// Cross-process `.notify/` watcher, started by `serve`.
     notify_watcher: RwLock<Option<NotifyWatcher>>,
+    /// Sender half of the automatic-backup hook bridge.
+    ///
+    /// [`App::bootstrap`] creates the channel and hands a clone of this sender
+    /// to every [`CronRuntime`] so a stored `@auto_pb_backup_*` archive can be
+    /// reported without `ferrobase-core` depending on its own hook type from
+    /// the jobs layer.
+    backup_hook_tx: RwLock<Option<UnboundedSender<String>>>,
+    /// Receiver half, drained by [`App::start_backup_hook_bridge`].
+    backup_hook_rx: RwLock<Option<UnboundedReceiver<String>>>,
+    /// The bridge task, aborted on terminate/clear so it cannot outlive a
+    /// bootstrap state.
+    backup_hook_task: RwLock<Option<JoinHandle<()>>>,
     /// Whether [`App::bootstrap`] completed and the resources are live.
     ///
     /// Mirrors PocketBase's `IsBootstrapped()`: `clear_bootstrap` is a no-op
@@ -333,6 +349,9 @@ impl App {
             storage_cache: RwLock::new(None),
             notify_instance_id: crate::notify_watcher::new_instance_id(),
             notify_watcher: RwLock::new(None),
+            backup_hook_tx: RwLock::new(None),
+            backup_hook_rx: RwLock::new(None),
+            backup_hook_task: RwLock::new(None),
             bootstrapped: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             started_at: Utc::now(),
@@ -398,6 +417,93 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(watcher);
+    }
+
+    /// Starts delivering automatic-backup archive keys to `on_backup_create`.
+    ///
+    /// The `__pbAutoBackup__` cron body lives in [`CronRuntime`], which cannot
+    /// trigger [`AppHooks`] directly without a dependency cycle. [`App::bootstrap`]
+    /// therefore owns a tokio channel and gives the runtime only its sender;
+    /// this method drains the receiver and calls
+    /// [`App::trigger_backup_create`] for every stored key, so an automatic
+    /// backup fires the same hook as `POST /api/backups` (exactly once: the
+    /// manual endpoint triggers the hook itself and never goes through this
+    /// channel).
+    ///
+    /// `serve` calls this once the app is wrapped in an [`Arc`] and before the
+    /// server owns it; embedders and tests may call it directly. It is
+    /// idempotent: the first call takes the bootstrap-created receiver, later
+    /// calls are no-ops. The spawned task holds only a
+    /// [`std::sync::Weak`] app reference, so it can never keep the app (or its
+    /// databases) alive; it also exits as soon as the app is dropped and the
+    /// cron runtime's sender goes away. [`App::terminate`] and
+    /// [`App::clear_bootstrap`] abort it explicitly so no hook runs against a
+    /// shutting-down app.
+    pub fn start_backup_hook_bridge(self: &Arc<Self>) {
+        let receiver = self
+            .backup_hook_rx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(mut receiver) = receiver else {
+            tracing::debug!("backup hook bridge already started or app not bootstrapped");
+            return;
+        };
+
+        let app = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            while let Some(name) = receiver.recv().await {
+                let Some(app) = app.upgrade() else {
+                    // The app is gone: nothing can observe the remaining keys.
+                    break;
+                };
+                app.trigger_backup_create(&name).await;
+            }
+        });
+
+        let mut slot = self
+            .backup_hook_task
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = slot.replace(task) {
+            previous.abort();
+        }
+    }
+
+    /// Aborts the automatic-backup hook bridge and drops its queue.
+    ///
+    /// Called from [`App::trigger_bootstrap_clear`], so a re-bootstrap installs
+    /// a fresh channel and a terminated app cannot run a queued hook.
+    fn stop_backup_hook_bridge(&self) {
+        if let Some(task) = self
+            .backup_hook_task
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+        // When the bridge was never started the receiver still lives here; drop
+        // it so the runtime's `send` becomes a harmless no-op.
+        let _ = self
+            .backup_hook_rx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        // The next bootstrap creates a new channel/sender pair.
+        let _ = self
+            .backup_hook_tx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
+    /// Clones the sender half of the automatic-backup hook bridge.
+    fn backup_hook_sender(&self) -> Option<UnboundedSender<String>> {
+        self.backup_hook_tx
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The `.notify/` directory used for cross-process marker files.
@@ -550,21 +656,30 @@ impl App {
             }
         }
 
+        // The automatic backup job runs inside the scheduler and therefore
+        // cannot reach `AppHooks` without a `ferrobase-jobs` -> `core` cycle.
+        // Bootstrap owns the channel; each `CronRuntime` (the one built here
+        // and the one `save_settings` rebuilds) only gets the sender, and
+        // `start_backup_hook_bridge` later drains it into `on_backup_create`.
+        self.stop_backup_hook_bridge();
+        let (backup_hook_tx, backup_hook_rx) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .backup_hook_tx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(backup_hook_tx);
+        *self
+            .backup_hook_rx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(backup_hook_rx);
+
         // Register PocketBase's internal jobs (DB optimize, MFA/OTP/logs
         // cleanup) and the conditional automatic backup job
         // (`settings.backups.cron`, absent by default). Registration never
         // starts the ticker: `serve` calls `start_cron` explicitly, keeping
         // unit-test bootstraps deterministic.
-        let runtime = Arc::new(
-            CronRuntime::new(
-                self.db().clone(),
-                self.aux_db().clone(),
-                Arc::clone(&self.settings),
-                Arc::clone(&self.collections),
-                &self.config.data_dir,
-            )
-            .with_activity(self.backups.activity().clone()),
-        );
+        let runtime = self
+            .cron_runtime()
+            .expect("bootstrap opened both database handles");
         cron::register_default_jobs(&self.cron, Arc::clone(&runtime))?;
         cron::register_autobackup_job(&self.cron, runtime);
 
@@ -684,6 +799,8 @@ impl App {
             tracing::warn!(error = %err, "bootstrap clear hook failed");
         }
         self.cron.stop();
+        // No queued archive may trigger a hook against a cleared app.
+        self.stop_backup_hook_bridge();
         self.remove_notify_markers();
         true
     }
@@ -1216,11 +1333,12 @@ impl App {
     /// Fires [`AppHooks::on_backup_create`] after an archive was stored.
     ///
     /// The backup/restore API create endpoint calls this with the stored
-    /// archive key. The manager's active-operation slot is released before the
-    /// returned future is awaited (the create call returned), so a handler can
-    /// safely start another backup. Handler errors are logged and swallowed:
-    /// the archive already exists and the HTTP `204` must not turn into a
-    /// failure.
+    /// archive key, and [`App::start_backup_hook_bridge`] calls it for the
+    /// `__pbAutoBackup__` cron job (before that job's retention pass). The
+    /// manager's active-operation slot is released before the returned future
+    /// is awaited (the create call returned), so a handler can safely start
+    /// another backup. Handler errors are logged and swallowed: the archive
+    /// already exists and the HTTP `204` must not turn into a failure.
     pub async fn trigger_backup_create(&self, name: &str) {
         let mut event = BackupEvent::new(name, BackupAction::Create);
         if let Err(error) = self.hooks.on_backup_create.trigger(&mut event).await {
@@ -1294,23 +1412,41 @@ impl App {
     /// No-op before bootstrap (no database to back up); the bootstrap path
     /// registers the job itself once the initial settings are loaded.
     fn sync_autobackup_job(&self) {
-        let Some(db) = self.try_db() else {
+        let Some(runtime) = self.cron_runtime() else {
             return;
         };
-        let Some(aux_db) = self.aux_db.as_ref() else {
-            return;
-        };
-        let runtime = Arc::new(
-            CronRuntime::new(
-                db.clone(),
-                aux_db.clone(),
-                Arc::clone(&self.settings),
-                Arc::clone(&self.collections),
-                &self.config.data_dir,
-            )
-            .with_activity(self.backups.activity().clone()),
-        );
         cron::register_autobackup_job(&self.cron, runtime);
+    }
+
+    /// Builds the runtime shared by the built-in cron job bodies.
+    ///
+    /// The automatic-backup callback forwards each stored archive key into the
+    /// hook bridge channel created by [`App::bootstrap`]. Both the bootstrap
+    /// registration and every settings reload must use this constructor: a
+    /// runtime without the callback would silently stop reporting automatic
+    /// backups after the first `save_settings`/`reload_settings`.
+    fn cron_runtime(&self) -> Option<Arc<CronRuntime>> {
+        let db = self.try_db()?;
+        let aux_db = self.aux_db.as_ref()?;
+        let mut runtime = CronRuntime::new(
+            db.clone(),
+            aux_db.clone(),
+            Arc::clone(&self.settings),
+            Arc::clone(&self.collections),
+            &self.config.data_dir,
+        )
+        .with_activity(self.backups.activity().clone());
+
+        if let Some(sender) = self.backup_hook_sender() {
+            runtime = runtime.with_backup_created(move |key| {
+                // A closed receiver means no bridge is running (an embedder
+                // that never served, or a cleared app); the archive is still
+                // valid, so dropping the notification is not an error.
+                let _ = sender.send(key);
+            });
+        }
+
+        Some(Arc::new(runtime))
     }
 
     /// Returns the cron scheduler shared by `/api/crons` and plugins.
@@ -2236,5 +2372,81 @@ mod tests {
             mailer.last().expect("sent message").subject,
             "Original subject"
         );
+    }
+
+    /// `start_backup_hook_bridge` forwards every archive key the automatic
+    /// backup runtime sends to `on_backup_create` exactly once (FIFO), and the
+    /// task exits on its own when the app is dropped instead of keeping it
+    /// alive.
+    #[tokio::test]
+    async fn backup_hook_bridge_forwards_keys_and_stops_with_the_app() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-core-backup-bridge-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        app.hooks_mut().on_backup_create.bind(move |event| {
+            let recorded = Arc::clone(&recorded);
+            let name = event.name.clone();
+            Box::pin(async move {
+                recorded.lock().unwrap().push(name);
+                Ok(())
+            })
+        });
+        app.bootstrap().await.expect("bootstrap");
+
+        let app = Arc::new(app);
+        let weak = Arc::downgrade(&app);
+        let sender = app
+            .backup_hook_tx
+            .read()
+            .unwrap()
+            .clone()
+            .expect("bootstrap must create the hook channel");
+        app.start_backup_hook_bridge();
+        // Idempotent: a second call must not steal the running bridge.
+        app.start_backup_hook_bridge();
+
+        sender.send("first-key.zip".to_owned()).expect("send key");
+        sender.send("second-key.zip".to_owned()).expect("send key");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while seen.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the bridge must drain every sent key");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["first-key.zip".to_owned(), "second-key.zip".to_owned()]
+        );
+
+        // Take the handle before dropping the app: the task must observe the
+        // closed channel / failed `Weak::upgrade`, not depend on an abort.
+        let task = app
+            .backup_hook_task
+            .write()
+            .unwrap()
+            .take()
+            .expect("bridge task");
+        drop(sender);
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the bridge must stop after the app is dropped")
+            .expect("the bridge task must not panic");
+        assert!(
+            weak.upgrade().is_none(),
+            "the bridge must not keep the app alive"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

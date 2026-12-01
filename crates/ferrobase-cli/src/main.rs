@@ -527,6 +527,11 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     };
 
     let app = Arc::new(app);
+    // Automatic backups (`__pbAutoBackup__`) report through `on_backup_create`
+    // exactly like manual `POST /api/backups` calls; the bridge needs the `Arc`
+    // before it can spawn (it holds only a weak app reference). Start it before
+    // the server so a job that fires on the first cron tick is observed.
+    app.start_backup_hook_bridge();
     // PocketBase starts its `.notify` watcher from `OnBootstrap`; Ferrobase
     // needs the `Arc` first because the reload task only holds a weak app
     // reference. A watcher failure is non-fatal, exactly like Go (it logs a
