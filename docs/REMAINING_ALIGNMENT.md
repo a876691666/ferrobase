@@ -1,226 +1,96 @@
-# Remaining alignment work
+# Remaining alignment work — strict backlog
 
-> Strict assessment against **PocketBase v0.42.3** (`022d53e`), 2026-12-01.
-> This is a work backlog, not a claim of complete parity. A `🟡` or missing
-> row is unfinished until the stated acceptance test passes.
+> Target: **PocketBase v0.42.3** (`022d53e`), assessed 2026-12-01.
+> Structure follows the ask-matt main flow: spec → work items, with explicit
+> blocking edges and acceptance tests. A work item is closed only by evidence,
+> not by a ticket status.
+>
+> Baseline already passing: 1663 workspace tests, 283/283 differential cases,
+> Go↔Ferrobase data-dir boot, 72/72 backup checks. That baseline does **not**
+> cover the items below.
 
-## Baseline already verified
+## Scope rule
 
-- `cargo test --workspace`: **1663 passed / 0 failed**
-- `npm run compat:oracle`: **283/283 cases**, 0 xfail
-- `npm run compat:go-boot`: Go boots/authenticates/restores a Ferrobase dir
-- `npm run drill:backup`: **72/72**
-- `cargo clippy --workspace --all-targets -- -D warnings`: clean
+Included: every observable, runtime, performance, verification or
+non-intentional architecture gap.
 
-This baseline does not cover the items below.
+Excluded as **intentional product boundaries** (not bugs, not work items unless
+the product changes):
 
----
+- JavaScript runtime, `pb_hooks`, goja and JS/TS migrations.
+- Go plugin ABI and dynamic plugin loading.
+- Record/list hook interception (`HookKind` is Bootstrap/Terminate only; ABI v2).
+- Admin UI branding/assets being Ferrobase-specific.
+- `ferrobase update` and `migrate down` for Go's built-in JS migrations
+  (compile-time Rust migration model).
+- `ferrobase_plugin_api::dbx` not re-exporting internal `BuildContext` helpers.
 
-## P0 — runtime/failure semantics
-
-### R1. Production writes do not use PocketBase's busy retry
-
-**Current:** `with_write_retry` is called only from a test. Record create/
-update/delete, collection save/delete, auth side tables, settings, OTP/MFA,
-OAuth2 and email writes use plain `with_write` or `transaction`.
-**PocketBase:** `execLockRetry` retries `SQLITE_BUSY`/`LOCKED` on writes too
-(12 attempts, 100 ms → 1 s).
-**Acceptance:**
-- A transient external write lock makes record create/update/delete succeed
-  within the retry budget.
-- A persistent lock returns the PB-compatible error envelope, not a generic 500.
-- The write unit is retried atomically; multi-statement writes use a retried
-  transaction, not a partially retried statement.
-**Effort:** L. **Files:** `records.rs`, `collections.rs`, `core/collections.rs`,
-auth APIs, `ferrobase-db`.
-
-### R2. `Database::transaction` is outside the fair transaction gate
-
-**Current:** only `begin_transaction_scope` takes the async transaction gate.
-`Database::transaction` (SQL endpoint, core collection operations) uses the
-shared write connection and can contend with a standalone DELETE scope.
-**PocketBase:** one serialized writer/pool; a transaction does not race an
-independent write.
-**Acceptance:** concurrent `/api/sql` write + record DELETE + collection save
-shows one serialized writer, no `SQLITE_BUSY` leak, no deadlock; transaction
-semantics and rollback tests unchanged.
-**Effort:** M. **Files:** `crates/ferrobase-db/src/lib.rs`, `sql_api.rs`,
-`core/collections.rs`.
-
-### R3. Read retry only covers `records.rs`
-
-**Current:** `with_conn_retry` appears only in `records.rs`. Collection
-list/view, auth lookups, files, settings, OTP/MFA/OAuth2/email reads still use
-`with_conn`.
-**PocketBase:** retry applies to all DB executions.
-**Acceptance:** a transient lock during collection list/auth lookup succeeds
-(not a generic error); add a live contention test for at least one non-record
-read.
-**Effort:** M. **Files:** `collections.rs`, `auth*.rs`, `files.rs`,
-`settings.rs`, `otp_api.rs`, `oauth2_api.rs`, `email_api.rs`, `mfa_api.rs`.
-
-### R4. Auxiliary pool is only used by logs API + retention
-
-**Current:** `App::aux_db()` (20 readers) is used by logs handlers and
-settings retention. These still open direct connections:
-- request-log writer (`request_log.rs`, one long-lived connection),
-- backup `VACUUM INTO` aux snapshot (`ops_api.rs` / cron),
-- cron log cleanup and `PRAGMA optimize` (`cron.rs`).
-**PocketBase:** auxiliary DB is opened through the same 20-connection profile.
-**Acceptance:** all non-exclusive aux operations use the pooled handle; only
-explicit exclusive `VACUUM INTO`/one-shot maintenance may open a direct
-connection, and a test asserts the aux pool size/profile.
-**Effort:** M. **Files:** `request_log.rs`, `ops_api.rs`, `cron.rs`.
-
-### R5. Standalone DELETE opens a fresh SQLite connection per request
-
-**Current:** each standalone delete calls `Connection::open` +
-`configure_transaction` + `BEGIN IMMEDIATE`, then closes it. Benchmark:
-Rust/Go DELETE is **0.54× / 0.27× / 0.32×** at c=1/8/32.
-**PocketBase:** pooled writer, no per-delete connection setup.
-**Acceptance:** reuse the writer/transaction connection or a warm transaction
-pool; 3-round benchmark reaches ≥0.8× Go at c=8 and c=32, or the residual gap
-is explicitly accepted with profiling evidence.
-**Effort:** L. **Files:** `ferrobase-db`, `records.rs`, `cascade.rs`.
+Everything else is a work item.
 
 ---
 
-## P1 — observable contract items still marked 🟡
+## P0 — runtime and failure semantics
 
-These are already listed as deviations in
-[`compat-matrix.md`](compat-matrix.md); they need either a differential test
-that closes them or an explicit "not supported" decision.
+| ID | Gap / current evidence | Acceptance | Blocked by |
+|---|---|---|---|
+| **W1** | Production writes never call `with_write_retry`; record/collection/auth/settings/OTP/MFA/OAuth2/email writes use `with_write`/`transaction`. PB retries busy/locked writes. | Transient external write lock: create/update/delete succeeds within 12-attempt budget; persistent lock returns PB-compatible envelope; multi-statement unit retried atomically via transaction, not a partially retried statement. | — |
+| **W2** | `Database::transaction` is outside the fair transaction gate; only `begin_transaction_scope` takes it. SQL endpoint and core collection writes can race a DELETE scope. | Concurrent `/api/sql` write + record DELETE + collection save serializes on one writer, no `SQLITE_BUSY` leak, no deadlock; rollback tests unchanged. | — |
+| **W3** | `with_conn_retry` is only in `records.rs`; collection/auth/files/settings/OTP/MFA/OAuth2/email reads still use `with_conn`. | Transient lock on collection list and auth lookup succeeds; at least one non-record live contention integration test. | — |
+| **W4** | Auxiliary 20-reader pool is used only by logs API and retention. Still direct: request-log writer, backup `VACUUM INTO` aux snapshot, cron log cleanup/`PRAGMA optimize`. | All non-exclusive aux operations use `App::aux_db()`; exclusive `VACUUM`/one-shot maintenance documented; test asserts aux pool size/profile. | — |
+| **W5** | Standalone DELETE opens/configures a new SQLite connection per request and starts its own transaction; benchmark Rust/Go = 0.54×/0.27×/0.32× (c=1/8/32). | Reuse writer/transaction connection or warm transaction pool; 3-round c=8/c=32 ≥0.8× Go, or residual gap accepted with profiling evidence. | W2 |
 
-### R6. Batch urlencoded forms
+## P1 — observable contract items still 🟡 or unproven
 
-**Gap:** JSON and multipart batch work; `application/x-www-form-urlencoded`
-batch bodies are pending.
-**Acceptance:** Go-oracle differential cases for form-encoded batch with
-`@jsonPayload`, files and limits; pass 3/3.
-**Effort:** M. **Files:** `batch.rs`.
+| ID | Gap / current evidence | Acceptance | Blocked by |
+|---|---|---|---|
+| **W6** | Batch: JSON + multipart work; `application/x-www-form-urlencoded` batch bodies pending. Rust also rejects duplicate unique values inside one batch where Go permits them (uncommitted rows invisible to Go's app-level check). | Go-oracle differential cases for form batch with `@jsonPayload`, files, limits, and duplicate-unique semantics; 3/3 or explicit documented decision. | — |
+| **W7** | Filter relation joins: joined collection's non-empty `listRule` is only gated, not applied as Go's extra constraint; SQL functions with relation-path args are rejected; `:each` keeps any-value semantics instead of Go's multi-value all-match; `:length` keeps `LENGTH()` on non-multi fields. | Differential filter/sort cases for each item, including multi-valued relations and forbidden joins; no xfail. | — |
+| **W8** | OAuth2: redirect/auth works; provider-specific user-info edge fields remain partial. | Provider fixture matrix comparing mapped fields and token envelope; remove 🟡 or document each unsupported provider field. | — |
+| **W9** | MFA password flow is marked 🟡 in the contract matrix; exact delta is not proven. | Differential case for `401 {mfaId}` → second factor → token, including wrong/expired factors. | — |
+| **W10** | `POST /api/sql` is marked 🟡; exact result/metadata/transaction behavior is not proven. | Differential cases for SELECT/INSERT/UPDATE/DELETE, multi-statement, transaction and error envelopes; remove 🟡 or document delta. | — |
+| **W11** | View collection create/query/delete is marked 🟡. | Go/Rust cases for materialized fields, sample rows, dry-run and deletion; remove 🟡 or document delta. | — |
+| **W12** | `PUT /api/collections/import` is marked 🟡; imported view fields are regenerated rather than following Go's exact import path. | Import fixture with view collection comparing fields, indexes, rules and `_collections` rows; exact match or documented delta. | — |
+| **W13** | `POST .../meta/dry-run-view` is marked 🟡. | Differential dry-run response for fields/sample/errors. | — |
+| **W14** | `settings/test/email`, `settings/test/s3`, Apple secret are marked 🟡. | Each response and side effect compared to Go, including failure modes. | — |
+| **W15** | Rate limiting: expired tokens are rejected before the limiter; batch sub-requests skip inline CRUD checks. | Differential tests for token-expiry/limiter order and concurrent batch sub-requests. | — |
+| **W16** | Go's internal OTP limiter is absent. | OTP resend windows and lockout behavior match Go, including concurrent requests. | — |
+| **W17** | Cron expressions are evaluated in UTC, not PocketBase's schedule semantics. | Cron timezone/DST differential test. | — |
+| **W18** | Backup restore does not expose an S3 download cap (20 GiB library default). | Go-compatible cap setting/behavior and test. | — |
+| **W19** | Realtime default now blocks like PB, but Ferrobase has a 64-slot burst buffer and concurrent per-client fan-out where Go is unbuffered/sequential. | Slow-client differential test; prove buffer unobservable or remove it. | — |
+| **W20** | MIME detection ports main `mimetype` signatures but exotic formats use documented `infer` fallbacks. | Fixture corpus comparing stored `Content-Type` for the documented format list. | — |
+| **W21** | ACME Go `autocert.DirCache` interop warns/re-issues for a PocketBase cache with separate per-host certificates. | Migration test for normal and per-host caches; re-issuance explicitly reported. | — |
 
-### R7. Filter relation semantics
+## P2 — extension/API and internal architecture
 
-**Gap:** a joined collection's non-empty `listRule` is only gated, not applied
-as an extra constraint; SQL functions with relation-path arguments are rejected;
-`:each` keeps any-value semantics instead of Go's multi-value all-match guard;
-`:length` keeps `LENGTH()` on non-multi fields where Go ignores it.
-**Acceptance:** differential filter/sort cases covering each item, including
-multi-valued relations and forbidden joins; pass with no xfail.
-**Effort:** L. **Files:** `ferrobase-filter`, `ferrobase-schema`,
-`ferrobase-api` filter compiler.
-
-### R8. OAuth2 / MFA / SQL / view / import / settings-test evidence
-
-The matrix marks these 🟡 but does not prove the exact remaining delta:
-`OAuth2 redirect + auth`, provider-specific user-info edge fields,
-`MFA password flow`, `POST /api/sql`, view collection create/query/delete,
-`PUT /api/collections/import`, `POST .../meta/dry-run-view`,
-`settings/test/email|s3|apple`.
-**Acceptance:** for each row, add a Go/Rust differential case or a fixture
-test; either remove 🟡 or document the exact unsupported sub-behavior.
-**Effort:** L (split into per-row items).
-
-### R9. Rate limiting / OTP / cron semantics
-
-**Gap:** expired tokens are rejected before the limiter; batch sub-requests
-skip inline CRUD checks; Go's internal OTP limiter is absent; cron expressions
-are evaluated in UTC rather than the PocketBase schedule's semantics.
-**Acceptance:** differential tests for token-expiry order, concurrent batch
-sub-requests, OTP resend windows and cron timezone behavior.
-**Effort:** M. **Files:** `rate_limit.rs`, `batch.rs`, `otp_api.rs`, `cron.rs`.
-
-### R10. Backup and import edge behavior
-
-**Gap:** backup restore does not expose an S3 download cap (20 GiB library
-default); imported view fields are regenerated rather than following Go's
-exact import path.
-**Acceptance:** Go-compatible cap behavior/config and an import fixture with a
-view collection comparing fields and metadata.
-**Effort:** M. **Files:** `ferrobase-jobs/backup`, `collections.rs`.
-
-### R11. Realtime slow-client buffer/fan-out
-
-**Gap:** default backpressure now blocks like PB, but Ferrobase has a 64-slot
-burst buffer and concurrent per-client fan-out where Go's channel is
-unbuffered/sequential. This is a documented deliberate deviation (T13).
-**Acceptance:** either prove the buffer is unobservable under the supported
-load, or remove it; add a slow-client differential test.
-**Effort:** M. **Files:** `ferrobase-realtime/broker.rs`.
-
-### R12. MIME exotic formats and ACME per-host cache edge
-
-**Gap:** MIME detection ports the main `mimetype` signatures with documented
-`infer`-only fallbacks; a PocketBase `autocert.DirCache` with separate per-host
-certificates cannot be merged without re-issuance (startup warns).
-**Acceptance:** fixture corpus comparing stored `Content-Type` for the
-documented format list; ACME migration test for normal and per-host caches,
-with re-issuance explicitly reported.
-**Effort:** M. **Files:** `ferrobase-files/mime.rs`,
-`ferrobase-cli/tls.rs`.
-
----
-
-## P2 — extension/API differences (product decisions)
-
-These are not bugs by the current product boundary; schedule only if the
-product goal changes.
-
-### R13. Public plugin record pipeline
-
-**Gap:** `ferrobase_plugin_api::dbx` provides typed `Model`/queries/DDL, but
-there is no public `app.Save`-equivalent that runs validation, rules, file
-handling and realtime effects. Plugins must use dbx or the HTTP API.
-**Acceptance (if scheduled):** a public record API with parity tests for
-validation/rules/files/realtime, or keep the documented boundary.
-
-### R14. Record proxy
-
-**Gap:** no `Record` proxy object / dynamic field access equivalent.
-**Acceptance (if scheduled):** typed record proxy with field, file and
-relation helpers, plus a migration note for plugins.
-
-### R15. Record hooks / JS runtime / Go plugin ABI
-
-**Gap:** only `Bootstrap`/`Terminate` hooks exist; record hook variants were
-removed in ABI v2. No `pb_hooks`, goja, JS migrations or Go plugin loading.
-**Status:** intentional non-goals (ADR 0005, plugin ABI v2). Do not list as a
-bug; revisit only with an explicit product decision.
-
-### R16. Internal raw SQL skeletons
-
-**Gap:** record/cascade still build trusted structural SQL for list pages,
-`sort.join_sql()`, `COUNT(*)`/`SELECT 1` wrappers, `json_each` EXISTS, no-op
-update and two installer `_superusers` deletes. All values are bound.
-**Acceptance (architecture goal):** every such site is represented by a dbx
-expression/helper; no string interpolation of values.
-**Status:** internal architecture, no observable difference today.
-
----
+| ID | Gap / current evidence | Acceptance | Blocked by |
+|---|---|---|---|
+| **W22** | Public plugin record pipeline is partial: dbx `Model`/queries/DDL exist, but no `app.Save`-equivalent running validation, rules, files and realtime effects. | If scheduled: public record API with parity tests for validation/rules/files/realtime; otherwise move this row to intentional non-goals in `PARITY_STATUS.md`. | — |
+| **W23** | No `Record` proxy/dynamic field access equivalent. | If scheduled: typed proxy with field/file/relation helpers and plugin migration note; otherwise classify as intentional. | W22 |
+| **W24** | Internal record/cascade SQL still has structural skeletons: list page/count, `sort.join_sql()`, `COUNT(*)`/`SELECT 1` wrappers, `json_each EXISTS`, no-op update, two installer `_superusers` deletes. Values are bound. | Every site represented by a dbx expression/helper; no value interpolation; SQL/error-text tests unchanged. | — |
 
 ## P3 — verification gaps
 
-### R17. Large-data and multi-host performance
-
-Current benchmark: loopback, default settings, 500 read records, 3 rounds.
-**Acceptance:** 10k/100k-record runs, file upload concurrency, TLS/remote hop,
-and a sustained soak; compare memory/WAL growth.
-
-### R18. Real lock-contention integration tests
-
-Current retry tests are policy/unit-level plus one read-lock test.
-**Acceptance:** end-to-end HTTP tests for write and read contention against an
-external SQLite writer, asserting retry success and PB-compatible failures.
-
----
+| ID | Gap / current evidence | Acceptance | Blocked by |
+|---|---|---|---|
+| **W25** | Performance only covers loopback, defaults, 500 read records, 3 rounds. No 10k/100k records, file upload concurrency, TLS/remote hop, or sustained soak. | Add those scenarios, report memory/WAL growth and paired ratios. | W5 |
+| **W26** | Retry evidence is policy/unit-level plus one read-lock test; no end-to-end HTTP write/read contention against an external SQLite writer. | HTTP contention tests for write and read, asserting retry success and PB-compatible failures. | W1, W3 |
 
 ## Suggested order
 
-1. **R1/R2/R3** — write/read retry and transaction fairness (correctness under
-   contention).
-2. **R5** — DELETE connection reuse (biggest measured performance gap).
-3. **R4** — aux pool completion.
-4. **R6–R12** — close each 🟡 row with a differential test or an explicit
-   unsupported decision.
-5. **R17/R18** — broaden performance/concurrency evidence.
-6. **R13–R16** only if the product boundary changes.
+1. **W1–W3** — retry/fairness correctness under contention.
+2. **W5** — DELETE connection reuse (largest measured performance gap).
+3. **W4** — aux pool completion.
+4. **W6–W21** — close each 🟡/unproven row with a differential test or an
+   explicit unsupported decision.
+5. **W24** — dbx structural completeness (architecture).
+6. **W22–W23** — only if the plugin extension boundary expands.
+7. **W25–W26** — broaden performance/concurrency evidence.
+
+## Mapping to the contract matrix
+
+Every remaining non-intentional row in
+[`compat-matrix.md`](compat-matrix.md) maps to a work item: batch → W6; filter →
+W7; OAuth2/MFA/SQL/view/import/dry-run/settings-test → W8–W14; rate limit/OTP/
+cron → W15–W17; backup → W18; realtime → W19; MIME → W20; ACME → W21;
+record/plugin API → W22–W23; internal SQL → W24. The excluded non-goals are
+listed at the top.
