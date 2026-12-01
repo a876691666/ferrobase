@@ -1,0 +1,14 @@
+[package]
+name = "ferrobase-template"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Go text/template subset used by Ferrobase"
+
+[lib]
+name = "ferrobase_template"
+path = "src/lib.rs"
+
+[dependencies]
+thiserror.workspace = true
