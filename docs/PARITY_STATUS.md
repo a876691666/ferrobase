@@ -34,9 +34,9 @@
 | Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🟡 typed dbx reads/writes; no full validation/rule/file/realtime pipeline | [T06a](tickets/dbx-runtime-alignment/T06a-migrate-record-api-paths-to-dbx.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
-`🟡` means a deliberately bounded subset, not an untested claim. The exact
-remaining record-SQL categories and SQLite auxiliary-pool deviations are listed
-in the T06a/T10 tickets.
+`🟡` means a deliberately bounded subset, not an untested claim. The strict,
+itemized backlog with acceptance criteria is
+[`REMAINING_ALIGNMENT.md`](REMAINING_ALIGNMENT.md).
 
 ## Verification gates
 
