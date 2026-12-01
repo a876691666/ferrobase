@@ -33,6 +33,17 @@ finding (unbounded lazy thumbnail generation) is fixed in
 `crates/ferrobase-api/src/files.rs`, and the remaining low/info items are
 documented there with concrete proposals.
 
+## Implementation alignment
+
+[low-level-alignment.md](low-level-alignment.md) compares every functional
+low-level PocketBase implementation/dependency with the Rust equivalent:
+SQL engine and query builder, filter parser, schema/records, auth/crypto,
+files/S3/thumbnails, realtime, mail, cron/backup/logs/settings, TLS/ACME and
+CLI/migrations. It classifies each row as equivalent, direct replacement,
+custom reimplementation or missing, and lists the observable risks. The dbx
+query-layer design that follows from it is in
+[`rfc/0001-dbx-layer.md`](../rfc/0001-dbx-layer.md).
+
 ## Release drills
 
 - [backup-restore.md](backup-restore.md) — dated backup/restore and

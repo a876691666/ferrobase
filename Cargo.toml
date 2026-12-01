@@ -4,6 +4,7 @@ members = [
     "crates/ferrobase-auth",
     "crates/ferrobase-core",
     "crates/ferrobase-db",
+    "crates/ferrobase-dbx",
     "crates/ferrobase-files",
     "crates/ferrobase-filter",
     "crates/ferrobase-jobs",
@@ -29,6 +30,7 @@ ferrobase-api = { path = "crates/ferrobase-api" }
 ferrobase-auth = { path = "crates/ferrobase-auth" }
 ferrobase-core = { path = "crates/ferrobase-core" }
 ferrobase-db = { path = "crates/ferrobase-db" }
+ferrobase-dbx = { path = "crates/ferrobase-dbx" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }
 ferrobase-files = { path = "crates/ferrobase-files" }
 ferrobase-jobs = { path = "crates/ferrobase-jobs" }

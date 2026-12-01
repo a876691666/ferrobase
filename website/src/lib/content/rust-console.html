@@ -1,0 +1,52 @@
+<h1>Rust Console commands</h1>
+<p class="lede">PocketBase extensions can add cobra commands to the CLI.
+Ferrobase's command set is fixed at compile time and plugins cannot register a
+subcommand.</p>
+
+<p><strong>Current status: unsupported.</strong> There is no
+<code>App::root_cmd</code>, no command registry and no <code>OnConsole</code>
+equivalent. The <code>ferrobase</code> binary parses a fixed clap command tree:
+<code>serve</code>, <code>superuser</code>, <code>migrate</code>, and an
+<code>update</code> stub that intentionally refuses to run.</p>
+
+<h2 id="pocketbase">What PocketBase provides</h2>
+<p>PocketBase exposes <code>app.RootCmd</code> (a cobra command) and an
+<code>OnConsole</code> hook. An extension can add commands, flags and
+subcommands that run before or after <code>serve</code>, reuse the app's
+configuration and database, and print through the same logger. This is how
+maintenance tools, importers and one-off admin commands are usually shipped
+with a PocketBase binary.</p>
+
+<h2 id="ferrobase">What Ferrobase does instead</h2>
+<p>The CLI lives in <code>crates/ferrobase-cli/src/main.rs</code>. It builds the
+command tree with <code>clap</code> and dispatches to fixed handlers. The
+<code>Plugin</code> trait is registered by <code>serve</code>; it has no access
+to the clap tree and cannot add a command. A plugin can expose a Rust function,
+but the shipped binary will not have a subcommand that calls it.</p>
+
+<p>This is separate from the older <code>migrate</code> limitation: migration
+files are compiled Rust, and JS/TS migrations are rejected. There is no
+"console" fallback that evaluates arbitrary commands.</p>
+
+<h2 id="alternatives">Alternatives today</h2>
+<ul>
+  <li><strong>Separate binary:</strong> build a small Rust binary that depends
+  on the Ferrobase crates, opens the same data directory, and performs the
+  maintenance task. Stop the server or use the same locking discipline; do not
+  open a second writer casually.</li>
+  <li><strong>One-off Rust test or example:</strong> for a migration or repair,
+  a tested <code>cargo run --example</code> is safer than an untracked shell
+  command and can reuse the app bootstrap.</li>
+  <li><strong>HTTP admin endpoint:</strong> if the operation is already exposed
+  by the REST API, call it with a superuser token instead of adding a command.</li>
+  <li><strong>Fork the CLI:</strong> add the subcommand in
+  <code>ferrobase-cli</code> and ship a custom binary. This is a source change,
+  not a plugin API.</li>
+</ul>
+
+<h2 id="planned">What would need to change</h2>
+<p>A command registry would need a stable command descriptor, access to
+configuration/bootstrap, consistent exit codes and logging, and a rule for
+which commands may run while <code>serve</code> is active. It is not part of
+the dbx/runtime alignment spec; treat custom commands as a separate product
+decision, not a missing flag.</p>

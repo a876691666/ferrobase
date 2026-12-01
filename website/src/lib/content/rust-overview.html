@@ -95,10 +95,10 @@ Ferrobase equivalent.</p>
 <tr><td>Logging</td><td><code>tracing</code> plus the logs database, see <a href="/ferrobase/docs/rust-logging/">Logging</a></td></tr>
 <tr><td>Testing</td><td>Tests against a bootstrapped <code>App</code>, see <a href="/ferrobase/docs/rust-testing/">Testing</a></td></tr>
 <tr><td>Miscellaneous</td><td>Settings, expiring store, backups, see <a href="/ferrobase/docs/rust-miscellaneous/">Miscellaneous</a></td></tr>
-<tr><td>Routing / middleware</td><td>Not supported: no plugin router, route or middleware registration</td></tr>
-<tr><td>Rendering templates</td><td>Not supported: no template engine and no render hook</td></tr>
-<tr><td>Console commands</td><td>Not supported: no command registry on <code>App</code></td></tr>
-<tr><td>Record operations / Record proxy</td><td>Not supported: no <code>Record</code> model, no <code>app.dao()</code>; use SQL or the HTTP record API</td></tr>
+<tr><td>Routing / middleware</td><td>Not supported: no plugin router, route or middleware registration; see <a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
+<tr><td>Rendering templates</td><td>Not supported: no template engine and no render hook; see <a href="/ferrobase/docs/rust-templates/">Templates</a></td></tr>
+<tr><td>Console commands</td><td>Not supported: no command registry on <code>App</code>; see <a href="/ferrobase/docs/rust-console/">Console commands</a></td></tr>
+<tr><td>Record operations / Record proxy</td><td>Not supported: no <code>Record</code> model, no <code>app.dao()</code>; use SQL or the HTTP record API. See <a href="/ferrobase/docs/rust-record-operations/">Record operations</a> and <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
 <tr><td>JS HTTP requests / JS types</td><td>Not supported: no JavaScript host, no <code>$http</code>, no plugin-visible <code>types.d.ts</code></td></tr>
 </tbody></table></div>
 <p>The unsupported rows have no extension point yet; they are not hidden behind

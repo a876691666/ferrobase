@@ -222,5 +222,40 @@
     "description": "Settings, expiring store, backups, restart handler and version constants in Ferrobase.",
     "breadcrumb": "Extend with Rust - Miscellaneous",
     "name": "rust-miscellaneous"
+  },
+  {
+    "slug": "rust-record-operations",
+    "title": "Rust Record operations",
+    "description": "Record model, app.Save, FindRecordById and the validation/hook pipeline: current Rust support and alternatives.",
+    "breadcrumb": "Extend with Rust - Record operations",
+    "name": "rust-record-operations"
+  },
+  {
+    "slug": "rust-record-proxy",
+    "title": "Rust Record proxy",
+    "description": "PocketBase RecordProxy semantics, typed field access and expand helpers in Rust.",
+    "breadcrumb": "Extend with Rust - Record proxy",
+    "name": "rust-record-proxy"
+  },
+  {
+    "slug": "rust-routing",
+    "title": "Rust Routing",
+    "description": "Custom HTTP routes and middleware in PocketBase Go extensions versus the current Ferrobase plugin surface.",
+    "breadcrumb": "Extend with Rust - Routing",
+    "name": "rust-routing"
+  },
+  {
+    "slug": "rust-templates",
+    "title": "Rust Templates",
+    "description": "Go template rendering for extensions and emails versus Ferrobase mail placeholders and Rust rendering alternatives.",
+    "breadcrumb": "Extend with Rust - Templates",
+    "name": "rust-templates"
+  },
+  {
+    "slug": "rust-console",
+    "title": "Rust Console commands",
+    "description": "Custom CLI commands in PocketBase versus the fixed Ferrobase command set and maintenance alternatives.",
+    "breadcrumb": "Extend with Rust - Console commands",
+    "name": "rust-console"
   }
 ]

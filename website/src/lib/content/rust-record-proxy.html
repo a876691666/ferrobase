@@ -1,0 +1,47 @@
+<h1>Rust Record proxy</h1>
+<p class="lede">PocketBase's <code>RecordProxy</code> is a typed Go wrapper
+around a record with field accessors and expand helpers. Ferrobase has no
+equivalent wrapper.</p>
+
+<p><strong>Current status: unsupported.</strong> There is no
+<code>RecordProxy</code>, no typed field getter/setter and no expand accessor
+in the Rust API. Rust plugins work with <code>serde_json::Value</code> (or their
+own structs) and the SQL/query layer directly.</p>
+
+<h2 id="pocketbase">What PocketBase provides</h2>
+<p><code>core.RecordProxy</code> embeds a <code>*core.Record</code> and lets Go
+code define a typed struct for a collection. It provides methods such as
+<code>ProxyRecord()</code>, <code>TableName()</code>, field get/set helpers,
+<code>Expand</code> access, and custom data storage. The dashboard's generated
+types and many plugins use it to avoid stringly typed field access. It is a Go
+convenience wrapper, not an HTTP endpoint.</p>
+
+<h2 id="ferrobase">What Ferrobase does instead</h2>
+<p>Records are JSON objects at the API boundary. Inside Rust, the closest
+supported representation is <code>serde_json::Value</code> plus explicit field
+names, or a struct you define and deserialize yourself. Relation expands are
+nested JSON; there is no helper that resolves an expand path or a back
+relation. The dbx <code>Model</code> trait (planned in the query-layer work) is
+for database row mapping, not for PocketBase's record proxy semantics.</p>
+
+<h2 id="alternatives">Alternatives today</h2>
+<ul>
+  <li><strong>Define a Rust struct</strong> for the collection and use
+  <code>serde</code>. This gives typed fields but no PocketBase expand or
+  relation helpers; resolve those explicitly.</li>
+  <li><strong>Use <code>serde_json::Value</code></strong> when the schema is
+  dynamic. Validate field names against the collection before writing.</li>
+  <li><strong>Use the future <code>Model</code> trait</strong> for typed row
+  scanning. It replaces reflection-based dbx models, but it is not a record
+  proxy and does not imply <code>app.Save</code> or expand support.</li>
+  <li><strong>Call the REST API</strong> and deserialize the record JSON; this
+  preserves the server's record shape, including expands, at the cost of an
+  HTTP round trip.</li>
+</ul>
+
+<h2 id="planned">What would need to change</h2>
+<p>A real record proxy needs a public record model, typed field metadata tied to
+<code>Collection</code>, expand resolution and a defined mutation path. The
+current spec covers a database <code>Model</code> and query builder, not a
+record proxy. Until that changes, do not present a Rust struct as a drop-in
+<code>RecordProxy</code>.</p>

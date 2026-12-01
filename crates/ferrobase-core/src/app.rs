@@ -69,7 +69,8 @@ pub struct AppHooks {
 ///
 /// Implement this trait in your own crate and register it with
 /// [`App::use_plugin`]. Registration runs before the bootstrap hook, so a
-/// plugin can bind hooks and add routes.
+/// plugin can bind hooks and inspect app state. There is no plugin route
+/// registry yet; see `docs/rfc/0001-dbx-layer.md` and the Rust Routing page.
 pub trait Plugin: Send + Sync {
     /// Stable plugin name used in logs and diagnostics.
     fn name(&self) -> &'static str;

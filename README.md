@@ -185,6 +185,7 @@ reverse direction with `npm run compat:go-boot`.
 crates/
   ferrobase-core        App lifecycle, config, typed hooks, plugin trait
   ferrobase-db          SQLite pool, pragmas, bootstrap schema
+  ferrobase-dbx         dbx-style expressions, params and query layer (in progress)
   ferrobase-filter      PocketBase filter DSL (parser lands in M2)
   ferrobase-api         axum router, middlewares, ApiError envelope
   ferrobase-plugin-api  Stable compile-time plugin/hook boundary
@@ -195,6 +196,12 @@ docs/
   branding.md           Dashboard palette, logo, scope and upgrade workflow
   generated/            Go-derived inventories (methods, hooks, routes, fields)
   DOCS_PARITY.md        Page-by-page map against the PocketBase documentation
+  audit/low-level-alignment.md  PocketBase vs Rust low-level implementation audit
+  rfc/0001-dbx-layer.md         Design for the shared dbx-style query layer
+  adr/0006-dbx-query-layer.md   Accepted dbx-layer decision
+  specs/dbx-runtime-alignment.md  Spec and ticket map for the alignment work
+  tickets/dbx-runtime-alignment/  Tracer-bullet tickets with blocking edges
+CONTEXT.md                    Shared glossary for the alignment effort
 tools/ + website/
   npm run compat:matrix   Rebuild docs/generated from the Go tree
   npm run compat:oracle   Start Go PocketBase + Ferrobase and diff them

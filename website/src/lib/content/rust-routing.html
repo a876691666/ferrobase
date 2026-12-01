@@ -1,0 +1,59 @@
+<h1>Rust Routing</h1>
+<p class="lede">PocketBase lets a Go extension add HTTP routes to the same
+server. Ferrobase has no plugin route registry yet; this page records the gap
+and the supported alternatives.</p>
+
+<p><strong>Current status: unsupported.</strong> A compiled Rust
+<code>Plugin</code> cannot register a route, middleware or route group. The
+router is built inside <code>ferrobase-api</code> from the fixed PocketBase
+route table; plugin registration happens before bootstrap and only has access
+to <code>App</code> state, not to the axum <code>Router</code>.</p>
+
+<h2 id="pocketbase">What PocketBase provides</h2>
+<p>In a Go extension, <code>OnServe</code> receives a
+<code>*core.ServeEvent</code> whose <code>Router</code> is a
+<code>router.Router</code>. The extension can call <code>e.Router.GET</code>,
+<code>POST</code>, <code>Use</code>, create groups, read path parameters with
+<code>e.Request.PathValue</code>, decode a body with <code>e.Bind</code>, and
+return JSON with <code>e.JSON</code>. Middleware runs in registration order and
+can short-circuit by not calling <code>e.Next()</code>. Routes share the
+server's TLS, CORS, body-limit, rate-limit and request-log stack.</p>
+
+<h2 id="ferrobase">What Ferrobase does instead</h2>
+<p>The axum router is assembled in <code>crates/ferrobase-api/src/router.rs</code>
+and mounted by the CLI. There is no public <code>App::route</code>,
+<code>App::router</code> or <code>OnServe</code> hook. The
+<code>Plugin</code> trait exposes <code>name()</code> and <code>register()</code>
+only; its current doc comment mentions adding routes, but no such method
+exists. Treat that comment as stale, not as an API.</p>
+
+<p>This is a deliberate scope boundary, not a hidden switch: the route table is
+part of the PocketBase compatibility surface, and arbitrary plugin routes would
+need their own collision, authentication and middleware rules before they could
+be exposed safely.</p>
+
+<h2 id="alternatives">Alternatives today</h2>
+<ul>
+  <li><strong>Separate Rust service:</strong> run a small axum service next to
+  Ferrobase and put both behind a reverse proxy. It can share the SQLite file
+  only if it respects Ferrobase's writer and migrations; usually it should call
+  the REST API instead.</li>
+  <li><strong>Reverse-proxy route:</strong> terminate a custom path in nginx,
+  Caddy or Traefik and forward it to the separate service. This keeps the
+  Ferrobase binary untouched and its compatibility tests meaningful.</li>
+  <li><strong>Fork the router:</strong> add the route in
+  <code>ferrobase-api</code> and ship a custom binary. This is supported as a
+  source change, not as a plugin API; you own the merge burden.</li>
+  <li><strong>Call the existing API:</strong> if the goal is only to expose
+  record operations, the REST API already provides them. Do not add a route
+  that duplicates validation or bypasses API rules.</li>
+</ul>
+
+<h2 id="planned">What would need to change</h2>
+<p>A real plugin route API needs, at minimum: a route registry on
+<code>App</code>, a stable middleware ordering contract, collision detection
+with the built-in table, a way to declare auth requirements, and tests that a
+plugin route receives the same CORS/body-limit/request-log treatment as a
+built-in route. None of that is scheduled in the current dbx/runtime alignment
+spec; see <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the
+supported surface.</p>

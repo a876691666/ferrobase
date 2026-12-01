@@ -1,0 +1,55 @@
+<h1>Rust Record operations</h1>
+<p class="lede">PocketBase's Go API exposes record models and
+<code>app.Save</code>/<code>FindRecordById</code>. Ferrobase has no public
+record model or save pipeline; record logic lives in the REST layer.</p>
+
+<p><strong>Current status: unsupported.</strong> There is no public
+<code>Record</code> type, no <code>App::save_record</code>, no
+<code>App::find_record_by_id</code> and no public validation/hook pipeline for
+record writes. The record endpoints in <code>ferrobase-api</code> own that
+logic, and their internal helpers are <code>pub(crate)</code>.</p>
+
+<h2 id="pocketbase">What PocketBase provides</h2>
+<p>A Go extension works with <code>*core.Record</code> and the app methods
+<code>app.Save(record)</code>, <code>app.Delete(record)</code>,
+<code>app.FindRecordById</code>, <code>app.FindFirstRecordByFilter</code> and
+the record query builders. Saving runs the model's validation, the collection
+rules and the record hooks, and updates the record's id/timestamps. This is the
+supported way to write a record from a hook without reimplementing the write
+pipeline.</p>
+
+<h2 id="ferrobase">What Ferrobase does instead</h2>
+<p><code>crates/ferrobase-api/src/records.rs</code> contains the full create,
+update, delete, list and auth-record flows, including validation, API rules,
+file handling, expand and realtime notifications. Those functions are not
+exported as a public record API. A plugin that needs a record has three
+imperfect options:</p>
+<ul>
+  <li><strong>Call the REST API</strong> with a superuser or record token. This
+  preserves validation, rules, files and hooks, but requires an HTTP round trip
+  and a token, and cannot participate in the current transaction.</li>
+  <li><strong>Use <code>app.db()</code> directly</strong> with SQL. This is
+  fast and transactional, but bypasses validation, API rules, file storage,
+  timestamps, realtime and hooks. Use it only for maintenance where you have
+  reproduced those invariants yourself.</li>
+  <li><strong>Use the future typed query layer</strong> from
+  <a href="/ferrobase/docs/rust-database/">Database</a>. The dbx work adds a
+  <code>Model</code> trait and query builder, but not the
+  <code>app.Save</code> pipeline; do not mistake one for the other.</li>
+</ul>
+
+<h2 id="hooks">Hooks are not a substitute</h2>
+<p><code>HookKind</code> currently declares <code>RecordCreate</code>,
+<code>RecordUpdate</code>, <code>RecordDelete</code> and
+<code>RecordsListQuery</code>, but only bootstrap/terminate are wired on the
+app. A plugin must not rely on those record variants firing until the hook
+ticket lands. This is tracked as a silent-correctness gap in
+<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</p>
+
+<h2 id="planned">What would need to change</h2>
+<p>Exposing record operations means extracting the record model and the
+create/update/delete pipeline from <code>ferrobase-api</code> into a public
+core API, defining validation/rule/hook ordering, and making the transaction
+boundary explicit. The current alignment spec schedules the query/model layer
+and hook wiring, not a full <code>app.Save</code>; a public record API remains a
+separate design decision.</p>

@@ -1242,6 +1242,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-dbx"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ferrobase-files"
 version = "0.1.0"
 dependencies = [

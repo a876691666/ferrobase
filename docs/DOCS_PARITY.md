@@ -15,7 +15,7 @@ PocketBase documentation and where the content intentionally differs.
 ## Coverage snapshot
 
 The site now carries 32 pages: 1 introduction, 7 How-to guides, 1 production
-guide, 10 Web API reference pages, 12 Rust extension pages and 1 FAQ. The
+guide, 10 Web API reference pages, 17 Rust extension pages and 1 FAQ. The
 PocketBase-only Go/JavaScript extension pages are either mapped to a Rust
 equivalent or explicitly marked unsupported in the table below; adding a page
 that describes an API Ferrobase does not expose would be worse than leaving it
@@ -62,20 +62,20 @@ compile-time Rust stack, so the page names are not identical.
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
 | Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Aligned |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-database.html`](../website/src/lib/content/rust-database.html) (`Database`/SQL section) | Different API: records are manipulated through SQL, not `App` helpers |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Unsupported `app.Save`/`find` API; REST and SQL alternatives documented |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned |
-| Routing | — | Not exposed by the plugin API; there is no dynamic route extension point yet |
-| Rendering templates | — | Not exposed by the plugin API; build HTML in Rust or serve it from your own layer |
-| Console commands | — | Not exposed; migrations and jobs are registered from Rust |
+| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Not exposed; no plugin route registry; alternatives documented |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Not exposed; fixed mail placeholders only; Rust rendering alternatives documented |
+| Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | Not exposed; fixed CLI command set; alternatives documented |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned |
 | Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
 | Testing | [`rust-testing.html`](../website/src/lib/content/rust-testing.html) | Aligned |
 | Miscellaneous | [`rust-miscellaneous.html`](../website/src/lib/content/rust-miscellaneous.html) | Aligned |
-| Record proxy | — | Go-specific; use an HTTP proxy or a Rust middleware around your own service |
+| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Go-specific; no Rust wrapper; typed structs/`Model` are not a proxy |
 | Sending HTTP requests (JS) | — | JS-only; use a Rust HTTP client such as `reqwest` in your plugin |
 | Types reference (JS) | — | JS-only; Rust types are checked at compile time |
 
@@ -116,6 +116,13 @@ relevant page rather than hidden:
   branding, target version) is called out explicitly.
 - Claims are checked against `crates/ferrobase-api`, `crates/ferrobase-core`,
   the compatibility cases and the generated inventories in `docs/generated/`.
+
+## Low-level implementation
+
+Content parity is separate from implementation parity. The data-access,
+runtime and third-party dependency comparison lives in
+[`audit/low-level-alignment.md`](audit/low-level-alignment.md), with the
+query-layer design in [`rfc/0001-dbx-layer.md`](rfc/0001-dbx-layer.md).
 
 ## Maintenance
 

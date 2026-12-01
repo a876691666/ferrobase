@@ -94,8 +94,11 @@ file I/O inside it. When collection rows change inside a scope, save with
 <code>save_collection_without_cache</code> and reload the cache after commit
 (see <a href="/ferrobase/docs/rust-collections/">Collections</a>).</p>
 <h2 id="query">SQL and filter expressions</h2>
-<p>There is no query builder, ORM or DAO: statements are written as SQL with
-bound parameters, which is what the record layer does internally. For filters
+<p>Production call sites still write SQL with bound parameters, which is what the
+record layer does internally. A dbx-style <code>ferrobase-dbx</code> crate now
+exists for expressions, parameters, quoting and placeholders; query execution,
+models and DDL are being added incrementally. It is not wired into the App yet,
+so treat the SQL below as the supported path until the migration lands. For filters
 that must match PocketBase's DSL, build the predicate with
 <code>ferrobase-filter</code> (the opaque <code>Expr</code> type is re-exported
 by <code>ferrobase_plugin_api</code>, but <code>parse</code> and the resolvers
@@ -140,7 +143,7 @@ two states to PocketBase's generic 400 (list) and 404 (single record) responses;
 a plugin should usually map them to an internal error instead.</p>
 <h2 id="limits">Unsupported PocketBase database surface</h2>
 <ul>
-  <li><strong>Query builder / DAO:</strong> no <code>$dbx</code> equivalent, no <code>Dao</code>, no record model; only SQL and the filter renderer.</li>
+  <li><strong>Query builder / DAO:</strong> no production dbx integration yet. The <code>ferrobase-dbx</code> scaffold provides expressions/params/placeholders, but no <code>Dao</code>, no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
   <li><strong>Custom drivers:</strong> no <code>DBConnect</code>, no driver registry and no connection-string PRAGMA tuning; SQLite is bundled and fixed.</li>
   <li><strong>Other engines:</strong> no Postgres or MySQL support, and no second database handle.</li>
   <li><strong>Hooks:</strong> no database or model hooks (<code>OnModelBeforeCreate</code> and friends); a plugin observes changes only through its own code paths.</li>
