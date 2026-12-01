@@ -310,6 +310,7 @@ impl GlobalOptions {
         config
             .with_index_fallback(self.index_fallback)
             .with_query_timeout(self.query_timeout)
+            .with_backup_max_download_bytes_from_env()
     }
 
     fn serve_config(&self, addr: SocketAddr, args: &ServeArgs) -> Config {

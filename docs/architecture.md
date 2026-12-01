@@ -199,10 +199,12 @@ restore) but coordinates it with Ferrobase's owned SQLite handles:
    S3, a file in `pb_data/backups` otherwise);
 2. after a one-second grace period (Go's `routine.FireAndForget` sleep), the
    archive is **staged** while the process keeps serving: for S3 it is
-   streamed (`GET Object`, bounded by `RestoreOptions::max_download_bytes`)
-   into a temporary file inside `.pb_temp_to_delete`, then extracted and
-   validated (`data.db` must exist). A download/extraction failure stops
-   here, leaving `pb_data` untouched, logs the Go-style `[key: …]` error and
+   streamed (`GET Object`, bounded by the runtime
+   `Config::backup_max_download_bytes` / `RestoreOptions::max_download_bytes`,
+   default 20 GiB) into a temporary file inside `.pb_temp_to_delete`, then
+   extracted and validated (`data.db` must exist). A download/extraction
+   failure stops here, leaving `pb_data` untouched, logs the Go-style
+   `[key: …]` error and
    keeps the process running (Go's `RestoreBackup` also returns the error to
    the same fire-and-forget caller and keeps serving);
 3. only a valid staged archive leads to quiescing: the task stops the cron

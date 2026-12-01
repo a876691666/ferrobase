@@ -399,6 +399,7 @@ pub struct BackupManager {
     excludes: Vec<String>,
     activity: BackupActivity,
     filesystem: BackupFilesystem,
+    restore_options: RestoreOptions,
 }
 
 impl BackupManager {
@@ -416,6 +417,7 @@ impl BackupManager {
                 .collect(),
             activity: BackupActivity::new(),
             filesystem: BackupFilesystem::local(backups_dir),
+            restore_options: RestoreOptions::default(),
         }
     }
 
@@ -477,6 +479,24 @@ impl BackupManager {
     /// The shared operation slot used by this manager.
     pub fn activity(&self) -> &BackupActivity {
         &self.activity
+    }
+
+    /// Replaces the restore options used by the convenience restore entry
+    /// points ([`BackupManager::restore`],
+    /// [`BackupManager::restore_reserved`] and
+    /// [`BackupManager::stage_restore_reserved`]).
+    ///
+    /// The API layer sets this from the runtime config so an operator can raise
+    /// the remote (S3) download cap without changing every call site. The
+    /// `*_with` variants keep taking their own explicit options.
+    pub fn with_restore_options(mut self, options: RestoreOptions) -> Self {
+        self.restore_options = options;
+        self
+    }
+
+    /// The restore options applied by the convenience restore entry points.
+    pub fn restore_options(&self) -> &RestoreOptions {
+        &self.restore_options
     }
 
     /// The managed `pb_data` directory.
@@ -847,7 +867,7 @@ impl BackupManager {
 
     /// Restores the backup `key`.
     pub fn restore(&self, key: &str) -> Result<RestoreReport> {
-        self.restore_with(key, &RestoreOptions::default())
+        self.restore_with(key, &self.restore_options)
     }
 
     /// Restores the backup `key` with explicit options.
@@ -874,7 +894,7 @@ impl BackupManager {
     /// background task; the split stage/commit entry points are used by the
     /// live restore, which must keep serving while the archive is downloaded.
     pub fn restore_reserved(&self, key: &str) -> Result<RestoreReport> {
-        self.restore_reserved_with(key, &RestoreOptions::default())
+        self.restore_reserved_with(key, &self.restore_options)
     }
 
     /// [`BackupManager::restore_reserved`] with explicit options.
@@ -901,7 +921,7 @@ impl BackupManager {
     /// excluded from the swap; dropping an uncommitted [`StagedRestore`]
     /// removes its scratch directories.
     pub fn stage_restore_reserved(&self, key: &str) -> Result<StagedRestore> {
-        self.stage_restore_reserved_with(key, &RestoreOptions::default())
+        self.stage_restore_reserved_with(key, &self.restore_options)
     }
 
     /// [`BackupManager::stage_restore_reserved`] with explicit options.

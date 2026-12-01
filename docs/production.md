@@ -142,6 +142,23 @@ the objects' `LastModified`. Without S3, download archives
 with restic/rclone/rsync. Include the data directory in host-level snapshots
 only if they are crash-consistent; the zip path is the supported one.
 
+**S3 restore download cap.** A live restore downloads the S3 archive into
+`pb_data/.pb_temp_to_delete` before extracting it. Ferrobase bounds that
+download at **20 GiB** by default (the same allowance as uploaded backup
+archives), checks the `HEAD Object` size first and enforces the same budget
+while streaming a `GET` that lies about or omits `Content-Length`. Raise it for
+larger `pb_data` volumes, or set `0` to disable the cap:
+
+```bash
+FERROBASE_BACKUP_MAX_DOWNLOAD_BYTES=53687091200 ferrobase serve --http=127.0.0.1:8090
+```
+
+The value is read at startup (restart after changing it). It is deliberately an
+environment/`Config` knob rather than a `settings.backups` field so the stored
+settings JSON stays byte-compatible with PocketBase; Go's own
+`core/backup_restore.go` uses an unbounded `io.Copy`. Local backups are restored
+in place and ignore this cap.
+
 **Restore over the API (live).** Upload then restore; both need a superuser
 token. The upload field is `backup`:
 

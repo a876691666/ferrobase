@@ -196,8 +196,12 @@ Known deviations (none block normal BaaS/dashboard use):
   emits the JOSE header/claims members in a different order (`typ` first).
   Apple accepts either encoding; the differential case masks the JWT.
 
-- **Backup restore** does not expose a cap setting for S3 downloads (20 GiB
-  library default).
+- **Backup restore** exposes Ferrobase's 20 GiB S3 download allowance as
+  runtime config (`Config::backup_max_download_bytes` /
+  `FERROBASE_BACKUP_MAX_DOWNLOAD_BYTES`, `0` = unlimited), enforced on the
+  `HEAD Object` pre-check and the streamed `GET`; PocketBase's own restore uses
+  an unbounded `io.Copy`, so this is a documented volume guard rather than a
+  settings-schema field.
 - **Import** is transactional and matches Go's upsert/merge/`deleteMissing` path,
   including view-field regeneration (`resaveViewsWithChangedFields`). JSON and
   urlencoded/multipart bodies follow Go's `BindBody` (empty/null bodies bind the
@@ -206,6 +210,7 @@ Known deviations (none block normal BaaS/dashboard use):
   JSON member names case-sensitively, while Go also binds form bodies and matches
   member names case-insensitively (`{"Name":...}`). The SDK and dashboard always
   send exact-case JSON, so this is a low-risk deviation.
+
 - **Realtime** subscription `expand` enforces the target collection's view rule
   and always serializes an (possibly empty) `expand` object like Go. Auth
   revocation matches Go: a password/email change or token-key rotation rotates

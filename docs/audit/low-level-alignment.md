@@ -114,7 +114,9 @@ ACME, backups), **internal** (not observable by clients).
    (`Broker::with_policy(SlowClientPolicy::Drop)`), and an optional wait
    deadline (`Broker::with_wait_timeout`) bounds the stall for operators who
    need it. Deliberate deviations (64-slot burst buffer, concurrent per-client
-   fan-out) are documented in `crates/ferrobase-realtime/src/broker.rs`.
+   fan-out) are documented in `crates/ferrobase-realtime/src/broker.rs`; W19
+   tracks their removal and currently records why the one-slot attempt was
+   reverted.
 7. **Filter parser diagnostics.** Semantics are covered; exact error text and
    positions are not. `:upper` and `:excerpt` are accepted Ferrobase
    extensions that PocketBase rejects.

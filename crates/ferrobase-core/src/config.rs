@@ -10,6 +10,32 @@ use crate::settings::SettingsEncryption;
 /// PocketBase's default `--queryTimeout` (`core.DefaultQueryTimeout`).
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Environment override for the remote (S3) backup restore download cap.
+///
+/// The value is a byte count; `0` disables the cap. Ferrobase's default is
+/// [`ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES`] (20 GiB), matching the
+/// allowance documented for uploaded backup archives. PocketBase's
+/// `core/backup_restore.go` copies the S3 object with `io.Copy` and has no
+/// explicit cap, so this knob exists to bound the `pb_data` volume without
+/// requiring a settings-schema change (the stored `settings` JSON must stay
+/// byte-compatible with PocketBase).
+pub const BACKUP_MAX_DOWNLOAD_BYTES_ENV: &str = "FERROBASE_BACKUP_MAX_DOWNLOAD_BYTES";
+
+/// Parses [`BACKUP_MAX_DOWNLOAD_BYTES_ENV`]'s value.
+///
+/// Only a non-negative whole number is accepted (`0` means unlimited); an
+/// empty, negative or non-numeric value returns `None` so the caller keeps the
+/// default, like PocketBase's tolerant `cast` parsing for its environment
+/// knobs.
+#[must_use]
+pub fn parse_backup_max_download_bytes(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse().ok()
+}
+
 /// Runtime configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -62,6 +88,17 @@ pub struct Config {
     /// [`ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS`] retry loop instead of having
     /// SQLite itself block for the full 10 s.
     pub db_busy_timeout: Duration,
+    /// Maximum number of bytes a remote (S3) backup archive may occupy when it
+    /// is downloaded for a restore.
+    ///
+    /// Defaults to [`ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES`] (20
+    /// GiB); `0` disables the cap. The API applies it both to the `HEAD`
+    /// pre-check and to the streamed `GET`, so a lying/missing `Content-Length`
+    /// still cannot write more than the budget. Override it through
+    /// [`BACKUP_MAX_DOWNLOAD_BYTES_ENV`] or
+    /// [`Config::with_backup_max_download_bytes`]. Local restores read the
+    /// archive in place and ignore the cap.
+    pub backup_max_download_bytes: u64,
 }
 
 /// Base directory PocketBase derives its default paths from.
@@ -148,6 +185,7 @@ impl Config {
             index_fallback: true,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             db_busy_timeout: ferrobase_db::DEFAULT_BUSY_TIMEOUT,
+            backup_max_download_bytes: ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES,
         }
     }
 
@@ -187,6 +225,35 @@ impl Config {
     #[must_use]
     pub fn with_index_fallback(mut self, enabled: bool) -> Self {
         self.index_fallback = enabled;
+        self
+    }
+
+    /// Sets the remote (S3) backup restore download cap in bytes.
+    ///
+    /// `0` disables the cap; the default is
+    /// [`ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES`] (20 GiB).
+    #[must_use]
+    pub fn with_backup_max_download_bytes(mut self, bytes: u64) -> Self {
+        self.backup_max_download_bytes = bytes;
+        self
+    }
+
+    /// Applies [`BACKUP_MAX_DOWNLOAD_BYTES_ENV`] when it holds a valid byte
+    /// count (`0` disables the cap).
+    ///
+    /// An unset, empty or malformed value keeps the current/default limit,
+    /// mirroring PocketBase's tolerant environment parsing. The variable is
+    /// read at startup, so a change requires a process restart (unlike the
+    /// settings encryption key, which is read on every load/save).
+    #[must_use]
+    pub fn with_backup_max_download_bytes_from_env(mut self) -> Self {
+        if let Some(bytes) = std::env::var(BACKUP_MAX_DOWNLOAD_BYTES_ENV)
+            .ok()
+            .as_deref()
+            .and_then(parse_backup_max_download_bytes)
+        {
+            self.backup_max_download_bytes = bytes;
+        }
         self
     }
 
@@ -387,6 +454,26 @@ mod tests {
         assert_eq!(config.public_dir, PathBuf::from("/srv/www"));
         assert!(!config.index_fallback);
         assert_eq!(config.query_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn backup_download_cap_defaults_and_parses() {
+        let config = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false);
+        assert_eq!(
+            config.backup_max_download_bytes,
+            ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES
+        );
+        assert_eq!(config.backup_max_download_bytes, 20 * 1024 * 1024 * 1024);
+
+        assert_eq!(parse_backup_max_download_bytes("0"), Some(0));
+        assert_eq!(parse_backup_max_download_bytes(" 42 "), Some(42));
+        assert_eq!(parse_backup_max_download_bytes(""), None);
+        assert_eq!(parse_backup_max_download_bytes("-1"), None);
+        assert_eq!(parse_backup_max_download_bytes("20GiB"), None);
+
+        let configured = Config::new("pb_data", "127.0.0.1:8090".parse().unwrap(), false)
+            .with_backup_max_download_bytes(1024);
+        assert_eq!(configured.backup_max_download_bytes, 1024);
     }
 
     #[test]

@@ -348,8 +348,10 @@ B1/M1/M2/M3 were fixed the same probe set would score ≈ 92–94. Until B1 is f
   offered by the client and correctly not negotiated, but no intermediary buffering behaviour was
   tested.
 * No browser `EventSource` or official JS/Go SDK was driven (raw sockets only, intentionally).
-* Load was limited to 3 concurrent clients and 50 sequential creates; no reconnect storm, no
-  fan-out to hundreds of clients, no slow-consumer/backpressure behaviour.
+* Load was limited to 3 concurrent clients and 50 sequential creates; no reconnect storm and no
+  fan-out to hundreds of clients. Slow-consumer/backpressure behaviour is still open: W19 added a
+  slow-reader SSE integration probe in 2026-12-01, but removing the 64-slot client buffer hangs
+  batch/cascade realtime tests, so the 64-slot buffer and concurrent fan-out remain.
 * Hooks/plugins are a removed feature in Ferrobase; the corresponding Go extension paths
   (`OnRealtimeMessageSend` etc.) have no counterpart and were not compared.
 * Collection-level auth options other than `authToken.secret` (MFA/OAuth2/OTP) were not probed.

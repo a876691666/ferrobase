@@ -9,7 +9,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::{App, RestoreOutcome};
 use ferrobase_jobs::JobsError;
-use ferrobase_jobs::backup::{BackupManager, is_valid_api_backup_name};
+use ferrobase_jobs::backup::{BackupManager, RestoreOptions, is_valid_api_backup_name};
 
 use serde_json::{Value, json};
 
@@ -573,8 +573,15 @@ const VALIDATION_ERROR: &str = "An error occurred while validating the submitted
 /// (PocketBase's `StoreKeyActiveBackup`).
 fn backups_manager(app: &App) -> Result<BackupManager, JobsError> {
     let settings = app.settings();
-    ferrobase_core::backups_manager(&app.config().data_dir, settings.as_ref())
-        .map(|manager| manager.with_activity(app.backups().activity().clone()))
+    let restore_options = RestoreOptions {
+        max_download_bytes: app.config().backup_max_download_bytes,
+        ..RestoreOptions::default()
+    };
+    ferrobase_core::backups_manager(&app.config().data_dir, settings.as_ref()).map(|manager| {
+        manager
+            .with_activity(app.backups().activity().clone())
+            .with_restore_options(restore_options)
+    })
 }
 
 fn manager_or_error(app: &App, status: StatusCode) -> Result<BackupManager, ApiError> {
@@ -823,8 +830,14 @@ mod tests {
     }
 
     async fn test_app() -> (Arc<App>, Router) {
+        test_app_with_backup_max_download_bytes(ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES)
+            .await
+    }
+
+    async fn test_app_with_backup_max_download_bytes(bytes: u64) -> (Arc<App>, Router) {
         let dir = temp_dir("app");
-        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true)
+            .with_backup_max_download_bytes(bytes);
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
         let app = Arc::new(app);
@@ -2116,6 +2129,56 @@ mod tests {
                 .iter()
                 .any(|name| name.starts_with("old_pb_data_")),
             "rollback copy missing: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backups_restore_s3_respects_the_configured_download_cap_before_streaming() {
+        // A tiny runtime cap stands in for the operator-tunable 20 GiB default:
+        // the `HEAD Object` pre-check must reject the archive before any `GET`
+        // streams bytes into `pb_data`.
+        let (app, router) = test_app_with_backup_max_download_bytes(16).await;
+        assert_eq!(app.config().backup_max_download_bytes, 16);
+        let token = superuser_token(&app).await;
+        let server = S3Mock::start();
+        enable_backups_s3(&app, server.config()).await;
+        create_s3_backup(&router, &token, "too_big.zip").await;
+        assert!(server.object("too_big.zip").is_some());
+
+        let data_dir = app.config().data_dir.clone();
+        let data_before = std::fs::read(data_dir.join("data.db")).unwrap();
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/backups/too_big.zip/restore",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        wait_for_idle_backups(&app).await;
+
+        // The live database was never replaced and no archive was streamed:
+        // only the two `HEAD Object` checks (handler + staging pre-check) ran.
+        assert_eq!(
+            std::fs::read(data_dir.join("data.db")).unwrap(),
+            data_before
+        );
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.method == "GET"
+                    && request.path() == "/test-bucket/too_big.zip"),
+            "the download started despite the configured cap"
+        );
+        let leftovers = dir_names(&data_dir.join(".pb_temp_to_delete"));
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("pb_restore_zip_")),
+            "a temporary archive was created despite the pre-check: {leftovers:?}"
         );
     }
 

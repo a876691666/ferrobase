@@ -42,6 +42,39 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `cargo fmt --all`. Live Go-oracle probes for token ordering, batch nested
   429 and OTP ids/messages matched exactly.
 
+## 2026-12-01 — W18 backup download cap and W19 slow-client probe
+
+- **W18 — configurable S3 restore cap.** The 20 GiB remote-backup download
+  allowance is now runtime config instead of a hard-coded `RestoreOptions`
+  default: `Config::backup_max_download_bytes` is populated from
+  `FERROBASE_BACKUP_MAX_DOWNLOAD_BYTES` (`0` = unlimited) and wired into every
+  API-built `BackupManager` through `with_restore_options`. The `HEAD Object`
+  pre-check rejects an oversized archive before any bytes are streamed and the
+  `GET` loop still enforces the same budget, so a lying/missing
+  `Content-Length` cannot overrun `pb_data`. This is an intentional Ferrobase
+  volume guard: Go's `core/backup_restore.go` copies with an unbounded
+  `io.Copy`, and keeping it out of `settings.backups` preserves byte-compatible
+  settings JSON. Tests: `ferrobase-jobs` S3 suite (manager-configured limit,
+  `0` = unlimited, pre-check leaves data/temp untouched) and the API test
+  `backups_restore_s3_respects_the_configured_download_cap_before_streaming`
+  (204, no `GET`, no temporary archive).
+- **W19 — slow-client probe added, buffer removal deferred.** Added
+  `slow_sse_consumer_preserves_envelope_and_order` to
+  `crates/ferrobase-realtime/tests/slow_client_backpressure.rs` (slow reader,
+  exact `id:`/`event:`/`data:` frames, no loss/reorder). Removing the 64-slot
+  buffer (Tokio's one-slot minimum) was attempted and reverted: it hangs
+  `batch::tests::rolled_back_batches_emit_no_realtime_events` and
+  `records::cascade_tests::cascade_emits_post_order_delete_events_and_update_events`
+  because several sequential sends to one client fill the single slot before
+  the harness drains it. Closing W19 requires Go-style fire-and-forget delivery
+  (Go's `routine.FireAndForget` never blocks the mutation) or a per-client
+  outbox; the existing buffer/fan-out and SSE/ping/reconnect contract are
+  unchanged.
+- **Validation:** `cargo fmt --all`, `cargo test -p ferrobase-realtime`,
+  `cargo test -p ferrobase-jobs --test backup_s3_tests`, the targeted API cap
+  test, `cargo test -p ferrobase-api --lib`, clippy on the touched crates.
+
+
 ## 2026-12-01 — security review, DR drill, soak harness, license bundle and SDK name
 
 - **Security review** ([audit/security-review.md](audit/security-review.md)):

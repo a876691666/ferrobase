@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_realtime::{Broker, Client, Message, SlowClientPolicy};
+use ferrobase_realtime::{Broker, Client, Message, RealtimeSse, SlowClientPolicy};
 
 const MESSAGES: usize = 40;
 
@@ -74,6 +74,71 @@ async fn default_policy_delivers_every_message_to_a_slow_consumer() {
         assert_eq!(report.timed_out, 0);
         assert_eq!(report.failed, 0);
     }
+}
+
+/// W19 integration probe: a deliberately slow SSE consumer receives every
+/// frame, in order, with the unchanged PocketBase envelope (`id:`, `event:`,
+/// `data:` and a blank line). The 64-slot buffer is still present (W19 remains
+/// open), so this test records the transport contract any future buffer removal
+/// must preserve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_sse_consumer_preserves_envelope_and_order() {
+    use http_body_util::BodyExt;
+
+    const FRAMES: usize = 8;
+
+    let broker = Arc::new(Broker::new());
+    let client = Client::new().shared();
+    client.subscribe(["users/rec1"]);
+    let client_id = client.id().to_owned();
+
+    let stream = RealtimeSse::new(Arc::clone(&broker), Arc::clone(&client)).expect("stream");
+    let mut body = stream.into_body();
+
+    // Publish from a task while this consumer polls the body slowly.
+    let producer = {
+        let broker = Arc::clone(&broker);
+        tokio::spawn(async move {
+            for index in 0..FRAMES {
+                let report = broker
+                    .broadcast("users/rec1?", format!("m{index}").into_bytes())
+                    .await;
+                assert_eq!(report.delivered, 1);
+                assert_eq!(report.dropped, 0);
+            }
+        })
+    };
+
+    for index in 0..FRAMES {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("frame timeout")
+            .expect("frame")
+            .expect("frame data");
+        let frame =
+            String::from_utf8(frame.into_data().expect("data frame").to_vec()).expect("utf8 frame");
+        assert_eq!(
+            frame,
+            format!(
+                "id:{client_id}
+event:users/rec1
+data:m{index}
+
+"
+            ),
+            "SSE envelope/order changed for frame {index}"
+        );
+
+        // Deliberately slower than the producer.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    producer.await.expect("producer task");
+    assert_eq!(broker.total_clients(), 1);
+    assert!(!client.is_discarded());
+
+    drop(body);
+    assert_eq!(broker.total_clients(), 0);
 }
 
 /// The API record path (`Broker::deliver_many`) uses the same lossless default.

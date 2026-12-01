@@ -836,6 +836,67 @@ fn s3_restore_rejects_an_archive_above_the_download_limit() {
 }
 
 #[test]
+fn s3_restore_zero_download_limit_means_unlimited() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let manager = manager(temp.path(), &server);
+    manager.create(Some("t1.zip")).unwrap();
+
+    let options = RestoreOptions {
+        max_download_bytes: 0,
+        ..RestoreOptions::default()
+    };
+    let report = manager.restore_with("t1.zip", &options).expect("restore");
+    assert_eq!(report.backup, "t1.zip");
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"sqlite-ish"
+    );
+}
+
+#[test]
+fn s3_restore_uses_the_manager_configured_download_limit() {
+    let temp = sample_data_dir();
+    let server = MockS3::start();
+    let manager = manager(temp.path(), &server);
+    assert_eq!(
+        manager.restore_options().max_download_bytes,
+        ferrobase_jobs::backup::MAX_BACKUP_DOWNLOAD_BYTES,
+        "the default restore cap must stay at PocketBase's 20 GiB allowance"
+    );
+
+    manager.create(Some("t1.zip")).unwrap();
+
+    // The manager-level option is what the API wires from its runtime config;
+    // the convenience `restore` entry point must honour it without any
+    // per-call `RestoreOptions`.
+    let error = manager
+        .clone()
+        .with_restore_options(RestoreOptions {
+            max_download_bytes: 16,
+            ..RestoreOptions::default()
+        })
+        .restore("t1.zip")
+        .unwrap_err();
+    assert!(
+        matches!(error, JobsError::BackupStorage(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("exceeds"),
+        "unexpected message: {error}"
+    );
+
+    // The pre-check runs before the download, so the live data is untouched
+    // and no temporary archive exists.
+    assert_eq!(
+        std::fs::read(temp.path().join("data.db")).unwrap(),
+        b"sqlite-ish"
+    );
+    assert!(temp_names(&manager.temp_dir()).is_empty());
+}
+
+#[test]
 fn s3_restore_respects_the_shared_operation_slot() {
     let temp = sample_data_dir();
     let server = MockS3::start();
