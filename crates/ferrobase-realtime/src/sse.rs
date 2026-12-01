@@ -297,12 +297,8 @@ mod tests {
         let mut stream =
             RealtimeSse::new(Arc::clone(&broker), Arc::clone(&client)).expect("stream");
 
-        broker
-            .broadcast("users/rec1?", "one", SlowClientPolicy::Drop)
-            .await;
-        broker
-            .broadcast("users/rec1?", "two", SlowClientPolicy::Drop)
-            .await;
+        broker.broadcast("users/rec1?", "one").await;
+        broker.broadcast("users/rec1?", "two").await;
 
         let first = next_frame(&mut stream).await.expect("first frame");
         assert_eq!(
@@ -347,11 +343,7 @@ mod tests {
         // Keep the connection busy, but the max lifetime must still end it.
         for index in 0..2 {
             broker
-                .broadcast(
-                    "users/rec1?",
-                    format!("{index}").into_bytes(),
-                    SlowClientPolicy::Drop,
-                )
+                .broadcast("users/rec1?", format!("{index}").into_bytes())
                 .await;
             assert!(next_frame(&mut stream).await.is_some());
             advance(Duration::from_secs(5)).await;
@@ -363,7 +355,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn disconnect_policy_ends_stream() {
-        let broker = Arc::new(Broker::new());
+        let broker = Arc::new(Broker::with_policy(SlowClientPolicy::Disconnect));
         let client = Client::with_capacity(1).shared();
         client.subscribe(["users/rec1"]);
 
@@ -372,12 +364,8 @@ mod tests {
 
         // Nobody reads between the two broadcasts, so the second one trips the
         // disconnect policy.
-        broker
-            .broadcast("users/rec1?", "1", SlowClientPolicy::Disconnect)
-            .await;
-        let report = broker
-            .broadcast("users/rec1?", "2", SlowClientPolicy::Disconnect)
-            .await;
+        broker.broadcast("users/rec1?", "1").await;
+        let report = broker.broadcast("users/rec1?", "2").await;
         assert_eq!(report.disconnected, 1);
 
         // The client was discarded, so the stream ends without draining.

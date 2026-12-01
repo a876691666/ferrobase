@@ -63,9 +63,10 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use ferrobase_realtime::{Broker, Client, ClientSession, Message, Topic, SlowClientPolicy};
+//! use ferrobase_realtime::{Broker, Client, ClientSession, Message, Topic};
 //!
 //! # async fn example() {
+//! // Default = strict PocketBase delivery: blocking/backpressure, no drop.
 //! let broker = Arc::new(Broker::new());
 //!
 //! let client = Client::new().shared();
@@ -80,10 +81,13 @@
 //!     .broadcast_topic(
 //!         &Topic::record("users", "rec1"),
 //!         br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
-//!         SlowClientPolicy::Drop,
 //!     )
 //!     .await;
 //! assert_eq!(report.delivered, 1);
+//!
+//! // Opt-in bounded/drop policy (Ferrobase extension, not PocketBase):
+//! let dropping = Broker::with_policy(ferrobase_realtime::SlowClientPolicy::Drop);
+//! assert_eq!(dropping.policy().as_str(), "drop");
 //!
 //! // The API layer later drives the connection loop with the session timers.
 //! let mut session = ClientSession::defaults();
@@ -106,7 +110,9 @@ pub mod topic;
 #[cfg(feature = "axum")]
 pub mod sse;
 
-pub use broker::{BroadcastReport, Broker, BrokerMetricsSnapshot, SlowClientPolicy};
+pub use broker::{
+    BroadcastReport, Broker, BrokerMetricsSnapshot, SUGGESTED_WAIT_TIMEOUT, SlowClientPolicy,
+};
 pub use client::{
     AUTH_METADATA_KEY, AuthIdentity, CLIENT_IP_METADATA_KEY, Client, DEFAULT_CLIENT_BUFFER,
     OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, auth_transition_allowed,

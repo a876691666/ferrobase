@@ -21,12 +21,13 @@
 //! Go's `DefaultClient` uses an **unbuffered** `chan Message`; `Send` blocks
 //! until the connection loop receives, and `Discard` closes the channel (a
 //! later send panics and is recovered). Ferrobase uses a bounded
-//! `tokio::sync::mpsc` channel ([`DEFAULT_CLIENT_BUFFER`] by default) so a
-//! stalled client can be detected instead of pinning a goroutine forever.
-//! [`Client::send`] is the non-blocking counterpart of Go's `Send`, returning
-//! [`crate::error::SendError::Full`] instead of blocking; [`Client::send_async`]
-//! is the blocking/backpressure counterpart. The broker maps these outcomes to
-//! [`crate::broker::SlowClientPolicy`].
+//! `tokio::sync::mpsc` channel ([`DEFAULT_CLIENT_BUFFER`] by default) because a
+//! zero-capacity Tokio channel does not exist. The buffer absorbs bursts; when
+//! it fills, [`Client::send_async`] waits for capacity, so the default delivery
+//! path never drops a message. [`Client::send`] is the non-blocking primitive
+//! that returns [`crate::error::SendError::Full`] instead of waiting; the broker
+//! uses it as a fast path and falls back to [`Client::send_async`] under
+//! [`crate::broker::SlowClientPolicy::Wait`] (the default).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -85,7 +86,9 @@ impl AuthIdentity {
 /// Default bounded-channel capacity for a client connection.
 ///
 /// PocketBase's channel is unbuffered; 64 gives the connection task enough
-/// slack to batch frames while keeping slow-client detection prompt.
+/// slack to batch frames. The buffer does not change the lossless default: when
+/// it fills, the broker's [`crate::broker::SlowClientPolicy::Wait`] path blocks
+/// the publisher until the connection task drains a slot.
 pub const DEFAULT_CLIENT_BUFFER: usize = 64;
 
 /// A realtime subscription client.
@@ -370,12 +373,15 @@ impl Client {
         let _ = receiver.changed().await;
     }
 
-    /// Non-blocking send; the Rust counterpart of Go's `Send` without the
-    /// blocking behaviour.
+    /// Non-blocking send: the fast path used by the broker before it falls back
+    /// to waiting.
     ///
     /// Returns [`SendError::Discarded`] when the client is inert,
     /// [`SendError::Full`] when the bounded buffer is saturated, and
-    /// [`SendError::Closed`] when the connection task is gone.
+    /// [`SendError::Closed`] when the connection task is gone. Callers that
+    /// want PocketBase's blocking `Send` semantics must await
+    /// [`Client::send_async`] on [`SendError::Full`] instead of dropping the
+    /// message.
     pub fn send(&self, message: Message) -> Result<(), SendError> {
         let client_id = self.id.to_string();
         let guard = lock(&self.sender);

@@ -26,15 +26,28 @@ pub enum SendError {
 
     /// The client's bounded channel is full (slow or stalled consumer).
     ///
-    /// PocketBase uses an unbuffered Go channel and blocks a per-message
-    /// goroutine; Ferrobase bounds the buffer and surfaces the full channel so
-    /// the broker can apply an explicit [`crate::broker::SlowClientPolicy`].
+    /// PocketBase uses an unbuffered Go channel and blocks `Send`; Ferrobase
+    /// keeps a small buffer for burst absorption and surfaces the full channel
+    /// so the broker can apply the configured
+    /// [`crate::broker::SlowClientPolicy`] (waiting by default).
     #[error("client {client_id} has a full message channel")]
     Full {
         /// Id of the affected client.
         client_id: String,
         /// The message that could not be enqueued.
         message: Message,
+    },
+
+    /// The configured bounded slow-client wait expired.
+    ///
+    /// Only produced when a broker opts into
+    /// [`crate::broker::Broker::with_wait_timeout`]; the default wait is
+    /// unbounded, exactly like PocketBase. The undelivered message is not
+    /// returned because the timed-out future owned it.
+    #[error("client {client_id} did not accept the message before the wait deadline")]
+    TimedOut {
+        /// Id of the affected client.
+        client_id: String,
     },
 
     /// The receiving end is gone (the connection task ended or the receiver
@@ -54,6 +67,7 @@ impl SendError {
         match self {
             Self::Discarded { client_id }
             | Self::Full { client_id, .. }
+            | Self::TimedOut { client_id }
             | Self::Closed { client_id, .. } => client_id,
         }
     }
@@ -61,6 +75,11 @@ impl SendError {
     /// Returns `true` when the failure was caused by a full channel.
     pub fn is_full(&self) -> bool {
         matches!(self, Self::Full { .. })
+    }
+
+    /// Returns `true` when the broker's opt-in wait deadline expired.
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut { .. })
     }
 
     /// Returns `true` when the client has been discarded.
@@ -76,7 +95,7 @@ impl SendError {
     /// Recovers the undelivered message, when the variant carries one.
     pub fn into_message(self) -> Option<Message> {
         match self {
-            Self::Discarded { .. } => None,
+            Self::Discarded { .. } | Self::TimedOut { .. } => None,
             Self::Full { message, .. } | Self::Closed { message, .. } => Some(message),
         }
     }
@@ -114,7 +133,7 @@ impl BrokerError {
             Self::ClientNotFound { .. } => 404,
             Self::AuthMismatch => 403,
             Self::Send(error) => match error {
-                SendError::Full { .. } => 503,
+                SendError::Full { .. } | SendError::TimedOut { .. } => 503,
                 SendError::Discarded { .. } | SendError::Closed { .. } => 410,
             },
         }

@@ -331,7 +331,11 @@ pub(crate) async fn redirect(State(app): State<Arc<App>>, request: Request) -> R
     match serde_json::to_value(&data) {
         Ok(payload) => match ferrobase_realtime::Message::oauth2(&payload) {
             Ok(message) => {
-                if let Err(send_error) = client.send(message) {
+                // PocketBase sends on its unbuffered channel from the handler
+                // and blocks until the connection loop receives; use the
+                // broker's blocking delivery (default = no deadline) so a slow
+                // connection cannot silently lose the redirect payload.
+                if let Err(send_error) = broker.send_to_async(&state, message).await {
                     tracing::warn!(%send_error, "failed to relay OAuth2 redirect data");
                 }
             }

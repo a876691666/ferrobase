@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use ferrobase_realtime::{
     AuthIdentity, Broker, BrokerError, Client, ClientSession, Message, PB_CONNECT, SessionExpiry,
-    SlowClientPolicy, SubscribeForm, SubscriptionOptions, Topic, ValidationError,
-    record_broadcast_prefixes,
+    SubscribeForm, SubscriptionOptions, Topic, ValidationError, record_broadcast_prefixes,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -51,7 +50,6 @@ async fn end_to_end_connect_subscribe_broadcast() -> TestResult {
         .broadcast(
             record_prefix,
             br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
-            SlowClientPolicy::Drop,
         )
         .await;
     assert_eq!(report.delivered, 1);
@@ -72,11 +70,7 @@ async fn end_to_end_connect_subscribe_broadcast() -> TestResult {
 
     // 5. `@oauth2` is its own topic and is not delivered to record subscribers.
     let oauth2_report = broker
-        .broadcast_topic(
-            &Topic::oauth2(),
-            br#"{"code":"c","state":"s"}"#.to_vec(),
-            SlowClientPolicy::Drop,
-        )
+        .broadcast_topic(&Topic::oauth2(), br#"{"code":"c","state":"s"}"#.to_vec())
         .await;
     assert_eq!(oauth2_report.delivered, 1);
     assert_eq!(
@@ -123,9 +117,7 @@ async fn connection_loop_drives_session_timers_and_unregisters() -> TestResult {
     // Let the driver task start and block on select.
     tokio::task::yield_now().await;
 
-    broker
-        .broadcast("users/rec1?", b"hello".to_vec(), SlowClientPolicy::Drop)
-        .await;
+    broker.broadcast("users/rec1?", b"hello".to_vec()).await;
     tokio::task::yield_now().await;
 
     // Idle timeout (5 minutes) ends the connection.

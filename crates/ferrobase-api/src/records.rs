@@ -3324,7 +3324,17 @@ pub(crate) fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
 /// Synchronous part of [`apply_realtime_effect`] for non-transactional paths.
 fn apply_realtime_effect_now(app: &App, effect: RealtimeEffect) {
     match effect {
-        RealtimeEffect::Send(pending) => send_record_events(pending),
+        // `Send` effects carry prepared realtime messages and must be applied
+        // asynchronously (`apply_realtime_effect`) so a slow client applies
+        // PocketBase-style backpressure. The synchronous dispatcher is only
+        // used for auth/file effects.
+        RealtimeEffect::Send(_) => {
+            debug_assert!(
+                false,
+                "realtime Send effect reached the synchronous dispatcher"
+            );
+            tracing::error!("realtime Send effect reached the synchronous dispatcher");
+        }
         RealtimeEffect::UnsetAuthRecord { collection_id, id } => {
             app.realtime_broker()
                 .unset_auth_by_record(&collection_id, &id);
@@ -3353,8 +3363,11 @@ pub(crate) async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
                 deferred.action,
             )
             .await;
-            send_record_events(pending);
+            send_record_events(app, pending).await;
         }
+        // Prepared record messages (delete dry-cache). They must be delivered
+        // with the broker's slow-client policy, never a lossy fire-and-forget.
+        RealtimeEffect::Send(pending) => send_record_events(app, pending).await,
         RealtimeEffect::CleanupRecordFiles {
             collection,
             record_id,
@@ -3435,7 +3448,7 @@ async fn broadcast_record(
     }
 
     let pending = prepare_record_broadcast(app, collection, record, action).await;
-    send_record_events(pending);
+    send_record_events(app, pending).await;
 }
 
 /// Evaluates rules and builds the per-client messages without sending them.
@@ -3519,10 +3532,35 @@ pub(crate) async fn prepare_record_broadcast(
     pending
 }
 
-/// Sends prepared events through the clients' bounded channels.
-fn send_record_events(pending: Vec<PendingRecordEvent>) {
-    for event in pending {
-        let _ = event.client.send(event.message);
+/// Delivers prepared events through the broker's slow-client policy.
+///
+/// The default broker policy is PocketBase's blocking/backpressure behaviour, so
+/// a slow consumer delays its own delivery instead of losing the event. The
+/// broker serves clients concurrently, so one slow client does not delay the
+/// others. A non-default policy (`Drop`/`Disconnect`, or an opt-in wait
+/// deadline) is reported in the returned counters and logged here.
+async fn send_record_events(app: &App, pending: Vec<PendingRecordEvent>) {
+    if pending.is_empty() {
+        return;
+    }
+
+    let report = app
+        .realtime_broker()
+        .deliver_many(
+            pending
+                .into_iter()
+                .map(|event| (event.client, event.message)),
+        )
+        .await;
+
+    if report.dropped > 0 || report.timed_out > 0 || report.failed > 0 {
+        tracing::warn!(
+            delivered = report.delivered,
+            dropped = report.dropped,
+            timed_out = report.timed_out,
+            failed = report.failed,
+            "realtime record delivery was not fully successful"
+        );
     }
 }
 
