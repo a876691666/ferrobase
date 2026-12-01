@@ -15,6 +15,7 @@ mod body_limit;
 mod cascade;
 pub mod collections;
 pub mod connection;
+pub mod console_log;
 pub mod email_api;
 pub mod error;
 pub mod files;

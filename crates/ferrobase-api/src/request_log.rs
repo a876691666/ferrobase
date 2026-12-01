@@ -50,6 +50,16 @@
 //!
 //! [`RequestLogState::start_with_interval`] injects a custom cadence so tests
 //! can exercise the timer without waiting the real 3s.
+//!
+//! # Console output
+//!
+//! PocketBase prints an accepted log from `BatchOptions.BeforeAddFunc` when
+//! the app runs in dev mode (`core/base.go` + `core/log_printer.go`). The same
+//! entry that is queued here is handed to [`crate::console_log`], which the
+//! CLI configures at startup: in dev mode it writes the `INFO `/`└─` tree to
+//! stderr, and the console layer is disabled in normal (non-dev) operation.
+//! This only affects the console: the `_logs` row and its `data` payload are
+//! exactly the upstream ones.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -232,12 +242,17 @@ pub async fn middleware(
     } else {
         LogLevel::Error
     };
-    if i64::from(level.as_i32()) < settings.logs.min_level {
-        return response;
-    }
 
     let entry = meta.into_entry(status, elapsed, level, log_error, &settings);
-    if enqueue(&state.sender, entry) {
+
+    // PocketBase's `initLogger` prints the accepted log from its
+    // `BeforeAddFunc` *before* applying `Settings.Logs.MinLevel`, so dev-mode
+    // console output is not filtered by the database retention level. The
+    // console layer is configured by the CLI (dev only); the `_logs` row and
+    // its data payload are unchanged.
+    crate::console_log::print_request_entry(&entry);
+
+    if i64::from(level.as_i32()) >= settings.logs.min_level && enqueue(&state.sender, entry) {
         tracing::trace!(status = status.as_u16(), "request log queued");
     }
 

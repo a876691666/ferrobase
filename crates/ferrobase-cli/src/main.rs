@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use ferrobase_core::{App, Config, parse_http_addr};
-use tracing_subscriber::EnvFilter;
 
+mod logging;
 mod migrate;
 mod migrations;
 mod tls;
@@ -1108,22 +1108,14 @@ fn now_timestamp() -> String {
         .to_string()
 }
 
+/// Installs the PocketBase-style console logger (see [`logging`]).
+///
+/// Diagnostics always go to stderr; stdout stays reserved for command results.
+/// The default levels are unchanged: `--dev` enables `debug`, normal operation
+/// keeps `warn`, and `RUST_LOG` overrides either one. `FERROBASE_LOG_FORMAT=json`
+/// switches to structured JSON lines.
 fn init_tracing(dev: bool) {
-    // PocketBase is silent on stderr for successful commands (`serve` prints
-    // its banner to stdout) and only turns on verbose/SQL logging with
-    // `--dev`. Keep startup `INFO` lines out of normal CLI output; set
-    // `RUST_LOG` to opt back in explicitly.
-    let default_level = if dev { "debug" } else { "warn" };
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-
-    // PocketBase writes diagnostics to stderr; keeping stdout clean lets shell
-    // scripts consume command results (OTP id/pass, settings tree) directly.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .try_init();
+    logging::init(dev);
 }
 
 /// Resolves on Ctrl+C (all platforms) or SIGTERM (Unix).
