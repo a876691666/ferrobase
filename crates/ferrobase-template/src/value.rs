@@ -6,11 +6,11 @@ use std::fmt;
 /// A template value.
 ///
 /// The variants intentionally mirror the JSON-ish data Ferrobase passes to
-/// templates. [`Value::Html`] marks a string as already-safe HTML. Ferrobase
-/// implements Go's `text/template` semantics (no contextual autoescaping), so
-/// direct interpolation prints both `Str` and `Html` verbatim; the distinction
-/// is preserved for callers that layer their own escaping on top and is used by
-/// the `raw` helper.
+/// templates. [`Value::Html`] marks a string as already-safe HTML. In a
+/// [`crate::TemplateKind::Text`] template direct interpolation prints both
+/// `Str` and `Html` verbatim; in an HTML-kind template `Str` is escaped and
+/// `Html` is emitted as-is. The distinction is also used by the `raw` and
+/// `html` helpers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// The absence of a value (`nil`).

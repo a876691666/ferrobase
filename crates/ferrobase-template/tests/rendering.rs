@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrobase_template::{
-    Func, FuncMap, MAX_PARSE_DEPTH, TemplateError, TemplateRegistry, Value, func,
+    Func, FuncMap, MAX_PARSE_DEPTH, TemplateError, TemplateKind, TemplateRegistry, Value, func,
 };
 
 fn render(source: &str, data: Value) -> String {
@@ -520,4 +520,36 @@ fn loads_filesystem_globs() {
     ));
 
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn html_kind_escapes_actions_but_not_safe_html() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind("{{.Name}}|{{.Safe}}", TemplateKind::Html);
+    let data = map(&[
+        ("Name", Value::Str("<b>Ada & Bob</b>".into())),
+        ("Safe", Value::Html("<em>safe</em>".into())),
+    ]);
+    assert_eq!(
+        renderer.render(&data).unwrap(),
+        "&lt;b&gt;Ada &amp; Bob&lt;/b&gt;|<em>safe</em>"
+    );
+}
+
+#[test]
+fn html_kind_html_builtin_is_not_double_escaped() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind("{{html .Name}}", TemplateKind::Html);
+    let data = map(&[("Name", Value::Str("<b>".into()))]);
+    assert_eq!(renderer.render(&data).unwrap(), "&lt;b&gt;");
+}
+
+#[test]
+fn text_kind_keeps_verbatim_interpolation() {
+    let registry = TemplateRegistry::new();
+    let plain = registry.load_string("{{.Name}}");
+    let html = registry.load_string_with_kind("{{.Name}}", TemplateKind::Html);
+    let data = map(&[("Name", Value::Str("<b>".into()))]);
+    assert_eq!(plain.render(&data).unwrap(), "<b>");
+    assert_eq!(html.render(&data).unwrap(), "&lt;b&gt;");
 }

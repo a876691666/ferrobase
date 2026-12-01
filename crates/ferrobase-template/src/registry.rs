@@ -22,17 +22,18 @@ use crate::value::Value;
 
 /// Template flavor.
 ///
-/// Ferrobase only implements Go's `text/template` semantics. [`TemplateKind::Html`]
-/// is accepted so callers can record intent, but **contextual autoescaping is
-/// not implemented**: it renders exactly like [`TemplateKind::Text`]. Use the
-/// `html` builtin (or an escaping layer outside this crate) when escaping is
-/// required.
+/// [`TemplateKind::Text`] renders Go's `text/template` semantics. [`TemplateKind::Html`]
+/// enables **text-context autoescaping**: every action result is HTML-escaped
+/// unless it is already [`Value::Html`] (from `raw` or the `html` builtin).
+/// Contextual escaping for attributes, JavaScript, CSS and URLs (Go's full
+/// `html/template` analyzer) is not implemented; use `js`/`urlquery` explicitly
+/// in those contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateKind {
     /// Plain text; no escaping.
     #[default]
     Text,
-    /// HTML intent marker; currently renders like [`TemplateKind::Text`].
+    /// HTML text-context autoescaping; see the type documentation.
     Html,
 }
 
@@ -181,7 +182,7 @@ impl TemplateRegistry {
 
     /// Loads a template with an explicit [`TemplateKind`].
     ///
-    /// [`TemplateKind::Html`] does not enable contextual escaping; see the type
+    /// [`TemplateKind::Html`] enables text-context autoescaping; see the type
     /// documentation.
     pub fn load_string_with_kind(&self, source: &str, kind: TemplateKind) -> Renderer {
         let key = format!("source:{}:{source}", kind.tag());

@@ -6,7 +6,7 @@ use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
 use crate::error::TemplateError;
 use crate::func::FuncMap;
 use crate::registry::TemplateKind;
-use crate::value::Value;
+use crate::value::{Value, escape_html};
 use crate::{MAX_OUTPUT_BYTES, MAX_RENDER_STEPS, MAX_TEMPLATE_DEPTH};
 
 /// Everything a renderer owns.
@@ -84,7 +84,13 @@ impl Execution<'_> {
                     if let Some(decl) = &pipe.decl {
                         env.bind(&decl.name, value, decl.assign, *line)?;
                     } else {
-                        self.write(&value.to_output_string())?;
+                        let text = value.to_output_string();
+                        if self.inner.kind == TemplateKind::Html && !matches!(value, Value::Html(_))
+                        {
+                            self.write(&escape_html(&text))?;
+                        } else {
+                            self.write(&text)?;
+                        }
                     }
                 }
                 Node::If {

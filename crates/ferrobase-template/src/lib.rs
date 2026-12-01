@@ -40,8 +40,10 @@
 //!
 //! # Deliberately unsupported Go features
 //!
-//! * `html/template` contextual autoescaping. [`TemplateKind::Html`] is an
-//!   intent marker only and renders exactly like [`TemplateKind::Text`].
+//! * full `html/template` contextual autoescaping. [`TemplateKind::Html`]
+//!   implements HTML text-context escaping (actions are escaped unless
+//!   [`Value::Html`]); attribute, JS, CSS and URL contexts are not analyzed. Use
+//!   `js`/`urlquery` explicitly there.
 //! * Methods on values, function values and custom Go method sets.
 //! * `break` / `continue` actions and `{{else with}}` / `{{else range}}`.
 //! * Channels, structs, pointers and non-`i64`/`f64` numeric types.

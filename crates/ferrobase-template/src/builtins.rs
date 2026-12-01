@@ -312,7 +312,9 @@ fn builtin_printf(args: &[Value]) -> Result<Value, TemplateError> {
 }
 
 fn builtin_html(args: &[Value]) -> Result<Value, TemplateError> {
-    Ok(Value::Str(escape_html(&sprint(args))))
+    // Already escaped and marked safe: in an HTML-kind template the normal
+    // action escape must not escape it a second time.
+    Ok(Value::Html(escape_html(&sprint(args))))
 }
 
 fn builtin_js(args: &[Value]) -> Result<Value, TemplateError> {
@@ -445,7 +447,7 @@ mod tests {
     fn escaping_functions() {
         assert_eq!(
             call("html", vec![Value::Str("<b>".into())]).unwrap(),
-            Value::Str("&lt;b&gt;".into())
+            Value::Html("&lt;b&gt;".into())
         );
         assert_eq!(
             call("urlquery", vec![Value::Str("a b&c".into())]).unwrap(),
