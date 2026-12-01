@@ -30,9 +30,8 @@ PB watches <dataDir>/.notify/; Ferrobase creates the directory but never watches
   process reloads them.
 - `cargo test -p ferrobase-core`: 95 unit tests + the new integration tests
   pass.
-- `cargo clippy -p ferrobase-core --all-targets --no-deps -- -D warnings`
-  passes. CLI clippy was blocked by in-flight T12 `tls.rs` dead-code lints at
-  validation time (unrelated file, not touched by T09).
+- `cargo clippy -p ferrobase-core -p ferrobase-cli --all-targets --no-deps --
+  -D warnings` passes.
 - `cargo fmt --all -- --check` is clean.
 
 ## Acceptance
