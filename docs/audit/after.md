@@ -15,7 +15,7 @@ execution are **excluded by design**, so their probes are not part of the score.
 | Integrity / cross-module matrix | **92 / 92** | schema, JWT, bcrypt, files, logs, settings |
 | Records matrix | **311 / 311 semantic** | raw 296/311; all 15 raw diffs are two uncanonicalised random record ids |
 | Query fuzz | **10,900 / 10,900 semantic** | 6 order-insensitive: 5 multi-relation representative rows + 1 `@random`; 0 status/meta/value diffs |
-| Schema fuzz | **19,940 / 19,941** (99.995 %) | 1 transport-level keep-alive reset; **0 deterministic content diffs** |
+| Schema fuzz | **19,947 / 19,947 semantic** | Fresh connection per request + two Go-random message normalizations; 0 status/body diffs. Strict historical score 19,940/19,941 had one transport reset. |
 | Files / storage | **103 pass · 3 caveat · 0 fail** of 106 | 324/324 thumbnail bodies byte-identical per arch; real MinIO verified |
 | Realtime SSE | **76 / 76 semantic** | Go's cross-topic fan-out order is random; both reset on unsupported 64 KiB+ bodies |
 | Auth / OAuth2 security | **42 / 42 effective** | no security-negative case returns 200; one planningcenter case is a Go-side parse bug |
@@ -51,7 +51,8 @@ divergence, not a compatibility defect.
 - **S3 downloads stream**: 64 MiB read peak RSS dropped from ~193 MiB to
   ~5.9 MiB; Range/HEAD/304/416 and response bytes unchanged.
 - **Schema validation**: all deterministic mismatches resolved;
-  19,940/19,941 comparisons match.
+  19,947/19,947 semantic comparisons match; the older strict run's one
+  transport reset is documented in [schema-fuzz-semantic.md](schema-fuzz-semantic.md).
 - **Bootstrap**: `.notify/` and the `__pbinstaller@example.com` placeholder now
   match, including deletion on first real superuser.
 - **API gaps**: collection-list `filter`/`skipTotal`/paging validation,

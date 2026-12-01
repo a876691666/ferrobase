@@ -11,7 +11,7 @@
 |---|---|---|
 | `pb_data/data.db` schema and values | Open either direction without replaying migrations | ✅ Go `pb_data` boots in Ferrobase; Ferrobase `pb_data` boots in Go (`_migrations` baseline history) |
 | REST paths, status codes, JSON envelopes | Same clients, same SDK | ✅ 272/272 differential cases |
-| Filter DSL, sort, expand, `fields` | Same query strings | ✅ 100 % semantic query fuzz (10,900/10,900; 6 order-insensitive: 5 multi-relation representative rows + 1 `@random`); 99.995 % schema fuzz; residual is transport-only |
+| Filter DSL, sort, expand, `fields` | Same query strings | ✅ 100 % semantic query fuzz (10,900/10,900; 6 order-insensitive: 5 multi-relation representative rows + 1 `@random`); 100 % semantic schema fuzz (19,947/19,947; fresh connection + Go-random message normalization) |
 
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ✅ auth/file/MFA tokens |
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ connect, subscribe options, rules, filters, visibility |

@@ -1665,5 +1665,20 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
 - Go control: **1,000 × 4 requests**, 0 errors.
 - Result: the lone 19,941-case `BrokenPipe` remains non-reproducible; it is a
   client/server keep-alive close race in the harness, not a schema validation or
-  response-body difference. Schema semantic score remains 19,940/19,941 because
-  the full campaign was not rerun; no deterministic defect was found.
+  response-body difference. No deterministic defect was found; the full
+  fresh-connection semantic rerun in the next section clears the campaign.
+
+
+## 2026-12-01 — schema fuzz semantic clear
+
+- Full 6 × 750 schema campaign rerun with one TCP connection per request and
+  the two known Go 1.27 JSON error nondeterminisms normalized in `message`
+  strings only: **19,947/19,947 semantic, 0 mismatches**.
+- The previous 19,940/19,941 strict result is retained as historical evidence;
+  its single miss was the keep-alive `BrokenPipe` (0/6,000 in the retest), not a
+  schema result.
+- Go randomizes `cannot`/`unable to` once per process, and for a field with both
+  `min`/`max` invalid reports whichever map key it reaches first (`/min` 30/50
+  vs `/max` 20/50); Ferrobase deterministic `/min`. Both are normalized only in
+  the error message, with status/code/envelope still strict. See
+  [schema-fuzz-semantic.md](audit/schema-fuzz-semantic.md).
