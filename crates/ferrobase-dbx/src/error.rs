@@ -18,6 +18,13 @@ pub enum DbxError {
     /// A placeholder name was empty after trimming.
     #[error("invalid dbx parameter name `{0}`")]
     InvalidParamName(String),
+    /// SQLite cannot express a requested schema change with `ALTER TABLE`.
+    #[error("unsupported SQLite DDL: {0}")]
+    UnsupportedDdl(String),
+    /// A DDL definition was structurally invalid (empty or conflicting names,
+    /// an empty column list, ...).
+    #[error("invalid DDL: {0}")]
+    InvalidDdl(String),
     /// A database operation failed; the message comes from `ferrobase-db`.
     #[error("database error: {0}")]
     Database(String),

@@ -43,6 +43,7 @@ mod expression;
 mod params;
 mod query;
 mod raw;
+mod schema;
 
 pub use builder::{Builder, QueryBuilder, SqliteBuilder};
 pub use error::{DbxError, Result};
@@ -54,4 +55,10 @@ pub use expression::{
 pub use params::{Params, params};
 pub use query::{FromRow, FromValue, Query, Row, SelectQuery};
 pub use raw::RawExpr;
+pub use schema::{
+    ColumnAlteration, ColumnDef, CreateTable, Ddl, ForeignKeyAction, ForeignKeyDef, add_column,
+    add_foreign_key, add_primary_key, alter_column, create_index, create_table,
+    create_unique_index, drop_column, drop_foreign_key, drop_index, drop_primary_key, drop_table,
+    rename_column, rename_table, truncate_table,
+};
 pub use serde_json::Value;
