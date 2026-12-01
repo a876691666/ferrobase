@@ -36,9 +36,9 @@ pub const ABI_VERSION: u32 = 3;
 /// ...) are distinct layers: the model slots fire inside the shared record
 /// pipeline below the record slots, and the API request hooks
 /// (`RecordCreateRequest`, `RecordsListRequest`, ...) fire at the start of the
-/// HTTP record handlers. Model hooks currently fire for records (create,
-/// update, delete); collection writes are not wired to the model slots yet and
-/// keep their dedicated `Collection*` kinds. The enum is deliberately
+/// HTTP record handlers. Model hooks fire for records (create, update, delete),
+/// collection writes, and `_logs` request-activity rows written outside both
+/// pipelines; other arbitrary tables are not wired yet. The enum is deliberately
 /// non-exhaustive so new, implemented events can be added without breaking
 /// downstream matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

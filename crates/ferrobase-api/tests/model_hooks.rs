@@ -441,6 +441,14 @@ async fn http_create_update_delete_fire_every_model_slot_once() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "delete response: {body}");
 
+    // The request logger writes `_logs` rows outside the record pipeline and
+    // deliberately fires the generic model hooks for them too. This assertion
+    // is about the record operation itself, so drop those internal events.
+    {
+        let mut entries = log.lock().unwrap();
+        entries.retain(|seen| seen.collection != "_logs");
+    }
+
     assert_eq!(
         labels(&log),
         vec![

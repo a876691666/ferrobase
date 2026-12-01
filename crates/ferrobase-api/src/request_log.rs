@@ -393,6 +393,13 @@ async fn flush_batch(app: &App, batch: &mut Vec<LogEntry>) {
     }
     let max_data_size = settings.logs.max_data_size;
     let entries: Vec<LogEntry> = std::mem::take(batch);
+    let hook_values: Vec<serde_json::Value> = entries.iter().map(LogEntry::json_value).collect();
+    for value in &hook_values {
+        if let Err(error) = app.trigger_other_model_create("_logs", value.clone()).await {
+            tracing::warn!(%error, "request logging: model hook rejected the batch");
+            return;
+        }
+    }
 
     let written = app
         .aux_db()
@@ -404,11 +411,23 @@ async fn flush_batch(app: &App, batch: &mut Vec<LogEntry>) {
         .await;
 
     match written {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => {
+            for value in hook_values {
+                app.trigger_other_model_create_success("_logs", value).await;
+            }
+        }
         Ok(Err(error)) => {
+            for value in &hook_values {
+                app.trigger_other_model_create_error("_logs", value.clone(), error.to_string())
+                    .await;
+            }
             tracing::warn!(%error, "request logging: failed to write logs");
         }
         Err(error) => {
+            for value in &hook_values {
+                app.trigger_other_model_create_error("_logs", value.clone(), error.to_string())
+                    .await;
+            }
             tracing::warn!(%error, "request logging: auxiliary database unavailable");
         }
     }
@@ -905,6 +924,13 @@ mod tests {
     }
 
     async fn test_app_with_interval(flush_interval: Duration) -> TestApp {
+        test_app_with_interval_and(flush_interval, |_| {}).await
+    }
+
+    async fn test_app_with_interval_and(
+        flush_interval: Duration,
+        configure: impl FnOnce(&mut App),
+    ) -> TestApp {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -919,6 +945,7 @@ mod tests {
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
+        configure(&mut app);
 
         app.db()
             .with_write(|conn| {
@@ -996,6 +1023,40 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn request_logs_fire_other_model_create_hooks() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_hook = std::sync::Arc::clone(&seen);
+        let app = test_app_with_interval_and(TEST_FLUSH_INTERVAL, move |app| {
+            app.hooks_mut()
+                .on_model_create
+                .bind_tagged("_logs", 0, move |event| {
+                    let seen = std::sync::Arc::clone(&seen_hook);
+                    let table = event.model.table_name().to_owned();
+                    Box::pin(async move {
+                        seen.lock().unwrap().push(table);
+                        Ok(())
+                    })
+                });
+        })
+        .await;
+
+        let response = app
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("health response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = wait_for_logs(&app, 1).await;
+        assert_eq!(*seen.lock().unwrap(), vec!["_logs".to_owned()]);
     }
 
     #[tokio::test]

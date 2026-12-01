@@ -264,10 +264,10 @@ impl From<RecordAction> for ModelAction {
 /// The model a model lifecycle hook observes.
 ///
 /// Ferrobase has no reflection-based `core.Model`, so this public enum names the
-/// concrete model values that can flow through a save pipeline. Records are the
-/// fully wired case today (the shared record pipeline fires every model hook);
-/// [`ModelValue::Collection`] is available for callers/future collection
-/// wiring and [`ModelValue::Other`] addresses an arbitrary table row by name.
+/// concrete model values that can flow through a save pipeline. Records and
+/// collections are wired through their save/delete pipelines; request activity
+/// logs use [`ModelValue::Other`] (table `_logs`) and other arbitrary tables
+/// are addressed by physical name but do not have a generic write pipeline yet.
 ///
 /// The `Collection` variant is large, but boxing it would make the public
 /// payload surprising for a short-lived event value; the enum is moved into one

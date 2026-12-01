@@ -179,12 +179,14 @@ pub struct AppHooks {
     /// Runs immediately before the schema validation pass of a model save.
     ///
     /// PocketBase's `OnModelValidate`. Ferrobase has no generic reflected
-    /// `Model`, so this slot fires for the models that flow through the shared
-    /// record pipeline ([`crate::events::ModelValue::Record`]) on create and
-    /// update; collection writes are not wired to the model slots yet. The
-    /// event carries the model as prepared so far (`action` distinguishes a
-    /// create from an update). A handler error aborts the save with the generic
-    /// `500` envelope and fires the matching `on_model_after_*_error` slot.
+    /// `Model`, so this slot fires for records through the shared record
+    /// pipeline ([`crate::events::ModelValue::Record`]), for collection writes
+    /// ([`crate::events::ModelValue::Collection`]) and for request activity
+    /// logs written outside either pipeline ([`crate::events::ModelValue::Other`]
+    /// with table `_logs`). The event carries the model as prepared so far
+    /// (`action` distinguishes a create from an update). A handler error aborts
+    /// the save with the generic `500` envelope and fires the matching
+    /// `on_model_after_*_error` slot.
     pub on_model_validate: AsyncHook<ModelEvent>,
     /// Runs at the start of a record create, before the create rule, uploads
     /// and validation.
@@ -1933,6 +1935,105 @@ impl App {
     /// Returns the mutable hooks registry.
     pub fn hooks_mut(&mut self) -> &mut AppHooks {
         &mut self.hooks
+    }
+
+    /// Fires the model-create hooks for an arbitrary table row.
+    ///
+    /// This is the generic counterpart of the record pipeline's model slots:
+    /// it builds a [`ModelValue::Other`] and runs PocketBase's
+    /// `OnModelCreate` → `OnModelValidate` → `OnModelCreateExecute` order.
+    /// The caller owns the SQL write and must call
+    /// [`Self::trigger_other_model_create_success`] after it commits (or
+    /// [`Self::trigger_other_model_create_error`] with the failure message).
+    ///
+    /// Internal tables that are written outside the record pipeline (currently
+    /// request activity logs) use this so `on_model_*` plugins observe them
+    /// with `table_name` set to `_logs`. A hook error aborts the write.
+    pub async fn trigger_other_model_create(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        if self.hooks.on_model_create.is_empty()
+            && self.hooks.on_model_validate.is_empty()
+            && self.hooks.on_model_create_execute.is_empty()
+        {
+            return Ok(());
+        }
+        let table = table.into();
+        for hook in [
+            &self.hooks.on_model_create,
+            &self.hooks.on_model_validate,
+            &self.hooks.on_model_create_execute,
+        ] {
+            let mut event = ModelEvent::new(
+                ModelValue::Other {
+                    table: table.clone(),
+                    value: value.clone(),
+                },
+                ModelAction::Create,
+            );
+            hook.trigger_tagged(&table, &mut event).await?;
+        }
+        Ok(())
+    }
+
+    /// Fires the model after-create-success hook for an arbitrary table row.
+    ///
+    /// The write is already committed, so a handler error is only logged.
+    pub async fn trigger_other_model_create_success(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+    ) {
+        if self.hooks.on_model_after_create_success.is_empty() {
+            return;
+        }
+        let table = table.into();
+        let mut event = ModelEvent::new(
+            ModelValue::Other {
+                table: table.clone(),
+                value,
+            },
+            ModelAction::Create,
+        );
+        if let Err(error) = self
+            .hooks
+            .on_model_after_create_success
+            .trigger_tagged(&table, &mut event)
+            .await
+        {
+            tracing::warn!(%error, table, "other model success hook failed");
+        }
+    }
+
+    /// Fires the model after-create-error hook for an arbitrary table row.
+    pub async fn trigger_other_model_create_error(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+        message: impl Into<String>,
+    ) {
+        if self.hooks.on_model_after_create_error.is_empty() {
+            return;
+        }
+        let table = table.into();
+        let mut event = ModelErrorEvent::new(
+            ModelValue::Other {
+                table: table.clone(),
+                value,
+            },
+            ModelAction::Create,
+            message.into(),
+        );
+        if let Err(error) = self
+            .hooks
+            .on_model_after_create_error
+            .trigger_tagged(&table, &mut event)
+            .await
+        {
+            tracing::warn!(%error, table, "other model error hook failed");
+        }
     }
 
     /// Time when the app object was created.
