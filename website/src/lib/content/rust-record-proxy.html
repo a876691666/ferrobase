@@ -1,7 +1,8 @@
 <h1>Rust Record proxy</h1>
 <p class="lede">PocketBase's <code>RecordProxy</code> is a typed Go wrapper
 around a record with field accessors and expand helpers. Ferrobase has no
-equivalent wrapper.</p>
+equivalent wrapper; this page documents the gap rather than claiming parity.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Capability gap, not an API reference.</strong> W23 keeps dynamic record proxies out of the compile-time Rust ABI. The supported typed row API is <code>dbx</code> <code>Model</code>/<code>ModelQuery</code>; it is not a drop-in <code>RecordProxy</code>.</p></div></div>
 
 <p><strong>Current status: unsupported.</strong> There is no
 <code>RecordProxy</code>, no typed field getter/setter and no expand accessor
@@ -21,8 +22,8 @@ convenience wrapper, not an HTTP endpoint.</p>
 supported representation is <code>serde_json::Value</code> plus explicit field
 names, or a struct you define and deserialize yourself. Relation expands are
 nested JSON; there is no helper that resolves an expand path or a back
-relation. The dbx <code>Model</code> trait (planned in the query-layer work) is
-for database row mapping, not for PocketBase's record proxy semantics.</p>
+relation. The dbx <code>Model</code> trait (implemented in <code>ferrobase_dbx</code>)
+is for database row mapping, not for PocketBase's record proxy semantics.</p>
 
 <h2 id="alternatives">Alternatives today</h2>
 <ul>
@@ -31,17 +32,19 @@ for database row mapping, not for PocketBase's record proxy semantics.</p>
   relation helpers; resolve those explicitly.</li>
   <li><strong>Use <code>serde_json::Value</code></strong> when the schema is
   dynamic. Validate field names against the collection before writing.</li>
-  <li><strong>Use the future <code>Model</code> trait</strong> for typed row
-  scanning. It replaces reflection-based dbx models, but it is not a record
-  proxy and does not imply <code>app.Save</code> or expand support.</li>
+  <li><strong>Use the <code>Model</code> trait</strong> (and
+  <code>#[derive(Model)]</code>) for typed row scanning. It is the stable
+  plugin subset, but it is not a record proxy and does not imply
+  <code>app.Save</code> or expand support.</li>
   <li><strong>Call the REST API</strong> and deserialize the record JSON; this
   preserves the server's record shape, including expands, at the cost of an
   HTTP round trip.</li>
 </ul>
 
-<h2 id="planned">What would need to change</h2>
+<h2 id="why-not">Why there is no Rust equivalent</h2>
 <p>A real record proxy needs a public record model, typed field metadata tied to
 <code>Collection</code>, expand resolution and a defined mutation path. The
-current spec covers a database <code>Model</code> and query builder, not a
-record proxy. Until that changes, do not present a Rust struct as a drop-in
+frozen plugin ABI deliberately covers only a database <code>Model</code> and
+query builder, not a record proxy. This is an explicit non-goal (W22/W23),
+not a pending feature; do not present a Rust struct as a drop-in
 <code>RecordProxy</code>.</p>
