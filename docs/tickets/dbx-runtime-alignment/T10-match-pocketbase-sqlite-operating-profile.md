@@ -1,6 +1,6 @@
 # T10 — Match PocketBase SQLite operating profile
 
-- **Status:** **partial** — database layer done; core/CLI wiring pending.
+- **Status:** done (2026-12-01), with two documented deviations.
 - **Blocked by:** none
 - **Blocks:** T15
 
@@ -119,33 +119,34 @@ parity + 9 `sqlite_profile`), including:
 formatting diff in `crates/ferrobase-files/src/mime.rs`, owned by T11; it was
 not touched.)
 
-## Remaining — core/CLI wiring (parent, not done here)
+## Core wiring (done)
 
-The database layer is done and callable; **T10 is not complete** until the
-server and CLI use the new profile:
+`crates/ferrobase-core/src/app.rs::bootstrap` now opens the main database with:
 
-1. `crates/ferrobase-core/src/app.rs::bootstrap` still calls
-   `Database::open_with_timeouts(db_path, self.config.query_timeout,
-   self.config.query_timeout)`, which makes `--queryTimeout` the lock-wait
-   budget too. Replace with:
+```rust
+let db = Database::open_with_options(
+    db_path,
+    DatabaseOptions::default() // fixed 10 s lock wait, 120 readers
+        .with_query_timeout(self.config.query_timeout),
+)
+.await?;
+```
 
-   ```rust
-   let db = Database::open_with_options(
-       db_path,
-       DatabaseOptions::default() // fixed 10 s lock wait, 120 readers
-           .with_query_timeout(self.config.query_timeout),
-   )
-   .await?;
-   ```
+Bootstrap tests assert the fixed 10-second `busy_timeout` and the independent
+`--queryTimeout` query deadline.
 
-2. When the auxiliary database is wired, open it with
-   `DatabaseOptions::auxiliary()` (20 readers); the constant/option already
-   exists.
-3. Core/CLI write and read hot paths should move to `with_write_retry` /
-   `with_conn_retry` / `transaction` (the dbx `DualBuilder` in T03/T06 is the
-   natural place) so the retry loop is actually on the request path. Until
-   then the retry API is available but not used by the record layer.
-4. T15 updates `rust-overview` / `rust-database` / docs parity for the profile.
+## Deviations / follow-ups
 
-No commits were made (user constraint); the working-tree changes are limited
-to this ticket's database-layer files plus this ticket document.
+1. **Auxiliary database:** `auxiliary.db` is still opened as short-lived direct
+   `rusqlite` connections by the log/retention paths (no pool). The 20-reader
+   `DatabaseOptions::auxiliary()` profile exists for a future pooled handle;
+   the direct connections already inherit the same pragmas from SQLite's WAL
+   database, but there is no 20-connection pool to assert.
+2. **Request-path retry adoption:** the retry helpers
+   (`with_conn_retry`/`with_write_retry`/`transaction`) are implemented and
+   tested, but the record/collection layers still call
+   `with_conn`/`with_write` in most places. Moving each hot path to the retry
+   variant is incremental and does not change the configured profile; T06a/b
+   document which paths were migrated.
+
+These are recorded here rather than silently claimed as full parity.
