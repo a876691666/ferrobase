@@ -104,7 +104,9 @@ pub enum BackupFilesystem {
 pub enum BackupBody {
     /// A local archive, seekable and streamed on demand.
     File(fs::File),
-    /// An in-memory archive (S3, which the object store buffers).
+    /// A remote (S3) archive, seekable and streamed on demand.
+    Remote(ferrobase_files::ObjectBody),
+    /// An in-memory archive (for callers that already hold the bytes).
     Bytes(Vec<u8>),
 }
 
@@ -235,15 +237,24 @@ impl BackupFilesystem {
 
     /// Opens a backup archive for streaming without reading it into memory.
     ///
-    /// The local backend returns a seekable file handle, so the download
-    /// endpoint can stream an arbitrarily large archive (and seek for `Range`
-    /// requests) with constant memory. The S3 backend still buffers through
-    /// [`ferrobase_files::ObjectStore`].
+    /// Both backends return a seekable body: a file handle for local backups
+    /// and a streamed `GET Object` for S3, so the download endpoint can serve
+    /// an arbitrarily large archive (and seek for `Range` requests) with
+    /// constant memory.
     pub fn open(&self, key: &str) -> Result<OpenedBackup> {
+        self.open_range(key, 0)
+    }
+
+    /// [`BackupFilesystem::open`] starting at a byte offset.
+    ///
+    /// The S3 backend issues a single `GET Object` with `Range:
+    /// bytes=<offset>-`, so a range download never transfers (or buffers) the
+    /// leading bytes.
+    pub fn open_range(&self, key: &str, offset: u64) -> Result<OpenedBackup> {
         validate_backup_key(key)?;
         match self {
-            Self::Local(local) => local.open(key),
-            Self::S3(s3) => s3.open(key),
+            Self::Local(local) => local.open_range(key, offset),
+            Self::S3(s3) => s3.open_range(key, offset),
         }
     }
 
@@ -389,13 +400,17 @@ impl LocalBackupFilesystem {
         Ok((info, fs::read(path)?))
     }
 
-    fn open(&self, key: &str) -> Result<OpenedBackup> {
+    fn open_range(&self, key: &str, offset: u64) -> Result<OpenedBackup> {
         let path = self.root.join(key);
         if !path.is_file() {
             return Err(JobsError::BackupNotFound(key.to_owned()));
         }
         let info = self.stat(key)?;
-        let file = fs::File::open(path)?;
+        let mut file = fs::File::open(path)?;
+        if offset > 0 {
+            use std::io::Seek as _;
+            file.seek(std::io::SeekFrom::Start(offset))?;
+        }
         Ok(OpenedBackup {
             info,
             body: BackupBody::File(file),
@@ -609,11 +624,21 @@ impl S3BackupFilesystem {
         }
     }
 
-    fn open(&self, key: &str) -> Result<OpenedBackup> {
-        let (info, data) = self.download_with_info(key)?;
+    fn open_range(&self, key: &str, offset: u64) -> Result<OpenedBackup> {
+        let reader = match self.store.open_range(key, offset) {
+            Ok(reader) => reader,
+            Err(error) if is_not_found(&error) => {
+                return Err(JobsError::BackupNotFound(key.to_owned()));
+            }
+            Err(error) => return Err(JobsError::storage(error)),
+        };
         Ok(OpenedBackup {
-            info,
-            body: BackupBody::Bytes(data),
+            info: BackupFileInfo {
+                modified: modified_or_now(reader.attributes.modified),
+                key: key.to_owned(),
+                size: reader.attributes.size,
+            },
+            body: BackupBody::Remote(reader.body),
         })
     }
 

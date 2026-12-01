@@ -151,7 +151,8 @@ pub use name::{
 };
 pub use object_store::{
     LocalObjectStore, META_ORIGINAL_FILENAME, ObjectAttributes, ObjectBody, ObjectData, ObjectInfo,
-    ObjectReader, ObjectStore, S3Config, S3ObjectStore, TEMP_FILE_PREFIX, WriteOptions,
+    ObjectReader, ObjectStore, RemoteObject, S3Config, S3ObjectStore, TEMP_FILE_PREFIX,
+    WriteOptions,
 };
 pub use s3::{
     DEFAULT_MULTIPART_PART_SIZE, S3_MIN_PART_SIZE, S3Client, S3Error, S3HeadObject, S3ObjectData,

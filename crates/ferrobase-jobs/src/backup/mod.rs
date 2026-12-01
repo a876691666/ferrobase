@@ -764,11 +764,19 @@ impl BackupManager {
 
     /// Opens a backup archive for streaming together with its metadata.
     ///
-    /// The local backend returns a seekable file handle, so a download can
-    /// stream the archive (and seek for `Range` requests) without buffering
-    /// it; the S3 backend still reads the object into memory.
+    /// Both backends return a seekable body, so a download can stream the
+    /// archive (and seek for `Range` requests) without buffering it: a file
+    /// handle for local backups and a streamed ranged `GET Object` for S3.
     pub fn open(&self, key: &str) -> Result<OpenedBackup> {
         self.filesystem.open(key)
+    }
+
+    /// [`BackupManager::open`] starting at a byte offset.
+    ///
+    /// The S3 backend issues a single `Range: bytes=<offset>-` GET, so a range
+    /// download does not transfer the leading bytes.
+    pub fn open_range(&self, key: &str, offset: u64) -> Result<OpenedBackup> {
+        self.filesystem.open_range(key, offset)
     }
 
     /// Downloads a backup archive to `destination`.

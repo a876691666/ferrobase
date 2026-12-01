@@ -654,6 +654,7 @@ async fn create(
         uploads,
         &[],
         "Failed to create record.",
+        true,
     )
     .await
     {
@@ -674,7 +675,7 @@ async fn create(
     )
     .await
     {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
         return error.into_response();
     }
     // `RecordUpsert.Submit` validates the special password fields before the
@@ -682,7 +683,7 @@ async fn create(
     let password_form_errors =
         auth_password_form_errors(&collection, &auth_form, true, superuser, None, &data, None);
     if !password_form_errors.is_empty() {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
         return ApiError::new(
             StatusCode::BAD_REQUEST,
             "Failed to create record.",
@@ -705,7 +706,7 @@ async fn create(
         errors = combine_upload_errors(outcome.errors, Some(errors));
     }
     if !errors.is_empty() {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
         return validation_errors(errors, "Failed to create record.").into_response();
     }
     // Hash only after validation succeeded; a hash error must abort before the
@@ -718,7 +719,7 @@ async fn create(
         &submitted_passwords,
         "Failed to create record.",
     ) {
-        cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+        cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
         return error.into_response();
     }
 
@@ -787,7 +788,7 @@ async fn create(
             .into_response(),
         Err(error) => {
             tracing::warn!(%error, "create record failed");
-            cleanup_uploads(&app, &collection, &record_id, &saved_files).await;
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
             ApiError::bad_request("Failed to create record.").into_response()
         }
     }
@@ -940,6 +941,7 @@ async fn update(
         uploads,
         &existing_files,
         "Failed to update record.",
+        false,
     )
     .await
     {
@@ -5055,6 +5057,7 @@ struct UploadOutcome {
 /// simulation and only calls [`ferrobase_files::Storage::save`] for the selected
 /// parts, so there is nothing to clean up on the success path (and validation
 /// failures never write anything at all).
+#[allow(clippy::too_many_arguments)]
 async fn apply_uploads(
     app: &App,
     collection: &Collection,
@@ -5064,6 +5067,7 @@ async fn apply_uploads(
     uploads: Vec<UploadPart>,
     existing_files: &[(String, String)],
     failure_message: &str,
+    new_record: bool,
 ) -> Result<UploadOutcome, ApiError> {
     // Group the parts by their raw form key like Go's `FindUploadedFiles`,
     // which returns one file list per key (repeated keys are not separate
@@ -5223,6 +5227,9 @@ async fn apply_uploads(
             }
             Err(error) => {
                 cleanup_uploads(app, collection, record_id, &saved).await;
+                if new_record {
+                    cleanup_empty_record_dirs(app, collection, record_id).await;
+                }
                 tracing::warn!(%error, "file upload rejected");
                 // Go's `recordCreate`/`recordUpdate` wrap any `Submit` error
                 // that is not already an API error in their generic
@@ -5408,6 +5415,40 @@ fn cut_str_bytes(value: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     value[..end].to_owned()
+}
+
+/// Go's per-file-field empty-directory cleanup after a failed create.
+///
+/// `FileField.Intercept` runs `deleteEmptyRecordDir` for every file field of
+/// the collection when a create fails: it lists the record prefix with
+/// `ListObjectsV2` and, when the listing is empty, deletes the directory marker
+/// (`fsys.Delete(dir)`). That is observable on S3 — one list + delete pair per
+/// file field — and it is what removes a record directory whose only upload
+/// was aborted, so no empty prefix is left behind.
+async fn cleanup_empty_record_dirs(app: &App, collection: &Collection, record_id: &str) {
+    let Ok(storage) = app.async_storage() else {
+        return;
+    };
+    for field in &collection.fields {
+        if field.field_type != FieldType::File {
+            continue;
+        }
+        let _ = storage
+            .delete_empty_record_dir(collection.id.clone(), record_id.to_owned())
+            .await;
+    }
+}
+
+/// Cleanup for a failed record create: removes the files the request managed
+/// to upload and then mirrors Go's per-file-field empty-directory cleanup.
+async fn cleanup_failed_create(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    saved: &[(String, String)],
+) {
+    cleanup_uploads(app, collection, record_id, saved).await;
+    cleanup_empty_record_dirs(app, collection, record_id).await;
 }
 
 async fn cleanup_uploads(

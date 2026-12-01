@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode, header};
 use ferrobase_core::App;
 use ferrobase_schema::{Collection, Field};
+use http_body::Body as _;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -361,6 +362,171 @@ async fn invalid_s3_configuration_reports_a_server_error() {
     assert_eq!(
         value["message"],
         json!("Filesystem initialization failure.")
+    );
+
+    let _ = std::fs::remove_dir_all(&test.data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_s3_downloads_stream_and_ranges_start_at_the_offset() {
+    const RECORD: &str = "rec_streamed_0001";
+    const NAME: &str = "big.bin";
+    const SIZE: usize = 8 * 1024 * 1024;
+
+    let server = MemoryS3::start().await;
+    let test = test_server().await;
+    enable_s3(&test.app, server.endpoint()).await;
+    let collection = test.app.collection("s3_files").expect("collection");
+    let key = record_key(&collection.id, RECORD, NAME);
+
+    // Seed an 8 MiB object with a single PUT: the in-process mock has no
+    // multipart part support, so the standard 6 MiB threshold is raised.
+    let data: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+    let client = ferrobase_files::S3Client::new(ferrobase_files::S3Config {
+        bucket: "test-bucket".to_owned(),
+        region: "us-east-1".to_owned(),
+        endpoint: server.endpoint().to_owned(),
+        access_key: "key".to_owned(),
+        secret_key: "secret".to_owned(),
+        force_path_style: true,
+    })
+    .expect("s3 client")
+    .with_multipart_part_size(32 * 1024 * 1024);
+    client
+        .put_object(
+            &key,
+            &data,
+            &ferrobase_files::S3PutOptions::new("application/octet-stream"),
+        )
+        .await
+        .expect("seed object");
+
+    let sql =
+        format!("INSERT INTO `s3_files` (`id`, `title`, `file`) VALUES ('{RECORD}', '', '{NAME}')");
+    test.app
+        .db()
+        .with_write(move |conn| {
+            conn.execute(&sql, [])?;
+            Ok(())
+        })
+        .await
+        .expect("seed record");
+
+    let uri = format!("/api/files/s3_files/{RECORD}/{NAME}");
+
+    // --- full GET: streamed body, exact bytes, one GET --------------------
+    let before = server.request_count();
+    let response = test
+        .router
+        .clone()
+        .oneshot(record_request("GET", &uri, None))
+        .await
+        .expect("full download");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.body().size_hint().exact().is_none(),
+        "an S3 download must be streamed instead of being buffered into one body"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.len(), SIZE);
+    assert_eq!(&body[..], &data[..], "streamed bytes must be exact");
+    let full: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(
+        full.len(),
+        1,
+        "a plain S3 download must be a single GET like Go: {full:?}"
+    );
+    assert_eq!(full[0].method, "GET");
+    assert_eq!(full[0].header("range"), None);
+
+    // --- range GET: one ranged GET, no metadata HEAD first ----------------
+    let before = server.request_count();
+    let response = test
+        .router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("GET")
+                .uri(&uri)
+                .header(header::RANGE, "bytes=1048576-1048585")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("range download");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 1048576-1048585/8388608"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &data[1048576..1048586]);
+    let ranged: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(
+        ranged.len(),
+        1,
+        "a range download must be a single ranged GET (no HEAD): {ranged:?}"
+    );
+    assert_eq!(ranged[0].method, "GET");
+    assert_eq!(ranged[0].header("range"), Some("bytes=1048576-"));
+
+    let _ = std::fs::remove_dir_all(&test.data_dir);
+}
+
+#[tokio::test]
+async fn failed_s3_create_runs_go_file_field_cleanup() {
+    use crate::s3_mock::{S3MockResponse, spawn_s3_mock};
+
+    // Reject every upload with a 500 and answer the record-directory cleanup
+    // calls the way S3 would: an empty ListObjectsV2 page and a 204 DELETE.
+    let handler: crate::s3_mock::S3MockHandler =
+        Arc::new(|request| match request.method.as_str() {
+            "PUT" => S3MockResponse::new(
+                500,
+                "<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+            ),
+            "GET" if request.query().contains("list-type=2") => S3MockResponse::new(
+                200,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ),
+            "DELETE" => S3MockResponse::new(204, Vec::new()),
+            other => S3MockResponse::new(400, format!("unexpected {other}")),
+        });
+    let server = spawn_s3_mock(handler).await;
+
+    let test = test_server().await;
+    enable_s3(&test.app, &server.endpoint).await;
+
+    let body = multipart_body(&[("title", "fail")], &[("file", "pic.png", PNG_1X1)]);
+    let (status, raw) = send(
+        &test.router,
+        record_request("POST", "/api/collections/s3_files/records", Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let value: Value = serde_json::from_slice(&raw).expect("json body");
+    assert_eq!(value["message"], json!("Failed to create record."));
+
+    // The collection has one file field, so Go's `AfterCreateError` cleanup is
+    // one `ListObjectsV2` + `DELETE` pair for the record directory. Without it
+    // the aborted upload would leave the directory prefix behind.
+    let requests = server.requests.lock().unwrap().clone();
+    let methods: Vec<&str> = requests
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["PUT", "GET", "DELETE"],
+        "a failed create must clean the record directory: {methods:?}"
+    );
+    assert!(requests[1].query().contains("list-type=2"));
+    assert!(requests[1].query().contains("prefix="));
+    let dir_key = requests[2].path().trim_start_matches("/test-bucket/");
+    assert!(
+        dir_key.starts_with("pbc_") || dir_key.starts_with('_') || !dir_key.contains('/'),
+        "the cleanup must delete the record directory marker, got {dir_key:?}"
     );
 
     let _ = std::fs::remove_dir_all(&test.data_dir);

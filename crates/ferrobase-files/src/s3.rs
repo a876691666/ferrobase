@@ -111,6 +111,18 @@ pub const S3_MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 pub const DEFAULT_MULTIPART_PART_SIZE: usize = 6 << 20;
 /// S3's hard limit on the number of parts in one multipart upload.
 const MAX_MULTIPART_PARTS: usize = 10_000;
+/// Maximum number of `UploadPart` requests in flight, matching Go's
+/// `s3.defaultMaxConcurrency` (one part worker plus the first part).
+const MULTIPART_CONCURRENCY: usize = 5;
+/// Size of one chunk pushed into a streamed object body.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Number of streamed chunks buffered ahead of the consumer. Bounds the
+/// per-download memory at `STREAM_CHUNK_SIZE * OBJECT_STREAM_BUFFER`.
+pub(crate) const OBJECT_STREAM_BUFFER: usize = 8;
+
+/// Sender half of a streamed object body (chunks plus a terminal error).
+pub(crate) type ObjectStreamSender =
+    tokio::sync::mpsc::Sender<std::result::Result<Vec<u8>, S3Error>>;
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -621,8 +633,26 @@ impl S3Client {
         Ok(upload_id)
     }
 
-    /// Uploads every part in order and returns the parts for the complete
-    /// request. Parts are retried: `PUT Object Part` is idempotent.
+    /// Uploads the parts and returns them for the complete request.
+    ///
+    /// Parts are sent concurrently with at most [`MULTIPART_CONCURRENCY`]
+    /// requests in flight, mirroring Go's `s3.Uploader` (one dedicated worker
+    /// for the first part plus `MaxConcurrency - 1` workers streaming the
+    /// remaining chunks; the default is 5). Two consequences of that shape are
+    /// observable and intentionally preserved:
+    ///
+    /// - the wire order of the `UploadPart` requests is not the part order
+    ///   (the `CompleteMultipartUpload` body sorts them ascending, like Go's
+    ///   `slices.SortFunc`);
+    /// - a failed part does not cancel the parts that are already in flight or
+    ///   still queued, so an injected failure can produce more than one
+    ///   `UploadPart` attempt before the upload is aborted — exactly what
+    ///   PocketBase does (it has no per-request retry loop).
+    ///
+    /// Each in-flight part owns a copy of its chunk, so the extra memory is
+    /// bounded by `MULTIPART_CONCURRENCY * part_size` (the same bound as Go's
+    /// one `make([]byte, MinPartSize)` buffer per worker); downloads never use
+    /// this path.
     async fn upload_multipart_parts(
         &self,
         path: &str,
@@ -631,9 +661,14 @@ impl S3Client {
         part_size: usize,
         headers: &[(String, String)],
     ) -> Result<Vec<MultipartPart>, S3Error> {
-        let mut parts = Vec::with_capacity(data.len().div_ceil(part_size));
-        for (index, chunk) in data.chunks(part_size).enumerate() {
+        use futures_util::StreamExt as _;
+
+        let part_count = data.len().div_ceil(part_size);
+        let uploads = futures_util::stream::iter((0..part_count).map(|index| async move {
             let part_number = index + 1;
+            let start = index * part_size;
+            let end = (start + part_size).min(data.len());
+            let chunk = &data[start..end];
             let query = vec![
                 ("partNumber".to_owned(), part_number.to_string()),
                 ("uploadId".to_owned(), upload_id.to_owned()),
@@ -647,8 +682,26 @@ impl S3Client {
                     "S3 UploadPart {part_number} response is missing the ETag header"
                 )));
             }
-            parts.push(MultipartPart { part_number, etag });
+            Ok(MultipartPart { part_number, etag })
+        }));
+        let mut uploads = uploads.buffer_unordered(MULTIPART_CONCURRENCY);
+        let mut parts = Vec::with_capacity(part_count);
+        let mut first_error: Option<S3Error> = None;
+        while let Some(result) = uploads.next().await {
+            match result {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        // The list of parts must be sorted in ascending order.
+        parts.sort_by_key(|part| part.part_number);
         Ok(parts)
     }
 
@@ -738,7 +791,10 @@ impl S3Client {
         W: std::io::Write + Send + 'static,
     {
         let path = self.object_path(key);
-        let mut response = match self.send_request(Method::GET, &path, &[], &[], &[]).await {
+        let mut response = match self
+            .send_request(Method::GET, &path, &[], &[], Vec::new())
+            .await
+        {
             Ok(response) => response,
             Err(error) if error.is_not_found() => return Ok(None),
             Err(error) => return Err(error),
@@ -789,6 +845,90 @@ impl S3Client {
         }
 
         attributes.size = i64::try_from(total).unwrap_or(i64::MAX);
+        Ok(Some(attributes))
+    }
+
+    /// Starts a streamed `GET Object` at `offset` and returns its headers.
+    ///
+    /// The body is not buffered: a background task on the current Tokio
+    /// runtime pushes bounded chunks into `sender` as they arrive from the
+    /// socket, and stops as soon as the receiver is dropped (client
+    /// disconnect). `offset > 0` is sent as a single `Range: bytes=<offset>-`
+    /// request, which is what makes a remote `Range` download transfer only
+    /// the requested tail; providers that ignore the header are handled by
+    /// discarding the leading `offset` bytes client-side.
+    ///
+    /// `Ok(None)` means the object does not exist. Any other failure is
+    /// returned before the first chunk (nothing is sent to `sender` in that
+    /// case), so an error is always observable as an `Err` from this call.
+    pub(crate) async fn stream_object(
+        &self,
+        key: &str,
+        offset: u64,
+        sender: &ObjectStreamSender,
+    ) -> Result<Option<S3HeadObject>, S3Error> {
+        let path = self.object_path(key);
+        let headers = if offset > 0 {
+            vec![("range".to_owned(), format!("bytes={offset}-"))]
+        } else {
+            Vec::new()
+        };
+        let response = match self
+            .send_request(Method::GET, &path, &[], &headers, Vec::new())
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| S3Error::Transport(error.to_string()))?;
+            return Err(S3Error::Response(S3ResponseError::from_body(
+                status,
+                String::from_utf8_lossy(&body).into_owned(),
+            )));
+        }
+
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        // A `206` carries the total object size in `Content-Range`; a `200`
+        // answer to a ranged request means the provider ignored the header
+        // and the body starts at zero (the pump skips the prefix).
+        let content_range = header_string(response.headers(), "content-range");
+        let (skip, size) = match parse_content_range(&content_range) {
+            Some((start, total)) => (offset.saturating_sub(start), total),
+            None if status == StatusCode::PARTIAL_CONTENT => {
+                (0, offset.saturating_add(content_length))
+            }
+            None => (offset, content_length),
+        };
+
+        let attributes = S3HeadObject {
+            content_type: header_string(response.headers(), "content-type"),
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            modified: parse_http_date(&header_string(response.headers(), "last-modified")),
+            etag: response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            metadata: metadata_from_headers(response.headers()),
+        };
+
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            stream_response_body(response, skip, sender).await;
+        });
+
         Ok(Some(attributes))
     }
 
@@ -982,7 +1122,7 @@ impl S3Client {
         extra_headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<S3Response, S3Error> {
-        self.execute_with_retry(method, decoded_path, query, extra_headers, &body, true)
+        self.execute_with_retry(method, decoded_path, query, extra_headers, body, true)
             .await
     }
 
@@ -996,7 +1136,7 @@ impl S3Client {
         extra_headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<S3Response, S3Error> {
-        self.execute_with_retry(method, decoded_path, query, extra_headers, &body, false)
+        self.execute_with_retry(method, decoded_path, query, extra_headers, body, false)
             .await
     }
 
@@ -1006,7 +1146,7 @@ impl S3Client {
         decoded_path: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
-        body: &[u8],
+        body: Vec<u8>,
         retry_transient: bool,
     ) -> Result<S3Response, S3Error> {
         let max_attempts = if retry_transient {
@@ -1015,10 +1155,25 @@ impl S3Client {
             1
         };
         let mut attempt: u32 = 0;
+        let mut body = body;
         loop {
             attempt += 1;
+            // The body is moved into the request; a retry needs its own copy.
+            // The default policy (`max_attempts == 1`, matching PocketBase)
+            // therefore never copies the payload.
+            let attempt_body = if attempt < max_attempts {
+                body.clone()
+            } else {
+                std::mem::take(&mut body)
+            };
             match self
-                .execute_once(method.clone(), decoded_path, query, extra_headers, body)
+                .execute_once(
+                    method.clone(),
+                    decoded_path,
+                    query,
+                    extra_headers,
+                    attempt_body,
+                )
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -1038,7 +1193,7 @@ impl S3Client {
         decoded_path: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
-        body: &[u8],
+        body: Vec<u8>,
     ) -> Result<S3Response, S3Error> {
         let response = self
             .send_request(method, decoded_path, query, extra_headers, body)
@@ -1071,7 +1226,7 @@ impl S3Client {
         decoded_path: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
-        body: &[u8],
+        body: Vec<u8>,
     ) -> Result<reqwest::Response, S3Error> {
         let mut ordered_query = query.to_vec();
         ordered_query.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1147,7 +1302,7 @@ impl S3Client {
             .header("authorization", signed.authorization);
 
         if method == Method::PUT || method == Method::POST {
-            request = request.body(body.to_vec());
+            request = request.body(body);
         }
 
         let response = request
@@ -1790,6 +1945,60 @@ fn parse_iso_date(value: &str) -> Option<SystemTime> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|date| date.with_timezone(&Utc).into())
+}
+
+/// Parses `Content-Range: bytes <start>-<end>/<total>` (and the `bytes */<total>`
+/// form) into the returned range start and the total object size.
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let total: u64 = total.trim().parse().ok()?;
+    let range = range.trim();
+    if range == "*" {
+        return Some((0, total));
+    }
+    let (start, _end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    Some((start, total))
+}
+
+/// Pushes the body of `response` into `sender` in bounded chunks.
+///
+/// The first `skip` bytes are discarded (a provider that ignored a ranged
+/// request answers `200` with the full object). Returning early after a send
+/// failure drops the response, which closes the connection.
+async fn stream_response_body(
+    mut response: reqwest::Response,
+    mut skip: u64,
+    sender: ObjectStreamSender,
+) {
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let mut start = 0usize;
+                if skip > 0 {
+                    let discarded = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
+                    skip -= discarded as u64;
+                    start = discarded;
+                    if start == chunk.len() {
+                        continue;
+                    }
+                }
+                for piece in chunk[start..].chunks(STREAM_CHUNK_SIZE) {
+                    if sender.send(Ok(piece.to_vec())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                let _ = sender
+                    .send(Err(S3Error::Transport(error.to_string())))
+                    .await;
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3312,8 +3521,22 @@ mod tests {
             .collect();
         assert_eq!(methods, vec!["POST", "PUT", "PUT", "POST"]);
         assert!(requests[0].query() == "uploads");
-        assert!(requests[1].query().contains("partNumber=1"));
-        assert!(requests[2].query().contains("partNumber=2"));
+        // Parts are uploaded concurrently (like Go's uploader), so the wire
+        // order of the two UploadPart requests is not the part order.
+        let part_queries: Vec<String> = requests[1..3]
+            .iter()
+            .map(|request| request.query().to_owned())
+            .collect();
+        assert!(
+            part_queries
+                .iter()
+                .any(|query| query.contains("partNumber=1"))
+        );
+        assert!(
+            part_queries
+                .iter()
+                .any(|query| query.contains("partNumber=2"))
+        );
         assert!(requests[3].query().contains("uploadId=upload-1"));
         // Go's s3blob passes the object Content-Type to every multipart request
         // (`reqOptions`), not only to CreateMultipartUpload.
@@ -3495,7 +3718,12 @@ mod tests {
             vec!["POST", "PUT", "PUT", "PUT", "POST"],
             "the failed part must be retried once before completing"
         );
-        assert_eq!(requests[2].query(), requests[3].query());
+        // The retry is for part 2; part 1 is uploaded concurrently.
+        let part_two_attempts = requests
+            .iter()
+            .filter(|request| request.query().contains("partNumber=2"))
+            .count();
+        assert_eq!(part_two_attempts, 2, "part 2 must be attempted twice");
 
         let state = state.lock().unwrap();
         assert_eq!(state.part_attempts.get(&2), Some(&2));
