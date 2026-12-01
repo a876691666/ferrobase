@@ -167,6 +167,23 @@ impl Error {
         matches!(self, Self::QueryTimeout { .. })
     }
 
+    /// Returns `true` when SQLite reports a missing table (`no such table`).
+    ///
+    /// This is the observable fingerprint of PocketBase's phantom-collection
+    /// cache: the collection is still served from the in-memory cache while
+    /// its physical table was rolled back by a failed first import save.
+    /// Callers use it to reproduce Go's status mapping for that specific state
+    /// without turning unrelated database failures into 4xx responses.
+    #[must_use]
+    pub fn is_missing_table(&self) -> bool {
+        match self {
+            Self::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))) => {
+                message.contains("no such table")
+            }
+            _ => false,
+        }
+    }
+
     /// Maps a rusqlite error, converting an interrupt produced by the expired
     /// query deadline into [`Error::QueryTimeout`].
     fn from_query_error(error: rusqlite::Error, timed_out: bool, timeout: Duration) -> Self {
@@ -849,6 +866,33 @@ mod tests {
         assert!(sin.abs() < 1e-12);
         assert!((radians - std::f64::consts::PI).abs() < 1e-12);
         assert!(null_value.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn missing_table_error_predicate_is_specific() {
+        let dir = temp_dir("missing-table");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db = Database::open(dir.join("data.db")).await.expect("open db");
+
+        let missing_table = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT 1 FROM ghost_table", [], |row| row.get::<_, i64>(0))
+            })
+            .await
+            .expect_err("missing table must fail");
+        assert!(missing_table.is_missing_table(), "{missing_table:?}");
+
+        // A different SQL failure (here a missing column) must keep the
+        // generic 500 policy; only the phantom-cache fingerprint maps to 4xx.
+        let missing_column = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT nope FROM _params", [], |row| row.get::<_, i64>(0))
+            })
+            .await
+            .expect_err("missing column must fail");
+        assert!(!missing_column.is_missing_table(), "{missing_column:?}");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
