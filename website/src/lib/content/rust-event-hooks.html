@@ -2,31 +2,39 @@
 <p class="lede">Hooks are typed and ordered: handlers run by ascending priority,
 the first error stops the chain, and nothing hides behind a JavaScript-style
 <code>e.Next()</code>. Lifecycle hooks are synchronous <code>Hook&lt;E&gt;</code>
-values; settings, backup, collection, record, request-level record, mailer, file
-and realtime hooks
+values; settings, backup, collection, model, record, request-level record,
+mailer, file and realtime hooks
 are asynchronous <code>AsyncHook&lt;E&gt;</code> values. The plugin ABI is
 version 3.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 23 triggered hook kinds (RFC 0003).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 36 triggered hook kinds (RFC 0003).</strong>
 <code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> lists
 exactly <code>Bootstrap</code>, <code>BootstrapClear</code>,
 <code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>,
 <code>BackupRestore</code>, <code>CollectionCreate</code>,
 <code>CollectionUpdate</code>, <code>CollectionDelete</code>,
-<code>RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code>,
+<code>ModelValidate</code>, <code>ModelCreate</code>,
+<code>ModelCreateExecute</code>, <code>ModelAfterCreateSuccess</code>,
+<code>ModelAfterCreateError</code>, <code>ModelUpdate</code>,
+<code>ModelUpdateExecute</code>, <code>ModelAfterUpdateSuccess</code>,
+<code>ModelAfterUpdateError</code>, <code>ModelDelete</code>,
+<code>ModelDeleteExecute</code>, <code>ModelAfterDeleteSuccess</code>,
+<code>ModelAfterDeleteError</code>, <code>RecordCreate</code>,
+<code>RecordUpdate</code>, <code>RecordDelete</code>,
 <code>RecordCreateRequest</code>, <code>RecordUpdateRequest</code>,
 <code>RecordDeleteRequest</code>, <code>RecordsListRequest</code>,
 <code>RecordViewRequest</code>, <code>MailerSend</code>,
 <code>FileDownload</code>, <code>FileToken</code>,
 <code>RealtimeConnect</code>, <code>RealtimeSubscribe</code> and
-<code>RealtimeMessageSend</code>. Record hooks fire from the shared record
-pipeline for <strong>both HTTP create/update/delete and
+<code>RealtimeMessageSend</code>. Record and model hooks fire from the shared
+record pipeline for <strong>both HTTP create/update/delete and
 <code>RecordService</code></strong>, and the five request-level
 <code>OnRecord*Request</code> hooks have landed: they fire at the start of the
 HTTP REST handlers, before body, query and row work. The mailer, file and
 realtime hooks and the automatic-backup <code>on_backup_create</code> bridge
-have landed. PocketBase model hooks are not exposed at all, and there is no
-JavaScript <code>pb_hooks</code> interception.</p></div></div>
+have landed. Model hooks cover records only (collection writes keep
+<code>on_collection_*</code>), and there is no JavaScript
+<code>pb_hooks</code> interception.</p></div></div>
 
 <h2 id="bind">Bind</h2>
 <p>A synchronous <code>Hook&lt;E&gt;</code> owns a list of
@@ -104,6 +112,20 @@ place: a later handler observes every change an earlier one made.</p>
     pub on_collection_update: AsyncHook&lt;CollectionEvent&gt;,
     pub on_collection_delete: AsyncHook&lt;CollectionEvent&gt;,
 
+    pub on_model_validate: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_create: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_create_execute: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_create_success: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_create_error: AsyncHook&lt;ModelErrorEvent&gt;,
+    pub on_model_update: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_update_execute: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_update_success: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_update_error: AsyncHook&lt;ModelErrorEvent&gt;,
+    pub on_model_delete: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_delete_execute: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_delete_success: AsyncHook&lt;ModelEvent&gt;,
+    pub on_model_after_delete_error: AsyncHook&lt;ModelErrorEvent&gt;,
+
     pub on_record_create: AsyncHook&lt;RecordEvent&gt;,
     pub on_record_create_success: AsyncHook&lt;RecordEvent&gt;,
     pub on_record_create_error: AsyncHook&lt;RecordErrorEvent&gt;,
@@ -130,6 +152,7 @@ place: a later handler observes every change an earlier one made.</p>
 <tr><td><code>on_backup_restore</code></td><td><code>BackupEvent</code></td><td>A live restore</td><td>After the archive is committed and before the process restarts; database pools are already closed, so inspect only data you hold. Failed restores do not fire it</td></tr>
 <tr><td><code>on_collection_create</code> / <code>_update</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> with <code>old</code> = <code>None</code> / <code>Some</code></td><td>After the collection is persisted and the cache reloaded; handler errors are logged because the write already committed</td></tr>
 <tr><td><code>on_collection_delete</code></td><td><code>CollectionEvent</code></td><td><code>App::delete_collection</code></td><td>After the table and <code>_collections</code> row are gone and the cache reloaded; the event carries the removed collection</td></tr>
+<tr><td><code>on_model_*</code></td><td><code>ModelEvent</code> / <code>ModelErrorEvent</code></td><td>The shared record pipeline: HTTP create/update/delete and <code>RecordService::save</code>/<code>delete</code> (records only)</td><td>Validate before validation, create/update/delete before the rule work, execute after validation and before the SQL/cascade, after-success after the commit, after-error on failure — see below</td></tr>
 <tr><td><code>on_record_*</code></td><td><code>RecordEvent</code> / <code>RecordErrorEvent</code></td><td>The shared record pipeline: HTTP create/update/delete and <code>RecordService::save</code>/<code>delete</code></td><td>Before the shared pipeline (rules/validation), after the write + realtime broadcast, or on failure — see below</td></tr>
 <tr><td><code>on_mailer_send</code></td><td><code>MailerEvent</code></td><td><code>App::send_mail</code> (all production mail paths)</td><td>Once per outgoing message, after rendering and before the transport; a handler may replace the message and an error aborts the send</td></tr>
 <tr><td><code>on_file_download</code></td><td><code>FileEvent</code></td><td><code>GET</code>/<code>HEAD /api/files/{collection}/{record}/{filename}</code></td><td>After the record/file field, protected-file authorization and thumbnail fallback resolved, before bytes stream; an error maps to the generic 500</td></tr>
@@ -162,6 +185,26 @@ pub enum CollectionAction { Create, Update, Delete }
 pub struct CollectionEvent {
     pub collection: Collection,
     pub action: CollectionAction,
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub enum ModelAction { Create, Update, Delete }
+pub enum ModelValue {
+    Record(Record),
+    Collection(Collection),        // reserved for future collection wiring
+    Other { table: String, value: serde_json::Value },
+}
+
+pub struct ModelEvent {
+    pub model: ModelValue,         // table_name()/model_id() helpers
+    pub action: ModelAction,
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct ModelErrorEvent {
+    pub model: ModelValue,
+    pub action: ModelAction,
+    pub error: String,             // matches the API envelope message
     pub at: DateTime&lt;Utc&gt;,
 }
 
@@ -263,15 +306,31 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   success/error-hook errors are logged only. Eight tests in
   <code>crates/ferrobase-api/tests/record_hooks.rs</code> cover ordering,
   validation/rule failures, service parity, tags and the error semantics.</li>
-  <li><strong>Tags:</strong> collection and record hooks are triggered with the
-  collection name, so <code>bind_tagged("posts", ..)</code> observes only that
-  collection and untagged handlers observe all of them.</li>
-  <li><strong>Not re-exported through the plugin ABI:</strong> the record event
-  types and <code>RecordService</code> live in <code>ferrobase-core</code> /
-  <code>ferrobase-api</code>. A plugin that depends only on
+  <li><strong>Model layer.</strong> The 13 PocketBase-named <code>on_model_*</code>
+  slots fire <em>inside</em> that same pipeline, for records only:
+  <code>on_model_create</code>/<code>_update</code>/<code>_delete</code> right
+  after the record before slot, <code>on_model_validate</code> immediately
+  before the schema validation, <code>on_model_create_execute</code>/
+  <code>_update_execute</code> after validation and before the INSERT/UPDATE,
+  <code>on_model_delete_execute</code> after the row load and before the
+  cascade, and the after-success/error slots around the commit. The full order
+  is record-before → model-before → model-validate → validation → model-execute
+  → SQL → model-after-success → record-success (on failure
+  model-after-error → record-error). A before/validate/execute error aborts
+  with the generic <code>500</code> and fires the error slots exactly once.
+  Collection writes keep their dedicated <code>on_collection_*</code> slots and
+  are not wired to <code>on_model_*</code>. Nine tests in
+  <code>crates/ferrobase-api/tests/model_hooks.rs</code> cover all slots,
+  ordering, aborts, HTTP/service parity and tags.</li>
+  <li><strong>Tags:</strong> collection, model and record hooks are triggered
+  with the collection/table name, so <code>bind_tagged("posts", ..)</code>
+  observes only that collection and untagged handlers observe all of them.</li>
+  <li><strong>Not re-exported through the plugin ABI:</strong> the record/model
+  event types and <code>RecordService</code> live in <code>ferrobase-core</code>
+  / <code>ferrobase-api</code>. A plugin that depends only on
   <code>ferrobase-plugin-api</code> can enumerate
-  <code>HookKind::RecordCreate</code> etc. but cannot construct or consume the
-  payloads yet.</li>
+  <code>HookKind::RecordCreate</code>/<code>HookKind::ModelCreate</code> etc.
+  but cannot construct or consume the payloads yet.</li>
 </ul>
 
 <h3 id="request-hooks">Request-level record hooks</h3>
@@ -330,7 +389,7 @@ per-operation aborts, tags and the interaction with the pipeline hooks.</p>
   <li>All <code>on_bootstrap</code> handlers run once per bootstrap, after every plugin registered; all <code>on_terminate</code> handlers run once per graceful shutdown.</li>
   <li>An <code>Err</code> from <code>on_bootstrap</code> stops the remaining handlers and fails <code>bootstrap</code>, so the server does not start.</li>
   <li>An <code>Err</code> from <code>on_terminate</code> stops the remaining handlers; <code>shutdown</code> logs a warning and continues closing the app.</li>
-  <li>Record before hooks, mailer send, file download/token, realtime connect/subscribe/message and the collection/settings paths are the async places where an error changes the observable result; collection, backup, settings and record success/error hook errors are logged where the write already happened.</li>
+  <li>Record/model before, validate and execute hooks, mailer send, file download/token, realtime connect/subscribe/message and the collection/settings paths are the async places where an error changes the observable result; collection, backup, settings and record/model success/error hook errors are logged where the write already happened.</li>
   <li>There is no <code>e.Next()</code> and no default handler to skip: returning <code>Ok(())</code> continues, returning <code>Err</code> stops.</li>
 </ul>
 <p>Concretely, handlers registered at priority <code>10</code>, then
@@ -361,11 +420,14 @@ explicit <code>Err</code> values.</p>
   <code>ServerBuilder::on_serve</code>, but that is a host startup hook, not a
   per-event hook surface
   (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>).</li>
-  <li><strong>Model hooks:</strong> no <code>OnModel*</code> interception for
-  arbitrary tables, including the logs table; the pipeline record hooks and the
-  request hooks cover the record paths only.</li>
+  <li><strong>Model hooks are record-only:</strong> the <code>OnModel*</code> slots
+  fire for the records that flow through the shared pipeline. There is no
+  generic <code>OnModel*</code> interception for arbitrary tables (including the
+  logs table), and collection writes keep their dedicated
+  <code>on_collection_*</code> slots.</li>
   <li><strong>Plugin-ABI payloads:</strong> <code>HookKind</code> and
-  <code>AppHooks</code> exist, but the record/mailer/file/realtime event types
+  <code>AppHooks</code> exist, but the record/model/mailer/file/realtime event
+  types
   and <code>RecordService</code> are not re-exported through
   <code>ferrobase-plugin-api</code> yet. A plugin depending only on the frozen
   ABI can enumerate the kinds but cannot construct the payloads.</li>

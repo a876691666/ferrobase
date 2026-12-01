@@ -231,7 +231,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 23 kinds), template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, model hooks, CLI registry, W23 derive macro and staged uploads remain |
+| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds), typed `RecordProxy` derive, template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, collection model hooks, CLI registry and staged uploads remain |
 
 ## Compatibility contract
 

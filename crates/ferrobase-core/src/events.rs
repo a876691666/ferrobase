@@ -235,6 +235,183 @@ impl RecordRequestEvent {
     }
 }
 
+/// The model lifecycle action a model event refers to.
+///
+/// PocketBase's `ModelEvent` has no action field (the hook slot identifies the
+/// phase); Ferrobase keeps the action explicit so the shared
+/// [`crate::AppHooks::on_model_validate`] slot can distinguish a create from an
+/// update or delete without inspecting the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelAction {
+    /// A model was created.
+    Create,
+    /// An existing model was updated.
+    Update,
+    /// A model was deleted.
+    Delete,
+}
+
+impl From<RecordAction> for ModelAction {
+    fn from(action: RecordAction) -> Self {
+        match action {
+            RecordAction::Create => Self::Create,
+            RecordAction::Update => Self::Update,
+            RecordAction::Delete => Self::Delete,
+        }
+    }
+}
+
+/// The model a model lifecycle hook observes.
+///
+/// Ferrobase has no reflection-based `core.Model`, so this public enum names the
+/// concrete model values that can flow through a save pipeline. Records are the
+/// fully wired case today (the shared record pipeline fires every model hook);
+/// [`ModelValue::Collection`] is available for callers/future collection
+/// wiring and [`ModelValue::Other`] addresses an arbitrary table row by name.
+///
+/// The `Collection` variant is large, but boxing it would make the public
+/// payload surprising for a short-lived event value; the enum is moved into one
+/// hook call at a time.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum ModelValue {
+    /// A record from the shared record pipeline.
+    Record(Record),
+    /// A collection model.
+    Collection(Collection),
+    /// Any other table row, addressed by physical table name.
+    Other {
+        /// Physical table name.
+        table: String,
+        /// Row values as stored/submitted JSON.
+        value: serde_json::Value,
+    },
+}
+
+impl ModelValue {
+    /// Returns the physical table name of the model.
+    ///
+    /// This is also the tag used by [`crate::AsyncHook::trigger_tagged`], so
+    /// `bind_tagged("posts", ..)` observes the `posts` record/collection.
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        match self {
+            Self::Record(record) => record.collection().table_name(),
+            Self::Collection(collection) => collection.table_name(),
+            Self::Other { table, .. } => table,
+        }
+    }
+
+    /// Returns the model primary key when the model exposes one.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        match self {
+            Self::Record(record) => record.id(),
+            Self::Collection(collection) => &collection.id,
+            Self::Other { value, .. } => value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Returns the record value when this is a [`ModelValue::Record`].
+    #[must_use]
+    pub fn as_record(&self) -> Option<&Record> {
+        match self {
+            Self::Record(record) => Some(record),
+            _ => None,
+        }
+    }
+
+    /// Returns the collection value when this is a [`ModelValue::Collection`].
+    #[must_use]
+    pub fn as_collection(&self) -> Option<&Collection> {
+        match self {
+            Self::Collection(collection) => Some(collection),
+            _ => None,
+        }
+    }
+}
+
+/// Event fired around a model create/update/delete.
+///
+/// This is Ferrobase's counterpart of PocketBase's `core.ModelEvent`
+/// (`AppHooks::OnModelValidate`/`OnModelCreate`/`OnModelCreateExecute`/...).
+/// The slot that fired identifies the stage; [`ModelEvent::action`] identifies
+/// the operation.
+///
+/// The payload is the model view only (no actor or request context): model
+/// hooks live below the API record hooks, exactly like PocketBase's
+/// `core.Model` layer, and the [`ModelEvent::model`] value carries the data a
+/// handler needs. Before/validate/execute events carry the submitted model;
+/// the after-success event carries the stored model.
+#[derive(Debug, Clone)]
+pub struct ModelEvent {
+    /// The model the operation is about.
+    pub model: ModelValue,
+    /// The lifecycle action.
+    pub action: ModelAction,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl ModelEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(model: ModelValue, action: ModelAction) -> Self {
+        Self {
+            model,
+            action,
+            at: Utc::now(),
+        }
+    }
+
+    /// Returns the model's physical table name (the hook tag).
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        self.model.table_name()
+    }
+}
+
+/// Event fired after a model save/delete failed.
+///
+/// This is Ferrobase's counterpart of PocketBase's `core.ModelErrorEvent`
+/// (`OnModelAfterCreateError`/`OnModelAfterUpdateError`/
+/// `OnModelAfterDeleteError`). `error` is the already-prepared API error
+/// message; the model is the value the pipeline attempted to write (for an
+/// update this includes the submitted patch, not the stored row).
+#[derive(Debug, Clone)]
+pub struct ModelErrorEvent {
+    /// The model that could not be written/deleted.
+    pub model: ModelValue,
+    /// The lifecycle action that failed.
+    pub action: ModelAction,
+    /// Human readable error message, matching the API envelope message.
+    pub error: String,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl ModelErrorEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(model: ModelValue, action: ModelAction, error: impl Into<String>) -> Self {
+        Self {
+            model,
+            action,
+            error: error.into(),
+            at: Utc::now(),
+        }
+    }
+
+    /// Returns the model's physical table name (the hook tag).
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        self.model.table_name()
+    }
+}
+
 /// Event fired after a record save/delete failed.
 ///
 /// `error` is the already-prepared API error message. The record is the value
@@ -559,6 +736,74 @@ mod tests {
 
         assert_eq!(event.collection, collection);
         assert_eq!(event.action, CollectionAction::Update);
+    }
+
+    #[test]
+    fn model_event_exposes_the_model_view_and_table_name() {
+        let mut collection = Collection::new_base("posts");
+        collection.add_field(Field::text("title"));
+        let mut record = Record::new(Arc::new(collection.clone()));
+        record.set_id("post1");
+        record.set("title", "Hello");
+
+        let event = ModelEvent::new(ModelValue::Record(record.clone()), ModelAction::Create);
+        assert_eq!(event.action, ModelAction::Create);
+        assert_eq!(event.table_name(), "posts");
+        assert_eq!(event.model.model_id(), "post1");
+        assert_eq!(
+            event.model.as_record().map(|value| value.get_str("title")),
+            Some("Hello".to_owned())
+        );
+        assert!(event.model.as_collection().is_none());
+
+        let collection_event = ModelEvent::new(
+            ModelValue::Collection(collection.clone()),
+            ModelAction::Update,
+        );
+        assert_eq!(collection_event.table_name(), "posts");
+        assert_eq!(collection_event.model.model_id(), collection.id);
+        assert_eq!(
+            collection_event
+                .model
+                .as_collection()
+                .map(|value| value.name.as_str()),
+            Some("posts")
+        );
+    }
+
+    #[test]
+    fn model_value_other_addresses_an_arbitrary_table_row() {
+        let value = ModelValue::Other {
+            table: "custom_rows".to_owned(),
+            value: serde_json::json!({"id": "row1"}),
+        };
+        assert_eq!(value.table_name(), "custom_rows");
+        assert_eq!(value.model_id(), "row1");
+        assert!(value.as_record().is_none());
+
+        let missing = ModelValue::Other {
+            table: "custom_rows".to_owned(),
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(missing.model_id(), "");
+    }
+
+    #[test]
+    fn model_error_event_carries_the_failed_model_and_message() {
+        let mut collection = Collection::new_base("posts");
+        collection.add_field(Field::text("title"));
+        let mut record = Record::new(Arc::new(collection));
+        record.set_id("post1");
+
+        let event = ModelErrorEvent::new(
+            ModelValue::Record(record),
+            ModelAction::Delete,
+            "Failed to delete record.",
+        );
+        assert_eq!(event.action, ModelAction::Delete);
+        assert_eq!(event.error, "Failed to delete record.");
+        assert_eq!(event.table_name(), "posts");
+        assert_eq!(event.model.model_id(), "post1");
     }
 
     #[test]

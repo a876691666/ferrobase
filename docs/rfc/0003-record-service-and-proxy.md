@@ -1,9 +1,10 @@
 # RFC 0003 — An authoritative Record model, RecordService and the W23 proxy
 
 - **Status:** Accepted design (2026-12-02); model, proxy, `RecordService`,
-  record hooks, the request-level `OnRecord*Request` hooks and the typed
-  `RecordProxy` derive implemented; plugin ABI re-export, staged uploads and
-  model hooks still pending (updated 2026-12-02).
+  record hooks, the request-level `OnRecord*Request` hooks, the typed
+  `RecordProxy` derive and the record-pipeline `OnModel*` hooks implemented;
+  plugin ABI re-export, staged uploads and collection model hooks still
+  pending (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
   `fad2245`; request-hooks commit `cca4a1f`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
@@ -56,8 +57,9 @@
 - **Not landed:** staged-file support in `save`,
   a public transaction/batch handle, an ABI-v3 re-export of
   `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
-  frozen plugin surface still re-exports only dbx plus the event kinds), plus
-  model hooks and hook priority ordering.
+  frozen plugin surface still re-exports only dbx plus the event kinds),
+  collection model hooks and hook priority ordering. The record-pipeline
+  model hooks (`OnModel*`) are wired and tested.
 - **Evidence:** `crates/ferrobase-api/tests/record_hooks.rs` (eight tests:
   HTTP before/success/error ordering, validation/rule failure, `RecordService`
   parity, collection tagging, and hook-error semantics),
@@ -96,9 +98,11 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    ABI v3 and the `RecordCreate`/`RecordUpdate`/`RecordDelete` kinds fire from
    the shared pipeline (HTTP and `RecordService`), and the five
    `OnRecord*Request` kinds fire from the HTTP handlers. The `RecordProxy`
-   derive macro landed in `ferrobase-record-derive`. **Still pending:** the
+   derive macro landed in `ferrobase-record-derive`. The 13 `Model*` kinds are
+   in ABI v3 and fire from the same record pipeline for create/update/delete
+   (records only; collection model hooks remain). **Still pending:** the
    plugin-visible `Record`/`RecordService` re-export, staged uploads and
-   model hooks.
+   collection model hooks.
 
 ## Context and current state
 
@@ -111,7 +115,7 @@ PocketBase's record path is a real model plus an event pipeline:
 | Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `RecordProxy` trait, generic `ProxyRecord`, and the `#[derive(RecordProxy)]` macro; no reflection; HTTP still uses `row_to_record` |
 | Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | `ferrobase_record::{RecordProxy, ProxyRecord, TableName}` |
 | Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | public `RecordService` reuses `create_record_internal`, `update_record_with_rules` and `delete_record_with_rules`/cascade; the HTTP handlers still call those internals directly |
-| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`) and the five request-level `RecordRequestEvent` slots; `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete` plus the request kinds in ABI v3. `record_hooks.rs` fires the pipeline hooks from the shared pipeline, so HTTP and `RecordService` both trigger them; the request hooks fire from the HTTP handlers only |
+| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`), the five request-level `RecordRequestEvent` slots and the 13 `on_model_*` slots (`ModelEvent`/`ModelErrorEvent`). `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete`, the request kinds and the `Model*` kinds in ABI v3. `record_hooks.rs` fires both the record and model hooks from the shared pipeline, so HTTP and `RecordService` both trigger them; the request hooks fire from the HTTP handlers only. Model hooks cover records; collection writes keep `on_collection_*` |
 | Realtime effects | emitted after successful persistence | `PendingRecordEvent` + `RealtimeEffectQueue` (`records.rs:4268-4368`) |
 
 The HTTP implementation is correct but was not reusable: before this work the
@@ -285,7 +289,7 @@ a service operation so truncate and collection delete share it (RFC 0004).
 - **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
   through `ferrobase-plugin-api` (a plugin still cannot call the service
   through the frozen ABI), staged-file support in `save`, a public
-  transaction/batch handle, model hooks and hook priority ordering.
+  transaction/batch handle, collection model hooks and hook priority ordering.
 
 ### 6. Staged extraction
 

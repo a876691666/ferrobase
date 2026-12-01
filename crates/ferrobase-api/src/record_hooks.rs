@@ -30,12 +30,28 @@
 //! | `on_record_delete_success` | after the cascade committed and the realtime effects were dispatched |
 //! | `on_record_delete_error` | on any failure after the before slot |
 //!
-//! A before-hook error aborts the operation and fires the matching error hook,
-//! exactly like a PocketBase before hook returning an error. The caller turns
-//! that into the generic `500 Something went wrong while processing your
-//! request.` envelope. Success/error hook errors are logged only: the row is
-//! already committed (success) or the original error must not be masked
-//! (error).
+//! The model slots (`on_model_*`, PocketBase's `OnModel*`) fire **in addition**
+//! at the matching stages below the record slots:
+//!
+//! | Model slot | Stage |
+//! |---|---|
+//! | `on_model_create` / `on_model_update` / `on_model_delete` | right after the matching `on_record_*` before slot, before the rule/form preparation |
+//! | `on_model_validate` | immediately before the schema validation pass (create and update) |
+//! | `on_model_create_execute` / `on_model_update_execute` | after validation succeeded and before the INSERT/UPDATE SQL |
+//! | `on_model_delete_execute` | after the row was loaded and before the delete transaction/cascade |
+//! | `on_model_after_create_success` / `on_model_after_update_success` / `on_model_after_delete_success` | after the commit/broadcast, **before** the record success slot |
+//! | `on_model_after_create_error` / `on_model_after_update_error` / `on_model_after_delete_error` | on any failure after the model before slot, **before** the record error slot |
+//!
+//! The record hook order is therefore unchanged: the record before slot is
+//! still first and the record success/error slot is still last for the same
+//! operation. The model layer sits inside that envelope.
+//!
+//! A before/validate/execute-hook error aborts the operation and fires the
+//! matching model error hook (and the record error hook), exactly like a
+//! PocketBase before hook returning an error. The caller turns that into the
+//! generic `500 Something went wrong while processing your request.` envelope.
+//! Success/error hook errors are logged only: the row is already committed
+//! (success) or the original error must not be masked (error).
 //!
 //! # Event payload
 //!
@@ -48,7 +64,8 @@
 use std::sync::Arc;
 
 use ferrobase_core::{
-    App, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent, RecordRequestEvent,
+    App, AsyncHook, ModelAction, ModelErrorEvent, ModelEvent, ModelValue, RecordAction,
+    RecordErrorEvent, RecordEvent, RecordRequestEvent,
 };
 use ferrobase_record::{Actor, Record, RequestContext};
 use ferrobase_schema::Collection;
@@ -246,6 +263,146 @@ pub(crate) async fn trigger_error(
     let mut event = RecordErrorEvent::new(record, actor, context, action, message);
     if let Err(error) = hook.trigger_tagged(collection, &mut event).await {
         tracing::warn!(%error, ?action, collection, "record error hook failed");
+    }
+}
+
+fn model_before_hook(app: &App, action: ModelAction) -> &AsyncHook<ModelEvent> {
+    let hooks = app.hooks();
+    match action {
+        ModelAction::Create => &hooks.on_model_create,
+        ModelAction::Update => &hooks.on_model_update,
+        ModelAction::Delete => &hooks.on_model_delete,
+    }
+}
+
+fn model_execute_hook(app: &App, action: ModelAction) -> &AsyncHook<ModelEvent> {
+    let hooks = app.hooks();
+    match action {
+        ModelAction::Create => &hooks.on_model_create_execute,
+        ModelAction::Update => &hooks.on_model_update_execute,
+        ModelAction::Delete => &hooks.on_model_delete_execute,
+    }
+}
+
+fn model_success_hook(app: &App, action: ModelAction) -> &AsyncHook<ModelEvent> {
+    let hooks = app.hooks();
+    match action {
+        ModelAction::Create => &hooks.on_model_after_create_success,
+        ModelAction::Update => &hooks.on_model_after_update_success,
+        ModelAction::Delete => &hooks.on_model_after_delete_success,
+    }
+}
+
+fn model_error_hook(app: &App, action: ModelAction) -> &AsyncHook<ModelErrorEvent> {
+    let hooks = app.hooks();
+    match action {
+        ModelAction::Create => &hooks.on_model_after_create_error,
+        ModelAction::Update => &hooks.on_model_after_update_error,
+        ModelAction::Delete => &hooks.on_model_after_delete_error,
+    }
+}
+
+/// Triggers one model before/validate/execute slot for a record.
+///
+/// The tag is the model's physical table name (the collection name), matching
+/// the record hooks. A handler error is returned as PocketBase's generic `500`
+/// error; the caller turns it into the matching model after-error event once,
+/// so this helper must never fire the error slot itself (otherwise a failure
+/// that flows through the operation's error branch would fire it twice).
+async fn trigger_model_event(
+    hook: &AsyncHook<ModelEvent>,
+    action: ModelAction,
+    stage: &'static str,
+    record: Record,
+) -> Result<(), ApiError> {
+    if hook.is_empty() {
+        return Ok(());
+    }
+    let mut event = ModelEvent::new(ModelValue::Record(record), action);
+    let table = event.table_name().to_owned();
+    match hook.trigger_tagged(&table, &mut event).await {
+        Ok(()) => Ok(()),
+        Err(hook_error) => {
+            tracing::warn!(%hook_error, ?action, table, stage, "model hook failed");
+            Err(ApiError::internal(GENERIC_INTERNAL_ERROR))
+        }
+    }
+}
+
+/// Triggers PocketBase's `OnModelCreate`/`OnModelUpdate`/`OnModelDelete`.
+///
+/// Runs after the matching `on_record_*` before slot and before the rule/form
+/// preparation. A handler error aborts the operation with the generic `500`.
+pub(crate) async fn trigger_model_before(
+    app: &App,
+    action: RecordAction,
+    record: Record,
+) -> Result<(), ApiError> {
+    let action = ModelAction::from(action);
+    trigger_model_event(model_before_hook(app, action), action, "before", record).await
+}
+
+/// Triggers PocketBase's `OnModelValidate` immediately before validation.
+///
+/// A handler error aborts the operation with the generic `500` and no
+/// validation/SQL runs.
+pub(crate) async fn trigger_model_validate(
+    app: &App,
+    action: RecordAction,
+    record: Record,
+) -> Result<(), ApiError> {
+    let action = ModelAction::from(action);
+    trigger_model_event(&app.hooks().on_model_validate, action, "validate", record).await
+}
+
+/// Triggers PocketBase's `OnModelCreateExecute`/`OnModelUpdateExecute`/
+/// `OnModelDeleteExecute` after validation and before the SQL/cascade.
+///
+/// A handler error aborts the operation with the generic `500`.
+pub(crate) async fn trigger_model_execute(
+    app: &App,
+    action: RecordAction,
+    record: Record,
+) -> Result<(), ApiError> {
+    let action = ModelAction::from(action);
+    trigger_model_event(model_execute_hook(app, action), action, "execute", record).await
+}
+
+/// Triggers the model after-success slot.
+///
+/// The write is already committed, so a handler error is logged and the
+/// operation still reports success.
+pub(crate) async fn trigger_model_success(app: &App, action: RecordAction, record: Record) {
+    let action = ModelAction::from(action);
+    let hook = model_success_hook(app, action);
+    if hook.is_empty() {
+        return;
+    }
+    let mut event = ModelEvent::new(ModelValue::Record(record), action);
+    let table = event.table_name().to_owned();
+    if let Err(error) = hook.trigger_tagged(&table, &mut event).await {
+        tracing::warn!(%error, ?action, table, "model success hook failed");
+    }
+}
+
+/// Triggers the model after-error slot with the prepared API error message.
+///
+/// A handler error is logged and never masks the original failure.
+pub(crate) async fn trigger_model_error(
+    app: &App,
+    action: RecordAction,
+    record: Record,
+    message: impl Into<String>,
+) {
+    let action = ModelAction::from(action);
+    let hook = model_error_hook(app, action);
+    if hook.is_empty() {
+        return;
+    }
+    let mut event = ModelErrorEvent::new(ModelValue::Record(record), action, message);
+    let table = event.table_name().to_owned();
+    if let Err(error) = hook.trigger_tagged(&table, &mut event).await {
+        tracing::warn!(%error, ?action, table, "model error hook failed");
     }
 }
 

@@ -773,6 +773,13 @@ async fn create(
     }
 
     let created: Result<Map<String, Value>, ApiError> = async {
+        // PocketBase's `OnModelCreate` stage: the model save begins here,
+        // before the create rule, uploads and validation. The record-level
+        // `on_record_create` slot already fired above, so the documented order
+        // is record-before → model-before → rule/validation → model-execute.
+        if let Some(record) = hook_record.as_ref() {
+            record_hooks::trigger_model_before(&app, RecordAction::Create, record.clone()).await?;
+        }
         let outcome = match apply_uploads(
             &app,
             &collection,
@@ -821,6 +828,16 @@ async fn create(
         force_superuser_verified(&collection, &mut data);
         populate_autodate_values(&collection, &mut data, true);
 
+        // PocketBase's `OnModelValidate` stage: fires immediately before the
+        // schema/storage validation pass. A hook error aborts before validation
+        // and before the row is written (staged uploads are cleaned up first).
+        if let Some(record) = record_hooks::submitted_record(&collection, &data)
+            && let Err(error) =
+                record_hooks::trigger_model_validate(&app, RecordAction::Create, record).await
+        {
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return Err(error);
+        }
         let mut errors = collection
             .validate_record_values(&data)
             .err()
@@ -846,6 +863,15 @@ async fn create(
             &submitted_passwords,
             "Failed to create record.",
         ) {
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return Err(error);
+        }
+        // PocketBase's `OnModelCreateExecute` stage: validation succeeded and
+        // the row is about to be inserted. A hook error aborts before the SQL.
+        if let Some(record) = record_hooks::submitted_record(&collection, &data)
+            && let Err(error) =
+                record_hooks::trigger_model_execute(&app, RecordAction::Create, record).await
+        {
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
             return Err(error);
         }
@@ -939,6 +965,14 @@ async fn create(
         Ok(record) => record,
         Err(error) => {
             if let Some(hook_record) = hook_record.take() {
+                // Model after-error fires before the record error slot.
+                record_hooks::trigger_model_error(
+                    &app,
+                    RecordAction::Create,
+                    hook_record.clone(),
+                    error.message.clone(),
+                )
+                .await;
                 record_hooks::trigger_error(
                     &app,
                     RecordAction::Create,
@@ -954,6 +988,8 @@ async fn create(
         }
     };
     if let Some(hook_record) = record_hooks::stored_record(&collection, &record) {
+        // Model after-success fires before the record success slot.
+        record_hooks::trigger_model_success(&app, RecordAction::Create, hook_record.clone()).await;
         record_hooks::trigger_success(
             &app,
             RecordAction::Create,
@@ -1118,6 +1154,11 @@ pub(crate) async fn update_record_with_rules(
     }
 
     let updated: Result<Map<String, Value>, ApiError> = async {
+        // PocketBase's `OnModelUpdate` stage: starts right after the outer
+        // record-before slot and before the rule check/form preparation.
+        if let Some(record) = hook_record.as_ref() {
+            record_hooks::trigger_model_before(app, RecordAction::Update, record.clone()).await?;
+        }
         let statement = record_by_id_select(collection, id).map_err(|error| {
             tracing::warn!(%error, "load record query build failed");
             ApiError::internal("Something went wrong while processing your request.")
@@ -1239,6 +1280,16 @@ pub(crate) async fn update_record_with_rules(
         .await?;
         let saved_files = outcome.saved;
 
+        // PocketBase's `OnModelValidate` stage for an update: immediately
+        // before the schema/storage validation pass. A hook error aborts before
+        // validation/the write (staged uploads are cleaned up first).
+        if let Some(record) = record_hooks::submitted_record(collection, &merged)
+            && let Err(error) =
+                record_hooks::trigger_model_validate(app, RecordAction::Update, record).await
+        {
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            return Err(error);
+        }
         let mut schema_errors = collection.validate_record_values(&merged).err();
         // Go's `TextField.ValidateValue` rejects any PK change on an existing
         // record (`validation_pk_change`), including an empty/numeric/`null` id
@@ -1290,6 +1341,16 @@ pub(crate) async fn update_record_with_rules(
                 .unwrap_or_default()
                 != raw.token_key
         });
+
+        // PocketBase's `OnModelUpdateExecute` stage: validation succeeded and
+        // the row is about to be updated. A hook error aborts before the SQL.
+        if let Some(record) = record_hooks::submitted_record(collection, &merged)
+            && let Err(error) =
+                record_hooks::trigger_model_execute(app, RecordAction::Update, record).await
+        {
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            return Err(error);
+        }
 
         let statement = match update_statement(collection, &merged, id) {
             Ok(statement) => statement,
@@ -1363,6 +1424,8 @@ pub(crate) async fn update_record_with_rules(
     match updated {
         Ok(record) => {
             if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
+                record_hooks::trigger_model_success(app, RecordAction::Update, hook_record.clone())
+                    .await;
                 record_hooks::trigger_success(
                     app,
                     RecordAction::Update,
@@ -1377,6 +1440,13 @@ pub(crate) async fn update_record_with_rules(
         }
         Err(error) => {
             if let Some(hook_record) = hook_record.take() {
+                record_hooks::trigger_model_error(
+                    app,
+                    RecordAction::Update,
+                    hook_record.clone(),
+                    error.message.clone(),
+                )
+                .await;
                 record_hooks::trigger_error(
                     app,
                     RecordAction::Update,
@@ -1466,6 +1536,11 @@ pub(crate) async fn create_record_internal(
     }
 
     let created: Result<Map<String, Value>, ApiError> = async {
+        // PocketBase's `OnModelCreate` stage for the internal create: after the
+        // outer record-before slot, before the create rule/validation.
+        if let Some(record) = hook_record.as_ref() {
+            record_hooks::trigger_model_before(app, RecordAction::Create, record.clone()).await?;
+        }
         ensure_create_rule(
             app,
             collection,
@@ -1498,6 +1573,13 @@ pub(crate) async fn create_record_internal(
 
         populate_autodate_values(collection, &mut data, true);
 
+        // PocketBase's `OnModelValidate` stage (see the HTTP create path).
+        if let Some(record) = record_hooks::submitted_record(collection, &data)
+            && let Err(error) =
+                record_hooks::trigger_model_validate(app, RecordAction::Create, record).await
+        {
+            return Err(error);
+        }
         let mut errors = collection
             .validate_record_values(&data)
             .err()
@@ -1513,6 +1595,14 @@ pub(crate) async fn create_record_internal(
             &submitted_passwords,
             "Failed to create record.",
         )?;
+
+        // PocketBase's `OnModelCreateExecute` stage (see the HTTP create path).
+        if let Some(record) = record_hooks::submitted_record(collection, &data)
+            && let Err(error) =
+                record_hooks::trigger_model_execute(app, RecordAction::Create, record).await
+        {
+            return Err(error);
+        }
 
         let statement = insert_statement(collection, &data).map_err(|error| {
             tracing::warn!(%error, "internal record create query build failed");
@@ -1587,6 +1677,8 @@ pub(crate) async fn create_record_internal(
     match created {
         Ok(record) => {
             if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
+                record_hooks::trigger_model_success(app, RecordAction::Create, hook_record.clone())
+                    .await;
                 record_hooks::trigger_success(
                     app,
                     RecordAction::Create,
@@ -1601,6 +1693,13 @@ pub(crate) async fn create_record_internal(
         }
         Err(error) => {
             if let Some(hook_record) = hook_record.take() {
+                record_hooks::trigger_model_error(
+                    app,
+                    RecordAction::Create,
+                    hook_record.clone(),
+                    error.message.clone(),
+                )
+                .await;
                 record_hooks::trigger_error(
                     app,
                     RecordAction::Create,
@@ -2040,6 +2139,9 @@ pub(crate) async fn delete_record_with_rules(
     .await?;
 
     let deleted: Result<(), ApiError> = async {
+        // PocketBase's `OnModelDelete` stage: after the outer record-before
+        // slot and before the delete rule check/row load.
+        record_hooks::trigger_model_before(app, RecordAction::Delete, hook_record.clone()).await?;
         if !is_superuser(auth)
             && let Some(rule) = collection
                 .delete_rule
@@ -2091,6 +2193,10 @@ pub(crate) async fn delete_record_with_rules(
         if let Some(record) = record_hooks::stored_record(collection, &existing) {
             hook_record = record;
         }
+        // PocketBase's `OnModelDeleteExecute` stage: the row is known and the
+        // delete transaction/cascade is about to run. A hook error aborts before
+        // the transaction, so nothing is deleted.
+        record_hooks::trigger_model_execute(app, RecordAction::Delete, hook_record.clone()).await?;
 
         // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
         // relation cascade inside one transaction. A batch item already runs in
@@ -2150,6 +2256,8 @@ pub(crate) async fn delete_record_with_rules(
 
     match deleted {
         Ok(()) => {
+            record_hooks::trigger_model_success(app, RecordAction::Delete, hook_record.clone())
+                .await;
             record_hooks::trigger_success(
                 app,
                 RecordAction::Delete,
@@ -2162,6 +2270,13 @@ pub(crate) async fn delete_record_with_rules(
             Ok(())
         }
         Err(error) => {
+            record_hooks::trigger_model_error(
+                app,
+                RecordAction::Delete,
+                hook_record.clone(),
+                error.message.clone(),
+            )
+            .await;
             record_hooks::trigger_error(
                 app,
                 RecordAction::Delete,

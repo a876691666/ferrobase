@@ -42,11 +42,11 @@
 > `ServeTls`/`ServeError`, the expanded `RouteContext`/`Response`/`RouteTable`
 > API, the fixed mail layout rendered through `ferrobase-template`,
 > startup-applied compiled Rust migrations (one transaction per migration,
-> JavaScript still rejected), collection-delete reference pre-scan and
-> truncate-via-cascade. **Not landed:** model hooks, the two-phase CLI
-> registry, the plugin
-> `RouteSpec`/`on_serve` ABI, TLS OnServe, hook priority ordering,
-> `html/template` autoescaping, the W23 derive macro and staged uploads in
+> JavaScript still rejected), collection-delete reference pre-scan,
+> truncate-via-cascade, the record-pipeline model hooks and the W23
+> `RecordProxy` derive. **Not landed:** collection model hooks, the two-phase
+> CLI registry, the plugin `RouteSpec`/`on_serve` ABI, TLS OnServe, hook
+> priority ordering, `html/template` autoescaping and staged uploads in
 > `RecordService`. Do not describe the program as complete.
 
 ## Scope rule
@@ -249,13 +249,13 @@ pre-scan and truncate-via-cascade are in place
 [RFC 0003](rfc/0003-record-service-and-proxy.md),
 [RFC 0004](rfc/0004-extension-surfaces.md)).
 
-Still open — do not overclaim: model hooks, the plugin-ABI re-export of the
-record types/service,
+Still open — do not overclaim: collection model hooks (the `OnModel*` slots
+fire for records only), the plugin-ABI re-export of the record types/service,
 staged uploads and a transaction handle, the two-phase CLI registry, the
 plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe` (the HTTPS path does not run
 it), hook priority ordering and Go `html/template` autoescaping. The W23
-`RecordProxy` derive macro and the five request-level `OnRecord*Request` hooks have landed on
-the HTTP path.
+`RecordProxy` derive macro, the five request-level `OnRecord*Request` hooks and
+the record-pipeline model hooks have landed.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
 merged-tree gates. After the hook merges, the integration branch reported

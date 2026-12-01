@@ -21,21 +21,26 @@ pub use ferrobase_filter::Expr;
 /// Version 3 adds the settings/backup/collection/record event kinds that the
 /// core now actually triggers, plus the mailer/file/realtime kinds
 /// (`MailerSend`, `FileDownload`, `FileToken`, `RealtimeConnect`,
-/// `RealtimeSubscribe`, `RealtimeMessageSend`) wired through the same lifecycle
-/// slots, and the API request kinds (`RecordCreateRequest`,
-/// `RecordUpdateRequest`, `RecordDeleteRequest`, `RecordsListRequest`,
-/// `RecordViewRequest`). The variants are additive, but the contract version is
-/// bumped because a plugin may want to assert the new events exist.
+/// `RealtimeSubscribe`, `RealtimeMessageSend`), the API request kinds
+/// (`RecordCreateRequest`, `RecordUpdateRequest`, `RecordDeleteRequest`,
+/// `RecordsListRequest`, `RecordViewRequest`) and the model lifecycle kinds
+/// (`ModelValidate`, `ModelCreate`, ... `ModelAfterDeleteError`). The variants
+/// are additive, so the contract version stays 3; a plugin may still assert the
+/// new events exist.
 pub const ABI_VERSION: u32 = 3;
 
 /// The lifecycle points a plugin can observe.
 ///
-/// Only hooks that are actually triggered are listed. The record model hooks
-/// (`RecordCreate`, ...) and the API request hooks (`RecordCreateRequest`,
-/// `RecordsListRequest`, ...) are distinct layers: the first fire inside the
-/// shared record pipeline, the second at the start of the HTTP record handlers.
-/// The enum is deliberately non-exhaustive so new, implemented events can be
-/// added without breaking downstream matches.
+/// Only hooks that are actually triggered are listed. The model hooks
+/// (`ModelValidate`, `ModelCreate`, ...) and the record hooks (`RecordCreate`,
+/// ...) are distinct layers: the model slots fire inside the shared record
+/// pipeline below the record slots, and the API request hooks
+/// (`RecordCreateRequest`, `RecordsListRequest`, ...) fire at the start of the
+/// HTTP record handlers. Model hooks currently fire for records (create,
+/// update, delete); collection writes are not wired to the model slots yet and
+/// keep their dedicated `Collection*` kinds. The enum is deliberately
+/// non-exhaustive so new, implemented events can be added without breaking
+/// downstream matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum HookKind {
@@ -64,6 +69,48 @@ pub enum HookKind {
     CollectionUpdate,
     /// Fired after a collection was deleted (`on_collection_delete`).
     CollectionDelete,
+    /// Fired immediately before a model save validates its values
+    /// (`on_model_validate`, PocketBase's `OnModelValidate`).
+    ModelValidate,
+    /// Fired at the start of a model create (`on_model_create`, PocketBase's
+    /// `OnModelCreate`).
+    ModelCreate,
+    /// Fired after model-create validation and before the INSERT
+    /// (`on_model_create_execute`, PocketBase's `OnModelCreateExecute`).
+    ModelCreateExecute,
+    /// Fired after a model create committed
+    /// (`on_model_after_create_success`, PocketBase's
+    /// `OnModelAfterCreateSuccess`).
+    ModelAfterCreateSuccess,
+    /// Fired when a model create failed (`on_model_after_create_error`,
+    /// PocketBase's `OnModelAfterCreateError`).
+    ModelAfterCreateError,
+    /// Fired at the start of a model update (`on_model_update`, PocketBase's
+    /// `OnModelUpdate`).
+    ModelUpdate,
+    /// Fired after model-update validation and before the UPDATE
+    /// (`on_model_update_execute`, PocketBase's `OnModelUpdateExecute`).
+    ModelUpdateExecute,
+    /// Fired after a model update committed
+    /// (`on_model_after_update_success`, PocketBase's
+    /// `OnModelAfterUpdateSuccess`).
+    ModelAfterUpdateSuccess,
+    /// Fired when a model update failed (`on_model_after_update_error`,
+    /// PocketBase's `OnModelAfterUpdateError`).
+    ModelAfterUpdateError,
+    /// Fired at the start of a model delete (`on_model_delete`, PocketBase's
+    /// `OnModelDelete`).
+    ModelDelete,
+    /// Fired after the row was loaded and before the delete transaction
+    /// (`on_model_delete_execute`, PocketBase's `OnModelDeleteExecute`).
+    ModelDeleteExecute,
+    /// Fired after a model delete committed
+    /// (`on_model_after_delete_success`, PocketBase's
+    /// `OnModelAfterDeleteSuccess`).
+    ModelAfterDeleteSuccess,
+    /// Fired when a model delete failed (`on_model_after_delete_error`,
+    /// PocketBase's `OnModelAfterDeleteError`).
+    ModelAfterDeleteError,
     /// Fired around a record create through the Rust `RecordService`:
     /// `on_record_create` before the pipeline, `on_record_create_success` after
     /// the write and `on_record_create_error` on failure.
@@ -137,6 +184,46 @@ mod tests {
             format!("{:?}", HookKind::CollectionDelete),
             "CollectionDelete"
         );
+        assert_eq!(format!("{:?}", HookKind::ModelValidate), "ModelValidate");
+        assert_eq!(format!("{:?}", HookKind::ModelCreate), "ModelCreate");
+        assert_eq!(
+            format!("{:?}", HookKind::ModelCreateExecute),
+            "ModelCreateExecute"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterCreateSuccess),
+            "ModelAfterCreateSuccess"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterCreateError),
+            "ModelAfterCreateError"
+        );
+        assert_eq!(format!("{:?}", HookKind::ModelUpdate), "ModelUpdate");
+        assert_eq!(
+            format!("{:?}", HookKind::ModelUpdateExecute),
+            "ModelUpdateExecute"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterUpdateSuccess),
+            "ModelAfterUpdateSuccess"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterUpdateError),
+            "ModelAfterUpdateError"
+        );
+        assert_eq!(format!("{:?}", HookKind::ModelDelete), "ModelDelete");
+        assert_eq!(
+            format!("{:?}", HookKind::ModelDeleteExecute),
+            "ModelDeleteExecute"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterDeleteSuccess),
+            "ModelAfterDeleteSuccess"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::ModelAfterDeleteError),
+            "ModelAfterDeleteError"
+        );
         assert_eq!(format!("{:?}", HookKind::RecordCreate), "RecordCreate");
         assert_eq!(format!("{:?}", HookKind::RecordUpdate), "RecordUpdate");
         assert_eq!(format!("{:?}", HookKind::RecordDelete), "RecordDelete");
@@ -179,8 +266,9 @@ mod tests {
 
     #[test]
     fn abi_version_covers_the_triggered_hook_set() {
-        // ABI v3 is the settings/backup/collection/record/mailer/file/realtime
-        // aligned set. The new variants are additive, so the version stays 3.
+        // ABI v3 is the settings/backup/collection/record/model/mailer/file/
+        // realtime aligned set. The new variants are additive, so the version
+        // stays 3.
         assert_eq!(ABI_VERSION, 3);
     }
 
@@ -207,6 +295,19 @@ mod tests {
             HookKind::CollectionCreate,
             HookKind::CollectionUpdate,
             HookKind::CollectionDelete,
+            HookKind::ModelValidate,
+            HookKind::ModelCreate,
+            HookKind::ModelCreateExecute,
+            HookKind::ModelAfterCreateSuccess,
+            HookKind::ModelAfterCreateError,
+            HookKind::ModelUpdate,
+            HookKind::ModelUpdateExecute,
+            HookKind::ModelAfterUpdateSuccess,
+            HookKind::ModelAfterUpdateError,
+            HookKind::ModelDelete,
+            HookKind::ModelDeleteExecute,
+            HookKind::ModelAfterDeleteSuccess,
+            HookKind::ModelAfterDeleteError,
             HookKind::RecordCreate,
             HookKind::RecordUpdate,
             HookKind::RecordDelete,

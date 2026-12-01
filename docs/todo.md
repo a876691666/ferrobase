@@ -17,10 +17,10 @@ lifecycle, the expanded route/request API, the public record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
-layout, startup migrations and delete/truncate semantics. It is **not
-finished**: model hooks, the CLI registry, the
-plugin route ABI and TLS OnServe remain. See the P2 section; do not read this
-page as a completion claim.
+layout, startup migrations, delete/truncate semantics and the record-pipeline
+model hooks (`OnModel*`, records only). It is **not finished**: collection
+model hooks, the CLI registry, the plugin route ABI and TLS OnServe remain. See
+the P2 section; do not read this page as a completion claim.
 
 Related evidence:
 
@@ -249,9 +249,9 @@ is tracked work, not a product boundary:
   `transaction_immediate`, JS still rejected), collection-delete reference
   pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
   plugin template API; `html/template` autoescaping is a deliberate limit.
-- **Not landed anywhere:** PocketBase model hooks, the plugin
-  `RouteSpec`/`on_serve` ABI, TLS `OnServe`,
-  the CLI command registry and the W23 derive macro.
+- **Not landed anywhere:** collection model hooks (the `OnModel*` slots fire
+  for records only; collection writes keep `on_collection_*`), the plugin
+  `RouteSpec`/`on_serve` ABI, TLS `OnServe` and the CLI command registry.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; after the hook merges the integration branch reported 2,016 / 0

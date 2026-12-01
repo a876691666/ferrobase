@@ -2,6 +2,36 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — model lifecycle hooks landed for the record pipeline
+
+- **Landed on `feat/model-hooks` (from master `d4c46d6`):** core `ModelEvent`,
+  `ModelErrorEvent`, `ModelValue` (`Record`/`Collection`/`Other` with
+  `table_name()`/`model_id()` helpers) and the 13 PocketBase-named
+  `AppHooks` model slots (`on_model_validate`, `on_model_create`,
+  `on_model_create_execute`, `on_model_after_create_success`/`error`, the
+  update set, the delete set). `HookKind` gains the matching 13 variants;
+  `ABI_VERSION` stays **3** (additive).
+- **Wiring:** `crates/ferrobase-api/src/record_hooks.rs` fires the model slots
+  from the shared pipeline; `records.rs` adds the validate/execute/after
+  trigger points to HTTP create/update/delete and to the internal create plus
+  `RecordService`. Order is deterministic and documented: record-before →
+  model-before → model-validate → validation → model-execute → SQL →
+  model-after-success → record-success (model-after-error → record-error on
+  failure). A before/validate/execute error aborts with PocketBase's generic
+  `500` and fires the error slots exactly once.
+- **Scope:** model hooks fire for **records** only. Collection writes keep
+  their dedicated `on_collection_*` slots; collection model hooks are not
+  wired (no `ModelValue::Collection` trigger yet).
+- **Tests:** nine tests in `crates/ferrobase-api/tests/model_hooks.rs` cover all
+  13 slots once per success path, HTTP and `RecordService` parity, exact
+  record/model ordering, validation/execute/delete failures, generic-500
+  aborts for `OnModelValidate`/`OnModelCreate`, collection tags and
+  success-hook error logging.
+- **Still not landed (unchanged):** collection model hooks, plugin
+  `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
+  ordering, `html/template` autoescaping, staged uploads in `RecordService`
+  and the four-way `RouteAuth` split.
+
 ## 2026-12-02 — docs5: request-level record hooks landed
 
 - **Landed after docs4** (`cca4a1f`; rebased into this worktree as `fad2245`):

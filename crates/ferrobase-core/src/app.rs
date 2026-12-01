@@ -30,8 +30,9 @@ use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, MailerEvent,
-    RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RecordErrorEvent,
-    RecordEvent, RecordRequestEvent, SettingsEvent, SettingsReloadSource,
+    ModelErrorEvent, ModelEvent, RealtimeConnectEvent, RealtimeMessageEvent,
+    RealtimeSubscribeEvent, RecordErrorEvent, RecordEvent, RecordRequestEvent, SettingsEvent,
+    SettingsReloadSource,
 };
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
@@ -77,8 +78,33 @@ pub struct TerminateEvent {
 /// Lifecycle hooks ([`AppHooks::on_bootstrap`], [`AppHooks::on_bootstrap_clear`]
 /// and [`AppHooks::on_terminate`]) stay synchronous for backwards compatibility.
 /// Everything that can reasonably need database, storage or mailer work uses
-/// [`AsyncHook`]: settings reload, backup create/restore, collection writes and
-/// the record service pipeline.
+/// [`AsyncHook`]: settings reload, backup create/restore, collection writes,
+/// the shared record pipeline and the model lifecycle slots that pipeline
+/// drives.
+///
+/// # Record vs model hooks
+///
+/// The `on_record_*` slots are Ferrobase's outer, record-specific lifecycle
+/// (the equivalent of PocketBase's `OnRecord*` layer), while the `on_model_*`
+/// slots are the model layer (`OnModelValidate`/`OnModelCreate`/...). A write
+/// through the shared record pipeline fires both, in this deterministic order:
+///
+/// ```text
+/// create: on_record_create -> on_model_create -> ... rule/uploads ...
+///         -> on_model_validate -> validation -> on_model_create_execute
+///         -> SQL -> on_model_after_create_success -> on_record_create_success
+/// update: on_record_update -> on_model_update -> ... rule/load/prepare ...
+///         -> on_model_validate -> validation -> on_model_update_execute
+///         -> SQL -> on_model_after_update_success -> on_record_update_success
+/// delete: on_record_delete -> on_model_delete -> rule/load
+///         -> on_model_delete_execute -> cascade/realtime
+///         -> on_model_after_delete_success -> on_record_delete_success
+/// ```
+///
+/// On failure the matching model after-error slot fires **before** the record
+/// error slot (`on_model_after_create_error` → `on_record_create_error`, and
+/// likewise for update/delete). Model hooks fire once per operation because
+/// both the HTTP handlers and the Rust `RecordService` share the same pipeline.
 ///
 /// Each async slot documents its exact trigger point. Some slots fire *after* a
 /// completed operation (the observable "success" point); handler errors there
@@ -143,6 +169,86 @@ pub struct AppHooks {
     /// logged; like PocketBase's `OnCollectionAfterDeleteSuccess`, the delete
     /// cannot be rolled back at this point.
     pub on_collection_delete: AsyncHook<CollectionEvent>,
+    /// Runs immediately before the schema validation pass of a model save.
+    ///
+    /// PocketBase's `OnModelValidate`. Ferrobase has no generic reflected
+    /// `Model`, so this slot fires for the models that flow through the shared
+    /// record pipeline ([`crate::events::ModelValue::Record`]) on create and
+    /// update; collection writes are not wired to the model slots yet. The
+    /// event carries the model as prepared so far (`action` distinguishes a
+    /// create from an update). A handler error aborts the save with the generic
+    /// `500` envelope and fires the matching `on_model_after_*_error` slot.
+    pub on_model_validate: AsyncHook<ModelEvent>,
+    /// Runs at the start of a record create, before the create rule, uploads
+    /// and validation.
+    ///
+    /// PocketBase's `OnModelCreate`; the record-level
+    /// [`AppHooks::on_record_create`] fires first because it is the outer
+    /// Ferrobase layer. A handler error aborts the create with the generic `500`
+    /// envelope and fires the error slots without writing anything.
+    pub on_model_create: AsyncHook<ModelEvent>,
+    /// Runs after validation succeeded and before the create SQL is executed.
+    ///
+    /// PocketBase's `OnModelCreateExecute`. A handler error aborts before the
+    /// row is written and fires the error slots (uploads are cleaned up first).
+    pub on_model_create_execute: AsyncHook<ModelEvent>,
+    /// Runs after a create committed, before the record-level success hook.
+    ///
+    /// PocketBase's `OnModelAfterCreateSuccess`. The event carries the stored
+    /// record (including `expand`); handler errors are logged because the row
+    /// already exists.
+    pub on_model_after_create_success: AsyncHook<ModelEvent>,
+    /// Runs when a create failed after the model create stage began.
+    ///
+    /// PocketBase's `OnModelAfterCreateError`; fires before the record-level
+    /// error hook. Handler errors are logged and never mask the original
+    /// failure.
+    pub on_model_after_create_error: AsyncHook<ModelErrorEvent>,
+    /// Runs at the start of a record update, before the update rule, form
+    /// preparation and validation (and after [`AppHooks::on_record_update`]).
+    ///
+    /// PocketBase's `OnModelUpdate`. A handler error aborts with the generic
+    /// `500` envelope and fires the error slots before anything is written.
+    pub on_model_update: AsyncHook<ModelEvent>,
+    /// Runs after update validation succeeded and before the update SQL.
+    ///
+    /// PocketBase's `OnModelUpdateExecute`. A handler error aborts before the
+    /// row is written and fires the error slots (staged uploads are cleaned up).
+    pub on_model_update_execute: AsyncHook<ModelEvent>,
+    /// Runs after an update committed, before the record-level success hook.
+    ///
+    /// PocketBase's `OnModelAfterUpdateSuccess`; the event carries the stored
+    /// record (including `expand`). Handler errors are logged.
+    pub on_model_after_update_success: AsyncHook<ModelEvent>,
+    /// Runs when an update failed after the model update stage began.
+    ///
+    /// PocketBase's `OnModelAfterUpdateError`, before the record-level error
+    /// hook. Handler errors are logged and never mask the original failure.
+    pub on_model_after_update_error: AsyncHook<ModelErrorEvent>,
+    /// Runs at the start of a record delete, before the delete rule check and
+    /// the row load (and after [`AppHooks::on_record_delete`]).
+    ///
+    /// PocketBase's `OnModelDelete`; the event initially carries only the
+    /// target id. A handler error aborts with the generic `500` envelope and
+    /// fires the error slots without deleting anything.
+    pub on_model_delete: AsyncHook<ModelEvent>,
+    /// Runs after the row was loaded and before the delete transaction/cascade.
+    ///
+    /// PocketBase's `OnModelDeleteExecute`; the event carries the stored record.
+    /// A handler error aborts before the transaction so nothing is deleted and
+    /// fires the error slots.
+    pub on_model_delete_execute: AsyncHook<ModelEvent>,
+    /// Runs after a delete committed and the realtime effects were dispatched,
+    /// before the record-level success hook.
+    ///
+    /// PocketBase's `OnModelAfterDeleteSuccess`. Handler errors are logged; the
+    /// row is already gone.
+    pub on_model_after_delete_success: AsyncHook<ModelEvent>,
+    /// Runs when a delete failed after the model delete stage began.
+    ///
+    /// PocketBase's `OnModelAfterDeleteError`, before the record-level error
+    /// hook. Handler errors are logged and never mask the original failure.
+    pub on_model_after_delete_error: AsyncHook<ModelErrorEvent>,
     /// Runs before a record create is written by the shared record pipeline
     /// (HTTP `POST .../records`, the internal create and
     /// `RecordService::save`).

@@ -54,8 +54,13 @@
 //! **before** the shared pipeline's rule check and validation (PocketBase's
 //! `OnRecordCreate`/`OnRecordUpdate` stage); the success slot runs after the row
 //! and realtime broadcast exist; the error slot runs for every failure after
-//! the before hook. The trigger points live in
-//! [`crate::records::create_record_internal`],
+//! the before hook. The model slots
+//! ([`ferrobase_core::AppHooks::on_model_create`],
+//! [`ferrobase_core::AppHooks::on_model_validate`],
+//! [`ferrobase_core::AppHooks::on_model_create_execute`] and the matching
+//! update/delete/after slots) fire in the same operation, inside the record
+//! before/success/error envelope (see [`crate::record_hooks`]). The trigger
+//! points live in [`crate::records::create_record_internal`],
 //! [`crate::records::update_record_with_rules`] and
 //! [`crate::records::delete_record_with_rules`], not in this facade.
 //!
