@@ -8,8 +8,19 @@
 //!
 //! P0 deliberately keeps [`crate::router::router`] and
 //! [`crate::router::router_with_request_log`] as shims: they build the same
-//! router as before and are used by the CLI and every existing test. Only
-//! callers that explicitly ask for custom routes pay for the extra merge.
+//! router as before and are used by existing tests and embedders that own
+//! their own socket. Only callers that explicitly ask for custom routes pay for
+//! the extra merge.
+//!
+//! Two entry points cover the host lifecycle:
+//!
+//! * [`ServerBuilder::build`] composes the router without owning a socket.
+//! * [`ServerBuilder::serve`] / [`ServerBuilder::serve_with_shutdown`] own
+//!   **bind -> `OnServe` -> freeze -> accept -> graceful shutdown ->
+//!   terminate**. The global layers are applied only at freeze time, after
+//!   every route (including `OnServe` additions) is registered, so a late
+//!   route can never miss CORS, security headers, auth, rate limiting or the
+//!   body limits.
 //!
 //! ```ignore
 //! use ferrobase_api::server::{RouteAuth, ServerBuilder};
@@ -20,13 +31,16 @@
 //!     .route_table()
 //!     .get("/custom/admin", admin)
 //!     .with_auth(RouteAuth::Superuser);
-//! let router = builder.build()?;
+//! builder.bind_addr("127.0.0.1:8090".parse()?);
+//! builder.serve().await?;
 //! ```
 
 pub mod context;
+pub mod lifecycle;
 pub mod manifest;
 pub mod route;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,33 +48,60 @@ use axum::Router;
 use ferrobase_core::App;
 
 pub use context::{Response, RouteContext};
+pub use lifecycle::{ServeError, ServeEvent, ServeTls};
 pub use manifest::{RouteManifest, RouteManifestEntry};
 pub use route::{BuildError, MethodSet, Route, RouteAuth, RouteGroup, RouteTable};
 
+use crate::error::ApiError;
 use crate::request_log::RequestLogState;
+
+/// Factory used when the embedder supplies its own already-bound listener.
+type ListenerFactory = Box<dyn FnOnce() -> std::io::Result<std::net::TcpListener> + Send + 'static>;
+
+/// One synchronous `OnServe` hook, run after bind and before freeze.
+type ServeHook =
+    Box<dyn for<'a, 'e> FnOnce(&'a mut ServeEvent<'e>) -> Result<(), ApiError> + Send + 'static>;
 
 /// Builder for the full PocketBase-compatible router with embedder routes.
 pub struct ServerBuilder {
     app: Arc<App>,
     routes: RouteTable,
+    hooks: Vec<ServeHook>,
+    listener_factory: Option<ListenerFactory>,
+    bind_addr: Option<SocketAddr>,
+    tls: Option<ServeTls>,
+    installer: bool,
+    banner: String,
+    flush_interval: Duration,
 }
 
 impl ServerBuilder {
     /// Starts from an empty custom route table.
     ///
-    /// Built-in paths are reserved automatically when [`Self::build`] runs.
+    /// Built-in paths are reserved automatically when [`Self::build`] or
+    /// [`Self::serve`] runs.
     #[must_use]
     pub fn new(app: Arc<App>) -> Self {
         Self {
             app,
             routes: RouteTable::new(),
+            hooks: Vec::new(),
+            listener_factory: None,
+            bind_addr: None,
+            tls: None,
+            installer: false,
+            banner: String::new(),
+            flush_interval: crate::request_log::LOG_FLUSH_INTERVAL,
         }
     }
 
     /// Starts from an existing route table.
     #[must_use]
     pub fn with_routes(app: Arc<App>, routes: RouteTable) -> Self {
-        Self { app, routes }
+        Self {
+            routes,
+            ..Self::new(app)
+        }
     }
 
     /// Mutable access to the custom route table.
@@ -81,6 +122,73 @@ impl ServerBuilder {
         self
     }
 
+    /// Registers a synchronous hook that runs **after** the listener is bound
+    /// and **before** the router is frozen.
+    ///
+    /// Hooks run in registration order. They receive a mutable
+    /// [`crate::server::RouteTable`] plus the bound listener, so they can add
+    /// routes, adjust route metadata (for example `RouteAuth`) and read the
+    /// actual ephemeral address. Routes added here inherit every global layer
+    /// because freeze happens afterwards.
+    ///
+    /// Hooks are startup-only: no runtime hot reload and no second freeze.
+    /// Returning [`ApiError`] aborts startup (the listener is dropped and the
+    /// app is terminated).
+    pub fn on_serve<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: for<'a, 'e> FnOnce(&'a mut ServeEvent<'e>) -> Result<(), ApiError> + Send + 'static,
+    {
+        self.hooks.push(Box::new(hook));
+        self
+    }
+
+    /// Uses `factory` to create the listener instead of binding `bind_addr`.
+    ///
+    /// The factory runs once, after route validation and before `OnServe`, so
+    /// the bound port is available to hooks.
+    pub fn listener<F>(&mut self, factory: F) -> &mut Self
+    where
+        F: FnOnce() -> std::io::Result<std::net::TcpListener> + Send + 'static,
+    {
+        self.listener_factory = Some(Box::new(factory));
+        self
+    }
+
+    /// Address [`Self::serve`] binds when no [`Self::listener`] is installed.
+    ///
+    /// Defaults to [`ferrobase_core::App::config`]'s `http_addr`.
+    pub fn bind_addr(&mut self, addr: impl Into<SocketAddr>) -> &mut Self {
+        self.bind_addr = Some(addr.into());
+        self
+    }
+
+    /// TLS description reported to `OnServe` hooks.
+    ///
+    /// The plain HTTP serve path does not terminate TLS; the CLI keeps its
+    /// HTTPS listener. This is metadata for embedders.
+    pub fn tls(&mut self, tls: ServeTls) -> &mut Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Marks the instance as running the installer flow (`OnServe` metadata).
+    pub fn installer(&mut self, installer: bool) -> &mut Self {
+        self.installer = installer;
+        self
+    }
+
+    /// Sets the startup banner logged after the bound address.
+    pub fn banner(&mut self, banner: impl Into<String>) -> &mut Self {
+        self.banner = banner.into();
+        self
+    }
+
+    /// Overrides the request-log flush cadence (tests use a short interval).
+    pub fn flush_interval(&mut self, flush_interval: Duration) -> &mut Self {
+        self.flush_interval = flush_interval;
+        self
+    }
+
     /// Combined built-in + custom manifest.
     #[must_use]
     pub fn manifest(&self) -> RouteManifest {
@@ -89,13 +197,14 @@ impl ServerBuilder {
         manifest
     }
 
-    /// Builds the router.
+    /// Builds the router without binding or firing `OnServe` hooks.
     ///
     /// Validation errors are returned as [`BuildError`]; malformed or
     /// conflicting route tables never panic here. The request-log state is kept
     /// alive by the router's middleware layer, so dropping the returned handle
     /// on the build path is safe (a long-running server should use
-    /// [`Self::build_with_request_log`] to flush on shutdown).
+    /// [`Self::build_with_request_log`] to flush on shutdown, or
+    /// [`Self::serve`] which owns the full lifecycle).
     pub fn build(self) -> Result<Router, BuildError> {
         self.build_with_request_log(crate::request_log::LOG_FLUSH_INTERVAL)
             .map(|(router, _request_log)| router)
@@ -103,12 +212,17 @@ impl ServerBuilder {
 
     /// Builds the router and returns the request-log writer for graceful
     /// shutdown, mirroring [`crate::router::router_with_request_log`].
+    ///
+    /// This does **not** bind a listener and does **not** fire `OnServe`
+    /// hooks; use [`Self::serve`] or [`Self::serve_with_shutdown`] for the full
+    /// lifecycle. The HTTPS CLI path uses this to reuse the exact router
+    /// composition while keeping its own TLS listener.
     pub fn build_with_request_log(
-        self,
+        mut self,
         flush_interval: Duration,
     ) -> Result<(Router, RequestLogState), BuildError> {
-        let mut routes = self.routes;
-        reserve_builtin_routes(&mut routes);
+        reserve_builtin_routes(&mut self.routes);
+        let routes = std::mem::take(&mut self.routes);
         crate::router::router_with_request_log_custom(self.app, flush_interval, Some(routes))
     }
 }

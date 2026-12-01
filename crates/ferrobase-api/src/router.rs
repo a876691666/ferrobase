@@ -51,18 +51,31 @@ pub(crate) fn router_with_request_log_custom(
     flush_interval: Duration,
     custom_routes: Option<crate::server::RouteTable>,
 ) -> Result<(Router, crate::request_log::RequestLogState), crate::server::BuildError> {
+    let router = build_router(&app, custom_routes)?;
+    Ok(freeze_router(app, router, flush_interval))
+}
+
+/// Builds the routed application before the global middleware is installed.
+///
+/// This is the first half of [`router_with_request_log_custom`]: built-in
+/// routes, embedder routes, the fallback and the dashboard are merged and the
+/// application state is applied, but no global layer is installed yet. The
+/// serve lifecycle uses this split to run `OnServe` hooks after the listener is
+/// bound and **before** [`freeze_router`], so every route registered by a hook
+/// still inherits CORS, security headers, auth, rate limiting and body limits.
+pub(crate) fn build_router(
+    app: &Arc<App>,
+    custom_routes: Option<crate::server::RouteTable>,
+) -> Result<Router, crate::server::BuildError> {
     let (custom_router, custom_fallback) = match custom_routes {
-        Some(table) => table.into_router_parts(Arc::clone(&app))?,
+        Some(table) => table.into_router_parts(Arc::clone(app))?,
         None => (Router::<Arc<App>>::new(), None),
     };
-
-    let dev = app.config().dev;
-    let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
 
     // PocketBase serves the built dashboard at `/_/`. In dev it omits cache
     // headers; otherwise reproduce the upstream 14-day policy exactly.
     let mut ui_options = ferrobase_ui::UiOptions::pocketbase();
-    if dev {
+    if app.config().dev {
         ui_options.cache = ferrobase_ui::CachePolicy::Development;
     }
     // Upstream's `embed.FS` has zero modtimes, so Go's `http.ServeContent`
@@ -72,12 +85,6 @@ pub(crate) fn router_with_request_log_custom(
     // `no-cache` shell and the 14-day assets with a bodyless `304`.
     ui_options.cache_validators = true;
     let ui = ferrobase_ui::router_with(ui_options);
-    // PocketBase's `activityLogger` runs after CORS (preflights are not
-    // counted) and before the auth token loader.
-    let request_log =
-        crate::request_log::RequestLogState::start_with_interval(Arc::clone(&app), flush_interval);
-    let request_log_handle = request_log.clone();
-    let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
 
     // Keep this list in sync with `server::manifest::BUILTIN_ROUTES`; the
     // manifest is used to reserve built-in paths before embedder routes merge.
@@ -206,9 +213,28 @@ pub(crate) fn router_with_request_log_custom(
         None => router.fallback(public_or_not_found),
     };
 
+    Ok(router.with_state(Arc::clone(app)).merge(ui))
+}
+
+/// Applies the global middleware stack and starts the request-log writer.
+///
+/// This is the second half of [`router_with_request_log_custom`], called only
+/// after every route (including `OnServe` additions) has been registered, so
+/// the frozen layer set can never miss a late route.
+pub(crate) fn freeze_router(
+    app: Arc<App>,
+    router: Router,
+    flush_interval: Duration,
+) -> (Router, crate::request_log::RequestLogState) {
+    let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
+    // PocketBase's `activityLogger` runs after CORS (preflights are not
+    // counted) and before the auth token loader.
+    let request_log =
+        crate::request_log::RequestLogState::start_with_interval(Arc::clone(&app), flush_interval);
+    let request_log_handle = request_log.clone();
+    let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
+
     let router = router
-        .with_state(app.clone())
-        .merge(ui)
         // PocketBase's `rejectUnknownToken` (priority 9999): after the rate
         // limiter and the body limit, before the route handlers. Keeping it
         // innermost reproduces Go's ordering, so an invalid/expired token still
@@ -257,7 +283,7 @@ pub(crate) fn router_with_request_log_custom(
             crate::public_static::canonical_path_redirect,
         ));
 
-    Ok((router, request_log_handle))
+    (router, request_log_handle)
 }
 
 #[derive(Debug, Serialize)]

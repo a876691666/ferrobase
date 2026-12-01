@@ -510,10 +510,15 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     // `apis.loadInstaller` runs after the listener is up and creates the
     // placeholder superuser when no real superuser exists yet. It is a
     // best-effort step there (failures only log a warning), so keep `serve`
-    // alive even when the insert fails.
-    if let Err(error) = ensure_installer_superuser(app.db()).await {
-        tracing::warn!(%error, "failed to initialize installer superuser");
-    }
+    // alive even when the insert fails. The returned flag is the installer
+    // state reported to `OnServe`.
+    let installer = match ensure_installer_superuser(app.db()).await {
+        Ok(installer) => installer,
+        Err(error) => {
+            tracing::warn!(%error, "failed to initialize installer superuser");
+            false
+        }
+    };
 
     let app = Arc::new(app);
     // PocketBase starts its `.notify` watcher from `OnBootstrap`; Ferrobase
@@ -523,24 +528,37 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     if let Err(error) = app.start_notify_watcher() {
         tracing::warn!(%error, "Notify dir watcher failure.");
     }
-    let (router, request_log) = ferrobase_api::router_with_request_log(
-        Arc::clone(&app),
-        ferrobase_api::request_log::LOG_FLUSH_INTERVAL,
-    );
 
-    // The server loop is wrapped in one function so every exit -- SIGTERM,
-    // server error and bind failure -- runs the same teardown path. The
-    // listeners return their result instead of bailing out with `?`.
-    run_until_shutdown(&app, &request_log, http_addr, &data_dir, tls_plan, router).await
+    // `ServerBuilder` owns the plain HTTP lifecycle: bind -> OnServe -> freeze
+    // -> serve -> flush request logs -> terminate. The HTTPS path keeps its
+    // TLS listener, redirects and ACME plumbing in `serve_tls` and only reuses
+    // the builder's router composition (`build_with_request_log`), so its
+    // behavior is unchanged.
+    let mut builder = ferrobase_api::server::ServerBuilder::new(Arc::clone(&app));
+    builder.installer(installer);
+    match tls_plan {
+        None => {
+            builder.bind_addr(http_addr);
+            builder.serve().await?;
+            Ok(())
+        }
+        Some(plan) => {
+            let (router, request_log) =
+                builder.build_with_request_log(ferrobase_api::request_log::LOG_FLUSH_INTERVAL)?;
+            run_until_shutdown(&app, &request_log, http_addr, &data_dir, Some(plan), router).await
+        }
+    }
 }
 
 /// Runs the selected listener and always tears the app down afterwards.
 ///
-/// This is the single exit path for `serve`: the listener result is captured
-/// (never `?`) and [`teardown`] runs before it is returned, so a bind failure
-/// still fires the lifecycle hooks. Request logs are flushed before the app
-/// teardown, matching PocketBase's `OnBootstrapClear` -> `ClearBootstrap`
-/// order.
+/// The plain HTTP path now uses `ServerBuilder::serve`, which owns the same
+/// teardown (request-log flush -> `terminate` -> `clear_bootstrap`). This
+/// wrapper remains the HTTPS exit path (and is still exercised directly by the
+/// teardown regression test): the listener result is captured (never `?`) and
+/// [`teardown`] runs before it is returned, so a bind failure still fires the
+/// lifecycle hooks. Request logs are flushed before the app teardown, matching
+/// PocketBase's `OnBootstrapClear` -> `ClearBootstrap` order.
 async fn run_until_shutdown(
     app: &App,
     request_log: &ferrobase_api::request_log::RequestLogState,
@@ -1073,7 +1091,10 @@ async fn insert_superuser(
 /// used to log in; it only gives the dashboard installer flow a record to
 /// authenticate as. A data dir that already contains a real superuser, or the
 /// placeholder itself, is left untouched.
-async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Result<()> {
+///
+/// Returns `true` while the instance is still in installer mode (no real
+/// superuser exists), which is what the `OnServe` event reports.
+async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Result<bool> {
     use rusqlite::OptionalExtension;
 
     let real_superusers: i64 = db
@@ -1086,7 +1107,7 @@ async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Resu
         })
         .await?;
     if real_superusers > 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let installer = db
@@ -1100,7 +1121,7 @@ async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Resu
         })
         .await?;
     if installer.is_some() {
-        return Ok(());
+        return Ok(true);
     }
 
     // Go: `NewRecord` (15-char lowercase id) + `SetRandomPassword`
@@ -1126,7 +1147,7 @@ async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Resu
         Ok(())
     })
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 fn random_alnum(length: usize) -> String {
