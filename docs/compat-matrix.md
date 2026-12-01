@@ -215,6 +215,27 @@ Known deviations (none block normal BaaS/dashboard use):
   account exit code 0, Go's `ozzo-validation` IP error rendering and success
   wording (`Successfully created new superuser "…"!`, …).
 
+## 3.1 Performance (separate from compatibility)
+
+Compatibility says the same calls return the same results; it says nothing about
+speed. The reproducible benchmark in [`docs/bench/`](bench/README.md) runs both
+servers on fresh data dirs with identical fixtures and the same HTTP client
+(3 rounds, 1/8/32 concurrency). Median paired throughput ratio, Rust/Go:
+
+| Workload | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| List 50 records | 2.35× | 2.56× | 2.85× |
+| Filter + sort | 2.05× | 2.57× | 2.80× |
+| Create | 1.32× | 1.40× | 1.31× |
+| Update | 1.71× | 1.65× | 1.55× |
+| **Delete** | **0.52×** | **0.28×** | **0.31×** |
+
+The Rust server is faster for reads/create/update in this workload; **DELETE is
+slower** (extra record read + dedicated transaction scope per standalone delete
+vs Go's pooled writer). That is an open performance deviation documented in the
+benchmark README, not a compatibility claim. Host load was high during the run,
+so use the ratios and methodology, not absolute req/s, for comparison.
+
 ## 4. Domain ownership
 
 | Domain | Go source | Rust crate | Phase |
