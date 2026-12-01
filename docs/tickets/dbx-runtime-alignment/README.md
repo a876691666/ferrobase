@@ -21,7 +21,7 @@ its docs claim matches the code.
 | [T09](T09-add-notify-watcher-for-cross-process-reload.md) | runtime | done | — |
 | [T10](T10-match-pocketbase-sqlite-operating-profile.md) | runtime | in progress (db layer) | — |
 | [T11](T11-align-mime-detection-with-pocketbase.md) | runtime | in progress | — |
-| [T12](T12-acme-cache-compatibility-with-go-autocert.md) | runtime | in progress | — |
+| [T12](T12-acme-cache-compatibility-with-go-autocert.md) | runtime | done | — |
 | [T13](T13-make-realtime-slow-client-behavior-strict-pb-by-default.md) | runtime | done | — |
 | [T14](T14-align-console-log-output-with-pocketbase.md) | runtime | done | — |
 | [T15](T15-final-docs-parity-map-and-full-validation.md) | Docs | todo | all |

@@ -48,6 +48,7 @@ Go. Use an explicit absolute `--dir` in production. Layout:
 | `storage/<collectionId>/<recordId>/<filename>` | Record files and OAuth avatars, PocketBase-compatible naming. Thumbnails live next to the original under `thumbs_<filename>/<size>_<filename>`. When S3 is enabled this tree is not used for record files. |
 | `backups/*.zip` | Backup archives (`pb_backup_*.zip` manual, `@auto_pb_backup_*.zip` automatic). |
 | `.pb_temp_to_delete/` | Scratch space for archive creation/restore. Safe to remove while the server is stopped. |
+| `.autocert_cache/` | TLS state only when `serve` runs HTTPS with a DNS domain: ACME account key and issued certificate, plus a Go `autocert.DirCache`-compatible mirror. Mode `0700`/`0600`; safe to delete to force re-issuance. See [tls.md](tls.md#certificate-cache) for the format and the PocketBase migration rules. |
 | `<dataDir>/../pb_migrations/` | Only Rust stubs written by `ferrobase migrate create`. PocketBase JS/TS migrations in this directory are detected and rejected (see below). |
 
 Operational rules:
@@ -253,16 +254,23 @@ superuser. Two caveats:
 
 `ferrobase serve example.com` and `--https` keep TLS state in
 `<dataDir>/.autocert_cache`, the same directory PocketBase uses. Ferrobase
-reads and writes Go `autocert.DirCache` entries, so switching between a
-PocketBase and a Ferrobase binary against the same data directory does not
-force a new certificate: the existing certificate and account key are reused.
+writes the native `rustls-acme` entries and a Go `autocert.DirCache` mirror, so
+PocketBase can read a Ferrobase-produced cache and switch back without
+re-issuance. Ferrobase also imports a Go account key. A Go certificate is
+imported when one Go file covers the whole requested host set; Go normally
+stores one certificate per host (`example.com` and `www.example.com`
+separately), which cannot be merged into Ferrobase's single multi-host
+certificate, so the first PocketBase → Ferrobase switch logs a warning and
+requests one new certificate. See
+[tls.md](tls.md#certificate-cache) for the exact format and migration rules.
 
-- Cache files are private (`0600`) and the directory is `0700`.
-- A cache written by another ACME client with an unsupported format is
-  reported at startup instead of silently triggering a re-issuance.
+- Cache files are private (`0600`); the directory is `0700`.
+- An incompatible existing cache is reported at startup instead of being
+  silently ignored.
 - IP addresses and local names use a cached self-signed certificate
-  (`<dataDir>/.autocert_cache/local-*`), because public ACME cannot issue for
-  them. This is the documented local-TLS improvement over PocketBase v0.42.3.
+  (`<dataDir>/.autocert_cache/ferrobase-local-*`), because public ACME cannot
+  issue for them. This is the documented local-TLS improvement over
+  PocketBase v0.42.3.
 - Set `FERROBASE_ACME_DIRECTORY` to point at a private ACME directory; it
   defaults to Let's Encrypt production.
 

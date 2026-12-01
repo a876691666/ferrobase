@@ -31,25 +31,39 @@ Both use <dataDir>/.autocert_cache, but rustls-acme and Go autocert.DirCache for
 
 ## Implementation notes
 
-- `crates/ferrobase-cli/src/tls.rs` now implements the Go
-  `autocert.DirCache` naming/format for ACME account keys and certificates
-  (`.autocert_cache/<+token+>` files, `0600`), plus a compatibility reader that
-  imports a Go SEC1/ECDSA certificate and reports an incompatible cache
-  instead of silently re-issuing.
-- The native `rustls-acme` cache is still used for its own state, but the
-  Go-compatible entries are written alongside it, so a binary switch reuses the
-  existing certificate. Round-trip tests cover a synthetic cert/key and assert
-  no re-issuance.
-- DNS SAN matching is case-insensitive and tolerates a trailing dot, matching
-  Go's `x509` verification.
-- Local IP/localhost TLS remains a deliberate improvement: a cached
-  self-signed certificate under the same directory. PocketBase v0.42.3 hands
-  these names to autocert and fails the handshake.
+- `crates/ferrobase-cli/src/tls.rs` now implements a `GoCompatibleDirCache`
+  that wraps the native `rustls-acme::caches::DirCache` and speaks both formats
+  in `<dataDir>/.autocert_cache`:
+  - native: `cached_account_<sha256>` (raw PKCS#8 DER) and `cached_cert_<sha256>`
+    (PEM PKCS#8 key + chain);
+  - Go: `acme_account+key` (legacy `acme_account.key` read) and `<domain>` /
+    `<domain>+rsa` (read), where the file name is Go's cache key and the content
+    is the PEM key followed by the chain.
+- Every native store is mirrored into the Go names, so PocketBase reads a
+  Ferrobase-written cache directly. On startup a Go account key is converted to
+  PKCS#8 (SEC1 re-wrapped) and imported; a Go certificate is imported when it
+  covers every configured host and its key matches.
+- Go stores one certificate per SNI host, so a PocketBase cache with separate
+  `<domain>` and `www.<domain>` certificates cannot be merged into Ferrobase's
+  single multi-host certificate. Startup logs a warning with the file names and
+  reason and requests one new certificate instead of silently ignoring the
+  cache; the account key is still imported.
+- Files are written `0600` via a hidden `.<name>.tmp<pid>` + rename, so Go never
+  reads a partial blob. DNS SAN matching is case-insensitive, tolerates a
+  trailing dot, supports `*.<one-label>` and IP SANs, matching Go `x509`
+  verification.
+- Local IP/localhost TLS is unchanged: still a cached self-signed certificate
+  under the same directory (PocketBase v0.42.3 fails those handshakes).
 
 ## Validation
 
-- `cargo test -p ferrobase-cli --bin ferrobase tls::` — 10 passed.
-- `cargo test -p ferrobase-cli` — full CLI tests green (including the new
-  ACME cache round-trip, Go SEC1 import, cache permissions and SAN cases).
-- `cargo clippy -p ferrobase-cli --all-targets -- -D warnings` — clean for
-  the touched TLS code (pre-existing warnings elsewhere are unchanged).
+- `cargo fmt --all -- --check` — clean.
+- `cargo test -p ferrobase-cli --bin ferrobase` — 49 passed, including
+  `tls::tests::acme_cache_round_trip_through_go_dir_cache_does_not_reissue`,
+  `imports_go_style_sec1_certificate_and_reports_incompatible_cache` and
+  `go_cache_file_names_and_san_matching_are_safe`.
+- `cargo test -p ferrobase-cli --test tls_serve_cli` — 5 passed (self-signed
+  reuse/redirect plus the live mock-CA HTTP-01 ACME flow).
+- `cargo clippy -p ferrobase-cli --all-targets` — no diagnostics for
+  `ferrobase-cli`; pre-existing warnings in dependency crates are unchanged.
+- Full workspace tests were not run, per the ticket instructions.

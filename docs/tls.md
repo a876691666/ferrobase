@@ -47,12 +47,45 @@ Everything lives in `<dataDir>/.autocert_cache`, PocketBase's
 | Mode | Files | Notes |
 |---|---|---|
 | Self-signed | `ferrobase-local-<hosts>.crt`, `.key`, `.json` | reused across restarts; regenerated when the host set changes or after 365 days; directory `0700`, files `0600` |
-| ACME | `cached_account_<hash>`, `cached_cert_<hash>` | `rustls-acme::caches::DirCache`; files are chmodded to `0600` after each store (PocketBase's `autocert.DirCache` uses `0600` as well) |
+| ACME native | `cached_account_<hash>`, `cached_cert_<hash>` | `rustls-acme::caches::DirCache`; files are chmodded to `0600` after each store |
+| ACME Go-compatible | `acme_account+key`, `<domain>` (and `<domain>+rsa` when read) | Go `autocert.DirCache` names, written as a mirror on every ACME store |
 
-The file names differ from Go's autocert cache (Go hashes each domain into a
-file name), but the directory, contents and reuse semantics are equivalent.
+Go's `autocert.DirCache` has no hashing: the cache key *is* the file name, and
+the file content is the raw cache blob. The two formats are:
+
+| Purpose | Go file | Go content | Native rustls-acme file | Native content |
+|---|---|---|---|---|
+| Account key | `acme_account+key` (legacy `acme_account.key`) | PEM `EC PRIVATE KEY` (SEC1) or `PRIVATE KEY` | `cached_account_<sha256>` | raw PKCS#8 DER |
+| Certificate | `<domain>` | PEM private key, then the chain | `cached_cert_<sha256>` | PEM PKCS#8 key, then the chain |
+
+Ferrobase writes both representations, so PocketBase can read a cache that
+Ferrobase produced. On startup it also reads Go-format entries:
+
+- **Account key** — imported and converted to PKCS#8 (SEC1 keys are re-wrapped),
+  so switching from PocketBase does not register a second ACME account.
+- **Certificate** — imported when one Go file covers *every* configured host
+  (the bare domain plus the implicit `www.` host). Ferrobase requests one
+  certificate for all hosts, so it can use such a file directly without
+  re-issuance.
+
+### Migrating between PocketBase and Ferrobase
+
+Go's `autocert` obtains one certificate per SNI host, so a PocketBase cache
+normally contains separate `<domain>` and `www.<domain>` certificates. Two
+single-host certificates with different keys cannot be merged into the one
+multi-host certificate Ferrobase orders. In that case startup logs a warning
+naming the files and the reason, imports the account key, and requests one new
+certificate; it never silently ignores the existing cache. After that one
+issuance the cache is compatible in both directions, including Ferrobase →
+PocketBase → Ferrobase switches (the mirror is re-imported). If PocketBase
+renews afterwards it writes per-host files again, so the next Ferrobase start
+may request one new certificate; the running server keeps serving its native
+certificate until the renewal window.
+
 Go creates `.autocert_cache` lazily on the first successful put; Ferrobase
-creates it on startup, which is harmless.
+creates it on startup, which is harmless. Temporary files are written as
+`.<name>.tmp<pid>` and published by rename, so Go never observes a partial
+blob.
 
 ## Self-signed mode (IP / localhost)
 
@@ -104,7 +137,11 @@ and is reported in the final implementation summary.
 ## Tests
 
 * `cargo test -p ferrobase-cli --bin ferrobase` — flag/default resolution,
-  redirect target, self-signed generation/reuse/permissions, rustls config.
+  redirect target, self-signed generation/reuse/permissions, rustls config,
+  and the Go `autocert.DirCache` round trip: write a cache, delete the native
+  entries, reload from the Go-format files (PKCS#8 and SEC1 key material) and
+  assert the certificate/account load without re-issuance, plus the explicit
+  rejection of a single-host Go certificate for a multi-host plan.
 * `cargo test -p ferrobase-cli --test tls_serve_cli` — real binary + real TCP:
   TLS handshake with the generated cert, API request, certificate reuse across
   restarts, 0600 key/0700 dir, HTTP redirect quirks, challenge 404/403,
