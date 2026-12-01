@@ -134,10 +134,6 @@ pub fn router_with_request_log(
             any(crate::otp_api::request_otp),
         )
         .route(
-            "/api/collections/{collection}/auth-request-otp",
-            any(crate::otp_api::request_otp),
-        )
-        .route(
             "/api/collections/{collection}/auth-with-otp",
             any(crate::otp_api::with_otp),
         )

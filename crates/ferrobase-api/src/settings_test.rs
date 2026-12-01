@@ -60,39 +60,41 @@ const S3_BACKUPS: &str = "backups";
 
 /// `POST /api/settings/test/email`
 pub(crate) async fn test_email(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = require_superuser(&request) {
-        return error.into_response();
-    }
-
     match *request.method() {
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         Method::POST => {
+            if let Err(error) = require_superuser(&request) {
+                return error.into_response();
+            }
             let object = match read_object(request).await {
                 Ok(object) => object,
                 Err(error) => return error.into_response(),
             };
             send_test_email(&app, object).await
         }
-        _ => ApiError::not_found().into_response(),
+        // Go registers only POST for this path; GET/HEAD reach the static file
+        // catch-all (`File not found.`) and other methods get the generic 404.
+        _ => ApiError::unsupported_method(request.method()).into_response(),
     }
 }
 
 /// `POST /api/settings/test/s3`
 pub(crate) async fn test_s3(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = require_superuser(&request) {
-        return error.into_response();
-    }
-
     match *request.method() {
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         Method::POST => {
+            if let Err(error) = require_superuser(&request) {
+                return error.into_response();
+            }
             let object = match read_object(request).await {
                 Ok(object) => object,
                 Err(error) => return error.into_response(),
             };
             test_s3_filesystem(&app, object).await
         }
-        _ => ApiError::not_found().into_response(),
+        // Go registers only POST for this path; GET/HEAD reach the static file
+        // catch-all (`File not found.`) and other methods get the generic 404.
+        _ => ApiError::unsupported_method(request.method()).into_response(),
     }
 }
 
@@ -1449,5 +1451,75 @@ mod tests {
         );
         assert_eq!(value["status"], 400);
         assert_eq!(value["data"], json!({}));
+    }
+
+    /// D: Go registers only POST for these paths, so GET/HEAD reach the static
+    /// file handler (`File not found.`) and other methods the generic 404 —
+    /// both before the superuser check.
+    #[tokio::test]
+    async fn unsupported_methods_use_the_router_fallbacks_before_auth() {
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+
+        for uri in [
+            "/api/settings/test/email",
+            "/api/settings/test/s3",
+            "/api/settings/apple/generate-client-secret",
+        ] {
+            for (method, expected) in [
+                ("GET", Some("File not found.")),
+                // Axum strips a HEAD response body; only the status is observable.
+                ("HEAD", None),
+                ("PUT", Some("The requested resource wasn't found.")),
+                ("PATCH", Some("The requested resource wasn't found.")),
+                ("DELETE", Some("The requested resource wasn't found.")),
+            ] {
+                let response = test
+                    .router
+                    .clone()
+                    .oneshot(
+                        HttpRequest::builder()
+                            .method(method)
+                            .uri(uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+                let value = body_json(response).await;
+                if let Some(expected) = expected {
+                    assert_eq!(value["message"], expected, "{method} {uri}");
+                }
+            }
+
+            // The registered method still requires auth first.
+            let response = test
+                .router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "POST {uri}");
+        }
+
+        let response = test
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/settings/test/email")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 }

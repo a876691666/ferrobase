@@ -30,20 +30,21 @@ pub(crate) async fn generate_client_secret(
     State(_app): State<Arc<App>>,
     request: Request,
 ) -> Response {
-    if let Err(error) = require_superuser(&request) {
-        return error.into_response();
-    }
-
     match *request.method() {
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         Method::POST => {
+            if let Err(error) = require_superuser(&request) {
+                return error.into_response();
+            }
             let object = match read_object(request).await {
                 Ok(object) => object,
                 Err(error) => return error.into_response(),
             };
             generate(object)
         }
-        _ => ApiError::not_found().into_response(),
+        // Go registers only POST for this path; GET/HEAD reach the static file
+        // catch-all (`File not found.`) and other methods get the generic 404.
+        _ => ApiError::unsupported_method(request.method()).into_response(),
     }
 }
 
@@ -76,12 +77,12 @@ fn generate(object: Map<String, Value>) -> Response {
     if team_id.is_empty() {
         errors.insert("teamId".to_owned(), required_error());
     } else if team_id.chars().count() != 10 {
-        errors.insert("teamId".to_owned(), length_error(10, 10));
+        errors.insert("teamId".to_owned(), length_invalid_error(10));
     }
     if key_id.is_empty() {
         errors.insert("keyId".to_owned(), required_error());
     } else if key_id.chars().count() != 10 {
-        errors.insert("keyId".to_owned(), length_error(10, 10));
+        errors.insert("keyId".to_owned(), length_invalid_error(10));
     }
     if private_key.is_empty() {
         errors.insert("privateKey".to_owned(), required_error());
@@ -121,12 +122,22 @@ fn sign(
     private_key: String,
     duration: i64,
 ) -> Result<String, String> {
-    let key = EncodingKey::from_ec_pem(private_key.trim().as_bytes())
-        .map_err(|error| error.to_string())?;
+    let key = match EncodingKey::from_ec_pem(private_key.trim().as_bytes()) {
+        Ok(key) => key,
+        Err(error) => {
+            // Go wraps `jwt.ParseECPrivateKeyFromPEM`: a missing PEM block is
+            // jwt's `ErrKeyMustBePEMEncoded`, a malformed key surfaces the raw
+            // `encoding/asn1` error from `x509.ParsePKCS8PrivateKey`.
+            return Err(match pem_der(&private_key) {
+                Some(der) => go_pkcs8_error(&der).unwrap_or_else(|| error.to_string()),
+                None => "invalid key: Key must be a PEM encoded PKCS1 or PKCS8 key".to_owned(),
+            });
+        }
+    };
 
     let now = chrono::Utc::now().timestamp();
     let claims = AppleClaims {
-        aud: APPLE_AUDIENCE,
+        aud: [APPLE_AUDIENCE],
         sub: client_id,
         iss: team_id,
         iat: now,
@@ -142,11 +153,83 @@ fn sign(
 
 #[derive(Debug, Serialize)]
 struct AppleClaims<'a> {
-    aud: &'a str,
+    aud: [&'a str; 1],
     sub: String,
     iss: String,
     iat: i64,
     exp: i64,
+}
+
+/// Extracts the DER bytes of a `-----BEGIN PRIVATE KEY-----` PEM block.
+fn pem_der(value: &str) -> Option<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    use base64::Engine as _;
+
+    let start = value.find(BEGIN)? + BEGIN.len();
+    let rest = &value[start..];
+    let end = rest.find(END)?;
+    let body: String = rest[..end]
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .ok()
+}
+
+/// Reconstructs the raw `encoding/asn1` error Go reports for a DER blob that
+/// `x509.ParsePKCS8PrivateKey` cannot parse.
+///
+/// Only the structural failures that malformed PEM bodies produce are mapped;
+/// `None` means the bytes are structurally a PKCS#8 sequence and the caller
+/// keeps the JWT library error.
+fn go_pkcs8_error(der: &[u8]) -> Option<String> {
+    let Some(&first) = der.first() else {
+        return Some("asn1: syntax error: truncated tag or length".to_owned());
+    };
+    if first != 0x30 {
+        return Some(go_tags_mismatch_error(der));
+    }
+    // Skip the outer SEQUENCE tag and its length; a truncated header/inner
+    // value is `sequence truncated`, exactly like encoding/asn1.
+    let (length, offset) = go_length(der, 1)?;
+    if offset + length > der.len() {
+        return Some("asn1: syntax error: sequence truncated".to_owned());
+    }
+    if length == 0 {
+        return Some("asn1: syntax error: sequence truncated".to_owned());
+    }
+    None
+}
+
+/// Parses a DER length at `offset`, returning the length and the next offset.
+fn go_length(der: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let first = *der.get(offset)?;
+    if first < 0x80 {
+        return Some((usize::from(first), offset + 1));
+    }
+    let count = usize::from(first & 0x7f);
+    if count == 0 || count > std::mem::size_of::<usize>() {
+        return None;
+    }
+    let mut length = 0usize;
+    for index in 0..count {
+        length = (length << 8) | usize::from(*der.get(offset + 1 + index)?);
+    }
+    Some((length, offset + 1 + count))
+}
+
+/// Go's `StructuralError` for a non-SEQUENCE outer tag (`tags don't match`).
+fn go_tags_mismatch_error(der: &[u8]) -> String {
+    let first = der[0];
+    let class = first >> 6;
+    let tag = first & 0x1f;
+    let is_compound = first & 0x20 != 0;
+    let (length, offset) = go_length(der, 1).unwrap_or((0, 2));
+    format!(
+        "asn1: structure error: tags don't match (16 vs {{class:{class} tag:{tag} length:{length} isCompound:{is_compound}}}) {{optional:false explicit:false application:false private:false defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false omitEmpty:false}} pkcs8 @{offset}"
+    )
 }
 
 fn is_private_key(value: &str) -> bool {
@@ -192,11 +275,12 @@ fn required_error() -> Value {
     validation_item("validation_required", "Cannot be blank.")
 }
 
-fn length_error(min: i64, max: i64) -> Value {
+/// Go's `validation.Length(10, 10)` uses the dedicated "exactly" error.
+fn length_invalid_error(length: i64) -> Value {
     json!({
-        "code": "validation_length_out_of_range",
-        "message": format!("The length must be between {min} and {max}."),
-        "params": { "min": min, "max": max },
+        "code": "validation_length_invalid",
+        "message": format!("The length must be exactly {length}."),
+        "params": { "min": length, "max": length },
     })
 }
 
@@ -341,13 +425,15 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
+        assert_eq!(value["data"]["teamId"]["code"], "validation_length_invalid");
         assert_eq!(
-            value["data"]["teamId"]["code"],
-            "validation_length_out_of_range"
+            value["data"]["teamId"]["message"],
+            "The length must be exactly 10."
         );
+        assert_eq!(value["data"]["keyId"]["code"], "validation_length_invalid");
         assert_eq!(
-            value["data"]["keyId"]["code"],
-            "validation_length_out_of_range"
+            value["data"]["keyId"]["message"],
+            "The length must be exactly 10."
         );
         assert_eq!(
             value["data"]["privateKey"]["code"],
@@ -359,8 +445,10 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
         );
     }
 
+    /// F: a malformed EC key surfaces Go's raw `encoding/asn1` error (not the
+    /// JWT library's `InvalidKeyFormat.`).
     #[tokio::test]
-    async fn invalid_pem_returns_raw_generation_error() {
+    async fn invalid_ec_key_returns_go_asn1_error_text() {
         let (router, token) = test_app().await;
         let body = json!({
             "clientId": "com.example.app",
@@ -375,11 +463,13 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Failed to generate client secret. Raw error: \n")
+        assert_eq!(
+            value["message"],
+            "Failed to generate client secret. Raw error: \nasn1: structure error: \
+             tags don't match (16 vs {class:0 tag:0 length:0 isCompound:false}) \
+             {optional:false explicit:false application:false private:false \
+             defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false \
+             omitEmpty:false} pkcs8 @2."
         );
     }
 
@@ -411,12 +501,63 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
         let key = DecodingKey::from_ec_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap();
         let decoded = decode::<Value>(&secret, &key, &validation).unwrap();
         let claims = decoded.claims;
-        assert_eq!(claims["aud"], APPLE_AUDIENCE);
+        // F: Go emits `jwt.ClaimStrings{"https://appleid.apple.com"}`, i.e. an
+        // array, not a bare string.
+        assert_eq!(claims["aud"], json!([APPLE_AUDIENCE]));
         assert_eq!(claims["sub"], "com.example.app");
         assert_eq!(claims["iss"], "TEAMID1234");
         assert_eq!(
             claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
             3600
         );
+    }
+
+    /// D: only POST is registered for the Apple path; GET/HEAD fall through to
+    /// the static file handler, other methods get the generic resource 404.
+    #[tokio::test]
+    async fn unsupported_methods_use_the_router_fallbacks_before_auth() {
+        let (router, token) = test_app().await;
+        let uri = "/api/settings/apple/generate-client-secret";
+
+        for (method, expected) in [
+            ("GET", Some("File not found.")),
+            // Axum strips a HEAD response body; only the status is observable.
+            ("HEAD", None),
+            ("PUT", Some("The requested resource wasn't found.")),
+            ("PATCH", Some("The requested resource wasn't found.")),
+            ("DELETE", Some("The requested resource wasn't found.")),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+            let value = body_json(response).await;
+            if let Some(expected) = expected {
+                assert_eq!(value["message"], expected, "{method}");
+            }
+        }
+
+        // The registered method remains auth-gated.
+        let (router, _token) = test_app().await;
+        let response = router
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let _ = token;
     }
 }

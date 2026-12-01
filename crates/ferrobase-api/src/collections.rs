@@ -1,5 +1,6 @@
 //! `/api/collections` CRUD endpoints (superuser only).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -8,15 +9,25 @@ use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_filter::{FilterError, MacroKind, MacroRef, ResolvedField, Resolver, TimeMacro};
 use ferrobase_schema::{Collection, CollectionType, ValidationError};
+use rusqlite::params_from_iter;
 use serde_json::{Value, json};
 
 use crate::auth::require_superuser;
 use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// PocketBase's `search.DefaultPerPage`.
 const DEFAULT_PER_PAGE: usize = 30;
-const MAX_PER_PAGE: usize = 500;
+/// PocketBase's `search.MaxPerPage`.
+const MAX_PER_PAGE: usize = 1000;
+/// PocketBase's `search.MaxFilterLength`.
+const MAX_FILTER_LENGTH: usize = 3500;
+/// PocketBase's `search.DefaultSortExprLimit`.
+const MAX_SORT_FIELDS: usize = 8;
+/// PocketBase's `search.MaxSortFieldLength`.
+const MAX_SORT_FIELD_LENGTH: usize = 255;
 
 /// `/api/collections`
 pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -57,12 +68,17 @@ pub(crate) async fn truncate(
     Path(name): Path<String>,
     request: Request,
 ) -> Response {
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if request.method() != Method::DELETE {
+        // Go registers only DELETE for this path; GET/HEAD reach the static
+        // file catch-all (`File not found.`) and other methods get the
+        // generic 404.
+        return ApiError::unsupported_method(request.method()).into_response();
+    }
     if let Err(error) = require_superuser(&request) {
         return error.into_response();
-    }
-
-    if request.method() != Method::DELETE {
-        return ApiError::not_found().into_response();
     }
 
     let Some(collection) = app.collection(&name) else {
@@ -84,58 +100,105 @@ pub(crate) async fn truncate(
     }
 }
 
+/// The parsed `search.Provider` query parameters of the collections list.
+struct ListParams {
+    page: usize,
+    per_page: usize,
+    skip_total: bool,
+    sort: Vec<CollectionSortField>,
+}
+
+struct CollectionSortField {
+    name: String,
+    descending: bool,
+}
+
+/// `GET /api/collections` — Go's `collectionsList`.
+///
+/// Go runs the request through `search.NewProvider(SimpleFieldResolver("id",
+/// "created", "updated", "name", "system", "type")).Query(CollectionQuery())`,
+/// so `page`/`perPage`/`skipTotal`/`sort`/`filter` parse errors are generic
+/// 400s and the filter is rendered against the six collections columns.
 async fn list(app: &App, query: &str) -> Response {
-    let mut page = 1usize;
-    let mut per_page = DEFAULT_PER_PAGE;
-    let mut sort: Vec<(String, bool)> = Vec::new();
+    let params = match parse_list_params(query) {
+        Ok(params) => params,
+        Err(details) => return list_bad_request(details),
+    };
 
-    for (key, value) in form_urlencoded_pairs(query) {
-        match key.as_str() {
-            "page" => page = value.parse().unwrap_or(1).max(1),
-            "perPage" => {
-                per_page = value
-                    .parse()
-                    .unwrap_or(DEFAULT_PER_PAGE)
-                    .clamp(1, MAX_PER_PAGE);
-            }
-            "sort" => match parse_collection_sort(&value) {
-                Some(parsed) => sort = parsed,
-                None => return ApiError::bad_request("").into_response(),
-            },
-            _ => {}
-        }
-    }
-
-    // Go's `collectionsList` runs `CollectionQuery()` against `_collections`
-    // (the cache is only used by the by-name lookup), so a stale cache entry
-    // never shows up here.
-    let mut collections = match ferrobase_core::system::load(app.db()).await {
-        Ok(collections) => collections,
+    let all_collections = match ferrobase_core::system::load(app.db()).await {
+        Ok(collections) => std::sync::Arc::new(collections),
         Err(error) => {
             tracing::warn!(%error, "failed to load collections for list");
-            return ApiError::bad_request("").into_response();
+            return list_bad_request(error.to_string());
         }
     };
-    if !sort.is_empty() {
-        collections.sort_by(|left, right| {
-            for (field, descending) in &sort {
-                let ordering =
-                    collection_sort_key(left, field).cmp(&collection_sort_key(right, field));
-                if ordering != std::cmp::Ordering::Equal {
-                    return if *descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
-                }
+    // Go's base query has no ORDER BY: SQLite scans `_collections` in rowid
+    // order, which is also `@rowid` and the tie-breaker of the in-memory sort.
+    let rowid: HashMap<&str, usize> = all_collections
+        .iter()
+        .enumerate()
+        .map(|(index, collection)| (collection.id.as_str(), index))
+        .collect();
+
+    let mut collections: Vec<Collection> =
+        if let Some(filter) = param(query, "filter").filter(|value| !value.is_empty()) {
+            // `search.Provider.Exec` rejects overlong filters before parsing.
+            if filter.len() > MAX_FILTER_LENGTH {
+                return list_bad_request("max filter length limit reached".to_owned());
             }
-            std::cmp::Ordering::Equal
-        });
-    }
+            let (sql, values) = match compile_collection_filter(&filter) {
+                Ok(compiled) => compiled,
+                Err(error) => return list_bad_request(error.go_message()),
+            };
+            let sql = format!("SELECT `id` FROM `_collections` WHERE {sql} ORDER BY rowid");
+            let values: Vec<rusqlite::types::Value> = values
+                .into_iter()
+                .map(crate::records::json_to_sql)
+                .collect();
+            let ids = match app
+                .db()
+                .with_conn(move |conn| {
+                    let mut statement = conn.prepare(&sql)?;
+                    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await
+            {
+                Ok(ids) => ids,
+                Err(error) => return list_bad_request(error.to_string()),
+            };
+            let by_id: HashMap<&str, &Collection> = all_collections
+                .iter()
+                .map(|collection| (collection.id.as_str(), collection))
+                .collect();
+            ids.iter()
+                .filter_map(|id| {
+                    by_id
+                        .get(id.as_str())
+                        .map(|collection| (*collection).clone())
+                })
+                .collect()
+        } else {
+            all_collections.as_ref().clone()
+        };
+
+    apply_collection_sort(&mut collections, &params.sort, &rowid);
+
     let total = collections.len();
-    let total_pages = total.div_ceil(per_page);
-    let start = (page - 1).saturating_mul(per_page).min(total);
-    let end = (start + per_page).min(total);
+    let (total_items, total_pages) = if params.skip_total {
+        // `skipTotal` leaves the count queries unexecuted: Go reports -1.
+        (json!(-1), json!(-1))
+    } else {
+        (json!(total), json!(total.div_ceil(params.per_page)))
+    };
+    let start = params
+        .page
+        .saturating_sub(1)
+        .saturating_mul(params.per_page)
+        .min(total);
+    let end = (start + params.per_page).min(total);
 
     let items: Vec<Value> = collections[start..end]
         .iter()
@@ -143,42 +206,167 @@ async fn list(app: &App, query: &str) -> Response {
         .collect();
 
     Json(json!({
-        "page": page,
-        "perPage": per_page,
-        "totalItems": total,
+        "page": params.page,
+        "perPage": params.per_page,
+        "totalItems": total_items,
         "totalPages": total_pages,
         "items": items,
     }))
     .into_response()
 }
 
+/// Mirrors `search.Provider.Parse` + the page/perPage normalization in
+/// `search.Provider.Exec`.
+fn parse_list_params(query: &str) -> Result<ListParams, String> {
+    let mut page: i64 = 1;
+    let mut per_page: i64 = i64::try_from(DEFAULT_PER_PAGE).unwrap_or(30);
+    let mut skip_total = false;
+    let mut sort = Vec::new();
+
+    // Go only parses a parameter when it is present and non-empty.
+    if let Some(raw) = param(query, "skipTotal").filter(|value| !value.is_empty()) {
+        skip_total = parse_go_bool(&raw)?;
+    }
+    if let Some(raw) = param(query, "page").filter(|value| !value.is_empty()) {
+        page = parse_go_int(&raw)?;
+    }
+    if let Some(raw) = param(query, "perPage").filter(|value| !value.is_empty()) {
+        per_page = parse_go_int(&raw)?;
+    }
+    if let Some(raw) = param(query, "sort").filter(|value| !value.is_empty()) {
+        sort = parse_collection_sort(&raw)?;
+    }
+
+    if page <= 0 {
+        page = 1;
+    }
+    if per_page <= 0 {
+        per_page = i64::try_from(DEFAULT_PER_PAGE).unwrap_or(30);
+    } else if per_page > i64::try_from(MAX_PER_PAGE).unwrap_or(1000) {
+        per_page = i64::try_from(MAX_PER_PAGE).unwrap_or(1000);
+    }
+
+    Ok(ListParams {
+        page: usize::try_from(page).unwrap_or(usize::MAX),
+        per_page: usize::try_from(per_page).unwrap_or(DEFAULT_PER_PAGE),
+        skip_total,
+        sort,
+    })
+}
+
+/// Go's `strconv.Atoi` (base 10), including its error text.
+fn parse_go_int(raw: &str) -> Result<i64, String> {
+    raw.parse::<i64>().map_err(|error| {
+        use std::num::IntErrorKind;
+        let reason = match error.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!("strconv.Atoi: parsing {raw:?}: {reason}")
+    })
+}
+
+/// Go's `strconv.ParseBool`.
+fn parse_go_bool(raw: &str) -> Result<bool, String> {
+    match raw {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(format!(
+            "strconv.ParseBool: parsing {raw:?}: invalid syntax"
+        )),
+    }
+}
+
 /// Parses Go's collection-list sort syntax (`name`, `-created,type`, ...).
 ///
-/// Go's `collectionsList` uses a `SimpleFieldResolver` restricted to
-/// `id`, `created`, `updated`, `name`, `system`, `type`; any other field aborts
-/// the request with a 400.
-fn parse_collection_sort(raw: &str) -> Option<Vec<(String, bool)>> {
-    let mut fields = Vec::new();
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (name, descending) = match part.strip_prefix('-') {
-            Some(rest) => (rest, true),
-            None => (part.strip_prefix('+').unwrap_or(part), false),
+/// Go's `SortField.BuildExpr` resolves each name through the same
+/// `SimpleFieldResolver` as the filter (`@random`/`@rowid` are special cased),
+/// so an unknown name is `invalid sort field "x"`.
+fn parse_collection_sort(raw: &str) -> Result<Vec<CollectionSortField>, String> {
+    let fields: Vec<&str> = raw.split(',').collect();
+    // Go checks the limit before resolving any field.
+    if fields.len() > MAX_SORT_FIELDS {
+        return Err("max sort expressions limit reached".to_owned());
+    }
+
+    let mut parsed = Vec::with_capacity(fields.len());
+    for field in fields {
+        let field = field.trim();
+        let (name, descending) = match field.strip_prefix('-') {
+            Some(name) => (name, true),
+            None => (field.strip_prefix('+').unwrap_or(field), false),
         };
-        if name.is_empty()
-            || !matches!(
+        if name.len() > MAX_SORT_FIELD_LENGTH {
+            return Err("max sort field length limit reached".to_owned());
+        }
+        if name != "@random"
+            && name != "@rowid"
+            && !matches!(
                 name,
                 "id" | "created" | "updated" | "name" | "system" | "type"
             )
         {
-            return None;
+            return Err(format!("invalid sort field {name:?}"));
         }
-        fields.push((name.to_owned(), descending));
+        parsed.push(CollectionSortField {
+            name: name.to_owned(),
+            descending,
+        });
     }
-    Some(fields)
+    Ok(parsed)
+}
+
+/// Applies the parsed sort fields in order, like Go's `AndOrderBy` sequence.
+fn apply_collection_sort(
+    collections: &mut [Collection],
+    sort: &[CollectionSortField],
+    rowid: &HashMap<&str, usize>,
+) {
+    if sort.is_empty() {
+        return;
+    }
+
+    let random_keys: HashMap<String, u64> = if sort.iter().any(|field| field.name == "@random") {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        collections
+            .iter()
+            .map(|collection| {
+                (
+                    collection.id.clone(),
+                    state.hash_one(collection.id.as_str()),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    collections.sort_by(|left, right| {
+        for field in sort {
+            let ordering = match field.name.as_str() {
+                "@rowid" => {
+                    let left = rowid.get(left.id.as_str()).copied().unwrap_or(0);
+                    let right = rowid.get(right.id.as_str()).copied().unwrap_or(0);
+                    left.cmp(&right)
+                }
+                "@random" => {
+                    let left = random_keys.get(&left.id).copied().unwrap_or(0);
+                    let right = random_keys.get(&right.id).copied().unwrap_or(0);
+                    left.cmp(&right)
+                }
+                name => collection_sort_key(left, name).cmp(&collection_sort_key(right, name)),
+            };
+            if ordering != std::cmp::Ordering::Equal {
+                return if field.descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
 }
 
 /// Returns the text SQLite orders by for one collection sort field.
@@ -197,6 +385,126 @@ fn collection_sort_key(collection: &Collection, field: &str) -> String {
         "type" => collection.collection_type.to_string(),
         _ => collection.name.clone(),
     }
+}
+
+/// Compiles a `?filter=` expression against Go's six collection fields.
+///
+/// The returned SQL is executed on `_collections`, so SQLite's comparison,
+/// `LIKE`, `@now` and `strftime` semantics are identical to Go's.
+fn compile_collection_filter(filter: &str) -> Result<(String, Vec<Value>), FilterError> {
+    let expression = ferrobase_filter::parse(filter)?;
+    let mut resolver = CollectionFilterResolver;
+    let compiled = expression.compile(&mut resolver)?;
+    Ok((compiled.sql, compiled.params))
+}
+
+/// Resolver for `collectionsList`'s `search.NewSimpleFieldResolver` fields.
+struct CollectionFilterResolver;
+
+impl Resolver for CollectionFilterResolver {
+    fn resolve(&mut self, identifier: &str) -> Result<ResolvedField, FilterError> {
+        match identifier {
+            "id" | "created" | "updated" | "name" | "system" | "type" => {
+                Ok(ResolvedField::column(identifier))
+            }
+            _ => Err(FilterError::UnresolvedField {
+                identifier: identifier.to_owned(),
+            }),
+        }
+    }
+
+    fn resolve_macro(&mut self, mac: &MacroRef) -> Result<ResolvedField, FilterError> {
+        // `search.identifierMacros` resolves the time macros before asking the
+        // field resolver; `@request.*`/`@collection.*` stay unresolved.
+        let MacroKind::Time(time) = &mac.kind else {
+            return Err(FilterError::UnresolvedMacro {
+                macro_name: mac.canonical_with_modifier(),
+                offset: mac.offset,
+            });
+        };
+        Ok(ResolvedField::expression("?").with_param(time_macro_value(*time)))
+    }
+}
+
+/// Value of a `search.identifierMacros` time macro (UTC, like Go).
+fn time_macro_value(time: TimeMacro) -> Value {
+    use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
+
+    let now = Utc::now();
+    let format = |value: chrono::DateTime<Utc>| value.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string();
+    let date = |year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32| {
+        Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
+            .single()
+            .unwrap_or(now)
+    };
+
+    match time {
+        TimeMacro::Now => json!(format(now)),
+        TimeMacro::Yesterday => json!(format(now - Duration::days(1))),
+        TimeMacro::Tomorrow => json!(format(now + Duration::days(1))),
+        TimeMacro::Second => json!(now.second()),
+        TimeMacro::Minute => json!(now.minute()),
+        TimeMacro::Hour => json!(now.hour()),
+        TimeMacro::Day => json!(now.day()),
+        TimeMacro::Month => json!(now.month()),
+        TimeMacro::Weekday => json!(now.weekday().num_days_from_sunday()),
+        TimeMacro::Year => json!(now.year()),
+        TimeMacro::TodayStart => json!(format(date(now.year(), now.month(), now.day(), 0, 0, 0))),
+        TimeMacro::TodayEnd => json!(format!("{}.999Z", now.format("%Y-%m-%d 23:59:59"))),
+        TimeMacro::MonthStart => json!(format(date(now.year(), now.month(), 1, 0, 0, 0))),
+        TimeMacro::MonthEnd => {
+            let (year, month) = if now.month() == 12 {
+                (now.year() + 1, 1)
+            } else {
+                (now.year(), now.month() + 1)
+            };
+            let last = date(year, month, 1, 0, 0, 0) - Duration::days(1);
+            json!(format!("{}.999Z", last.format("%Y-%m-%d 23:59:59")))
+        }
+        TimeMacro::YearStart => json!(format(date(now.year(), 1, 1, 0, 0, 0))),
+        TimeMacro::YearEnd => json!(format!("{}.999Z", now.format("%Y-12-31 23:59:59"))),
+    }
+}
+
+/// PocketBase's `BadRequestError("", rawErr)`: generic 400 envelope with the raw
+/// error kept for the request log's `details`.
+fn list_bad_request(details: String) -> Response {
+    ApiError::bad_request("")
+        .with_raw_data(Value::String(details))
+        .into_response()
+}
+
+fn param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        if percent_decode(key) == name {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(value: &str) -> String {
+    let value = value.replace('+', " ");
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn view(app: &App, name: &str) -> Response {
@@ -1052,37 +1360,6 @@ fn merge_json(base: &mut Value, patch: Value) {
         }
         (base, patch) => *base = patch,
     }
-}
-
-fn form_urlencoded_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            (decode(key), decode(value))
-        })
-        .collect()
-}
-
-fn decode(value: &str) -> String {
-    let value = value.replace('+', " ");
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-        {
-            out.push(high * 16 + low);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex(byte: u8) -> Option<u8> {
@@ -5409,6 +5686,561 @@ mod regression_tests {
         assert_eq!(
             new.password_reset_token.secret,
             old.options.as_auth().unwrap().password_reset_token.secret
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_contract_tests {
+    use super::*;
+    use crate::router;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use ferrobase_auth::jwt;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn test_router() -> (Router, Arc<App>, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-collection-list-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.unwrap();
+
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('su_test', '', 'tokenkey_test', 'su@example.com', 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let collection = app.collection("_superusers").expect("superusers");
+        let secret = collection
+            .options
+            .as_auth()
+            .unwrap()
+            .auth_token
+            .secret
+            .clone();
+        let claims = jwt::auth_claims("su_test", collection.id.clone());
+        let token = jwt::sign_for(
+            claims,
+            &format!("tokenkey_test{secret}"),
+            std::time::Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+
+        let app = Arc::new(app);
+        (router(Arc::clone(&app)), app, token)
+    }
+
+    async fn get(router: &Router, token: Option<&str>, uri: &str) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder().method(Method::GET).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    async fn send_json(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    /// A: `?filter` is rendered against Go's SimpleFieldResolver over the six
+    /// `_collections` columns and applied before pagination.
+    #[tokio::test]
+    async fn collection_list_honours_the_filter_contract() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=name%3D%22users%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 1, "{body}");
+        assert_eq!(body["items"][0]["name"], "users", "{body}");
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=type%3D%22base%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 4, "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 4);
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=name%7E%22mf%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 1, "{body}");
+        assert_eq!(body["items"][0]["name"], "_mfas", "{body}");
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=name%3D%22nope%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 0, "{body}");
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=system%3Dtrue",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 5, "{body}");
+
+        // `@now` is a search macro, not a resolver field.
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=%40now%3Ecreated",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 6, "{body}");
+
+        // Filtering composes with sorting and pagination.
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=type%3D%22base%22&sort=name&perPage=2&page=2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 4, "{body}");
+        assert_eq!(body["totalPages"], 2, "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 2, "{body}");
+    }
+
+    /// A: invalid filters are Go's generic 400 (the raw parser error is only
+    /// visible in the request log details).
+    #[tokio::test]
+    async fn collection_list_rejects_invalid_filters_and_unknown_fields() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        for uri in [
+            "/api/collections?filter=((bad",
+            "/api/collections?filter=foo%3D%22x%22",
+            "/api/collections?filter=fields%21%3D%22%22",
+            "/api/collections?filter=Name%3D%22users%22",
+            "/api/collections?filter=%20%20",
+        ] {
+            let (status, body) = get(&router, Some(token), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(
+                body["message"], "Something went wrong while processing your request.",
+                "{uri}: {body}"
+            );
+        }
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            &format!("/api/collections?filter=name%3D%22{}%22", "x".repeat(3_600)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Something went wrong while processing your request."
+        );
+    }
+
+    /// A: `skipTotal`, page/perPage parsing and normalization follow
+    /// `search.Provider`.
+    #[tokio::test]
+    async fn collection_list_matches_search_pagination_contract() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?perPage=2&skipTotal=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], -1, "{body}");
+        assert_eq!(body["totalPages"], -1, "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+
+        for (query, expected_page, expected_per_page) in [
+            ("page=0&perPage=2", 1, 2),
+            ("page=-3&perPage=2", 1, 2),
+            ("perPage=0", 1, 30),
+            ("perPage=-9", 1, 30),
+            ("perPage=10000", 1, 1000),
+        ] {
+            let (status, body) =
+                get(&router, Some(token), &format!("/api/collections?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["page"], expected_page, "{query}: {body}");
+            assert_eq!(body["perPage"], expected_per_page, "{query}: {body}");
+        }
+
+        for query in [
+            "page=abc",
+            "perPage=abc",
+            "skipTotal=abc",
+            "page=99999999999999999999",
+        ] {
+            let (status, body) =
+                get(&router, Some(token), &format!("/api/collections?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+            assert_eq!(
+                body["message"], "Something went wrong while processing your request.",
+                "{query}: {body}"
+            );
+        }
+
+        // An empty parameter value is ignored by Go's url.Values.Get.
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=&page=&perPage=&skipTotal=",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["page"], 1, "{body}");
+        assert_eq!(body["perPage"], 30, "{body}");
+        assert_eq!(body["totalItems"], 6, "{body}");
+    }
+
+    /// A: sort validation, limits and the `@rowid`/`@random` special keys.
+    #[tokio::test]
+    async fn collection_list_matches_search_sort_contract() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?sort=-name&perPage=30",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_by(|left, right| right.cmp(left));
+        assert_eq!(names, sorted, "@sort=-name must be descending");
+
+        let (status, body) = get(&router, Some(token), "/api/collections?sort=%40rowid").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["name"], "_mfas", "{body}");
+
+        let (status, body) = get(&router, Some(token), "/api/collections?sort=%40random").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 6, "{body}");
+
+        for query in [
+            "sort=nosuchfield",
+            "sort=%2C",
+            "sort=name%2C",
+            "sort=name%2Ccreated%2Cupdated%2Ctype%2Csystem%2Cid%2C%2Bname%2C-created%2Ctype",
+        ] {
+            let (status, body) =
+                get(&router, Some(token), &format!("/api/collections?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+    }
+
+    /// D: truncate only answers DELETE; GET is the static-file 404.
+    #[tokio::test]
+    async fn truncate_deletes_records_and_reports_missing_collection() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        let (status, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/collections",
+            Some(token),
+            Some(json!({"name": "trunctest", "type": "base", "fields": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+
+        let (status, record) = send_json(
+            &router,
+            Method::POST,
+            "/api/collections/trunctest/records",
+            Some(token),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+
+        let (status, list) = get(&router, Some(token), "/api/collections/trunctest/records").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["totalItems"], 1, "{list}");
+
+        let (status, body) = send_json(
+            &router,
+            Method::DELETE,
+            "/api/collections/trunctest/truncate",
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        let (status, list) = get(&router, Some(token), "/api/collections/trunctest/records").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["totalItems"], 0, "{list}");
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            &format!("/api/collections/trunctest/records/{record_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let (status, body) = send_json(
+            &router,
+            Method::DELETE,
+            "/api/collections/nosuch/truncate",
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["message"], "The requested resource wasn't found.");
+
+        // Unsupported methods: GET/HEAD reach the static-file fallback, other
+        // methods get the generic resource 404 (all before superuser auth).
+        for (method, expected) in [
+            (Method::GET, Some("File not found.")),
+            // Axum strips the body of a HEAD response, so only the status is
+            // observable here (Go's HEAD headers carry the same 404).
+            (Method::HEAD, None),
+            (Method::POST, Some("The requested resource wasn't found.")),
+            (Method::PUT, Some("The requested resource wasn't found.")),
+        ] {
+            let rendered = format!("{method:?}");
+            let (status, body) = send_json(
+                &router,
+                method,
+                "/api/collections/trunctest/truncate",
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{rendered}: {body}");
+            if let Some(expected) = expected {
+                assert_eq!(body["message"], expected, "{rendered}: {body}");
+            }
+        }
+    }
+
+    /// `/api/collections/meta/oauth2-providers` is a static registry and had
+    /// no repo test before the gap audit.
+    #[tokio::test]
+    async fn oauth2_providers_payload_and_methods_match_go() {
+        let (router, _app, token) = test_router().await;
+        let expected: Value =
+            serde_json::from_str(include_str!("oauth2_providers.json")).expect("providers");
+
+        let (status, body) = get(
+            &router,
+            Some(&token),
+            "/api/collections/meta/oauth2-providers",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, expected, "payload must be the checked-in registry");
+        assert!(body.as_array().is_some_and(|items| !items.is_empty()));
+
+        let (status, body) = get(&router, None, "/api/collections/meta/oauth2-providers").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            "/api/collections/meta/oauth2-providers",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["message"], "The requested resource wasn't found.");
+    }
+
+    async fn send_with_log(
+        router: &Router,
+        token: &str,
+        uri: &str,
+    ) -> (StatusCode, Value, Option<Value>) {
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(axum::http::header::AUTHORIZATION, token)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let log = response
+            .extensions()
+            .get::<crate::error::ErrorLogData>()
+            .cloned()
+            .expect("error log data");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, Some(log.details))
+    }
+
+    /// A: the filter is rendered through Go's `SimpleFieldResolver` field list
+    /// (`id`, `created`, `updated`, `name`, `system`, `type`) and invalid
+    /// filters keep Go's raw `details` for the request log. The extra
+    /// `_collections` columns (`fields`, `indexes`, rules, `options`) are NOT
+    /// resolvable in PocketBase v0.42.3 (verified against the Go oracle).
+    #[tokio::test]
+    async fn collection_list_filter_field_list_and_details_match_go() {
+        let (router, _app, token) = test_router().await;
+        let token = token.as_str();
+
+        for field in ["id", "created", "updated", "name", "system", "type"] {
+            let (status, body) = get(
+                &router,
+                Some(token),
+                &format!("/api/collections?filter={field}%21%3D%22__nope__%22"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{field}: {body}");
+        }
+
+        for field in [
+            "fields",
+            "indexes",
+            "listRule",
+            "viewRule",
+            "createRule",
+            "updateRule",
+            "deleteRule",
+            "authRule",
+            "manageRule",
+            "options",
+            "collectionId",
+            "Name",
+        ] {
+            let (status, body, details) = send_with_log(
+                &router,
+                token,
+                &format!("/api/collections?filter={field}%21%3D%22__nope__%22"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+            assert_eq!(
+                body["message"], "Something went wrong while processing your request.",
+                "{field}: {body}"
+            );
+            assert_eq!(
+                details,
+                Some(json!(format!(
+                    "invalid left operand {field:?} - failed to resolve field {field:?}"
+                ))),
+                "{field}"
+            );
+        }
+
+        let (status, body, details) =
+            send_with_log(&router, token, "/api/collections?filter=((bad").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            details,
+            Some(json!(
+                "invalid formatted group - missing 2 closing bracket(s)"
+            ))
+        );
+
+        let (status, body, details) =
+            send_with_log(&router, token, "/api/collections?page=abc").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            details,
+            Some(json!("strconv.Atoi: parsing \"abc\": invalid syntax"))
         );
     }
 }

@@ -126,11 +126,3 @@ pub(crate) fn insert_or_append(data: &mut Map<String, Value>, name: &str, value:
         }
     }
 }
-
-/// Converts a form field into an `i64`, accepting both the numeric JSON value
-/// (from a JSON body) and the raw string (from a form body).
-pub(crate) fn as_i64(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|raw| raw.parse().ok()))
-}

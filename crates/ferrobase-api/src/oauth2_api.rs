@@ -756,11 +756,13 @@ impl OAuth2Client for ReqwestOAuth2Client {
                 return Err("missing OAuth2 token endpoint".to_owned());
             }
 
-            let mut form: Vec<(&str, &str)> = vec![
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", provider.redirect_url.as_str()),
-            ];
+            let mut form: Vec<(&str, &str)> =
+                vec![("grant_type", "authorization_code"), ("code", code)];
+            // Go's `oauth2.Config.Exchange` only sends `redirect_uri` when the
+            // authorize step received an explicit redirect URL.
+            if !provider.redirect_url.is_empty() {
+                form.push(("redirect_uri", provider.redirect_url.as_str()));
+            }
             if provider.pkce
                 && let Some(verifier) = code_verifier
             {
@@ -2263,9 +2265,6 @@ pub(crate) async fn with_oauth2(
         return ApiError::internal(format!("Failed to init provider {provider_name}"))
             .into_response();
     };
-    if redirect_url.is_empty() {
-        redirect_url = default_redirect_url(&app);
-    }
     provider.redirect_url = redirect_url;
 
     let exchange_verifier =
@@ -2469,15 +2468,6 @@ fn has_provider(providers: &Option<Vec<OAuth2ProviderConfig>>, name: &str) -> bo
         .iter()
         .flatten()
         .any(|provider| provider.name == name)
-}
-
-/// Redirect URL used for the token exchange when the client did not submit one.
-///
-/// PocketBase forwards an empty `redirectURL` (which most providers reject);
-/// Ferrobase falls back to the configured `meta.appURL` + the redirect route.
-fn default_redirect_url(app: &App) -> String {
-    let app_url = app.settings().meta.app_url.trim_end_matches('/').to_owned();
-    format!("{app_url}/api/oauth2-redirect")
 }
 
 fn query_param(request: &Request, name: &str) -> Option<String> {
@@ -4383,8 +4373,11 @@ mod tests {
         assert_eq!(new_hits.load(Ordering::Relaxed), 0);
     }
 
+    /// Go forwards an empty `redirectURL` to the provider (and then omits
+    /// `redirect_uri` from the token exchange); Ferrobase must not substitute
+    /// `meta.appURL` here.
     #[tokio::test]
-    async fn auth_with_oauth2_falls_back_to_default_redirect_url() {
+    async fn auth_with_oauth2_omits_redirect_uri_without_submitted_url() {
         let (_app, router) = test_app("users", vec![github_config()]).await;
         let state = Arc::new(MockState {
             token: Some(TokenResponse {
@@ -4409,10 +4402,7 @@ mod tests {
             let calls = state.calls.lock().unwrap();
             calls.as_ref().map(|calls| calls.redirect_url.clone())
         };
-        assert_eq!(
-            seen_redirect.as_deref(),
-            Some("http://localhost:8090/api/oauth2-redirect")
-        );
+        assert_eq!(seen_redirect.as_deref(), Some(""));
     }
 
     #[tokio::test]
@@ -6801,6 +6791,63 @@ xBIxbnKQPneuNsgnbv68Jhc=
             body.expect("mfa body")["mfaId"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty())
+        );
+    }
+
+    /// G: the token exchange sends `redirect_uri` only when the authorize step
+    /// received an explicit redirect URL (Go's `oauth2.Config.Exchange`).
+    #[tokio::test]
+    async fn token_exchange_forwards_redirect_uri_only_when_submitted() {
+        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let forms_for_server = Arc::clone(&forms);
+        let base = spawn_mock_provider(move |_base| {
+            let forms = Arc::clone(&forms_for_server);
+            axum::Router::new().route(
+                "/token",
+                axum::routing::post(move |request: axum::extract::Request| {
+                    let forms = Arc::clone(&forms);
+                    async move {
+                        let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                            .await
+                            .expect("token request body");
+                        let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
+                            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                            .collect();
+                        forms.lock().expect("forms").push(form);
+                        axum::Json(json!({"access_token": "access", "token_type": "Bearer"}))
+                    }
+                }),
+            )
+        })
+        .await;
+
+        let mut provider = OAuth2Provider::new("github").expect("github provider");
+        provider.client_id = "client-id".to_owned();
+        provider.client_secret = "client-secret".to_owned();
+        provider.token_url = format!("{base}/token");
+
+        let client = ReqwestOAuth2Client;
+        client
+            .exchange_token(&provider, "code-1", None)
+            .await
+            .expect("exchange without redirect");
+        provider.redirect_url = "https://app.example.com/api/oauth2-redirect".to_owned();
+        client
+            .exchange_token(&provider, "code-2", None)
+            .await
+            .expect("exchange with redirect");
+
+        let forms = forms.lock().expect("forms");
+        assert_eq!(forms.len(), 2, "{forms:?}");
+        assert!(
+            !forms[0].contains_key("redirect_uri"),
+            "no redirect_uri must be sent: {:?}",
+            forms[0]
+        );
+        assert_eq!(forms[0].get("code").map(String::as_str), Some("code-1"));
+        assert_eq!(
+            forms[1].get("redirect_uri").map(String::as_str),
+            Some("https://app.example.com/api/oauth2-redirect")
         );
     }
 }
