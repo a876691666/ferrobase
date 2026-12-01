@@ -497,7 +497,7 @@ impl Manager for SqliteManager {
 
     async fn create(&self) -> std::result::Result<Self::Type, Self::Error> {
         let conn = Connection::open(&self.path)?;
-        configure(&conn, self.busy_timeout)?;
+        configure_transaction(&conn, self.busy_timeout)?;
         Ok(conn)
     }
 
@@ -539,16 +539,41 @@ impl Manager for SqliteManager {
 /// `--queryTimeout` is a context deadline, not the lock-wait budget. See
 /// [`with_query_deadline`].
 fn configure(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
+    configure_with_journal(conn, busy_timeout, true)
+}
+
+/// Configures a connection that is already attached to an initialised WAL
+/// database.
+///
+/// `PRAGMA journal_mode = WAL` is persistent and is a no-op for a read-only
+/// connection, but on a fresh connection it takes a write lock and synchronises
+/// the database. Transaction-scope connections (one per standalone DELETE)
+/// skip it; the database was already switched to WAL by [`Database::open`].
+/// `synchronous`/`foreign_keys`/`temp_store`/`cache_size` remain per-connection
+/// and are always applied.
+fn configure_transaction(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
+    configure_with_journal(conn, busy_timeout, false)
+}
+
+fn configure_with_journal(
+    conn: &Connection,
+    busy_timeout: Duration,
+    journal: bool,
+) -> rusqlite::Result<()> {
     // `_defensive=1`: reference SQLite's defensive mode so a corrupted or
     // tampered schema cannot be rewritten through pragmas/virtual-table shadow
     // rows. rusqlite exposes the same `sqlite3_db_config` entry point Go uses.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
 
     conn.busy_timeout(busy_timeout)?;
+    if journal {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA journal_size_limit = 200000000;",
+        )?;
+    }
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA journal_size_limit = 200000000;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -32000;",
@@ -673,6 +698,8 @@ pub struct Database {
     read_pool_size: usize,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
+    /// Fair async gate for dedicated transaction scopes.
+    transaction_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Database {
@@ -771,6 +798,7 @@ impl Database {
             query_timeout: options.query_timeout.filter(|timeout| !timeout.is_zero()),
             read_pool_size: options.read_pool_size,
             write: Arc::new(Mutex::new(Some(write_conn))),
+            transaction_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -1067,11 +1095,19 @@ impl Database {
         if self.is_closed().await {
             return Err(Error::Closed);
         }
+        // Nested scopes keep the historical behaviour (they are used to test
+        // task-local routing); only top-level scopes take the fair gate.
+        let gate = if self.in_transaction_scope() {
+            None
+        } else {
+            Some(Arc::clone(&self.transaction_gate).lock_owned().await)
+        };
         let conn = Connection::open(&self.path)?;
-        configure(&conn, self.busy_timeout)?;
+        configure_transaction(&conn, self.busy_timeout)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(TransactionScope {
             connection: Arc::new(StdMutex::new(conn)),
+            gate: StdMutex::new(gate),
         })
     }
 
@@ -1144,6 +1180,10 @@ impl Database {
 /// rolled back explicitly.
 pub struct TransactionScope {
     connection: Arc<StdMutex<Connection>>,
+    /// Released on commit/rollback (and on drop), so only one top-level
+    /// dedicated transaction competes for SQLite's write lock at a time.
+    /// Nested scopes inside an existing task-local scope skip it.
+    gate: StdMutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 impl std::fmt::Debug for TransactionScope {
@@ -1177,6 +1217,13 @@ impl TransactionScope {
             .lock()
             .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
         conn.execute_batch(sql)?;
+        if sql == "COMMIT" || sql == "ROLLBACK" {
+            // Release the fair gate as soon as the transaction ends, even if
+            // the scope value is still alive in the caller.
+            if let Ok(mut gate) = self.gate.lock() {
+                gate.take();
+            }
+        }
         Ok(())
     }
 }

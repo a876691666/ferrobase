@@ -149,6 +149,7 @@ function parseArgs(argv) {
     deleteCount: positiveInt('BENCH_DELETE_COUNT', env.BENCH_DELETE_COUNT || 300),
     deleteWarmup: 20,
     deleteEnabled: env.BENCH_DELETE !== '0',
+    only: env.BENCH_ONLY ? env.BENCH_ONLY.split(',').map((value) => value.trim()).filter(Boolean) : null,
     out: path.resolve(ROOT, env.BENCH_OUT || DEFAULT_OUT),
     keep: env.KEEP === '1',
     strict: false,
@@ -195,6 +196,9 @@ function parseArgs(argv) {
         break;
       case '--no-delete':
         cfg.deleteEnabled = false;
+        break;
+      case '--only':
+        cfg.only = next().split(',').map((value) => value.trim()).filter(Boolean);
         break;
       case '--out':
         cfg.out = path.resolve(ROOT, next());
@@ -823,7 +827,11 @@ const WORKLOADS = [
 ];
 
 function activeWorkloads(cfg) {
-  return WORKLOADS.filter((workload) => cfg.deleteEnabled || workload.id !== 'delete');
+  return WORKLOADS.filter(
+    (workload) =>
+      (cfg.deleteEnabled || workload.id !== 'delete') &&
+      (!cfg.only || cfg.only.includes(workload.id))
+  );
 }
 
 function deletePoolKey(round, concurrency) {
