@@ -555,11 +555,20 @@ fn view(app: &App, name: &str) -> Response {
 }
 
 async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
-    let Some(value) = read_json(request).await else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
+    let value = match read_collection_body(request, true).await {
+        Ok(value) => value,
+        Err(CollectionBodyError::Factory) => {
+            return ApiError::bad_request(
+                "Failed to load the collection type data due to invalid formatting.",
+            )
+            .into_response();
+        }
+        Err(CollectionBodyError::Payload) => {
+            return ApiError::bad_request(
+                "Failed to load the submitted data due to invalid formatting.",
+            )
+            .into_response();
+        }
     };
 
     // `collectionCreate` binds a minimal `{type, name}` struct first, then the
@@ -668,11 +677,14 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
                 .into_response();
         }
     }
-    let Some(patch) = read_json(request).await else {
-        return ApiError::bad_request(
-            "Failed to load the submitted data due to invalid formatting.",
-        )
-        .into_response();
+    let patch = match read_collection_body(request, false).await {
+        Ok(patch) => patch,
+        Err(_) => {
+            return ApiError::bad_request(
+                "Failed to load the submitted data due to invalid formatting.",
+            )
+            .into_response();
+        }
     };
     if let Err(error) = ferrobase_schema::check_collection_bind_types(&patch) {
         tracing::debug!(%error, "collection bind failed");
@@ -877,6 +889,421 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
             ApiError::bad_request("Failed to delete collection").into_response()
         }
     }
+}
+
+/// Which of Go's two `collectionCreate`/`collectionUpdate` binds failed.
+///
+/// `collectionCreate` decodes a minimal `{type, name}` struct first and then
+/// the full `core.Collection`, so a first-stage failure uses the "collection
+/// type data" envelope. `collectionUpdate` binds only once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollectionBodyError {
+    Factory,
+    Payload,
+}
+
+/// Decodes a collection create/update body exactly like Go's
+/// `RequestEvent.BindBody` (`tools/router/event.go`).
+///
+/// Supported encodings mirror Go's lowercase prefix dispatch:
+/// `application/json`, `application/x-www-form-urlencoded` and
+/// `multipart/form-data`. XML (`text/xml`/`application/xml`) is decoded by Go
+/// into the un-tagged model; this server keeps treating it as a bind failure
+/// (documented as out of scope for the collection API).
+///
+/// For `application/x-www-form-urlencoded` and `multipart/form-data` bodies the
+/// payload is converted through [`collection_form_payload`], which reproduces
+/// the typed struct binder: only fields with a matching `form` tag are read,
+/// scalar values come from the first occurrence, `fields.*` is ignored (a
+/// slice of structs is not populated by Go), and the `*string` rules are
+/// materialized as `""` by the binder's pointer dereference.
+async fn read_collection_body(
+    request: Request,
+    create: bool,
+) -> Result<Value, CollectionBodyError> {
+    let first_stage = if create {
+        CollectionBodyError::Factory
+    } else {
+        CollectionBodyError::Payload
+    };
+
+    // Go's `BindBody` returns before the Content-Type dispatch when the request
+    // has no body, leaving the destination struct untouched. That keeps the
+    // handler's own validation errors (e.g. `name` required on create).
+    if crate::request_body::has_empty_bind_body(&request) {
+        return Ok(Value::Object(Map::new()));
+    }
+
+    let content_type = crate::request_body::bind_content_type(&request);
+    if content_type.starts_with("application/json") {
+        let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
+            .await
+            .map_err(|_| first_stage)?;
+        let value = crate::request_body::parse_json_bind_value(&body).map_err(|_| first_stage)?;
+        return match value {
+            // `json.Unmarshal("null", &struct)` is a no-op: the zero value is
+            // what the handler validates.
+            Value::Null => Ok(Value::Object(Map::new())),
+            Value::Object(map) if create => Ok(Value::Object(collection_factory_seed(map)?)),
+            Value::Object(map) => Ok(Value::Object(map)),
+            // A non-object value cannot be bound into `core.Collection`.
+            _ => Err(first_stage),
+        };
+    }
+
+    if content_type.starts_with("multipart/form-data")
+        || content_type.starts_with("application/x-www-form-urlencoded")
+    {
+        let pairs = crate::request_body::read_form_pairs(request)
+            .await
+            .map_err(|()| first_stage)?;
+        if create {
+            // Go's first bind only decodes `{type, name}`, so its failures use
+            // the "collection type data" envelope.
+            collection_form_factory(&pairs).map_err(|()| CollectionBodyError::Factory)?;
+        }
+        let payload = collection_form_payload(&pairs).map_err(|()| CollectionBodyError::Payload)?;
+        return Ok(Value::Object(payload));
+    }
+
+    Err(first_stage)
+}
+
+/// Reproduces the `collectionCreate` pre-bind of the minimal `{type, name}`
+/// struct into the collection scaffold.
+///
+/// That struct is decoded with `json.MatchCaseInsensitiveNames(true)`, so
+/// `Name`/`NAME` seed the scaffold even though `core.Collection`'s own
+/// `UnmarshalJSON` stays exact-case. `encoding/json` v2 reports both duplicate
+/// member names and ambiguous case-insensitive matches as bind failures, so
+/// `{"name":..,"Name":..}` and `{"Name":..,"NAME":..}` are rejected here while
+/// unknown case variants (e.g. `ListRule`) are not.
+fn collection_factory_seed(
+    map: Map<String, Value>,
+) -> Result<Map<String, Value>, CollectionBodyError> {
+    let mut map = map;
+    for field in ["name", "type"] {
+        let matches: Vec<String> = map
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(field))
+            .cloned()
+            .collect();
+        match matches.as_slice() {
+            [] => {}
+            [key] => match &map[key] {
+                // A JSON `null` leaves the string at its zero value.
+                Value::Null => {}
+                Value::String(_) if key == field => {}
+                Value::String(value) => {
+                    let value = value.clone();
+                    map.insert(field.to_owned(), Value::String(value));
+                }
+                _ => return Err(CollectionBodyError::Factory),
+            },
+            // Go's decoder rejects ambiguous case-insensitive member matches.
+            _ => return Err(CollectionBodyError::Factory),
+        }
+    }
+    Ok(map)
+}
+
+/// The `form` tag kinds of `core.Collection`'s exported fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollectionFormField {
+    Str,
+    Bool,
+    Int,
+    StringList,
+}
+
+/// Rules are `*string` fields, so Go's struct binder allocates a new zero
+/// string for every rule it visits even when the form omits it. The submitted
+/// collection therefore always carries empty-string rules after a form bind
+/// (a form create of a `view` collection fails Go's `validation_nil` on
+/// `createRule`/`updateRule`/`deleteRule` for exactly this reason).
+const COLLECTION_FORM_RULES: [&str; 7] = [
+    "listRule",
+    "viewRule",
+    "createRule",
+    "updateRule",
+    "deleteRule",
+    "authRule",
+    "manageRule",
+];
+
+const COLLECTION_FORM_TOKENS: [&str; 5] = [
+    "authToken",
+    "passwordResetToken",
+    "emailChangeToken",
+    "verificationToken",
+    "fileToken",
+];
+
+const COLLECTION_FORM_TEMPLATES: [&str; 3] = [
+    "verificationTemplate",
+    "resetPasswordTemplate",
+    "confirmEmailChangeTemplate",
+];
+
+/// Returns the binder kind for one `e.Request.Form` key.
+///
+/// The keys are the exact `form` tags of `core.Collection` (base + auth + view
+/// options). Only `System` is reachable under Go's mangled key
+/// `Created.Updated.system`: `unmarshalInStructValue` rewrites its running
+/// prefix after the untagged `Created`/`Updated` fields, so a plain
+/// `system=...` form value is silently ignored by Go.
+fn collection_form_field(key: &str) -> Option<CollectionFormField> {
+    if matches!(
+        key,
+        "id" | "name"
+            | "type"
+            | "viewQuery"
+            | "mfa.rule"
+            | "authAlert.emailTemplate.subject"
+            | "authAlert.emailTemplate.body"
+            | "oauth2.mappedFields.id"
+            | "oauth2.mappedFields.name"
+            | "oauth2.mappedFields.username"
+            | "oauth2.mappedFields.avatarURL"
+            | "otp.emailTemplate.subject"
+            | "otp.emailTemplate.body"
+    ) || COLLECTION_FORM_RULES.contains(&key)
+    {
+        return Some(CollectionFormField::Str);
+    }
+
+    if let Some((option, field)) = key.split_once('.') {
+        if COLLECTION_FORM_TOKENS.contains(&option) {
+            return match field {
+                "secret" => Some(CollectionFormField::Str),
+                "duration" => Some(CollectionFormField::Int),
+                _ => None,
+            };
+        }
+        if COLLECTION_FORM_TEMPLATES.contains(&option) {
+            return match field {
+                "subject" | "body" => Some(CollectionFormField::Str),
+                _ => None,
+            };
+        }
+    }
+
+    match key {
+        "indexes" | "passwordAuth.identityFields" => Some(CollectionFormField::StringList),
+        "authAlert.enabled"
+        | "oauth2.enabled"
+        | "passwordAuth.enabled"
+        | "mfa.enabled"
+        | "otp.enabled"
+        | "Created.Updated.system" => Some(CollectionFormField::Bool),
+        "mfa.duration" | "otp.duration" | "otp.length" => Some(CollectionFormField::Int),
+        _ => None,
+    }
+}
+
+/// Reproduces `collectionCreate`'s first form bind: the minimal `{type, name}`
+/// struct. Only exact `name`/`type` form keys apply (the struct binder is
+/// case-sensitive), the first submitted value wins, and `@jsonPayload` is
+/// unmarshalled over the struct last (exact-case, complete input required).
+fn collection_form_factory(pairs: &[(String, String)]) -> Result<(), ()> {
+    let mut payloads = Vec::new();
+    for (key, value) in pairs {
+        if key == "@jsonPayload" {
+            payloads.push(value.as_str());
+        }
+    }
+    for payload in payloads {
+        match crate::request_body::parse_json_payload_value(payload.as_bytes())? {
+            Value::Null => {}
+            Value::Object(map) => {
+                for field in ["name", "type"] {
+                    match map.get(field) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(_)) => {}
+                        Some(_) => return Err(()),
+                    }
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// Converts an `e.Request.Form` map into the JSON payload Go binds into
+/// `core.Collection`.
+///
+/// Scalar fields take the first submitted value; list fields keep every value
+/// in order; `fields.*` and other non-tag keys are ignored; `@jsonPayload`
+/// values are merged over the result in order (exact-case, like
+/// `json.Unmarshal` into the already-bound model).
+fn collection_form_payload(pairs: &[(String, String)]) -> Result<Map<String, Value>, ()> {
+    // `UnmarshalRequestData` returns before the struct walk (and with it the
+    // rule-pointer materialization) when the merged form map is empty.
+    if pairs.is_empty() {
+        return Ok(Map::new());
+    }
+    let mut payload = Value::Object(Map::new());
+    let mut seen_scalars = std::collections::HashSet::new();
+    let mut list_values: Vec<(&str, Vec<Value>)> = Vec::new();
+    let mut serialized_payloads = Vec::new();
+
+    for (key, value) in pairs {
+        if key == "@jsonPayload" {
+            serialized_payloads.push(value.as_str());
+            continue;
+        }
+        let Some(kind) = collection_form_field(key) else {
+            continue;
+        };
+        match kind {
+            CollectionFormField::Str => {
+                if seen_scalars.insert(key.as_str()) {
+                    let path = collection_form_json_path(key);
+                    merge_json(
+                        &mut payload,
+                        collection_form_nested(path, Value::String(value.clone())),
+                    );
+                }
+            }
+            CollectionFormField::Bool => {
+                if seen_scalars.insert(key.as_str()) {
+                    let parsed = parse_collection_form_bool(value)?;
+                    let path = collection_form_json_path(key);
+                    merge_json(
+                        &mut payload,
+                        collection_form_nested(path, Value::Bool(parsed)),
+                    );
+                }
+            }
+            CollectionFormField::Int => {
+                if seen_scalars.insert(key.as_str()) {
+                    let parsed = parse_collection_form_int(value)?;
+                    let path = collection_form_json_path(key);
+                    merge_json(&mut payload, collection_form_nested(path, json!(parsed)));
+                }
+            }
+            CollectionFormField::StringList => {
+                let path = collection_form_json_path(key);
+                match list_values
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == path)
+                {
+                    Some((_, values)) => values.push(Value::String(value.clone())),
+                    None => list_values.push((path, vec![Value::String(value.clone())])),
+                }
+            }
+        }
+    }
+
+    for (path, values) in list_values {
+        merge_json(
+            &mut payload,
+            collection_form_nested(path, Value::Array(values)),
+        );
+    }
+
+    // The struct binder's pointer dereference materializes every rule.
+    let Value::Object(object) = &mut payload else {
+        unreachable!("collection form payload starts as an object");
+    };
+    for rule in COLLECTION_FORM_RULES {
+        object
+            .entry(rule.to_owned())
+            .or_insert_with(|| Value::String(String::new()));
+    }
+
+    for serialized in serialized_payloads {
+        match crate::request_body::parse_json_payload_value(serialized.as_bytes())? {
+            Value::Null => {}
+            value @ Value::Object(_) => merge_json(&mut payload, value),
+            _ => return Err(()),
+        }
+    }
+
+    let Value::Object(payload) = payload else {
+        unreachable!("collection form payload stays an object");
+    };
+    Ok(payload)
+}
+
+/// Maps Go's effective form key to the JSON member path.
+///
+/// Only `System` differs: the binder reaches it as `Created.Updated.system`
+/// (see [`collection_form_field`]) while the API member is `system`.
+fn collection_form_json_path(key: &str) -> &str {
+    if key == "Created.Updated.system" {
+        "system"
+    } else {
+        key
+    }
+}
+
+/// Wraps `value` under a dotted JSON path (`a.b.c` → `{"a":{"b":{"c":value}}}`).
+fn collection_form_nested(path: &str, value: Value) -> Value {
+    let mut segments: Vec<&str> = path.split('.').collect();
+    let mut nested = {
+        let leaf = segments.pop().expect("form path is not empty");
+        json!({ leaf: value })
+    };
+    for segment in segments.into_iter().rev() {
+        nested = json!({ segment: nested });
+    }
+    nested
+}
+
+/// Go's `strconv.ParseBool` with the binder's empty-value shorthand (`""` is
+/// `false`).
+fn parse_collection_form_bool(raw: &str) -> Result<bool, ()> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    parse_go_bool(raw).map_err(|_| ())
+}
+
+/// Go's `strconv.ParseInt(raw, 0, 64)` with the binder's empty-value shorthand
+/// (`""` is `0`).
+fn parse_collection_form_int(raw: &str) -> Result<i64, ()> {
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let (negative, rest) = match raw.as_bytes()[0] {
+        b'+' => (false, &raw[1..]),
+        b'-' => (true, &raw[1..]),
+        _ => (false, raw),
+    };
+    if rest.is_empty() {
+        return Err(());
+    }
+    let (radix, digits) =
+        if let Some(value) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, value)
+        } else if let Some(value) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2, value)
+        } else if let Some(value) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8, value)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
+        return Err(());
+    }
+    let cleaned: String = digits
+        .chars()
+        .filter(|character| *character != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return Err(());
+    }
+    let magnitude = i128::from_str_radix(&cleaned, radix).map_err(|_| ())?;
+    let value = if negative { -magnitude } else { magnitude };
+    i64::try_from(value).map_err(|_| ())
 }
 
 async fn read_json(request: Request) -> Option<Value> {
@@ -6055,6 +6482,449 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body:?}");
             assert_eq!(body["message"], expected, "{query}: {body:?}");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Collection create/update body binding (W11): Go's `BindBody` accepts
+    // JSON, urlencoded and multipart bodies, and `collectionCreate`'s first
+    // `{type,name}` bind is the only case-insensitive JSON decode.
+    // -----------------------------------------------------------------
+
+    /// Sends a raw (non-JSON-object) body with an explicit content type.
+    async fn send_raw(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::AUTHORIZATION, token);
+        if let Some(content_type) = content_type {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    fn collection_field_names(body: &Value) -> Vec<String> {
+        body["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|field| field["name"].as_str().expect("field name").to_owned())
+            .collect()
+    }
+
+    fn multipart_body(boundary: &str, fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    fn form_body(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in pairs {
+            serializer.append_pair(name, value);
+        }
+        serializer.finish().into_bytes()
+    }
+
+    #[tokio::test]
+    async fn collection_create_form_binds_scalars_and_materializes_rules() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_scalars"),
+                ("type", "base"),
+                ("fields.0.name", "title"),
+                ("fields.0.type", "text"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "form_scalars");
+        // Go's struct binder materializes every `*string` rule as `""`.
+        assert_eq!(body["listRule"], "", "{body}");
+        assert_eq!(body["viewRule"], "", "{body}");
+        assert_eq!(body["createRule"], "", "{body}");
+        assert_eq!(body["updateRule"], "", "{body}");
+        assert_eq!(body["deleteRule"], "", "{body}");
+        // `Fields` is a slice of structs; Go's form binder does not populate
+        // it, so only the factory `id` field survives.
+        assert_eq!(collection_field_names(&body), ["id"]);
+    }
+
+    #[tokio::test]
+    async fn collection_create_form_json_payload_applies_the_collection() {
+        let (router, _app, token) = test_router().await;
+        let payload = json!({
+            "name": "form_payload",
+            "type": "base",
+            "listRule": "",
+            "fields": [{"name": "title", "type": "text"}],
+        })
+        .to_string();
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[("@jsonPayload", payload.as_str())]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "form_payload");
+        assert_eq!(body["listRule"], "", "{body}");
+        assert_eq!(collection_field_names(&body), ["id", "title"]);
+    }
+
+    #[tokio::test]
+    async fn collection_create_form_view_materialized_rules_fail_go_validation() {
+        let (router, _app, token) = test_router().await;
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_view"),
+                ("type", "view"),
+                ("viewQuery", "select id from users"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to create collection.");
+        for rule in ["createRule", "updateRule", "deleteRule"] {
+            assert_eq!(body["data"][rule]["code"], "validation_nil", "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_create_form_system_key_is_ignored_like_go() {
+        let (router, _app, token) = test_router().await;
+        // `unmarshalInStructValue` rewrites its prefix after the untagged
+        // `Created`/`Updated` fields, so plain `system=...` never matches; only
+        // the mangled key reaches the field.
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_system"),
+                ("type", "base"),
+                ("system", "true"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["system"], false);
+
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_system_mangled"),
+                ("type", "base"),
+                ("Created.Updated.system", "true"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["system"], true);
+    }
+
+    #[tokio::test]
+    async fn collection_create_form_errors_use_the_go_bind_envelopes() {
+        let (router, _app, token) = test_router().await;
+        // ParseForm failure happens in the first (`{type,name}`) bind.
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            b"%zz=1".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Failed to load the collection type data due to invalid formatting."
+        );
+
+        // A typed-field coercion failure happens in the second bind.
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_bad_int"),
+                ("type", "auth"),
+                ("authToken.duration", "xx"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Failed to load the submitted data due to invalid formatting."
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_create_json_case_insensitive_factory_bind() {
+        let (router, _app, token) = test_router().await;
+        // `Name`/`Type` seed the scaffold through the case-insensitive first
+        // bind; the exact-case `fields` member is still applied.
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/json"),
+            json!({
+                "Name": "case_name",
+                "Type": "base",
+                "fields": [{"name": "title", "type": "text"}],
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "case_name");
+        assert_eq!(body["type"], "base");
+        assert_eq!(collection_field_names(&body), ["id", "title"]);
+
+        // Only the factory pre-bind is case-insensitive: `Fields` and
+        // `ListRule` are exact-case members of `core.Collection`.
+        let (status, body) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/json"),
+            json!({
+                "NAME": "case_upper",
+                "type": "base",
+                "Fields": [{"name": "title", "type": "text"}],
+                "ListRule": "",
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "case_upper");
+        assert_eq!(body["listRule"], Value::Null, "{body}");
+        assert_eq!(collection_field_names(&body), ["id"]);
+    }
+
+    #[tokio::test]
+    async fn collection_create_json_ambiguity_and_duplicates_are_bind_errors() {
+        let (router, _app, token) = test_router().await;
+        for body in [
+            // Ambiguous case-insensitive factory match.
+            r#"{"name": "dup_a", "Name": "dup_b", "type": "base"}"#,
+            // `encoding/json` v2 rejects duplicate member names (serde_json
+            // would keep the last one, so the raw body is required here).
+            r#"{"name": "dup_c", "name": "dup_d", "type": "base"}"#,
+        ] {
+            let (status, response) = send_raw(
+                &router,
+                Method::POST,
+                "/api/collections",
+                &token,
+                Some("application/json"),
+                body.as_bytes().to_vec(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(
+                response["message"],
+                "Failed to load the collection type data due to invalid formatting."
+            );
+        }
+
+        // Nested field members are decoded by `FieldsList.UnmarshalJSON`
+        // (exact-case), so `Name`/`Type` fail the payload bind.
+        let (status, response) = send_raw(
+            &router,
+            Method::POST,
+            "/api/collections",
+            &token,
+            Some("application/json"),
+            json!({
+                "name": "nested_case",
+                "type": "base",
+                "fields": [{"Name": "title", "Type": "text"}],
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["message"],
+            "Failed to load the submitted data due to invalid formatting."
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_create_json_non_object_and_unsupported_types_are_factory_errors() {
+        let (router, _app, token) = test_router().await;
+        for (content_type, body) in [
+            ("application/json", b"[]".to_vec()),
+            ("application/json", b"{".to_vec()),
+            (
+                "text/plain",
+                br#"{"name":"text_plain","type":"base"}"#.to_vec(),
+            ),
+            (
+                "Application/JSON",
+                br#"{"name":"upper_ct","type":"base"}"#.to_vec(),
+            ),
+        ] {
+            let (status, response) = send_raw(
+                &router,
+                Method::POST,
+                "/api/collections",
+                &token,
+                Some(content_type),
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(
+                response["message"],
+                "Failed to load the collection type data due to invalid formatting.",
+                "{content_type}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_update_form_renames_and_materializes_rules() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "form_update").await;
+        let (status, body) = send_raw(
+            &router,
+            Method::PATCH,
+            "/api/collections/form_update",
+            &token,
+            Some("application/x-www-form-urlencoded"),
+            form_body(&[
+                ("name", "form_update_renamed"),
+                ("fields.0.name", "ignored"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "form_update_renamed");
+        for rule in [
+            "listRule",
+            "viewRule",
+            "createRule",
+            "updateRule",
+            "deleteRule",
+        ] {
+            assert_eq!(body[rule], "", "{rule}: {body}");
+        }
+        // `fields.*` form keys are not bound, so the schema is unchanged.
+        assert_eq!(collection_field_names(&body), ["id"]);
+    }
+
+    #[tokio::test]
+    async fn collection_update_multipart_form_is_bound() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "multi_update").await;
+        let boundary = "----ferrobase-test-boundary";
+        let (status, body) = send_raw(
+            &router,
+            Method::PATCH,
+            "/api/collections/multi_update",
+            &token,
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+            multipart_body(
+                boundary,
+                &[("name", "multi_update_renamed"), ("listRule", "")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "multi_update_renamed");
+        assert_eq!(body["listRule"], "", "{body}");
+    }
+
+    #[tokio::test]
+    async fn collection_update_json_case_variants_are_ignored() {
+        let (router, _app, token) = test_router().await;
+        create_base(&router, &token, "case_update").await;
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/case_update",
+            Some(&token),
+            Some(json!({"Name": "case_update_renamed", "ListRule": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // `collectionUpdate` has no case-insensitive pre-bind: both members are
+        // simply unknown to `core.Collection`'s exact-case decoder.
+        assert_eq!(body["name"], "case_update");
+        assert_eq!(body["listRule"], Value::Null);
+
+        // Go's streaming JSON decoder ignores trailing bytes after one value;
+        // Ferrobase follows the same outer-`BindBody` rule.
+        let (status, body) = send_raw(
+            &router,
+            Method::PATCH,
+            "/api/collections/case_update",
+            &token,
+            Some("application/json"),
+            br#"{"listRule":""}trailing"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["listRule"], "");
     }
 }
 

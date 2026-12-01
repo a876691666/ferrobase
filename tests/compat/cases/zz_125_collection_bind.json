@@ -1,0 +1,500 @@
+{
+  "schema": 1,
+  "description": "W11 residual closure: collection create/update body binding parity with Go's RequestEvent.BindBody. Covers application/x-www-form-urlencoded and multipart/form-data collection bodies (only the `form`-tagged fields bind, `fields.*` is ignored, `*string` rules are materialized as \"\", @jsonPayload is unmarshalled over the form), the case-insensitive `collectionCreate` {type,name} pre-bind (`Name`/`NAME` seed the scaffold, everything else stays exact-case), encoding/json v2 duplicate/ambiguous member rejection, and content-type dispatch (unsupported types fail the first bind).",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_bind_form",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_form",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_payload",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_payload",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_case_name",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_case_name",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_case_fields",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_case_fields",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_form",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_form",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_form_renamed",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_form_renamed",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_fields",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_fields",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_multipart",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_multipart",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_multipart_renamed",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_multipart_renamed",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_jsoncase",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_jsoncase",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_view_form",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_view_form",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_payload",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_payload",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_bind_upd_payload_renamed",
+      "method": "DELETE",
+      "path": "/api/collections/compat_bind_upd_payload_renamed",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "seed_compat_bind_upd_form",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_bind_upd_form",
+        "type": "base",
+        "listRule": null,
+        "viewRule": null,
+        "createRule": null,
+        "updateRule": null,
+        "deleteRule": null,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_compat_bind_upd_fields",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_bind_upd_fields",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_compat_bind_upd_multipart",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_bind_upd_multipart",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_compat_bind_upd_jsoncase",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_bind_upd_jsoncase",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_compat_bind_upd_payload",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_bind_upd_payload",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "collection_bind.create_form_urlencoded",
+      "description": "POST a base collection as urlencoded: name/type bind, `fields.0.name` is ignored (slice of structs) and every rule pointer materializes as \"\".",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "name=compat_bind_form&type=base&listRule=&fields.0.name=title&fields.0.type=text",
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.create_form_json_payload",
+      "description": "urlencoded body with @jsonPayload: the serialized collection is unmarshalled over the form-bound model, so `fields` applies.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "@jsonPayload=%7B%22name%22%3A%22compat_bind_payload%22%2C%22type%22%3A%22base%22%2C%22listRule%22%3A%22%22%2C%22fields%22%3A%5B%7B%22name%22%3A%22title%22%2C%22type%22%3A%22text%22%7D%5D%7D",
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.create_form_case_variant_name_ignored",
+      "description": "The form binder matches exact `form` tags: a case-variant `Name`/`Type` is ignored and the required-name validation runs (unlike the JSON {type,name} pre-bind).",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "Name=compat_bind_form_case&Type=base",
+      "expected_status": 400
+    },
+    {
+      "name": "collection_bind.create_json_case_factory_name",
+      "description": "`collectionCreate` pre-binds {type,name} with MatchCaseInsensitiveNames, so `Name`/`Type` seed the scaffold while the exact-case `fields` member is bound normally.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "Name": "compat_bind_case_name",
+        "Type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.create_json_case_variant_fields_ignored",
+      "description": "Only the {type,name} pre-bind is case-insensitive: `Fields` and `ListRule` are unknown members of the exact-case core.Collection decode, so the default `id` field survives and listRule stays null.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_bind_case_fields",
+        "type": "base",
+        "Fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ],
+        "ListRule": ""
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.create_json_nested_field_case_rejected",
+      "description": "Field members are decoded by FieldsList.UnmarshalJSON (exact-case), so {\"Name\",\"Type\"} fails the payload bind.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "{\"name\":\"compat_bind_nested\",\"type\":\"base\",\"fields\":[{\"Name\":\"title\",\"Type\":\"text\"}]}",
+      "expected_status": 400
+    },
+    {
+      "name": "collection_bind.create_json_ambiguous_case_name",
+      "description": "encoding/json v2 rejects two members that match the same case-insensitive field of the {type,name} pre-bind.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "{\"name\":\"compat_bind_amb_a\",\"Name\":\"compat_bind_amb_b\",\"type\":\"base\"}",
+      "expected_status": 400
+    },
+    {
+      "name": "collection_bind.create_unsupported_content_type",
+      "description": "BindBody dispatches on case-sensitive lowercase prefixes: a JSON body sent as text/plain fails the first bind with the collection-type envelope.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "text/plain",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "{\"name\":\"compat_bind_text\",\"type\":\"base\"}",
+      "expected_status": 400
+    },
+    {
+      "name": "collection_bind.create_form_view_materialized_rules",
+      "description": "A form-created view collection carries the materialized \"\" rules, which Go rejects with validation_nil on createRule/updateRule/deleteRule.",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "name=compat_bind_view_form&type=view&viewQuery=select+id+from+users",
+      "expected_status": 400
+    },
+    {
+      "name": "collection_bind.update_form_renames_and_materializes_rules",
+      "description": "PATCH urlencoded: name applies and every omitted rule pointer becomes \"\".",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_form",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "name=compat_bind_upd_form_renamed",
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.update_form_ignores_fields",
+      "description": "PATCH urlencoded with fields.0.*: the field list is unchanged, only the rules materialize.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_fields",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "fields.0.name=ignored&fields.1.name=second",
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.update_form_json_payload_applies_collection",
+      "description": "PATCH urlencoded with @jsonPayload: the serialized collection is unmarshalled over the form-bound model, so the field list is replaced (fields.* alone cannot do it).",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_payload",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "@jsonPayload=%7B%22name%22%3A%22compat_bind_upd_payload_renamed%22%2C%22fields%22%3A%5B%7B%22name%22%3A%22title%22%2C%22type%22%3A%22text%22%7D%2C%7B%22name%22%3A%22body%22%2C%22type%22%3A%22text%22%7D%5D%7D",
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.update_multipart",
+      "description": "PATCH multipart/form-data: name and listRule bind from the text parts.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_multipart",
+      "multipart": {
+        "fields": {
+          "name": "compat_bind_upd_multipart_renamed",
+          "listRule": ""
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.update_json_case_variants_ignored",
+      "description": "collectionUpdate has no case-insensitive pre-bind, so Name/ListRule are unknown exact-case members and nothing changes.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_jsoncase",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "Name": "compat_bind_upd_jsoncase_renamed",
+        "ListRule": ""
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "collection_bind.update_duplicate_json_member",
+      "description": "encoding/json v2 rejects duplicate member names; update uses the payload envelope.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_bind_upd_jsoncase",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": "{\"listRule\":\"\",\"listRule\":\"x\"}",
+      "expected_status": 400
+    }
+  ]
+}
