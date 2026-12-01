@@ -21,36 +21,51 @@
 //! sources of at least 100x100 pixels, and the same aspect-ratio rounding. The
 //! floating-point details that matter are in [`crate::resample`]: the weights
 //! are float64, but Go's arm64 compiler contracts three expressions into fused
-//! multiply-adds, and reproducing those contractions is what makes the decoded
-//! pixels identical rather than merely close.
+//! multiply-adds while amd64 does not, so the port emits the FMA form only on
+//! `aarch64`. That is what makes the resampled pixels identical to PocketBase
+//! on both architectures rather than merely close.
 //!
-//! Every thumbnail of a PNG or GIF source is **pixel-identical** to
-//! PocketBase's output for every size and anchor. The encoded *byte streams*
-//! can still differ because the encoders are not byte-for-byte ports: PNG uses
-//! the `image` crate's zlib writer (Go uses `compress/flate`) and the GIF
-//! header flags/palette packing differ, while the decoded images match
-//! exactly. JPEG output is byte-identical whenever the input pixels match,
-//! because the encoder is a direct port of Go's `image/jpeg`.
+//! ## Byte-identical output
 //!
-//! One decoding difference remains on the input side: JPEG sources are decoded
-//! by a different decoder than Go's `image/jpeg` (which upsamples 4:2:0 chroma
-//! with nearest-neighbour sampling), so thumbnails of JPEG *sources* land
-//! around 35-57 dB PSNR instead of being pixel-identical. EXIF
-//! auto-orientation (`imaging.AutoOrientation(true)`) is also not applied, so
-//! JPEGs carrying an orientation tag are not rotated before resizing.
+//! Thumbnails are **byte-identical** to PocketBase v0.42.3 (Go 1.27) for every
+//! supported source format, size and anchor:
+//!
+//! * PNG output goes through [`crate::png_encoder`], a port of Go's `image/png`
+//!   filter selection plus [`crate::deflate`], a port of Go 1.27's
+//!   `compress/flate` level 6 and its zlib framing. IDAT chunks are split at
+//!   the same `bufio` boundaries Go produces.
+//! * GIF output goes through [`crate::gif_encoder`], a port of `image/gif`'s
+//!   `Encode` (GIF89a header, `palette.Plan9` global colour table, LZW
+//!   minimum code size 8) and of `imaging`'s 256-colour Floyd-Steinberg
+//!   quantizer.
+//! * JPEG output goes through [`crate::jpeg_encoder`], a port of
+//!   `image/jpeg`'s encoder (quality 95, 4:2:0, Go's quantisation tables).
+//! * JPEG *sources* are decoded by [`crate::jpeg_decoder`], a port of Go's
+//!   `image/jpeg`: the Loeffler IDCT of Go 1.27, Go's plane layout, and
+//!   `imaging`'s nearest-neighbour chroma upsampling and fixed-point
+//!   YCbCr-to-RGB conversion. Baseline, progressive, grayscale, CMYK and all
+//!   standard and flex subsamplings are supported.
+//!
+//! The golden fixtures under `tests/fixtures/golden/` (darwin/arm64) and
+//! `tests/fixtures/golden-x86_64/` (darwin/amd64) hold the oracle bytes for
+//! both architectures, and `tests/thumbnails_parity.rs` compares encoded bytes
+//! rather than decoded pixels.
+//!
+//! One input-side difference remains: EXIF auto-orientation
+//! (`imaging.AutoOrientation(true)`) is not applied, so a JPEG carrying a
+//! non-identity `Orientation` tag is not rotated before resizing.
 
 use std::io::Cursor;
 
 use image::ImageEncoder;
 use image::codecs::bmp::BmpEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::tiff::TiffEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageFormat};
+use image::{ExtendedColorType, ImageFormat};
 
 use crate::error::{Result, StorageError};
 use crate::mime;
 use crate::resample::{self, Anchor, Nrgba};
-use crate::{gif_encoder, jpeg_encoder};
+use crate::{gif_encoder, jpeg_decoder, jpeg_encoder, png_encoder};
 
 /// Default thumbnail size used by PocketBase when a `thumb` query parameter
 /// matches neither the field settings nor [`crate::DEFAULT_THUMB_SIZE`].
@@ -232,10 +247,8 @@ pub fn generate_thumbnail(
         )));
     }
 
-    let decoded = image::load_from_memory(original)
-        .map_err(|err| StorageError::Thumbnail(format!("image decoding failed: {err}")))?;
-
-    let resized = transform(&decoded, size, options);
+    let source = decode_source(original)?;
+    let resized = transform(&source, size, options);
     let (width, height) = (resized.width(), resized.height());
     let (format, content_type) = output_format(source_content_type);
     let data = encode(&resized, format, options)?;
@@ -263,12 +276,37 @@ pub fn output_format(source_content_type: &str) -> (ImageFormat, &'static str) {
     }
 }
 
-fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) -> Nrgba {
-    let rgba = source.to_rgba8();
-    let (source_width, source_height) = rgba.dimensions();
-    let source = Nrgba::from_rgba8(source_width, source_height, rgba.into_raw());
+/// Decodes the source image into the straight-alpha RGBA layout Go's thumbnail
+/// pipeline works on.
+///
+/// JPEGs go through [`crate::jpeg_decoder`], a port of Go's `image/jpeg` +
+/// `imaging` scanner: the decoded chroma planes, the IDCT rounding and the
+/// nearest-neighbour chroma upsampling all have to match Go or the resampled
+/// thumbnail (and therefore the encoded bytes) drifts. Everything else uses the
+/// `image` crate, which already matches Go for the formats PocketBase can
+/// thumbnail. If the port ever rejects a JPEG the `image` crate is used as a
+/// best-effort fallback instead of failing the request.
+fn decode_source(original: &[u8]) -> Result<Nrgba> {
+    if original.starts_with(&[0xff, 0xd8]) {
+        if let Ok(decoded) = jpeg_decoder::decode(original) {
+            return Ok(Nrgba::from_rgba8(
+                decoded.width,
+                decoded.height,
+                decoded.rgba,
+            ));
+        }
+    }
+    let decoded = image::load_from_memory(original)
+        .map_err(|err| StorageError::Thumbnail(format!("image decoding failed: {err}")))?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(Nrgba::from_rgba8(width, height, rgba.into_raw()))
+}
+
+fn transform(source: &Nrgba, size: &ThumbSize, options: &ThumbOptions) -> Nrgba {
+    let (source_width, source_height) = (source.width(), source.height());
     if source_width == 0 || source_height == 0 {
-        return source;
+        return source.clone();
     }
 
     // Go: `if width == 0 || height == 0` -> imaging.Resize (the `f`/`t`/`b`
@@ -278,13 +316,13 @@ fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) ->
             && ((size.width == 0 && size.height > source_height)
                 || (size.height == 0 && size.width > source_width))
         {
-            return source;
+            return source.clone();
         }
-        return resample::resize(&source, size.width as usize, size.height as usize);
+        return resample::resize(source, size.width as usize, size.height as usize);
     }
 
     if size.anchor == ThumbAnchor::Fit {
-        return resample::fit(&source, size.width as usize, size.height as usize);
+        return resample::fit(source, size.width as usize, size.height as usize);
     }
 
     let (width, height) = if options.allow_upscale {
@@ -293,7 +331,7 @@ fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) ->
         clamp_box(source_width, source_height, size)
     };
     if width == 0 || height == 0 {
-        return source;
+        return source.clone();
     }
 
     let anchor = match size.anchor {
@@ -301,7 +339,7 @@ fn transform(source: &DynamicImage, size: &ThumbSize, options: &ThumbOptions) ->
         ThumbAnchor::Bottom => Anchor::Bottom,
         _ => Anchor::Center,
     };
-    resample::fill(&source, width, height, anchor)
+    resample::fill(source, width, height, anchor)
 }
 
 /// Clamps the requested viewbox to the source while preserving its aspect
@@ -332,35 +370,9 @@ fn encode(image: &Nrgba, format: ImageFormat, options: &ThumbOptions) -> Result<
             return Ok(jpeg_encoder::encode(image, options.jpeg_quality));
         }
         ImageFormat::Png => {
-            // Go's image/png encoder drops the alpha channel for fully opaque
-            // NRGBA images (colour type 2 instead of 6).
-            if image.is_opaque() {
-                let rgb: Vec<u8> = image
-                    .as_raw()
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                    .collect();
-                PngEncoder::new_with_quality(
-                    &mut buffer,
-                    CompressionType::Default,
-                    FilterType::Adaptive,
-                )
-                .write_image(&rgb, image.width(), image.height(), ExtendedColorType::Rgb8)
-                .map_err(error)?;
-            } else {
-                PngEncoder::new_with_quality(
-                    &mut buffer,
-                    CompressionType::Default,
-                    FilterType::Adaptive,
-                )
-                .write_image(
-                    image.as_raw(),
-                    image.width(),
-                    image.height(),
-                    ExtendedColorType::Rgba8,
-                )
-                .map_err(error)?;
-            }
+            // Direct port of Go's image/png encoder (adaptive filters + Go's
+            // compress/flate level 6 stream), so the bytes match the oracle.
+            return Ok(png_encoder::encode(image));
         }
         ImageFormat::Gif => {
             return Ok(gif_encoder::encode(image));
@@ -411,7 +423,7 @@ pub fn thumbs_dir_name(filename: &str) -> String {
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
-    use image::{Rgba, RgbaImage};
+    use image::{DynamicImage, Rgba, RgbaImage};
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let image = RgbaImage::from_fn(width, height, |x, y| {

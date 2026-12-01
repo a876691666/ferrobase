@@ -9,7 +9,6 @@ license.workspace = true
 base64 = "0.22"
 chrono = { workspace = true }
 getrandom = "0.3"
-gif = "0.14"
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "gif",
@@ -33,6 +32,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 base64 = "0.22"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "gif",
