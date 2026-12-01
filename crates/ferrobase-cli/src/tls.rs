@@ -235,6 +235,7 @@ struct LocalCertificateMetadata {
 /// Returns a cached self-signed certificate for `hosts`, generating one when
 /// the cache is missing, stale or for a different host set.
 pub fn ensure_local_certificate(data_dir: &Path, hosts: &[String]) -> Result<LocalCertificate> {
+    install_crypto_provider();
     let cache_dir = data_dir.join(AUTOCERT_CACHE_DIR_NAME);
     create_private_dir(&cache_dir)?;
 
@@ -415,6 +416,7 @@ pub fn server_config_from_pem(cert_path: &Path, key_path: &Path) -> Result<Arc<S
 
 /// Builds a rustls server config from a generated certificate.
 pub fn local_server_config(certificate: &LocalCertificate) -> Result<Arc<ServerConfig>> {
+    install_crypto_provider();
     server_config_from_pem(&certificate.cert_path, &certificate.key_path)
 }
 
