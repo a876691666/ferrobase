@@ -8,7 +8,7 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,048 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `58ff5f6` (`/tmp/fb-release-r5c`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,051 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `58ff5f6` (`/tmp/fb-release-r5c`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
@@ -27,9 +27,10 @@ the earlier tree. A `cargo test --workspace` re-run in the docs5 worktree passed
 **2,026 / 0 failed / 8 ignored**; after the request hooks, model hooks, typed
 `RecordProxy` derive and collection model hooks, a fresh `master` run passed
 **2,045 / 0 failed / 9 ignored**, at the staged-upload commit `6e6c39c` the
-workspace passed **2,047 / 0 failed / 9 ignored**, and the TLS/HTTPS `OnServe`
-commit `ace4964` passes **2,048 / 0 failed / 9 ignored** with the oracle at
-**537/537 exact**. Those are current-tree
+workspace passed **2,047 / 0 failed / 9 ignored**, the TLS/HTTPS `OnServe`
+commit `ace4964` passed **2,048 / 0 failed / 9 ignored**, and the HTML
+text-context autoescaping commit `a121979` passes **2,051 / 0 failed / 9
+ignored** with the oracle at **537/537 exact**. Those are current-tree
 evidence, not a re-certification of the older release archives.
 
 ## Pass / fail checklist
@@ -114,9 +115,12 @@ evidence, not a re-certification of the older release archives.
     `prepare_with_listener` (the hook runs after bind and before accept; TLS/
     ACME termination stays in the CLI) and the expanded
     `RouteTable`/`RouteContext`/`Response` API are implemented. Plugin
-    `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
-    configuration (mTLS, custom certificate sources) remain. `prepare_with_listener`
-    itself does not terminate TLS.
+    `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration
+    order, not PocketBase's priority tiers) and a caller-supplied TLS
+    configuration (mTLS, custom certificate sources) remain. Event-hook
+    `Hook`/`AsyncHook` priority ordering is implemented (priority ascending,
+    stable registration order). `prepare_with_listener` itself does not
+    terminate TLS.
   - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord` and the derive macro,
     public `RecordService` find/save/delete, the record hooks wired from the
     shared pipeline for HTTP
@@ -128,10 +132,13 @@ evidence, not a re-certification of the older release archives.
     hooks plus automatic-backup `on_backup_create` (ABI v3) are implemented.
     The plugin-ABI re-export and a transaction handle remain.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
-    (byte-identical fixtures), startup-applied compiled Rust migrations,
-    collection-delete reference pre-scan and truncate-via-cascade are
-    implemented. The two-phase CLI registry and a plugin template API remain;
-    `html/template` autoescaping is a deliberate limit.
+    (byte-identical fixtures), `TemplateKind::Html` text-context autoescaping
+    (Go-compatible `& < > " '` set; `Value::Html` verbatim), startup-applied
+    compiled Rust migrations, collection-delete reference pre-scan and
+    truncate-via-cascade are implemented. A plugin template API and full
+    `html/template` contextual escaping (attributes/JS/CSS/URL) remain; the
+    contextual analyzer is a deliberate limit. The CLI-command registry is
+    **N/A / not a PocketBase contract**.
 
   These do not change the RC verdict for the shipped surface, and no new
   release certification is claimed.

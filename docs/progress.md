@@ -2,6 +2,44 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — HTML text-context autoescaping landed
+
+- **Landed on master `a121979`:**
+  `TemplateKind::Html` now applies **text-context autoescaping**: every action
+  result is escaped with the existing Go-compatible `html.EscapeString` set
+  (`& < > " '`) unless the value is `Value::Html`. `Value::Html` (from `raw` or
+  the `html` builtin) is emitted verbatim; `html` now returns
+  `Value::Html(escaped)`, so it is escaped exactly once. `TemplateKind::Text`
+  is unchanged (verbatim interpolation).
+- **Still not implemented:** Go `html/template` contextual analysis for HTML
+  attributes, JavaScript, CSS and URL contexts. Values in those contexts need
+  explicit `js`/`urlquery`; `raw` is an explicit opt-out and must only wrap
+  trusted markup.
+- **Tests:** `ferrobase-template` lib **25** + rendering **28** + doctests;
+  workspace **2,051 passed / 0 failed / 9 ignored** at `a121979`; curated
+  oracle **537/537 exact**; clippy/fmt clean.
+- **Residuals closed:** event-hook `Hook`/`AsyncHook` priority ordering is
+  implemented and tested (`runs_in_priority_then_registration_order` in
+  `hooks.rs` and `async_hooks.rs`), so it is no longer remaining. `OnServe`
+  callbacks still run in registration order; that is part of the unlanded
+  plugin `on_serve` ABI, not the event-hook priority mechanism. The CLI registry
+  is **N/A / not a PocketBase contract**: v0.42.3 has no `OnConsole` or
+  CLI-command extension point, and Ferrobase's fixed clap CLI covers the
+  supported commands; no dynamic registry exists.
+- **Docs corrected:** the stale "no HTML autoescaping / `Html` is an intent
+  marker only" claims are replaced in the README, `PARITY_STATUS`,
+  `DOCS_PARITY`, `release-readiness`, `todo`, `REMAINING_ALIGNMENT`, RFC 0003
+  (status list) and RFC 0004 (status, limits, design and acceptance), plus the
+  website `rust-templates` / `rust-sending-emails` pages and the
+  console/overview status rows for the CLI N/A note.
+- **Remaining (unchanged otherwise):** plugin `RouteSpec`/`Plugin::on_serve`
+  Rust ABI plus the RFC 0002 caller-supplied TLS configuration
+  (mTLS/custom certificate sources), full `html/template` contextual escaping
+  (attributes/JS/CSS/URL), generic arbitrary-table model hooks, plugin-ABI
+  `Record`/`RecordService` re-export plus a transaction/batch handle, P0.3 real
+  vendor certification, P0.4 72-hour soak and the manual P0.2 GitHub upload. Do
+  not claim any of these.
+
 ## 2026-12-02 — TLS/HTTPS `OnServe` landed
 
 - **Landed on master `ace4964`:**
@@ -21,8 +59,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Plain HTTP:** unchanged, still `ServerBuilder::serve`.
 - **Tests:** `crates/ferrobase-api/tests/serve_lifecycle.rs` adds
   `prepare_with_listener_runs_tls_on_serve_and_returns_router` and now has
-  **7** tests. Current evidence: `cargo test --workspace` **2,048 passed / 0
-  failed / 9 ignored**; curated oracle **537/537 exact**; clippy/fmt clean.
+  **7** tests. Evidence at that commit: `cargo test --workspace` **2,048 passed
+  / 0 failed / 9 ignored**; curated oracle **537/537 exact**; clippy/fmt clean.
 - **Docs corrected:** the stale "TLS `OnServe` pending / the HTTPS path does not
   run `OnServe`" claims are replaced in the README, `PARITY_STATUS`,
   `DOCS_PARITY`, `release-readiness`, `todo`, `REMAINING_ALIGNMENT`, RFC 0002
@@ -34,11 +72,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   members, payload, extracted `--version`): `x86_64-unknown-linux-gnu`
   `89abf7c2…`, `aarch64-unknown-linux-gnu` `187d6742…`,
   `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin` `06dbc8e1…`.
-- **Remaining (unchanged otherwise):** plugin `RouteSpec`/`on_serve` ABI, CLI
-  registry, hook priority ordering, `html/template` autoescaping, generic
-  arbitrary-table model hooks, plugin-ABI record re-export/transaction,
-  P0.3/P0.4. TLS `OnServe` is no longer on the remaining list; a
-  caller-supplied TLS configuration (mTLS/custom certificate sources) still is.
+- **Remaining at that commit (superseded by the newer entry above):** plugin
+  `RouteSpec`/`on_serve` ABI, CLI registry, hook priority ordering,
+  `html/template` autoescaping, generic arbitrary-table model hooks,
+  plugin-ABI record re-export/transaction, P0.3/P0.4. TLS `OnServe` is no
+  longer on the remaining list; a caller-supplied TLS configuration
+  (mTLS/custom certificate sources) still is.
 
 ## 2026-12-02 — P0.2 re-verified after TLS OnServe
 
@@ -239,7 +278,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `ServeTls`, `ServeError`, `on_serve`, a listener factory and `bind_addr`; the
   plain HTTP CLI path uses `ServerBuilder::serve()`, while the HTTPS path kept
   its own TLS listener and **did not run `OnServe`** (`serve_lifecycle.rs`).
-  That HTTPS limitation was since closed by `ace4964` (see the top entry).
+  That HTTPS limitation was since closed by `ace4964` (see the TLS/HTTPS
+  `OnServe` entry above).
   `feat/router-api`: `RouteContext` json/form/query/multipart/path/auth helpers,
   `Response` json/text/bytes/redirect/sse/no_content, `RouteTable`
   any/method-set/`body_limit`/`layer` (tests in `server_router_api.rs`).

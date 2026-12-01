@@ -2,19 +2,21 @@
 <p class="lede">PocketBase exposes Go's template engine for extensions and
 emails. Ferrobase has a standalone Rust-native <code>text/template</code> subset
 in the <code>ferrobase-template</code> crate, and the fixed auth-mail HTML layout
-now renders through it with byte-identical output. Per-collection mail bodies
-are still plain placeholder substitution, and there is no general
+now renders through it with byte-identical output. <code>TemplateKind::Html</code>
+applies HTML text-context autoescaping; per-collection mail bodies are still
+plain placeholder substitution, and there is no general
 <code>App::render</code>.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template subset implemented; fixed mail layout integrated (RFC 0004).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template subset implemented; fixed mail layout integrated; HTML text-context autoescaping landed (RFC 0004).</strong>
 <code>TemplateRegistry</code>, <code>Renderer</code>, <code>Value</code>,
 <code>FuncMap</code> and the parser/renderer are tested as a library, and
-<code>crates/ferrobase-api/src/mail_templates.rs</code> now parses and renders
+<code>crates/ferrobase-api/src/mail_templates.rs</code> parses and renders
 PocketBase's fixed layout with <code>ferrobase-template</code>. Golden fixtures
-keep the rendered bytes identical. What remains: a per-collection template
-program and a general public render API are not exposed; collection bodies still
-use literal placeholders, and there is no <code>html/template</code> contextual
-autoescaping.</p></div></div>
+keep the rendered bytes identical. <code>TemplateKind::Html</code> escapes
+action results in the HTML text context; full <code>html/template</code>
+contextual analysis (attributes, JavaScript, CSS, URLs) is still not
+implemented. A per-collection template program and a general public render API
+are also not exposed; collection bodies still use literal placeholders.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>PocketBase's <code>tools/template</code> package wraps Go's
@@ -42,7 +44,7 @@ renders them with a <code>Value</code>.</p>
   <li><code>if</code>/<code>else if</code>/<code>else</code>, <code>range</code> and <code>with</code>;</li>
   <li><code>template</code>, <code>define</code> and <code>block</code>;</li>
   <li>dot, fields (<code>.A.B</code>), variables, pipelines and parenthesized calls;</li>
-  <li>built-ins <code>and or not eq ne lt le gt ge len index slice print printf println html js urlquery call</code>, plus the <code>raw</code> helper that marks HTML-safe output;</li>
+  <li>built-ins <code>and or not eq ne lt le gt ge len index slice print printf println html js urlquery call</code>, plus the <code>raw</code> helper that returns <code>Value::Html</code>; <code>html</code> escapes once and also returns <code>Value::Html</code>;</li>
   <li>deferred parse errors on the renderer, cached renderers, and parse/render/output size limits.</li>
 </ul>
 
@@ -56,6 +58,43 @@ let data = Value::Map(
     [(&quot;Name&quot;.to_owned(), Value::Str(&quot;Ada&quot;.into()))].into(),
 );
 assert_eq!(renderer.render(&amp;data).unwrap(), &quot;Hello Ada!&quot;);</code></pre>
+
+<h3 id="html-autoescaping">HTML text-context autoescaping</h3>
+<p><code>TemplateKind::Html</code> escapes every action result with the existing
+Go-compatible <code>html.EscapeString</code> set (<code>&amp;</code>,
+<code>&lt;</code>, <code>&gt;</code>, <code>&quot;</code>,
+<code>&#39;</code>), unless the value is <code>Value::Html</code>.
+<code>Value::Html</code> (from <code>raw</code> or the <code>html</code> builtin)
+is emitted verbatim; <code>html</code> returns <code>Value::Html(escaped)</code>,
+so it is escaped exactly once. <code>TemplateKind::Text</code> is unchanged and
+interpolates verbatim.</p>
+
+<pre><code>use ferrobase_template::{TemplateKind, TemplateRegistry, Value};
+
+let registry = TemplateRegistry::new();
+let renderer = registry.load_string_with_kind(
+    &quot;{{.Name}}|{{.Safe}}&quot;, TemplateKind::Html,
+);
+let data = Value::Map(
+    [
+        (&quot;Name&quot;.to_owned(), Value::Str(&quot;&lt;b&gt;Ada &amp; Bob&lt;/b&gt;&quot;.into())),
+        (
+            &quot;Safe&quot;.to_owned(),
+            Value::Html(&quot;&lt;em&gt;safe&lt;/em&gt;&quot;.into()),
+        ),
+    ]
+    .into(),
+);
+assert_eq!(
+    renderer.render(&amp;data).unwrap(),
+    &quot;&amp;lt;b&amp;gt;Ada &amp;amp; Bob&amp;lt;/b&amp;gt;|&lt;em&gt;safe&lt;/em&gt;&quot;,
+);</code></pre>
+
+<p><strong>Scope:</strong> this is text-context escaping only. Go's
+<code>html/template</code> also tracks attribute, JavaScript, CSS and URL
+contexts; Ferrobase does not analyze those, so use <code>js</code> and
+<code>urlquery</code> explicitly in such positions. <code>raw</code> is an
+explicit opt-out and must only wrap trusted markup.</p>
 
 <h3 id="mail">Mail layout integration</h3>
 <p>The auth-mail path in <code>crates/ferrobase-api/src/mail_templates.rs</code>
@@ -83,10 +122,12 @@ expect them to execute; only the layout is a template program.</p>
 
 <h2 id="limits">Deliberate differences from Go templates</h2>
 <ul>
-  <li><strong>No <code>html/template</code> contextual autoescaping.</strong>
-  <code>TemplateKind::Html</code> is an intent marker only and renders exactly
-  like text; add escaping deliberately and do not treat it as a security
-  boundary.</li>
+  <li><strong>No full <code>html/template</code> contextual autoescaping.</strong>
+  <code>TemplateKind::Html</code> implements HTML <em>text-context</em> escaping
+  (every action result is escaped with the Go-compatible set unless it is
+  <code>Value::Html</code>), but attribute, JavaScript, CSS and URL contexts are
+  not analyzed. Use <code>js</code>/<code>urlquery</code> explicitly there;
+  <code>raw</code> is an explicit opt-out and must only wrap trusted markup.</li>
   <li><strong>No methods, function values or Go method sets.</strong>
   <code>call</code> takes a function name from the function map, not a
   data-supplied callable.</li>
@@ -122,11 +163,14 @@ expect them to execute; only the layout is a template program.</p>
 <h2 id="planned">What remains</h2>
 <p>RFC 0004 tracks the remaining decisions: whether any general
 <code>App::render</code> API is exposed, whether collection bodies ever become
-template programs, and how an escaping contract would work if
-<code>html/template</code>-style autoescaping were ever added. None of those is
-landed today: the integrated surface is the fixed mail layout rendered by
-<code>ferrobase-template</code>, and there is no plugin template hook. Both the
-CLI command registry and a plugin template API are separate, larger surfaces. See
+template programs, and whether full <code>html/template</code> contextual
+escaping (attributes, JavaScript, CSS and URLs) is ever ported. Today the
+integrated surface is the fixed mail layout rendered by
+<code>ferrobase-template</code> plus the reusable HTML-kind renderer with
+text-context escaping; there is no plugin template hook and no contextual
+analyzer. A plugin template API is a separate, larger surface. The CLI-command
+registry is <strong>N/A / not a PocketBase contract</strong> (v0.42.3 has no
+<code>OnConsole</code>), so it is not remaining parity work. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>
 and <a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a> for the
 supported mailer path.</p>

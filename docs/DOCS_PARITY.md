@@ -72,8 +72,8 @@ compile-time Rust stack, so the page names are not identical.
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned; `App::send_mail` fires `on_mailer_send` |
 | Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response`; the HTTPS CLI path now uses `prepare_with_listener` so OnServe runs there after bind, while TLS/ACME termination stays in the CLI; plugin `RouteSpec` pending ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
-| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout now renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; no `html/template` autoescaping or general `App::render` ([RFC 0004](rfc/0004-extension-surfaces.md)) |
-| Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | Not implemented; fixed CLI today, two-phase command registry planned ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements HTML text-context autoescaping (Go-compatible `& < > " '`, `Value::Html` verbatim), while full `html/template` contextual escaping (attributes/JS/CSS/URL) and a general `App::render` remain unimplemented ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | **N/A — not a PocketBase contract**: v0.42.3 exposes no `OnConsole`/CLI-command extension point; Ferrobase's fixed clap CLI covers the supported commands. No dynamic registry exists ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned; realtime connect/subscribe/message hooks exposed |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned; file download/token hooks exposed |
 | Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
@@ -105,9 +105,11 @@ relevant page rather than hidden:
 - `rust-overview`: routing and record operations now have real embedder APIs
   (`ServerBuilder`, `RecordService`, ABI v3 hook kinds, mailer/file/realtime/
   auto-backup hooks); what remains without a plugin surface is the plugin
-  `RouteSpec`/`on_serve` ABI, the CLI registry and
+  `RouteSpec`/`on_serve` ABI, full `html/template` contextual escaping, and
   JS `$http`/JS types. The request-level record hooks have landed on the HTTP
-  path. The JS `$http` and types surfaces are not planned.
+  path; event-hook `Hook`/`AsyncHook` priority ordering is implemented; the
+  CLI-command registry is not a PocketBase contract. The JS `$http` and types
+  surfaces are not planned.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
   **does** apply the compiled Rust migration registry after bootstrap and before
   listening (one transaction per migration); `--automigrate` remains a no-op.
@@ -135,11 +137,13 @@ routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
 `RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
 (templates, CLI, migrations, data semantics). The host lifecycle, record
 service/hooks (HTTP + service), request-level record hooks, mailer/file/realtime
-hooks, auto-backup hook,
+hooks, auto-backup hook, HTML text-context autoescaping,
 template mail layout, startup migrations and delete/truncate semantics have
-landed; the plugin route ABI, hook priority
-ordering and CLI registry are still in progress and are not described as
-shipped behavior.
+landed; the plugin route ABI (OnServe callbacks still run in registration
+order) and full `html/template` contextual escaping are still in progress and
+are not described as shipped behavior. Event-hook `Hook`/`AsyncHook` priority
+ordering is implemented; the CLI-command registry is **N/A / not a PocketBase
+contract**.
 
 ## Maintenance
 

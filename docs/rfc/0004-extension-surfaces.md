@@ -1,10 +1,11 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
-- **Status:** Accepted design (2026-12-02); template mail layout, startup
-  migrations and data semantics implemented; CLI registry pending (updated
-  2026-12-02).
-- **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
-  `fad2245`); PocketBase v0.42.3.
+- **Status:** Accepted design (2026-12-02); template mail layout, HTML
+  text-context autoescaping, startup migrations and data semantics
+  implemented; full `html/template` contextual escaping not implemented; the
+  CLI-command registry is N/A / not a PocketBase contract (updated 2026-12-02).
+- **Baseline:** Ferrobase `feat/docs10` (from `master` `a121979`); PocketBase
+  v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -21,8 +22,16 @@
   (`layout_empty.html`, `layout_unicode.html`, `layout_html.html`,
   `layout_braces.html`, `layout_multiline.html`, plus `layout_source.html`) keep
   the output byte-identical to PocketBase. Per-collection subject/body remain
-  literal placeholder substitution and are inserted as raw HTML — there is
-  still no general `App::render` and no `html/template` autoescaping.
+  literal placeholder substitution and are inserted as raw HTML. There is still
+  no general `App::render`; `TemplateKind::Html` implements **text-context**
+  autoescaping only (see below), not full contextual analysis.
+- **Landed — HTML text-context autoescaping (`a121979`):**
+  `TemplateKind::Html` escapes every action result with the existing
+  Go-compatible `html.EscapeString` set (`& < > " '`) unless the value is
+  `Value::Html`. `Value::Html` (from `raw` or the `html` builtin) is emitted
+  verbatim; `html` returns `Value::Html(escaped)`, so it is escaped exactly
+  once. `TemplateKind::Text` keeps verbatim interpolation. `raw` is an explicit
+  opt-out and must only wrap trusted markup.
 - **Landed — migrations:** `serve` applies the compiled Rust migration registry
   after `App::bootstrap()` and before binding, via
   `crates/ferrobase-cli/src/migrations_startup.rs`; migrations are applied one
@@ -36,18 +45,26 @@
   pre-scan names the referencing collections (`Failed to delete collection
   probably due to existing reference in …`) and truncate deletes through the
   record delete/cascade path inside one transaction.
-- **Not landed:** the two-phase CLI command registry; any template API for
-  plugins; `html/template` contextual autoescaping. JavaScript migrations and
+- **Not landed:** full `html/template` contextual analysis (HTML attributes,
+  JavaScript, CSS and URL contexts); any template API for plugins. The
+  CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
+  no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
+  supported commands, and no dynamic registry exists. JavaScript migrations and
   the product boundaries below are unchanged.
 - **Evidence:** `crates/ferrobase-api/src/mail_templates.rs` (golden tests),
-  `crates/ferrobase-template/tests/rendering.rs`,
+  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 28 +
+  doctests, including `html_kind_escapes_actions_but_not_safe_html`,
+  `html_kind_html_builtin_is_not_double_escaped` and
+  `text_kind_keeps_verbatim_interpolation`),
   `crates/ferrobase-api/tests/collection_semantics.rs` (delete pre-scan,
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
   `explicit_js_migration_dir_names_the_flag_and_files`). After the hook merges,
   the integration branch reported **2,016 workspace tests passed / 0 failed /
   8 ignored**, and the request-hooks commit adds **9** tests. The docs5
-  worktree re-ran the suite at **2,026 passed / 0 failed / 8 ignored**. There is **no
+  worktree re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the
+  HTML text-context autoescaping commit `a121979` passes **2,051 / 0 / 9
+  ignored** with the curated oracle **537/537 exact**. There is **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
 
@@ -59,12 +76,16 @@ references are the current worktree.
 1. **Templates.** Per-collection email bodies are **not** Go templates; they
    are placeholder substitution. The fixed HTML layout is a small
    `text/template` program. Ferrobase executes it with a Rust-native
-   `text/template` subset, not `html/template` contextual autoescaping. The
+   `text/template` subset; `TemplateKind::Html` escapes action results in the
+   HTML text context, but there is no `html/template` contextual analyzer. The
    wire contract does not change.
 2. **CLI.** PocketBase v0.42.3 has no `OnConsole`; commands are added by
-   mutating `RootCmd` before `Execute`. Ferrobase uses a two-phase command
-   registry (collect, then build/validate/dispatch once). There is no dynamic
-   plugin ABI and no command added after dispatch.
+   mutating `RootCmd` before `Execute`. Because that is a Go/Cobra-specific
+   embedder surface rather than a supported PocketBase extension contract, the
+   CLI-command registry is **N/A / not a PocketBase contract**. The two-phase
+   registry below is a design-only option, not shipped parity; Ferrobase's fixed
+   clap CLI covers the supported commands. There is no dynamic plugin ABI and no
+   command added after dispatch.
 3. **Migrations.** `serve` applies the compiled Rust migration registry after
    bootstrap and before listening. JavaScript migrations stay rejected. The
    unsupported `--automigrate` / `migrate collections` / `history-sync`
@@ -120,6 +141,11 @@ Add a Rust-native `text/template` subset used only for the fixed mail layout:
   embedder use) `if`/`range`/`with`, pipelines and the documented built-ins;
 - `HTMLContent` is a distinct `RawHtml` value inserted verbatim; there is no
   contextual escaping and no `html/template` port;
+- `TemplateKind::Html` enables text-context autoescaping: action results are
+  escaped with the Go-compatible `html.EscapeString` set unless the value is
+  already `Value::Html`. `raw` and `html` yield `Value::Html`; `html` escapes
+  once, so the HTML kind does not escape it again. `TemplateKind::Text` keeps
+  verbatim interpolation;
 - the layout itself only needs `define`/`template`/field access; its source is
   fixed and compiled once (`OnceLock`), so a parse failure there is a
   programming error, not user input. It is not a startup-validated registry;
@@ -145,16 +171,31 @@ versioned extension surface.
   (`crates/ferrobase-api/src/mail_templates.rs`). There is no
   `unsupported_template_action_is_a_startup_error` test because the layout is
   not parsed from user input.
-- No new dependency; no `html/template`-style escaping code.
+- Text-context autoescaping evidence (`a121979`):
+  `html_kind_escapes_actions_but_not_safe_html`,
+  `html_kind_html_builtin_is_not_double_escaped` and
+  `text_kind_keeps_verbatim_interpolation`
+  (`crates/ferrobase-template/tests/rendering.rs`). No new dependency; the
+  escape set is the existing Go-compatible `html.EscapeString` one and there is
+  no contextual analyzer.
 
 ### Explicit limits
 
 - Not a general template engine for plugins.
 - No loops, conditionals, pipelines, functions or nested data traversal.
-- No context-sensitive escaping, no automatic URL/JS/CSS sanitization.
+- No context-sensitive escaping: HTML attributes, JavaScript, CSS and URL
+  contexts are not analyzed. Use `js`/`urlquery` explicitly there; `raw` is an
+  explicit opt-out for trusted markup.
 - The layout source is fixed; user input never becomes a template.
 
 ## 2. CLI command registry
+
+> **Status: N/A / not a PocketBase contract.** PocketBase v0.42.3 exposes no
+> `OnConsole` or other CLI-command extension point; mutating `RootCmd` is a
+> Go/Cobra embedder detail, not a supported extension contract. Ferrobase's
+> fixed clap CLI covers the supported commands and no dynamic registry exists.
+> The two-phase design below is therefore **design-only**, not a parity gap and
+> not shipped behavior.
 
 ### Evidence
 
@@ -174,7 +215,8 @@ Ferrobase currently has a static clap `Cli`/`Command` enum
 
 ### Decision
 
-Use a **two-phase registry**, not a dynamic ABI:
+If ever pursued as an optional extension (it is not required for parity), use a
+**two-phase registry**, not a dynamic ABI:
 
 **Phase A (during plugin registration, before parsing).** A plugin calls
 `registry.command(CommandSpec { … })`. `CommandSpec` is axum/clap-free and
@@ -215,6 +257,10 @@ No native dylib, WASM or subprocess loader is introduced. The registry is
 populated by compiled Rust code, exactly like `Plugin::register`.
 
 ### Acceptance
+
+> Design-only; none of these tests exists because the registry is not shipped
+> and is not a parity requirement. The fixed CLI's own help/dispatch tests are
+> the shipped coverage.
 
 - `ferrobase --help` and `ferrobase <cmd> --help` output stays stable for the
   built-ins.
@@ -437,18 +483,23 @@ work and must not be re-opened as unexplained failures:
   failed** (3 ignored); after the record/mailer/file/realtime/auto-backup hook
   merges, the integration branch reported **2,016 passed / 0 failed / 8
   ignored**, and the request-hooks commit adds **9** tests. The docs5 worktree
-  re-ran the suite at **2,026 passed / 0 failed / 8 ignored**.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail
-  (reported at the request-hooks commit; not re-run here).
+  re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the HTML
+  text-context autoescaping commit `a121979` passes **2,051 / 0 / 9 ignored**.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
+  `a121979`; also reported at the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
-  (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering,
-  delete pre-scan (`collection_semantics.rs` reference messages) and truncate
-  cascade/rollback (`truncate_pages_cascades_children_files_and_realtime`,
-  `truncate_required_reference_rolls_back_everything`). The CLI
-  `migrate` tests cover the shared registry, but **serve-startup migration
+  (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering
+  (lib 25 + rendering 28 + doctests, including the HTML text-context
+  autoescaping tests), delete pre-scan (`collection_semantics.rs` reference
+  messages) and truncate cascade/rollback
+  (`truncate_pages_cascades_children_files_and_realtime`,
+  `truncate_required_reference_rolls_back_everything`). The CLI `migrate` tests
+  cover the shared registry, but **serve-startup migration
   ordering has no dedicated test**.
-- Still open: the two-phase CLI registry (no tests yet) and
-  `html/template`-style escaping (deliberately out of scope).
+- Still open: full `html/template` contextual escaping
+  (attributes/JS/CSS/URL; deliberately out of scope) and a plugin template API.
+  The CLI-command registry is **N/A / not a PocketBase contract**, so it is not
+  on the remaining list.
 - `git diff --check` clean; docs and site content only in this pass.

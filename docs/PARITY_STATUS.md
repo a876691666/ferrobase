@@ -51,8 +51,11 @@ Landed pieces and remaining work per RFC:
   listener, calls `prepare_with_listener` (so `OnServe` runs after bind and
   before accept with `ServeTls` metadata) and hands the prepared router plus
   listener to `serve_tls`, which still owns TLS/ACME termination. The plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
-  configuration (mTLS, custom certificate sources) remain.
+  `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order
+  rather than PocketBase's priority tiers) and a caller-supplied TLS
+  configuration (mTLS, custom certificate sources) remain. Event-hook
+  `Hook`/`AsyncHook` priority ordering is implemented (priority ascending,
+  stable registration order).
 - [RFC 0003](rfc/0003-record-service-and-proxy.md) — the authoritative
   `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
   `RecordService` find/save/delete facade and the record hooks (ABI v3) are
@@ -64,10 +67,13 @@ Landed pieces and remaining work per RFC:
   multipart HTTP on create and update; metadata-only staged files return `400`.
   The ABI re-export and a transaction handle remain.
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
-  through `ferrobase-template`, startup-applied Rust migrations, the
-  collection-delete reference pre-scan and truncate-via-cascade are
-  implemented. The two-phase CLI registry and `html/template` autoescaping
-  remain (the latter is a deliberate limit, not planned parity).
+  through `ferrobase-template`, `TemplateKind::Html` text-context autoescaping
+  (Go-compatible `& < > " '` set; `Value::Html` verbatim), startup-applied Rust
+  migrations, the collection-delete reference pre-scan and truncate-via-cascade
+  are implemented. Full `html/template` contextual analysis (attributes/JS/CSS/
+  URL) remains a deliberate limit, not planned parity. The CLI-command registry
+  is **N/A / not a PocketBase contract** (v0.42.3 has no `OnConsole`); the fixed
+  clap CLI covers the supported commands and no dynamic registry exists.
 
 Product boundaries (JS runtime/migrations, Go plugin ABI, self-update, Windows,
 hosted demo) and accepted non-byte-alignable residuals are listed in
@@ -84,7 +90,8 @@ curated oracle was reported **537/537 exact** at that commit. The docs5 worktree
 re-run passed **2,026 / 0 / 8 ignored**, and the master tree before the
 staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
 `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS `OnServe` commit
-`ace4964` passes **2,048 / 0 / 9 ignored** with the oracle at **537/537
+`ace4964` passed **2,048 / 0 / 9 ignored**. The HTML text-context autoescaping
+commit `a121979` passes **2,051 / 0 / 9 ignored** with the oracle at **537/537
 exact**.
 
 | Gate | Command | Recorded result |
@@ -93,8 +100,9 @@ exact**.
 | Workspace tests (integration report) | `cargo test --workspace` on `integration/pb-core-alignment` | **2,016 passed / 0 failed / 8 ignored** — reported by the integration run after the hook merges; the request-hooks commit adds 9 tests |
 | Workspace tests (docs5 re-run) | `cargo test --workspace` in `feat/docs5` | **2,026 passed / 0 failed / 8 ignored** — re-run in that worktree (88 test targets), including the nine request-hook tests |
 | Workspace tests (staged uploads) | `cargo test --workspace` at `6e6c39c` | **2,047 passed / 0 failed / 9 ignored** — includes the 13 `record_service.rs` tests (create/update staged uploads) |
-| Workspace tests (current) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the TLS `OnServe` commit `ace4964`; also reported at the request-hooks commit |
+| Workspace tests (TLS `OnServe`) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
+| Workspace tests (current) | `cargo test --workspace` at `a121979` | **2,051 passed / 0 failed / 9 ignored** — adds HTML text-context autoescaping; `ferrobase-template` lib 25 + rendering 28 + doctests |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
 | Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5c` | 4/4 targets PASS at `58ff5f6` (checksum, members, payload, extracted `--version`); health/dashboard smoke is historical — [release-archives.md](release-archives.md) |

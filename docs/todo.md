@@ -1,7 +1,7 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs8` (from `master` `ace4964`)
+**HEAD at this pass:** `feat/docs10` (from `master` `a121979`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are rebuilt and verified at `58ff5f6`
 (P0.2), the
@@ -18,11 +18,14 @@ record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
-layout, startup migrations, delete/truncate semantics and the record-pipeline
-model hooks (`OnModel*`, records only). It is **not finished**: collection
-model hooks, the CLI registry, the plugin route ABI, hook priority ordering and
-`html/template` autoescaping remain. See
-the P2 section; do not read this page as a completion claim.
+layout, HTML text-context autoescaping, startup migrations, delete/truncate
+semantics and the record-pipeline model hooks (`OnModel*`, records only). It is
+**not finished**: generic model hooks for arbitrary tables, the plugin route
+ABI and full `html/template` contextual escaping remain. Event-hook
+`Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
+**N/A / not a PocketBase contract**
+(v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
+commands). See the P2 section; do not read this page as a completion claim.
 
 Related evidence:
 
@@ -44,15 +47,16 @@ integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
 the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
 ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
 the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
-commit `ace4964` passes **2,048 / 0 / 9** with the oracle at **537/537
+commit `ace4964` passed 2,048 / 0 / 9, and the HTML text-context autoescaping
+commit `a121979` passes **2,051 / 0 / 9** with the oracle at **537/537
 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `ace4964` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `a121979` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,048 passing / 0 failed / 9 ignored** at `ace4964`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047 |
+| Workspace tests | **2,051 passing / 0 failed / 9 ignored** at `a121979`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -252,25 +256,28 @@ is tracked work, not a product boundary:
   `prepare_with_listener` (the hook runs after the TLS listener is bound and
   before accept; the CLI still owns TLS/ACME termination), and the expanded
   `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
-  configuration (mTLS, custom certificate sources).
+  `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order)
+  and a caller-supplied TLS configuration (mTLS, custom certificate sources).
+  Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
-  startup-applied compiled Rust migrations (per-migration
-  `transaction_immediate`, JS still rejected), collection-delete reference
-  pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
-  plugin template API; `html/template` autoescaping is a deliberate limit.
+  `TemplateKind::Html` text-context autoescaping (Go-compatible `& < > " '`
+  set; `Value::Html` verbatim), startup-applied compiled Rust migrations
+  (per-migration `transaction_immediate`, JS still rejected), collection-delete
+  reference pre-scan and truncate-via-cascade. Remaining: a plugin template API
+  and full `html/template` contextual escaping (attributes/JS/CSS/URL), which
+  stays a deliberate limit. The CLI-command registry is **N/A / not a
+  PocketBase contract**.
 - **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots cover
-  records and collection writes), the plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering and the CLI
-  command registry.
+  records and collection writes) and the plugin `RouteSpec`/`on_serve` ABI.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
 commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
-`OnServe` commit `ace4964` passes **2,048 / 0 / 9 ignored** with the curated
-oracle at **537/537 exact**.
+`OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
+text-context autoescaping commit `a121979` passes **2,051 / 0 / 9 ignored** with
+the curated oracle at **537/537 exact**.
 
 ---
 

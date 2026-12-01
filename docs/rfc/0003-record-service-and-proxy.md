@@ -70,11 +70,12 @@
   `bool`, `i64`, `f64`, `Vec<String>`, `serde_json::Value`,
   `chrono::DateTime<Utc>` and `Option` of those. There is no reflection and no
   schema inference.
-- **Not landed:** a public transaction/batch handle, an ABI-v3 re-export of
+- **Not landed:** a public transaction/batch handle and an ABI-v3 re-export of
   `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
-  frozen plugin surface still re-exports only dbx plus the event kinds) and
-  hook priority ordering. The record-pipeline model hooks (`OnModel*`) are
-  wired and tested; custom data is still not persisted.
+  frozen plugin surface still re-exports only dbx plus the event kinds).
+  Event-hook `Hook`/`AsyncHook` priority ordering is implemented. The
+  record-pipeline model hooks (`OnModel*`) are wired and tested; custom data is
+  still not persisted.
 - **Evidence:** `crates/ferrobase-api/tests/record_hooks.rs` (eight tests:
   HTTP before/success/error ordering, validation/rule failure, `RecordService`
   parity, collection tagging, and hook-error semantics),
@@ -304,8 +305,9 @@ a service operation so truncate and collection delete share it (RFC 0004).
   `RecordService` calls.
 - **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
   through `ferrobase-plugin-api` (a plugin still cannot call the service
-  through the frozen ABI), a public transaction/batch handle and hook priority
-  ordering. Staged file uploads in `save` landed (see the status note).
+  through the frozen ABI) and a public transaction/batch handle. Event-hook
+  `Hook`/`AsyncHook` priority ordering is implemented. Staged file uploads in
+  `save` landed (see the status note).
 
 ### 6. Staged extraction
 
