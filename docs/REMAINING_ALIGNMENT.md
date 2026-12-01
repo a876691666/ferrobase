@@ -18,19 +18,24 @@
 > lifecycle / plugin bridge and the template / CLI / migration / data-semantics
 > decisions are recorded in [RFC 0002](rfc/0002-core-server-lifecycle.md),
 > [RFC 0003](rfc/0003-record-service-and-proxy.md) and
-> [RFC 0004](rfc/0004-extension-surfaces.md). Those RFCs are **designs only**:
-> implementation is planned / in progress, not complete. The 1,790 / 537 gates
-> below are unchanged and still apply to every stage.
+> [RFC 0004](rfc/0004-extension-surfaces.md). Foundations from those RFCs have
+> landed (record model/proxy, `RecordService`, route table, template subset,
+> collection-reference/truncate semantics); the remaining staged work is
+> planned / in progress, not complete. The 1,790 / 537 gates below are unchanged
+> and still apply to every stage.
 
 ## Scope rule
 
 Included: every observable, runtime, performance, verification or
 non-intentional architecture gap, plus the approved core-alignment work:
 
-- **W22/W23** — public plugin record pipeline and dynamic record proxy
-  (planned / in progress, RFC 0003).
-- Router/lifecycle/plugin route bridge (RFC 0002) and
-  templates/CLI/migrations/data semantics (RFC 0004), planned.
+- **W22/W23** — public Rust record pipeline (`RecordService`) and dynamic
+  Rust-native record proxy; foundation implemented, remaining stages in
+  progress (RFC 0003).
+- Router/lifecycle/plugin route bridge (RFC 0002): route-table foundation
+  implemented, lifecycle/plugin bridge in progress; templates/CLI/migrations/data
+  semantics (RFC 0004): template subset and data semantics implemented, mail
+  integration and CLI registry in progress.
 
 Excluded as **product boundaries** (not bugs, not work items unless the
 product changes):
@@ -164,8 +169,8 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** 🚧 planned (RFC 0003) | Public plugin record pipeline (`app.Save` equivalent) is **not implemented**. Prior non-goal classification is superseded (2026-12-02): the approved design exposes `RecordService` to compiled Rust plugins after the W23 stages, so validation/rules/files/realtime run through the same path as HTTP. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
-| **W23** 🚧 in progress / planned (RFC 0003) | No authoritative `Record` model or dynamic proxy today: core builds `serde_json::Map` in `ferrobase-api` (`row_to_record`) and `HookKind` still has only Bootstrap/Terminate. Approved 2026-12-02: new `ferrobase-record` model + Rust-native projection (no Go reflection) + `RecordProxy`, then `RecordService`. **W23 is in scope** and overrides the prior non-goal. Design accepted; implementation not started. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and 1,790 tests; no reflection; HTTP byte-identical. | — |
+| **W22** 🚧 foundation implemented / in progress (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Remaining for the plugin-facing W22 surface: re-export through the frozen plugin ABI (v3), public record hooks, staged uploads and a transaction handle. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
+| **W23** 🚧 foundation implemented / in progress (RFC 0003) | `ferrobase-record` now owns the authoritative `Record` (`RecordData`, typed accessors, original snapshot, expand, staged-file metadata) plus the Rust-native `RecordProxy` trait and `ProxyRecord` wrapper. There is no Go reflection and no `interface{}` dispatch. `RecordService` saves hydrate through the same pipeline; `find_by_id` bypasses `viewRule` like Go. Remaining: derive macro, record hooks/ABI v3, staged uploads, broader read-path migration. **W23 is in scope** and overrides the prior non-goal. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and 1,790 tests; no reflection; HTTP byte-identical. | — |
 | **W24** ✅ closed | **Closed 2026-12-01 (`w24-sql-work`, `w20b-mime-work`).** Record/cascade skeletons render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. `view_query.rs` now renders the view sample through `Query::sample_subquery`, the single file-field probe through `SelectQuery`, and the multi-value `INNER JOIN json_each` probe through `ListQuery`/`Join::inner` with `json_each_source`; trusted identifiers stay quoted and filenames/limits are bound. **Residual:** intentional `RawExpr` wrappers for filter/resolver fragments and test/seed helpers, by design. | Every site represented by a dbx expression/helper; no value interpolation; focused tests pin rendered SQL/params and SQLite error text is unchanged. | — |
 
 
@@ -199,13 +204,20 @@ with 3,148 text cases the combined corpus replays 9,390/9,390 exact, including
 the OLE2 mutated-CDF regressions. W24's only residual is intentional `RawExpr`
 wrappers and test helpers.
 
-**W22/W23 are not closed and are no longer non-goals.** The approved design
-([RFC 0003](rfc/0003-record-service-and-proxy.md)) moves the authoritative
-`Record` model, dynamic proxy and public `RecordService` into scope. The
-implementation is planned / in progress; no part of RFC 0002/0003/0004 has
-landed as of this page. Do not cite W22/W23 as product boundaries.
+**W22/W23 are not closed and are no longer non-goals.** Foundations have
+landed: `ferrobase-record` owns the authoritative `Record` plus the Rust-native
+`RecordProxy`/`ProxyRecord`, the public `RecordService` find/save/delete facade
+runs over the shared HTTP pipeline, and the `ServerBuilder`/`RouteTable`,
+template-subset, collection-reference and truncate-via-cascade work is present
+([RFC 0002](rfc/0002-core-server-lifecycle.md),
+[RFC 0003](rfc/0003-record-service-and-proxy.md),
+[RFC 0004](rfc/0004-extension-surfaces.md)). Still open: plugin
+`RouteSpec`/`ServeEvent`/`OnServe`, mail-template integration, the two-phase CLI
+registry, record hooks/ABI v3 and staged uploads. Do not claim the staged work
+is complete, and do not cite W22/W23 as product boundaries.
 
-Final gates on the merged tree (`44507eb`): **1,790 passed / 0 failed**;
+Final gates were recorded for the earlier merged tree (`44507eb`), not re-run
+for the implementation commits on this branch: **1,790 passed / 0 failed**;
 **537 differential cases, 537 exact + 0 tracked xfail, 0 failed**; clippy
 `--workspace --all-targets -D warnings` clean; `cargo fmt --all -- --check`
 clean; `npm run site:build` 40 HTML pages OK. Release archives are 4/4 PASS
@@ -215,17 +227,19 @@ clean; `npm run site:build` 40 HTML pages OK. Release archives are 4/4 PASS
 
 ## Suggested order
 
-W1–W21 and W24–W26 are closed. The following work is open (designs accepted,
-implementation not started unless noted):
+W1–W21 and W24–W26 are closed. The following work is open (foundations landed
+where noted; remaining stages in progress):
 
-1. **W23** — `ferrobase-record` stages 1–4 (model, read path, write path,
-   `RecordService`); keep 537/537 and 1,790 green at every stage.
-2. **W22** — public plugin record pipeline on top of W23 stage 4/5; ABI v3
-   record hooks.
-3. **RFC 0002** — ServerBuilder/RouteTable/OnServe plugin routes, explicit
-   `RouteAuth`, Arc/shutdown fix.
-4. **RFC 0004** — template subset, CLI two-phase registry, startup
-   migrations, collection-delete pre-scan and truncate cascade.
+1. **W23** — `ferrobase-record` model, proxy and `RecordService` are implemented;
+   finish the derive/read-path breadth, staged uploads and record hooks; keep
+   537/537 and 1,790 green at every stage.
+2. **W22** — public plugin record pipeline on top of the `RecordService`
+   foundation; ABI v3 re-export and record hooks.
+3. **RFC 0002** — `ServerBuilder`/`RouteTable` foundation is implemented; the
+   plugin `RouteSpec`/`OnServe` lifecycle, explicit `RouteAuth` wiring and
+   Arc/shutdown lifecycle remain.
+4. **RFC 0004** — template subset and collection-delete/truncate semantics are
+   implemented; mail integration and the CLI two-phase registry remain.
 5. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
 6. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
 7. **P0.1** — clean-CI Docker build and image-digest record.
@@ -240,6 +254,7 @@ Every remaining non-intentional row in
 W7; SQL/view/import/dry-run/settings-test → W10–W14 (OAuth2/MFA → W8–W9,
 closed); rate limit/OTP/
 cron → W15–W17; backup → W18; realtime → W19; MIME → W20; ACME → W21;
-record/plugin API → W22–W23 (planned / in progress); internal SQL → W24.
+record/plugin API → W22–W23 (foundation implemented / in progress); internal
+SQL → W24.
 Router/lifecycle → RFC 0002; templates/CLI/migrations/data semantics →
 RFC 0004. The product boundaries and accepted residuals are listed at the top.

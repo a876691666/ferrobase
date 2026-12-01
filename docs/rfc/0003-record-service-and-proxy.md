@@ -1,12 +1,28 @@
 # RFC 0003 — An authoritative Record model, RecordService and the W23 proxy
 
-- **Status:** Accepted design (2026-12-02); implementation not started.
+- **Status:** Accepted design (2026-12-02); foundation implemented, staged work
+  in progress (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md) W22/W23,
   [`../PARITY_STATUS.md`](../PARITY_STATUS.md).
-- **Scope:** design only. No code changes; no claim that the pipeline exists.
+- **Scope:** design record plus an implementation status note. The design text
+  below is unchanged; it is not a completion claim.
+
+## Implementation status (2026-12-02)
+
+- **Landed:** `ferrobase-record` with `Record`, `RecordData`, typed accessors,
+  `RecordProxy` and `ProxyRecord` (Rust-native, no Go reflection). The public
+  `RecordService` in `ferrobase-api` implements `find_by_id`,
+  `find_by_id_with_expand`, `save` and `delete` over the shared HTTP pipeline;
+  `save_proxy_record`/`delete_proxy_record` are the proxy helpers.
+- **Not landed:** a `RecordProxy` derive macro, staged-file support in `save`,
+  public record hooks/`HookKind` variants, the ABI-v3 re-export and a
+  transaction/batch handle. Record lifecycle/hooks remain in progress.
+- **Evidence:** `crates/ferrobase-api/tests/record_service.rs`,
+  `crates/ferrobase-record/src/tests.rs` and the crate unit tests. No new
+  differential rerun is claimed by this note.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
 

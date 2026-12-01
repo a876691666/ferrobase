@@ -201,25 +201,30 @@ examples clearly use the upstream package — met.
 
 ---
 
-## P2 — core alignment (in scope, planned)
+## P2 — core alignment (in scope; foundations landed, staged work in progress)
 
-Designs accepted 2026-12-02; implementation has not started. These are tracked
-work, not product boundaries:
+Designs accepted 2026-12-02; implementation foundations have landed and the
+remaining stages are in progress. These are tracked work, not product
+boundaries:
 
-- **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — authoritative
-  `ferrobase-record` model, Rust-native projection (no Go reflection), dynamic
-  `RecordProxy`, then `RecordService`.
-- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — public plugin
-  record pipeline on top of W23; ABI v3 record hooks.
+- **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — `ferrobase-record`
+  authoritative `Record`, Rust-native projection (no Go reflection) and
+  `ProxyRecord` are implemented; a derive macro, record hooks and staged uploads
+  remain.
+- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — public
+  `RecordService` find/save/delete over the shared pipeline is implemented in
+  `ferrobase-api`; plugin-ABI v3 re-export, record hooks and transaction/batch
+  work remain.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** —
-  `ServerBuilder`/`RouteTable`/`OnServe`, axum-free plugin `RouteSpec`,
-  explicit `RouteAuth`, Arc/shutdown fix.
-- **[RFC 0004](rfc/0004-extension-surfaces.md)** — Rust-native mail-layout
-  `text/template` subset, two-phase CLI registry, `serve` startup migrations,
-  collection-delete reference pre-scan, truncate via record delete/cascade.
+  `ServerBuilder`/`RouteTable`/explicit `RouteAuth` are implemented; the
+  axum-free plugin `RouteSpec`, `ServeEvent`/`OnServe` lifecycle and CLI
+  adoption remain.
+- **[RFC 0004](rfc/0004-extension-surfaces.md)** — the Rust `text/template`
+  subset, collection-delete reference pre-scan and truncate-via-cascade are
+  implemented; mail-layout integration and the two-phase CLI registry remain.
 
 The 1,790 workspace tests / 537 differential cases gate still applies to every
-stage.
+stage; no new differential run is claimed for the implementation commits.
 
 ---
 

@@ -2,6 +2,32 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — core-alignment foundations landed; W22/W23 in progress
+
+- Implementation landed on `integration/pb-core-alignment`:
+  `ferrobase-record` with the authoritative `Record`, `RecordProxy` and
+  `ProxyRecord` (`5bb2dbd`); a standalone Rust `text/template` subset
+  (`c54d254`); embedder `ServerBuilder`/`RouteTable` custom routes
+  (`a25b7bb`); collection-delete reference pre-scan and truncate via the
+  record delete/cascade path (`687916b`); and the public `RecordService`
+  find/save/delete facade over the shared record pipeline (`8d84702`).
+- **W23 remains Rust-native, not Go reflection.** `ProxyRecord`/`RecordProxy`
+  use explicit Rust traits and schema-checked field access. The stable
+  plugin ABI is still v2 (lifecycle hooks only: `Bootstrap`, `BootstrapClear`,
+  `Terminate`); re-exporting the
+  record types and record hooks is ABI-v3 work.
+- **Still in progress, not complete:** plugin `RouteSpec`/`ServeEvent`
+  (`OnServe`) and CLI lifecycle adoption (RFC 0002); mail-template
+  integration and the two-phase CLI registry (RFC 0004); record hooks,
+  staged file uploads and the public proxy/derive surface (RFC 0003).
+- Website pages updated: record proxy, record operations, routing, templates,
+  console, overview and extension/hook limits now state foundation /
+  in-progress status with RFC links instead of "unsupported" or non-goal
+  wording. `npm run site:build` writes 40 HTML pages and the link/anchor check
+  passes.
+- This entry does not claim a new differential run, a 537-case change or
+  release certification. The established gates remain the acceptance bar.
+
 ## 2026-12-02 — core-alignment designs accepted; W22/W23 rescoped
 
 - Docs-only change on `feat/core-docs`. Added

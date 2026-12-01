@@ -89,13 +89,16 @@ run.
 - **Product boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
   no Go plugin ABI, no browser auto-open in the installer, no Windows service
   integration, no hosted demo/clustering.
-- **Planned core alignment (not a boundary):** the public record pipeline and
-  dynamic record proxy (W22/W23) are now in scope per
-  [RFC 0003](rfc/0003-record-service-and-proxy.md); the router/lifecycle
-  ([RFC 0002](rfc/0002-core-server-lifecycle.md)) and
-  template/CLI/migration/data-semantics work
-  ([RFC 0004](rfc/0004-extension-surfaces.md)) are designed but not
-  implemented. They do not change the RC verdict for the shipped surface.
+- **Core alignment in progress (not a boundary):** the public `Record` model,
+  Rust-native proxy and `RecordService` find/save/delete foundation (W22/W23)
+  have landed per [RFC 0003](rfc/0003-record-service-and-proxy.md); the
+  route-table foundation is present and the plugin
+  `RouteSpec`/`OnServe` lifecycle is in progress
+  ([RFC 0002](rfc/0002-core-server-lifecycle.md)); the template subset and
+  collection-delete/truncate semantics are present while mail integration and
+  the CLI registry remain ([RFC 0004](rfc/0004-extension-surfaces.md)). These
+  do not change the RC verdict for the shipped surface, and no new release
+  certification is claimed.
 
 ## To reach GA
 

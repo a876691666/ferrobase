@@ -1,18 +1,15 @@
 <h1>Rust Record operations</h1>
 <p class="lede">PocketBase's Go API exposes record models and
-<code>app.Save</code>/<code>FindRecordById</code>. Ferrobase has no public
-record model or save pipeline; record logic lives in the REST layer. It does
-expose a typed <code>dbx</code> query/Model API for plugins that only need to
-read or write rows.</p>
+<code>app.Save</code>/<code>FindRecordById</code>. Ferrobase now has an
+authoritative <code>ferrobase_record::Record</code> and a public
+<code>RecordService</code> for find/save/delete, backed by the same pipeline as
+the REST endpoints. The frozen plugin ABI does not re-export them yet.</p>
 
-<p><strong>Current status: partially supported.</strong> A plugin can query
-rows through <code>ferrobase_plugin_api::dbx</code> (typed
-<code>Model</code>, <code>ModelQuery</code>, <code>Builder</code> and bound
-parameters), but there is still no public <code>Record</code> type, no
-<code>App::save_record</code>, no <code>App::find_record_by_id</code> and no
-public validation/rule/file/realtime pipeline for record writes. The record
-endpoints in <code>ferrobase-api</code> own that logic, and their internal
-helpers are <code>pub(crate)</code>.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: foundation implemented / in progress (W22/W23, RFC 0003).</strong>
+<code>RecordService::{find_by_id, find_by_id_with_expand, save, delete}</code>
+is public in <code>ferrobase-api</code> and tested. Remaining gaps: the stable
+plugin-ABI re-export, record hooks, staged file uploads and transaction
+handles. This is not a shipped plugin API yet.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>A Go extension works with <code>*core.Record</code> and the app methods
@@ -23,42 +20,71 @@ rules and the record hooks, and updates the record's id/timestamps. This is the
 supported way to write a record from a hook without reimplementing the write
 pipeline.</p>
 
-<h2 id="ferrobase">What Ferrobase does instead</h2>
-<p><code>crates/ferrobase-api/src/records.rs</code> contains the full create,
-update, delete, list and auth-record flows, including validation, API rules,
-file handling, expand and realtime notifications. Those functions are not
-exported as a public record API. A plugin that needs a record has three
-imperfect options:</p>
+<h2 id="ferrobase">What Ferrobase provides</h2>
+<p><code>crates/ferrobase-record/</code> owns the authoritative record model:
+collection-backed schema fields, custom data, expand, the original snapshot,
+staged files and deterministic JSON. <code>crates/ferrobase-api/src/record_service.rs</code>
+adds the public facade and deliberately reuses the existing HTTP pipeline
+instead of reimplementing it:</p>
 <ul>
-  <li><strong>Call the REST API</strong> with a superuser or record token. This
-  preserves validation, rules, files and hooks, but requires an HTTP round trip
-  and a token, and cannot participate in the current transaction.</li>
-  <li><strong>Use <code>app.db()</code> directly</strong> with SQL. This is
-  fast and transactional, but bypasses validation, API rules, file storage,
-  timestamps, realtime and hooks. Use it only for maintenance where you have
-  reproduced those invariants yourself.</li>
-  <li><strong>Use the typed dbx query layer</strong> from
-  <a href="/ferrobase/docs/rust-database/">Database</a> and
-  <a href="/ferrobase/docs/rust-overview/">Overview</a>. The stable plugin
-  subset is <code>ferrobase_plugin_api::dbx</code>: <code>Builder</code>,
-  <code>SelectQuery</code>, <code>Model</code>/<code>ModelQuery</code>,
-  expressions, DDL and bound <code>Params</code>. It gives typed reads and
-  direct row writes, but not the <code>app.Save</code> pipeline; do not mistake
-  one for the other.</li>
+  <li><strong>Create</strong> through <code>create_record_internal</code>, the same path internal/OAuth2 creates use.</li>
+  <li><strong>Update</strong> through the factored HTTP update core, so the collection rule, field preparation, validation, token-key rotation and realtime broadcast are identical.</li>
+  <li><strong>Delete</strong> through the factored HTTP delete core, including the relation cascade, lock retry and realtime effects.</li>
+  <li><strong>Read</strong> with <code>find_by_id</code> (raw point read, Go <code>FindRecordById</code> semantics) or <code>find_by_id_with_expand</code> for an explicit expand specification.</li>
 </ul>
 
-<h2 id="hooks">Hooks are not a substitute</h2>
-<p>The public <code>HookKind</code> now exposes only
-<code>Bootstrap</code> and <code>Terminate</code>. The previously declared
-record variants (<code>RecordCreate</code>, <code>RecordUpdate</code>,
-<code>RecordDelete</code>, <code>RecordsListQuery</code>) were never wired, so
-they were removed in ABI version 2 rather than left as silent no-ops.
-<code>pb_hooks</code>/JavaScript record interception is not emulated; see
-<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</p>
+<pre><code>use ferrobase_api::record_service::RecordAppExt;
+use ferrobase_record::Record;
 
-<h2 id="planned">What would need to change</h2>
-<p>Exposing <code>app.Save</code> would mean extracting the record model and
-the create/update/delete pipeline from <code>ferrobase-api</code> into a public
-API, defining validation/rule/file/realtime ordering, and making the
-transaction boundary explicit. That remains a separate design decision; the
-dbx query/model/DDL layer is the supported direct-row API today.</p>
+let mut record = Record::new(collection);
+record.set(&quot;title&quot;, &quot;Hello&quot;);
+let outcome = app.record_service().save(&amp;mut record, None).await?;
+assert!(outcome.created);
+assert!(!record.id().is_empty());
+
+let found = app.record_service().find_by_id(&amp;collection, record.id()).await?;
+app.record_service().delete(&amp;found.expect(&quot;saved record&quot;), None).await?;</code></pre>
+
+<p>The record proxy sits on the same model; see
+<a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a> for a
+<code>ProxyRecord</code> example and the exact field/expand semantics.</p>
+
+<h2 id="rules">Rules, errors and visibility</h2>
+<p><code>save</code> and <code>delete</code> enforce
+<code>createRule</code>/<code>updateRule</code>/<code>deleteRule</code> exactly
+like the HTTP handlers: a <code>nil</code> rule means superusers only and
+<code>""</code> is public. Pass the request's <code>AuthContext</code> as the
+actor to evaluate <code>{:auth.*}</code>; there is no HTTP request, so
+<code>@request.*</code> resolves to its default context. Errors use
+<code>ApiError</code>, which reproduces PocketBase's
+<code>status</code>/<code>message</code>/<code>data</code> envelope.
+<code>find_by_id</code> bypasses <code>viewRule</code>; use HTTP when a read
+must be rule-scoped.</p>
+
+<h2 id="limits">Remaining limits</h2>
+<ul>
+  <li><strong>Not in the frozen ABI.</strong> <code>ferrobase-plugin-api</code>
+  still exposes only the lifecycle hooks (<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>) and the dbx
+  subset. Re-exporting the record types and service is the ABI-v3 stage;
+  plugins that depend only on the stable ABI keep using dbx or HTTP.</li>
+  <li><strong>Staged uploads are rejected.</strong> <code>save</code> returns
+  <code>400</code> for a record with staged files because the record model does
+  not carry upload bytes yet; multipart records still go through the HTTP API.</li>
+  <li><strong>No record hooks yet.</strong> The service runs the pipeline, but
+  public <code>OnRecord*</code> payloads are not exposed. Do not port
+  <code>pb_hooks</code> record interception onto this API.</li>
+  <li><strong>Single-record operations.</strong> There is no public transaction
+  handle or batch API; each call owns its pipeline transaction. Use
+  <code>app.db()</code> only for maintenance where you reproduce validation,
+  rules, timestamps, files and realtime yourself.</li>
+  <li><strong>Custom data is not persisted.</strong> <code>save</code> uses
+  <code>Record::json</code>, which omits the custom (unknown field) map.</li>
+</ul>
+
+<h2 id="planned">What remains</h2>
+<p>RFC 0003 tracks the staged path: record hooks and their ordering, ABI v3
+re-export, staged-file support, and a transaction/batch surface. The HTTP
+contract stays the invariant at every stage. See
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003 — RecordService and the W23 proxy</a>
+and <a href="/ferrobase/docs/rust-database/">Database</a> for the direct-row
+dbx API.</p>

@@ -1,13 +1,29 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
-- **Status:** Accepted design (2026-12-02); implementation not started.
+- **Status:** Accepted design (2026-12-02); foundations implemented, remaining
+  integration in progress (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
   [`../PARITY_STATUS.md`](../PARITY_STATUS.md),
   [`../DOCS_PARITY.md`](../DOCS_PARITY.md).
-- **Scope:** design only. No code changes; no implementation claim.
+- **Scope:** design record plus an implementation status note. This RFC is not a
+  completion claim.
+
+## Implementation status (2026-12-02)
+
+- **Landed:** the Rust `text/template` subset crate (`ferrobase-template`, with
+  registry/renderer/tests); the collection-delete relation reference pre-scan
+  with named references; truncate via the record delete/cascade path inside one
+  transaction. Coverage lives in `crates/ferrobase-template/tests/rendering.rs`,
+  `crates/ferrobase-core/src/collections.rs` and
+  `crates/ferrobase-api/src/cascade.rs`.
+- **Not landed:** wiring the template subset into the fixed mail layout/auth
+  mails (`mail_templates.rs` still does literal placeholder substitution), the
+  two-phase CLI command registry, and the `serve` startup-migration/CLI wiring.
+  JavaScript migrations stay rejected and the product boundaries below are
+  unchanged.
 
 PocketBase references are `path:line` in the v0.42.3 tree. Ferrobase
 references are the current worktree.

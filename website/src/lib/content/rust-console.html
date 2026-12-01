@@ -1,32 +1,34 @@
 <h1>Rust Console commands</h1>
-<p class="lede">PocketBase extensions can add cobra commands to the CLI.
-Ferrobase's command set is fixed at compile time and plugins cannot register a
-subcommand.</p>
+<p class="lede">PocketBase extensions can add commands to the CLI before it
+executes. Ferrobase's command set is still fixed at compile time; a two-phase
+command registry is planned under RFC 0004, not shipped.</p>
 
-<p><strong>Current status: unsupported.</strong> There is no
-<code>App::root_cmd</code>, no command registry and no <code>OnConsole</code>
-equivalent. The <code>ferrobase</code> binary parses a fixed clap command tree:
-<code>serve</code>, <code>superuser</code>, <code>migrate</code>, and an
-<code>update</code> stub that intentionally refuses to run.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: planned / in progress (RFC 0004); not implemented.</strong>
+There is no <code>App::root_cmd</code>, no command registry and no
+<code>OnConsole</code> hook. The <code>ferrobase</code> binary parses a fixed
+clap tree: <code>serve</code>, <code>superuser</code>, <code>migrate</code> and
+an <code>update</code> stub that intentionally refuses to run. A plugin cannot
+add a subcommand today.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
-<p>PocketBase exposes <code>app.RootCmd</code> (a cobra command) and an
-<code>OnConsole</code> hook. An extension can add commands, flags and
-subcommands that run before or after <code>serve</code>, reuse the app's
-configuration and database, and print through the same logger. This is how
-maintenance tools, importers and one-off admin commands are usually shipped
-with a PocketBase binary.</p>
+<p>PocketBase v0.42.3 does not have a separate <code>OnConsole</code> hook in
+the current API: extensions mutate <code>app.RootCmd</code> (a cobra command)
+before <code>Execute</code>, adding commands, flags and subcommands. Those
+commands run before or after <code>serve</code>, reuse the app's configuration
+and database, and print through the same logger. This is how maintenance tools,
+importers and one-off admin commands are usually shipped with a PocketBase
+binary.</p>
 
-<h2 id="ferrobase">What Ferrobase does instead</h2>
+<h2 id="ferrobase">What Ferrobase does today</h2>
 <p>The CLI lives in <code>crates/ferrobase-cli/src/main.rs</code>. It builds the
 command tree with <code>clap</code> and dispatches to fixed handlers. The
 <code>Plugin</code> trait is registered by <code>serve</code>; it has no access
 to the clap tree and cannot add a command. A plugin can expose a Rust function,
 but the shipped binary will not have a subcommand that calls it.</p>
 
-<p>This is separate from the older <code>migrate</code> limitation: migration
-files are compiled Rust, and JS/TS migrations are rejected. There is no
-"console" fallback that evaluates arbitrary commands.</p>
+<p>This is separate from the <code>migrate</code> limitation: migration files
+are compiled Rust, and JS/TS migrations are rejected. There is no "console"
+fallback that evaluates arbitrary commands.</p>
 
 <h2 id="alternatives">Alternatives today</h2>
 <ul>
@@ -44,9 +46,11 @@ files are compiled Rust, and JS/TS migrations are rejected. There is no
   not a plugin API.</li>
 </ul>
 
-<h2 id="planned">What would need to change</h2>
-<p>A command registry would need a stable command descriptor, access to
-configuration/bootstrap, consistent exit codes and logging, and a rule for
-which commands may run while <code>serve</code> is active. It is not part of
-the dbx/runtime alignment spec; treat custom commands as a separate product
-decision, not a missing flag.</p>
+<h2 id="planned">Planned registry direction</h2>
+<p>RFC 0004 proposes a two-phase registry: plugins collect command descriptors,
+then the CLI builds, validates and dispatches the tree once. The design has to
+settle a stable descriptor, access to configuration/bootstrap, consistent exit
+codes and logging, duplicate/flag validation, and which commands may run while
+<code>serve</code> is active. It deliberately keeps the compile-time boundary:
+no dynamic plugin ABI and no command added after dispatch. See
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>.</p>

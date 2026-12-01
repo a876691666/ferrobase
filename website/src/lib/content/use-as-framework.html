@@ -57,13 +57,13 @@ typed equivalent of PocketBase's collection-scoped hooks. The first error stops
 the chain, matching the ordering semantics of PocketBase's <code>e.Next()</code>
 while making the chain explicit.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
-<code>ABI_VERSION</code> is <code>1</code> and is bumped only for breaking
-changes to the expression type or hook payloads. Its non-exhaustive
-<code>HookKind</code> enum declares <code>Bootstrap</code>,
-<code>Terminate</code>, <code>RecordCreate</code>, <code>RecordUpdate</code>,
-<code>RecordDelete</code> and <code>RecordsListQuery</code>. Only the first two
-are wired into <code>AppHooks</code> today; the record and query variants document
-the intended surface and do not fire yet.</p>
+<code>ABI_VERSION</code> is <code>2</code> and is bumped for breaking changes
+to the expression type or hook payloads. Its non-exhaustive
+<code>HookKind</code> enum declares only <code>Bootstrap</code>,
+<code>BootstrapClear</code> and <code>Terminate</code>. The never-wired record/query variants were removed in
+ABI v2; record hooks and the <code>RecordService</code> re-export are planned
+for ABI v3 under
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="mapping">PocketBase concepts mapped to Rust</h2>
 <div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods, 88 hooks)</td><td>Grouped <code>App</code> accessors and a small typed hook set</td></tr><tr><td><code>e.Next()</code> handler chain</td><td>Ordered handlers, priority ascending, first error stops</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> trait</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
 <h2 id="app-api">App API at a glance</h2>
@@ -78,10 +78,15 @@ handler can hold an <code>Arc</code> without locking the request path.
       <code>pb_migrations/*.js</code> are rejected, not interpreted.</li>
   <li>No dynamic, native or WASM plugin loading. The boundary is prepared for a
       future out-of-process host, not enabled.</li>
-  <li>Plugins cannot add HTTP routes yet; API routes are fixed to the
-      PocketBase contract.</li>
-  <li>Only the bootstrap and terminate hooks are wired. Record, query, mail,
-      backup and realtime hook kinds are not exposed.</li>
+  <li>The <code>Plugin</code> trait cannot register HTTP routes, middleware or
+      route groups. Embedders that build their own binary can add custom routes
+      with <code>ServerBuilder</code>/<code>RouteTable</code>; the plugin-facing
+      <code>RouteSpec</code> and <code>OnServe</code> lifecycle are in progress
+      under <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
+  <li>Only the bootstrap, bootstrap-clear and terminate hooks are wired. Record, query, mail,
+      backup and realtime hook kinds are not exposed. The public
+      <code>RecordService</code> exists in <code>ferrobase-api</code>, but it is
+      not re-exported through the frozen plugin ABI yet.</li>
   <li>Migrations are compile-time functions. <code>migrate create</code> writes a
       stub, but it stays inert until registered in the CLI and rebuilt;
       <code>migrate down</code> can only revert migrations the binary knows.</li>

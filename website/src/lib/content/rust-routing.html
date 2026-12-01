@@ -1,13 +1,17 @@
 <h1>Rust Routing</h1>
 <p class="lede">PocketBase lets a Go extension add HTTP routes to the same
-server. Ferrobase has no plugin route registry yet; this page records the gap
-and the supported alternatives.</p>
+server through <code>OnServe</code>. Ferrobase now has an embedder-facing
+<code>ServerBuilder</code>/<code>RouteTable</code> foundation that merges custom
+routes into the built-in router; the plugin-facing route bridge and lifecycle
+hook are in progress.</p>
 
-<p><strong>Current status: unsupported.</strong> A compiled Rust
-<code>Plugin</code> cannot register a route, middleware or route group. The
-router is built inside <code>ferrobase-api</code> from the fixed PocketBase
-route table; plugin registration happens before bootstrap and only has access
-to <code>App</code> state, not to the axum <code>Router</code>.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: route-table foundation implemented; lifecycle in progress (RFC 0002).</strong>
+Custom routes are available to code that builds its own binary with
+<code>ferrobase_api::server::ServerBuilder</code>. A compiled
+<code>Plugin</code> still cannot register a route, and
+<code>OnServe</code>/<code>ServeEvent</code>, the axum-free plugin
+<code>RouteSpec</code> and CLI lifecycle adoption are not complete. Do not treat
+custom routes as a shipped plugin API.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>In a Go extension, <code>OnServe</code> receives a
@@ -19,21 +23,70 @@ return JSON with <code>e.JSON</code>. Middleware runs in registration order and
 can short-circuit by not calling <code>e.Next()</code>. Routes share the
 server's TLS, CORS, body-limit, rate-limit and request-log stack.</p>
 
-<h2 id="ferrobase">What Ferrobase does instead</h2>
-<p>The axum router is assembled in <code>crates/ferrobase-api/src/router.rs</code>
-and mounted by the CLI. There is no public <code>App::route</code>,
-<code>App::router</code> or <code>OnServe</code> hook. The
-<code>Plugin</code> trait exposes <code>name()</code> and <code>register()</code>
-only; its current doc comment mentions adding routes, but no such method
-exists. Treat that comment as stale, not as an API.</p>
-
-<p>This is a deliberate scope boundary, not a hidden switch: the route table is
-part of the PocketBase compatibility surface, and arbitrary plugin routes would
-need their own collision, authentication and middleware rules before they could
-be exposed safely.</p>
-
-<h2 id="alternatives">Alternatives today</h2>
+<h2 id="ferrobase">What Ferrobase implements today</h2>
+<p><code>crates/ferrobase-api/src/server/</code> exposes
+<code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteGroup</code>,
+<code>MethodSet</code>, <code>RouteAuth</code>, <code>RouteContext</code>,
+<code>RouteManifest</code> and typed <code>BuildError</code> values. The builder
+starts from the exact built-in router and merges the custom table before the
+global CORS, security-header, auth, rate-limit and body-limit layers run.
+Behaviour locked down by the integration tests:</p>
 <ul>
+  <li><code>get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>/<code>head</code>/<code>options</code>, nested <code>group</code> prefixes and <code>mount</code> of a sub-table;</li>
+  <li>explicit <code>RouteAuth::None</code>, <code>Record</code> or <code>Superuser</code> policy per route, and <code>RouteContext</code> access to method, path, path parameters and the authenticated actor;</li>
+  <li>typed failures for duplicate <code>method + path</code>, wildcard-name mismatches, reserved built-in paths and duplicate fallbacks — a malformed table never panics the router;</li>
+  <li>custom routes receive the same global layers as built-in routes, an unsupported method falls through to PocketBase's <code>404</code> envelope, and a custom fallback keeps the lowest priority.</li>
+</ul>
+
+<p>The existing <code>router()</code> and <code>router_with_request_log()</code>
+functions remain shims for every caller that does not ask for custom routes, so
+the CLI and the differential suite keep their previous behaviour.</p>
+
+<pre><code>use std::sync::Arc;
+
+use ferrobase_api::server::{Response, RouteAuth, RouteContext, ServerBuilder};
+
+async fn ping() -&gt; &amp;&#x27;static str {
+    &quot;pong&quot;
+}
+
+async fn whoami(context: RouteContext) -&gt; Response {
+    Response::json(serde_json::json!({ &quot;id&quot;: context.path_param(&quot;id&quot;) }))
+}
+
+let mut builder = ServerBuilder::new(Arc::new(app));
+builder.route_table().get(&quot;/custom/ping&quot;, ping);
+builder
+    .route_table()
+    .get(&quot;/custom/whoami/{id}&quot;, whoami)
+    .with_auth(RouteAuth::Record);
+let router = builder.build().expect(&quot;route table validates&quot;);</code></pre>
+
+<h2 id="not-yet">What is not available yet</h2>
+<ul>
+  <li><strong>Plugin route registration.</strong> The <code>Plugin</code> trait
+  is still <code>name()</code> + <code>register(&amp;mut App)</code>; it has no
+  access to the axum <code>Router</code> or the route table. A plugin cannot add
+  a route, middleware or route group.</li>
+  <li><strong><code>OnServe</code> and <code>ServeEvent</code>.</strong> There is
+  no lifecycle hook that runs after bind and before serve, so there is no
+  PocketBase-style <code>e.Router</code> or <code>e.Next()</code>. The designed
+  order is bootstrap → compiled migrations → bind → OnServe → freeze → serve →
+  terminate; the trigger and listener/TLS adoption are still to land.</li>
+  <li><strong>Plugin <code>RouteSpec</code>.</strong> The axum-free route
+  descriptor in <code>ferrobase-plugin-api</code> does not exist yet. Embedders
+  therefore depend on <code>ferrobase-api</code> (and axum handler types), which
+  a plugin crate should not do.</li>
+  <li><strong>Runtime registration and per-request hooks.</strong> The table is
+  frozen at build time: no hot reload, no middleware registration from a plugin
+  and no route-level hook surface.</li>
+</ul>
+
+<h2 id="alternatives">Using custom routes today</h2>
+<ul>
+  <li><strong>Build your own binary with <code>ServerBuilder</code>.</strong>
+  This is the implemented path: register routes against the full built-in
+  middleware stack and ship the binary. You own the upgrade and merge burden.</li>
   <li><strong>Separate Rust service:</strong> run a small axum service next to
   Ferrobase and put both behind a reverse proxy. It can share the SQLite file
   only if it respects Ferrobase's writer and migrations; usually it should call
@@ -41,19 +94,17 @@ be exposed safely.</p>
   <li><strong>Reverse-proxy route:</strong> terminate a custom path in nginx,
   Caddy or Traefik and forward it to the separate service. This keeps the
   Ferrobase binary untouched and its compatibility tests meaningful.</li>
-  <li><strong>Fork the router:</strong> add the route in
-  <code>ferrobase-api</code> and ship a custom binary. This is supported as a
-  source change, not as a plugin API; you own the merge burden.</li>
   <li><strong>Call the existing API:</strong> if the goal is only to expose
   record operations, the REST API already provides them. Do not add a route
   that duplicates validation or bypasses API rules.</li>
 </ul>
 
-<h2 id="planned">What would need to change</h2>
-<p>A real plugin route API needs, at minimum: a route registry on
-<code>App</code>, a stable middleware ordering contract, collision detection
-with the built-in table, a way to declare auth requirements, and tests that a
-plugin route receives the same CORS/body-limit/request-log treatment as a
-built-in route. None of that is scheduled in the current dbx/runtime alignment
-spec; see <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the
-supported surface.</p>
+<h2 id="planned">What remains for the plugin surface</h2>
+<p>RFC 0002 tracks the remaining work: the axum-free <code>RouteSpec</code>,
+the <code>ServeEvent</code>/<code>OnServe</code> trigger with stable ordering,
+moving the built-in routes onto the same table, CLI adoption of the lifecycle,
+and tests that a plugin route gets the same auth, CORS, body-limit and
+request-log treatment as a built-in route. See
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
+and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported
+surface.</p>

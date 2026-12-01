@@ -1,13 +1,26 @@
 # RFC 0002 — Core server lifecycle, route table and plugin route bridge
 
-- **Status:** Accepted design (2026-12-02); implementation not started.
+- **Status:** Accepted design (2026-12-02); route-table foundation implemented,
+  lifecycle/plugin bridge in progress (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
   [`../PARITY_STATUS.md`](../PARITY_STATUS.md).
-- **Scope:** design only. This RFC changes no code and makes no compatibility
-  claim beyond the gates listed at the end.
+- **Scope:** design record plus an implementation status note. This RFC is not a
+  completion claim; the gates below still apply.
+
+## Implementation status (2026-12-02)
+
+- **Landed:** `ferrobase-api::server` exposes `ServerBuilder`, `RouteTable`,
+  `RouteGroup`, `MethodSet`, `RouteAuth`, `RouteContext`, `RouteManifest` and
+  typed `BuildError`; custom routes merge before the global layers and the
+  legacy `router()` shims are unchanged. Coverage is in
+  `crates/ferrobase-api/tests/server_builder.rs`.
+- **Not landed:** the axum-free plugin `RouteSpec`, `ServeEvent` and the
+  `OnServe` trigger, the bind → OnServe → freeze lifecycle, listener/TLS
+  adoption and the CLI wiring. A compiled `Plugin` still cannot register a
+  route.
 
 PocketBase file references are `path:line` in the v0.42.3 tree used for the
 audit (`CHANGELOG.md` starts at `## v0.42.3`). Ferrobase references are the

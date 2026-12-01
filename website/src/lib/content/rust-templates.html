@@ -1,12 +1,15 @@
 <h1>Rust Templates</h1>
-<p class="lede">PocketBase exposes a Go template engine for extensions and
-emails. Ferrobase renders its built-in mail layout in Rust and does not expose a
-general template API.</p>
+<p class="lede">PocketBase exposes Go's template engine for extensions and
+emails. Ferrobase now has a standalone Rust-native <code>text/template</code>
+subset in the <code>ferrobase-template</code> crate; the auth-mail integration
+is still in progress, and there is no general <code>App::render</code> API.</p>
 
-<p><strong>Current status: unsupported.</strong> There is no
-<code>App::render</code>, no template registry, no custom function map and no
-way for a plugin to register a named template. The only templating Ferrobase
-does is the fixed auth-email layout with placeholder substitution.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template-subset foundation implemented; mail integration in progress (RFC 0004).</strong>
+<code>TemplateRegistry</code>, <code>Renderer</code>, <code>Value</code>,
+<code>FuncMap</code> and the parser/renderer exist and are tested as a library.
+They are not wired into the auth-mail pipeline yet, and a plugin cannot register
+a template with the server. The supported mail path still uses literal
+placeholder substitution, not Go template syntax.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>PocketBase's <code>tools/template</code> package wraps Go's
@@ -17,42 +20,83 @@ as <code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>,
 <code>{OTP}</code> and <code>{RECORD:field}</code>, wrapped in the built-in
 layout. The dashboard can edit those templates per collection.</p>
 
-<h2 id="ferrobase">What Ferrobase does instead</h2>
-<p><code>crates/ferrobase-api/src/mail_templates.rs</code> holds the layout HTML
-and performs literal placeholder replacement in Rust. It reproduces the
-built-in PocketBase mail output for the documented placeholders, but it is not
-a template engine: there are no conditionals, loops, includes, escaping modes
-or user-defined functions. The settings API can change the template text; it
-cannot introduce new template syntax.</p>
-
-<p>For non-mail rendering, a plugin is ordinary Rust: use <code>format!</code>,
-<code>include_str!</code> plus a small replacement pass, or a Rust template
-crate compiled into the plugin. That output is a string your code owns; it is
-not registered with Ferrobase and does not participate in the auth-mail
-pipeline.</p>
-
-<h2 id="alternatives">Alternatives today</h2>
+<h2 id="implemented">What Ferrobase implements</h2>
+<p><code>crates/ferrobase-template/</code> is a focused, standalone subset of
+Go's <code>text/template</code>. It has no global registry, no JavaScript
+runtime and no dependency on <code>ferrobase-core</code>; an application owns a
+<code>TemplateRegistry</code>, adds functions, loads reusable renderers and
+renders them with a <code>Value</code>.</p>
 <ul>
+  <li>literal text, actions and <code>{{/* comments */}}</code>, with <code>{{- ... -}}</code> trim markers;</li>
+  <li><code>if</code>/<code>else if</code>/<code>else</code>, <code>range</code> and <code>with</code>;</li>
+  <li><code>template</code>, <code>define</code> and <code>block</code>;</li>
+  <li>dot, fields (<code>.A.B</code>), variables, pipelines and parenthesized calls;</li>
+  <li>built-ins <code>and or not eq ne lt le gt ge len index slice print printf println html js urlquery call</code>, plus the <code>raw</code> helper that marks HTML-safe output;</li>
+  <li>deferred parse errors on the renderer, cached renderers, and parse/render/output size limits.</li>
+</ul>
+
+<pre><code>use ferrobase_template::{TemplateRegistry, Value};
+
+let mut registry = TemplateRegistry::new();
+let renderer = registry.load_string(
+    &quot;Hello {{if .Name}}{{.Name}}{{else}}guest{{end}}!&quot;,
+);
+let data = Value::Map(
+    [(&quot;Name&quot;.to_owned(), Value::Str(&quot;Ada&quot;.into()))].into(),
+);
+assert_eq!(renderer.render(&amp;data).unwrap(), &quot;Hello Ada!&quot;);</code></pre>
+
+<p><strong>Mail integration is in progress.</strong> Auth-mail rendering still
+goes through <code>crates/ferrobase-api/src/mail_templates.rs</code>, which
+performs literal placeholder replacement in Rust and wraps the result in the
+fixed PocketBase layout. The template crate is a foundation for replacing the
+fixed layout program; it is not yet the engine behind
+<code>/api/settings/test/email</code> or the collection auth mails. Do not put
+Go template actions in the dashboard template fields and expect them to
+execute.</p>
+
+<h2 id="limits">Deliberate differences from Go templates</h2>
+<ul>
+  <li><strong>No <code>html/template</code> contextual autoescaping.</strong>
+  <code>TemplateKind::Html</code> is an intent marker only and renders exactly
+  like text; add escaping deliberately and do not treat it as a security
+  boundary.</li>
+  <li><strong>No methods, function values or Go method sets.</strong>
+  <code>call</code> takes a function name from the function map, not a
+  data-supplied callable.</li>
+  <li><strong>No <code>break</code>/<code>continue</code></strong> and no
+  <code>{{else with}}</code>/<code>{{else range}}</code>.</li>
+  <li><strong>No structs, pointers or channels;</strong> numeric values are
+  <code>i64</code>/<code>f64</code>. A missing map key is a render error, not a
+  zero value, because the <code>missingkey</code> option is not implemented.</li>
+  <li><strong><code>printf</code> is bounded</strong> to
+  <code>%s %d %v %q %t %f</code> and <code>%0Nd</code> width; unknown verbs
+  render Go-style <code>%!verb(...)</code> markers.</li>
+</ul>
+
+<h2 id="alternatives">Using templates today</h2>
+<ul>
+  <li><strong>Use <code>ferrobase-template</code> directly.</strong> Code built
+  in this workspace can depend on the crate and render its own strings; the
+  output is yours and is not registered with the server or the mail pipeline.</li>
   <li><strong>Compile-time templates:</strong> <code>include_str!</code> an HTML
   file and replace a known set of placeholders. This is deterministic and needs
   no runtime dependency, but it is not user-editable.</li>
-  <li><strong>Rust template crate:</strong> use a library such as
-  <code>askama</code> or <code>minijinja</code> inside your plugin. You own the
-  escaping and the data model; Ferrobase does not sanitize it for you.</li>
+  <li><strong>A Rust template crate:</strong> use <code>askama</code> or
+  <code>minijinja</code> inside your plugin if you need a larger feature set.
+  You own the escaping and the data model.</li>
   <li><strong>Custom mailer:</strong> override the mailer through
   <code>App::set_mailer_override</code> and send your own HTML. This bypasses
   the built-in auth-mail templates, so you must reproduce the token/OTP
   placeholders yourself.</li>
-  <li><strong>External renderer:</strong> render in a separate service and
-  store the resulting HTML. Do not make Ferrobase fetch a template at request
-  time unless you add caching and failure handling.</li>
 </ul>
 
-<h2 id="planned">What would need to change</h2>
-<p>A public template API would need a sandboxed engine, a function allow-list,
-escaping rules that match Go's <code>html/template</code>, a per-collection
-template registry, and a migration path for existing user templates. That is a
-larger security surface than the mail placeholder subset and is not scheduled
-in the current alignment spec. See
-<a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a> for the
+<h2 id="planned">What remains</h2>
+<p>RFC 0004 tracks the remaining steps: execute the fixed mail layout through
+the template subset, keep placeholder substitution byte-identical, prove the
+unsupported-action/startup-error cases, and decide whether any general render
+API is exposed. A per-collection template registry and an escaping contract
+would be a larger, separately approved surface. See
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>
+and <a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a> for the
 supported mailer path.</p>

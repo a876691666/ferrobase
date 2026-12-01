@@ -72,7 +72,8 @@ app.hooks().on_bootstrap.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;<
 <p>Untagged handlers always participate, which makes them suitable for
 mandatory work, while tagged handlers stay reusable per scope.</p>
 <p><strong>Record hooks are not exposed.</strong> The public
-<code>HookKind</code> contains only <code>Bootstrap</code> and
+<code>HookKind</code> contains only the lifecycle kinds
+<code>Bootstrap</code>, <code>BootstrapClear</code> and
 <code>Terminate</code>; the never-wired record/list variants were removed in
 plugin ABI version 2. Ferrobase does not emulate <code>pb_hooks</code> or
 JavaScript record interception. Use the Rust dbx/API layer directly for
@@ -80,9 +81,10 @@ record-side logic.</p>
 <h2 id="apphooks">AppHooks</h2>
 <pre><code>pub struct AppHooks {
     pub on_bootstrap: Hook&lt;BootstrapEvent&gt;,
+    pub on_bootstrap_clear: Hook&lt;BootstrapEvent&gt;,
     pub on_terminate: Hook&lt;TerminateEvent&gt;,
 }</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Hook</th><th>Payload</th><th>Triggered by</th><th>When</th></tr></thead><tbody><tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td><code>App::bootstrap</code></td><td>After schema, settings, cron jobs and plugin registration</td></tr><tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td><code>App::shutdown</code></td><td>After the cron ticker stops, before the database handle is dropped</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Hook</th><th>Payload</th><th>Triggered by</th><th>When</th></tr></thead><tbody><tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td><code>App::bootstrap</code></td><td>After schema, settings, cron jobs and plugin registration</td></tr><tr><td><code>on_bootstrap_clear</code></td><td><code>BootstrapEvent</code></td><td><code>App::clear_bootstrap</code>, graceful shutdown, or re-bootstrap</td><td>When the current bootstrap state is released; not fired on an exit without a terminate sequence</td></tr><tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td><code>App::shutdown</code></td><td>After the cron ticker stops, before the database handle is dropped</td></tr></tbody></table></div>
 <h2 id="payloads">Event payloads</h2>
 <pre><code>// ferrobase_core::app
 pub struct BootstrapEvent {
@@ -142,8 +144,8 @@ catch panics: a panicking handler unwinds through <code>bootstrap</code> or
 explicit <code>Err</code> values.</p>
 <h2 id="limits">Unsupported PocketBase hook surface</h2>
 <ul>
-  <li><strong>Record hooks:</strong> <code>HookKind::RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code> and <code>RecordsListQuery</code> are declared in <code>ferrobase-plugin-api</code>, but no payload types, <code>AppHooks</code> fields or trigger sites exist. They cannot be bound.</li>
-  <li><strong>Request hooks:</strong> no <code>OnServe</code>, no per-request handler, no route registration, no middleware hook.</li>
+  <li><strong>Record hooks:</strong> the record/query variants were removed in ABI v2 and are not in <code>HookKind</code> today. There are no public payload types, <code>AppHooks</code> fields or trigger sites for record interception; the authoritative record service exists, but exposing hooks it can actually fire is ABI-v3 work (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>).</li>
+  <li><strong>Request hooks:</strong> no <code>OnServe</code> hook, no per-request handler and no middleware hook. Embedders can add routes at construction time with <code>ServerBuilder</code>/<code>RouteTable</code> (plugin <code>RouteSpec</code>/<code>OnServe</code> in progress, <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>); this is not a hook surface.</li>
   <li><strong>System hooks:</strong> no settings-reload, mailer, realtime-connect, cron or collection-save hook.</li>
   <li><strong>Async handlers:</strong> no async <code>Fn</code> variant and no timeout; a blocking handler blocks bootstrap or shutdown.</li>
   <li><strong>Registry operations:</strong> no unbind, no once-only binding, no named priority constants, no tag registry.</li>
