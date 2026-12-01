@@ -6,6 +6,7 @@
 - **Decision record:** [`docs/adr/0006-dbx-query-layer.md`](../adr/0006-dbx-query-layer.md).
 - **Design detail:** [`docs/rfc/0001-dbx-layer.md`](../rfc/0001-dbx-layer.md).
 - **Audit evidence:** [`docs/audit/low-level-alignment.md`](../audit/low-level-alignment.md).
+- **Migration inventory:** [`docs/audit/dbx-migration-inventory.md`](../audit/dbx-migration-inventory.md).
 - **Ticket tracker:** [`docs/tickets/dbx-runtime-alignment/README.md`](../tickets/dbx-runtime-alignment/README.md).
 
 ## Problem
@@ -94,14 +95,16 @@ Public surface:
 | **T03** | `DualBuilder` read/write routing, transaction-scope override, `with_context`, busy/timeout mapping | T02 |
 | **T04** | `Model` trait, `#[derive(Model)]`, `ModelQuery`, row scanning | T02 |
 | **T05** | DDL/schema helpers (`create_table`, columns, keys, indexes) | T01 |
-| **T06** | Move core record/collection paths to the builder; keep filter boundary; `EXPLAIN QUERY PLAN` review | T03, T04, T05 |
+| **T06a** | Move record API paths to the builder; filter boundary; query-plan review | T03, T04, T05 |
+| **T06b** | Move collection API paths to the builder/DDL helpers | T03, T04, T05, T06c |
+| **T06c** | Move schema-sync DDL to the builder/DDL helpers | T05 |
 | **T07** | Freeze public subset, re-export from `ferrobase-plugin-api`, examples and API docs | T03, T04, T05 |
 
 ## Workstream B — runtime gaps
 
 | Ticket | Scope | Blocked by |
 |---|---|---|
-| **T08** | Wire record hooks (`RecordCreate/Update/Delete`, list query) or remove the variants; add hook tests | T06, T07 |
+| **T08** | Wire record hooks (`RecordCreate/Update/Delete`, list query) or remove the variants; add hook tests | T06a, T07 |
 | **T09** | Add `.notify/` watcher and settings/collections reload; test cross-process CLI change | — |
 | **T10** | SQLite profile: 10 s busy timeout, queryTimeout deadline, busy retry, 120/20 pool, `journal_size_limit`, `cache_size`, `_defensive` | — |
 | **T11** | MIME parity: align signature database/selection so stored `Content-Type` matches PB for the supported formats | — |

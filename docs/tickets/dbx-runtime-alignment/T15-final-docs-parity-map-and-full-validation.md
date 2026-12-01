@@ -22,7 +22,12 @@ After the code and pages land, update the docs so they describe reality, not the
 
 ## Tests
 
-- Full validation command set.
+- `cargo fmt --all --check`
+- `cargo test --workspace`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `npm run site:build` (includes the 40-page link/anchor check)
+- Relevant compat suites (`npm run compat:...` if the Go oracle is available)
+- `git diff --check`
 
 ## Files
 

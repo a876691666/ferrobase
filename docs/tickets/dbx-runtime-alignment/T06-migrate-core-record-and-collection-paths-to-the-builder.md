@@ -1,10 +1,12 @@
 # T06 — Migrate core record and collection paths to the builder
 
-- **Status:** todo
+- **Status:** split into T06a/T06b/T06c
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
 ## Context
+
+This umbrella ticket is split into [T06a](T06a-migrate-record-api-paths-to-dbx.md) (records API), [T06b](T06b-migrate-collection-api-paths-to-dbx.md) (collections API) and [T06c](T06c-migrate-schema-sync-ddl-to-dbx.md) (schema sync). Work them in parallel once T03/T04/T05 land.
 
 Move production data access from raw format! SQL to ferrobase-dbx without changing the HTTP contract. Keep ferrobase-filter as the filter renderer.
 

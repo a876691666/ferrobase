@@ -12,9 +12,12 @@ its docs claim matches the code.
 | [T03](T03-dualbuilder-routing-transactions-and-cancellation.md) | dbx | todo | T02 |
 | [T04](T04-model-trait-derive-and-modelquery.md) | dbx | todo | T02 |
 | [T05](T05-ddl-and-schema-helpers.md) | dbx | in progress (worktree `t05-ddl`) | T01 |
-| [T06](T06-migrate-core-record-and-collection-paths-to-the-builder.md) | dbx | todo | T03, T04, T05 |
+| [T06](T06-migrate-core-record-and-collection-paths-to-the-builder.md) | dbx | split | T03, T04, T05 |
+| [T06a](T06a-migrate-record-api-paths-to-dbx.md) | dbx | todo | T03, T04, T05 |
+| [T06b](T06b-migrate-collection-api-paths-to-dbx.md) | dbx | todo | T03, T04, T05, T06c |
+| [T06c](T06c-migrate-schema-sync-ddl-to-dbx.md) | dbx | todo | T05 |
 | [T07](T07-freeze-and-re-export-the-public-dbx-api.md) | dbx | todo | T03, T04, T05 |
-| [T08](T08-wire-or-remove-declared-record-hooks.md) | runtime | todo | T06, T07 |
+| [T08](T08-wire-or-remove-declared-record-hooks.md) | runtime | todo | T06a, T07 |
 | [T09](T09-add-notify-watcher-for-cross-process-reload.md) | runtime | in progress | — |
 | [T10](T10-match-pocketbase-sqlite-operating-profile.md) | runtime | in progress (db layer) | — |
 | [T11](T11-align-mime-detection-with-pocketbase.md) | runtime | in progress | — |
