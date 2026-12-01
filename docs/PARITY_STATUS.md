@@ -154,7 +154,7 @@ exact**, which is the figure recorded below.
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) on the immediate rerun at `3bdcfaa`; the first run reported 536/537, with only `import.unknown_field_type` body length 341 vs 338 (known nondeterministic map-error text). Also reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5i` | 4/4 targets PASS at `0df86e2` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`); the `r5i` set predates `3bdcfaa`, so a rebuild after that commit is pending and no newer archive set exists — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5j` | 4/4 targets PASS at `3bdcfaa` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`) — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: 40 HTML pages, build + link/anchor check PASS |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `3bdcfaa` |

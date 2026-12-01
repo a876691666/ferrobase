@@ -37,11 +37,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `import.unknown_field_type` body length 341 vs 338, the known nondeterministic
   map-error text — and an immediate rerun reported **537/537 exact**. Do not
   cite 537/537 as the first-run result.
-- **P0.2 archives:** the `r5i` four-target set is **4/4 PASS at `0df86e2`**;
+- **P0.2 archives:** the `r5j` four-target set is **4/4 PASS at `3bdcfaa`**;
   current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
   `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
-  and `/_/` `200`). The set predates `3bdcfaa`; rebuild after that commit is
-  pending and no newer build exists.
+  and `/_/` `200`).
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0003/RFC 0004,
   `release-archives`, `architecture`, the low-level audit matrix and the
