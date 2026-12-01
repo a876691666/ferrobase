@@ -447,16 +447,23 @@ function ensureBinaries(cfg) {
     }
   }
 
-  if (local.rust && !isExecutable(RUST_BIN)) {
-    if (cfg.skipBuild) fatal(`Rust binary not found at ${RUST_BIN} and SKIP_BUILD=1`);
-    requireCmd('cargo', `Rust binary not found at ${RUST_BIN} and cargo is not available`);
-    log('Rust binary missing; running cargo build --release -p ferrobase-cli');
-    const build = spawnSync('cargo', ['build', '--release', '-p', 'ferrobase-cli'], {
-      cwd: ROOT,
-      stdio: 'inherit'
-    });
-    if (build.status !== 0) fatal('cargo build --release -p ferrobase-cli failed');
-    if (!isExecutable(RUST_BIN)) fatal(`release build did not produce ${RUST_BIN}`);
+  if (local.rust) {
+    if (cfg.skipBuild) {
+      if (!isExecutable(RUST_BIN)) fatal(`Rust binary not found at ${RUST_BIN} and SKIP_BUILD=1`);
+    } else {
+      // Always rebuild: checking only for a missing binary silently benchmarks a
+      // stale artifact after source changes (a stale 19:31 binary made a merged
+      // DELETE improvement look like a 4x regression). Incremental release
+      // builds are cheap when nothing changed.
+      requireCmd('cargo', 'cargo is required to build ferrobase-cli');
+      log('Building Ferrobase (cargo build --release -p ferrobase-cli)');
+      const build = spawnSync('cargo', ['build', '--release', '-p', 'ferrobase-cli'], {
+        cwd: ROOT,
+        stdio: 'inherit'
+      });
+      if (build.status !== 0) fatal('cargo build --release -p ferrobase-cli failed');
+      if (!isExecutable(RUST_BIN)) fatal(`release build did not produce ${RUST_BIN}`);
+    }
   }
   if (local.go) log(`Go oracle:  ${GO_BIN}`);
   if (local.rust) log(`Ferrobase:  ${RUST_BIN}`);

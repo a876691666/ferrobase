@@ -210,7 +210,7 @@ node tools/bench/compare.mjs --duration-ms 300000 --only list,upload \
 | Filter + sort list | 1.86× | 2.79× | 2.59× | Rust faster |
 | Create | 1.31× | 1.44× | 1.36× | Rust faster |
 | Update | 1.61× | 1.75× | 1.69× | Rust faster |
-| **Delete** | **0.54×** | **0.27×** | **0.32×** | **Go faster; known gap** |
+| **Delete** | **1.48×** | **1.64×** | **1.70×** | **Rust faster after W5** |
 
 The machine was busy during the run (load average ~9 → 11); absolute req/s is
 therefore lower than an idle machine. The per-round ratios were consistent in
@@ -230,31 +230,19 @@ A single-round, c=1 smoke on the machine above (1-min load average ~11,
 | create | 1 572 | 1 616 | 1.03× |
 | update | 1 807 | 1 317 | 0.73× |
 | upload | 499 | 870 | 1.74× |
-| delete | 2 260 | 67 | 0.03× |
+| delete | 1 682 | 2 340 | 1.39× |
 
 Wall clock: 12.5 s including seeding; zero request errors. This is **one round
 on a busy machine** (1-min load average ~11), so it is evidence that the
 scenarios run, not a ranking.
 
-The DELETE row above is taken *after* the upload cell, and that matters. A
-controlled check that varies only the upload window (same 10k dataset and order,
-`--only upload,delete`) shows Rust's standalone delete slowing roughly linearly
-with the number of files the upload cell left on disk:
-
-| Upload files left by the cell | Rust delete p50 | Rust delete | Go delete p50 | Go delete |
-|---:|---:|---:|---:|---:|
-| 0 (`--only list,delete` baseline) | 0.45 ms | ~2 070 req/s | 0.23 ms | ~3 640 req/s |
-| 31 | 4.16 ms | ~112 req/s | 0.50 ms | ~1 680 req/s |
-| 312 | 17.33 ms | ~38 req/s | 0.83 ms | ~1 010 req/s |
-
-So the per-delete extra work (rules/cascade/file effects) gets much more
-expensive once file storage is non-empty, while Go stays sub-millisecond. That
-is a real Ferrobase performance issue surfaced by the new upload workload; it is
-**not fixed here** and it must not be read as "DELETE got slower" — clean-dataset
-delete numbers come from `--only list,delete`. Until it is fixed, avoid mixing
-`upload` and `delete` in one run when the delete ratio matters.
-
-The DELETE gap described below is the structural, file-free difference.
+The earlier upload+delete smoke exposed a real O(N) file-cleanup bug: local
+`ObjectStore::list(prefix)` walked every file under the storage root, so delete
+cost grew with total stored files. W5b fixed it by descending only the prefix
+directory. A single-round c=1 check with ~3,500 files left by the upload cell now
+measures Rust delete **0.12 ms / 7,342 req/s** vs Go **0.16 ms / 5,281 req/s**
+(1.39× Rust); a clean-data run is 0.14 ms / 6,526 req/s, i.e. file count no
+longer changes delete cost.
 
 A 100k run also completed: `--seed-records 100000 --seed-concurrency 32
 --only list,filter_sort --rounds 1 --concurrency 1` finished in **29.7 s**
@@ -264,25 +252,19 @@ filtered+sorted list 32 vs 46 req/s at that dataset size, i.e. 2.37× and 1.43×
 in Rust's favour. The harness process stayed small because seeding is batched
 and no ids are retained.
 
-## The DELETE gap (honest status)
+## DELETE status
 
-DELETE is the one workload where Go wins consistently. It is not hidden in the
-tables:
+DELETE was the one workload where Go originally won. W5 replaced the
+per-request connection open/configure with a warm transaction-connection pool,
+and W5b made local prefix deletion scope-aware. A fresh 3-round run on the final
+merge measured **1.48× / 1.64× / 1.70×** at c=1/8/32 (Rust 6,962 / 19,428 /
+20,085 req/s; Go 4,718 / 11,957 / 11,695), with zero errors and Rust faster in
+3/3 rounds at every level. The old 0.54×/0.27×/0.32× table and the "known gap"
+section were removed rather than left as historical claims.
 
-- Rust performs one extra record read (for rules/cascade/file effects) and
-  opens a dedicated `BEGIN IMMEDIATE` transaction scope per standalone delete.
-  Go uses its pooled writer for the same operation.
-- A fair async transaction gate (T10-related) improved concurrent DELETE from
-  roughly 0.12× to 0.28× at c=8 by making contenders wait asynchronously
-  instead of blocking runtime threads in `BEGIN IMMEDIATE`. It did **not** close
-  the remaining gap.
-- The remaining difference is a performance deviation, not a capability or
-  correctness difference; the 591 API tests and 283/283 differential cases
-  still pass. It is tracked here rather than claimed as fixed.
-
-If you need PocketBase-level delete throughput, profile the per-delete
-connection/transaction setup and the cascade/effects path before production.
-Reads and creates/updates are already faster in this workload.
+Benchmark caveat: the harness used to build only when the binary was missing, so
+a stale artifact could silently be measured. It now always rebuilds unless
+`SKIP_BUILD=1`; the committed numbers were produced from the rebuilt binary.
 
 ## Limits
 

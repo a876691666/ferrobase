@@ -40,7 +40,7 @@ Everything else is a work item.
 | **W2** ✅ closed | `Database::transaction` now takes the same fair gate as `begin_transaction_scope` (gate → writer lock everywhere); nested transaction inside a scope becomes a savepoint, avoiding deadlock. Evidence: db gate/savepoint/reuse tests + API concurrent `/api/sql` INSERT + DELETE + collection save with zero `SQLITE_BUSY`. | Concurrent `/api/sql` write + record DELETE + collection save serializes on one writer, no `SQLITE_BUSY` leak, no deadlock; rollback tests unchanged. | — |
 | **W3** | `with_conn_retry` is only in `records.rs`; collection/auth/files/settings/OTP/MFA/OAuth2/email reads still use `with_conn`. **2026-12-01 (`w1-retry-work`):** collection list/filter/item probes, collection-cache load, auth lookups, files record/view-file lookups, OTP/MFA/OAuth2/email reads and settings load use `with_conn_retry`; moved-value closures now borrow/clone. Live non-record contention test: HTTP `auth-with-password` lookup + `_authOrigins` side-row write under an external writer. | Transient lock on collection list and auth lookup succeeds; at least one non-record live contention integration test. | — |
 | **W4** ✅ closed | Request-log writer, backup aux `VACUUM INTO`, cron log cleanup and `PRAGMA optimize` now use `App::aux_db()` / pooled `acquire_conn()`; no private non-test `Connection::open(auxiliary.db)` remains. Evidence: 593 API, 100 core, 20 db and 19 backup tests; acquisition-counter tests assert pool use and size 20. | All non-exclusive aux operations use `App::aux_db()`; exclusive `VACUUM`/one-shot maintenance documented; test asserts aux pool size/profile. | — |
-| **W5** ✅ closed | Standalone DELETE reused a newly opened/configured connection and its file cleanup walked the entire storage root. Fixed by the warm transaction-connection pool (cap 4) and by scoping local `list(prefix)` to the prefix directory. Evidence: 3-round DELETE ratios **1.24×/1.48×/1.59×** (c=1/8/32, 0 errors, before 0.54/0.27/0.32); with ~3,500 stored files, DELETE 0.12 ms / 7,342 req/s vs Go 0.16 ms / 5,281. | Reuse writer/transaction connection or warm transaction pool; 3-round c=8/c=32 ≥0.8× Go, or residual gap accepted with profiling evidence. | W2 |
+| **W5** ✅ closed | Standalone DELETE reused a newly opened/configured connection and its file cleanup walked the entire storage root. Fixed by the warm transaction-connection pool (cap 4) and by scoping local `list(prefix)` to the prefix directory. Evidence: 3-round DELETE ratios **1.48×/1.64×/1.70×** (c=1/8/32, 0 errors, before 0.54/0.27/0.32); with ~3,500 stored files, DELETE 0.12 ms / 7,342 req/s vs Go 0.16 ms / 5,281. | Reuse writer/transaction connection or warm transaction pool; 3-round c=8/c=32 ≥0.8× Go, or residual gap accepted with profiling evidence. | W2 |
 | **W5b** ✅ closed | File cleanup regression found by W25: local `ObjectStore::list(prefix)` walked every file under the storage root, so DELETE degraded with total file count (312 files → 17 ms). `list` now resolves and descends only the prefix directory, preserving flat-prefix semantics, symlink/traversal rejection and backup `list("")`. Evidence: 5,000 unrelated dirs microbench 196 ms → 60 µs (list) and 256 ms → 278 µs (delete_prefix); full files/API tests pass. | Prefix-scoped traversal; unrelated directories unreadable must not affect list/delete; missing/unsafe prefixes handled; tests. | W5 |
 
 ## P1 — observable contract items (open unless marked ✅ closed)
@@ -68,8 +68,9 @@ Everything else is a work item.
 ### W8/W9 evidence (2026-12-01)
 
 Commit `Implement W8/W9 OAuth2 and MFA parity evidence` on branch
-`w8-oauth-work` (base `05fede4`). Both rows were closed with executable
-Go-oracle differential cases; no external network is used.
+`w8-oauth-work` (base `05fede4`). W9 is closed; W8 remains partial with two
+xfail deltas. Evidence is executable Go-oracle differential cases; no external
+network is used.
 
 **W8 — OAuth2 redirect/auth/user-info envelope**
 
