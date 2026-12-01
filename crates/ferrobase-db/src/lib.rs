@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
@@ -486,6 +486,28 @@ fn with_query_deadline_at<T>(
     }
 }
 
+/// A connection borrowed from [`Database`]'s read pool.
+///
+/// Dereferences to [`Connection`]; return it by dropping it. Creating one
+/// directly is only possible through [`Database::acquire_conn`].
+pub struct PooledConnection {
+    connection: deadpool::managed::Object<SqliteManager>,
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl std::fmt::Debug for PooledConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledConnection").finish_non_exhaustive()
+    }
+}
+
 struct SqliteManager {
     path: PathBuf,
     busy_timeout: Duration,
@@ -694,6 +716,11 @@ pub struct Database {
     /// Per-read-statement deadline (`--queryTimeout`). `None` disables it.
     query_timeout: Option<Duration>,
     read_pool_size: usize,
+    /// Number of pooled read connections checked out by this handle.
+    ///
+    /// Shared by every clone; diagnostic counter used by tests to prove that a
+    /// code path goes through the pool instead of opening a private connection.
+    read_pool_acquisitions: Arc<AtomicUsize>,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
     /// Fair async gate for dedicated transaction scopes.
@@ -795,6 +822,7 @@ impl Database {
             busy_timeout: options.busy_timeout,
             query_timeout: options.query_timeout.filter(|timeout| !timeout.is_zero()),
             read_pool_size: options.read_pool_size,
+            read_pool_acquisitions: Arc::new(AtomicUsize::new(0)),
             write: Arc::new(Mutex::new(Some(write_conn))),
             transaction_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
@@ -822,6 +850,16 @@ impl Database {
     #[must_use]
     pub fn read_pool_size(&self) -> usize {
         self.read_pool_size
+    }
+
+    /// Number of pooled read connections this handle has checked out so far.
+    ///
+    /// Diagnostic counter shared by every clone of the handle; tests use it to
+    /// prove that an operation goes through the pool instead of opening a
+    /// private SQLite connection.
+    #[must_use]
+    pub fn read_pool_acquisitions(&self) -> usize {
+        self.read_pool_acquisitions.load(Ordering::Relaxed)
     }
 
     /// Closes the writer and the read pool.
@@ -895,6 +933,24 @@ impl Database {
         self.with_conn_deadline(None, None, f).await
     }
 
+    /// Checks out one pooled connection for the lifetime of the returned
+    /// guard.
+    ///
+    /// Prefer [`Database::with_conn`]/[`Database::with_conn_unbounded`]. This
+    /// exists for the two live `VACUUM INTO` snapshots a backup takes: the
+    /// archive needs the data and auxiliary connections at the same time, and
+    /// PocketBase performs both on its concurrent (pooled) builders
+    /// (`ConcurrentDB()`/`AuxConcurrentDB()`), so neither may open a private
+    /// connection.
+    ///
+    /// Like [`Database::with_conn_unbounded`], the borrowed connection has no
+    /// per-query deadline. Holding a guard for a long time occupies one of the
+    /// pool's slots, so acquire it as late as possible.
+    pub async fn acquire_conn(&self) -> Result<PooledConnection> {
+        let connection = self.checkout_pooled().await?;
+        Ok(PooledConnection { connection })
+    }
+
     async fn with_conn_deadline<T>(
         &self,
         deadline: Option<Duration>,
@@ -908,11 +964,18 @@ impl Database {
             return with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn));
         }
 
-        let mut conn = self.read_pool.get().await.map_err(|err| match err {
+        let mut conn = self.checkout_pooled().await?;
+        with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn))
+    }
+
+    /// Checks out one pooled connection and counts the acquisition.
+    async fn checkout_pooled(&self) -> Result<deadpool::managed::Object<SqliteManager>> {
+        let connection = self.read_pool.get().await.map_err(|err| match err {
             deadpool::managed::PoolError::Closed => Error::Closed,
             other => Error::Pool(other.to_string()),
         })?;
-        with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn))
+        self.read_pool_acquisitions.fetch_add(1, Ordering::Relaxed);
+        Ok(connection)
     }
 
     /// Runs a read whose closure returns a non-`rusqlite` error.
@@ -979,10 +1042,7 @@ impl Database {
             return with_query_deadline_at(&mut conn, timeout, deadline, None, |conn| f(conn));
         }
 
-        let mut conn = self.read_pool.get().await.map_err(|err| match err {
-            deadpool::managed::PoolError::Closed => Error::Closed,
-            other => Error::Pool(other.to_string()),
-        })?;
+        let mut conn = self.checkout_pooled().await?;
         with_query_deadline_at(&mut conn, timeout, deadline, None, |conn| f(conn))
     }
 
@@ -1430,6 +1490,43 @@ mod tests {
         assert!(sin.abs() < 1e-12);
         assert!((radians - std::f64::consts::PI).abs() < 1e-12);
         assert!(null_value.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn acquire_conn_borrows_from_the_pool_and_counts_acquisitions() {
+        let dir = temp_dir("acquire");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let db =
+            Database::open_with_options(dir.join("auxiliary.db"), DatabaseOptions::auxiliary())
+                .await
+                .expect("open db");
+        assert_eq!(db.read_pool_size(), 20);
+        assert_eq!(db.read_pool_acquisitions(), 0);
+
+        // The counter is shared by clones, so a `Database` moved into another
+        // owner (the cron runtime, the request-log writer) is still observable
+        // through the app's handle.
+        let clone = db.clone();
+        {
+            let connection = clone.acquire_conn().await.expect("pooled connection");
+            connection
+                .execute_batch("CREATE TABLE borrowed (id INTEGER)")
+                .expect("write through the pooled connection");
+        }
+        assert_eq!(db.read_pool_acquisitions(), 1);
+
+        let rows = db
+            .with_conn(|connection| {
+                connection.query_row("SELECT count(*) FROM borrowed", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("pooled read");
+        assert_eq!(rows, 0);
+        assert_eq!(db.read_pool_acquisitions(), 2);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

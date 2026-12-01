@@ -44,9 +44,11 @@
 //! Every flush is **one** auxiliary write transaction (Go's
 //! `AuxRunInTransaction` loop) and stays fire-and-forget for the request: the
 //! HTTP path only enqueues. When the channel is full the entry is dropped,
-//! matching PocketBase's fire-and-forget logger. The auxiliary database is
-//! opened lazily on the first write, and open/write errors are only reported
-//! through `tracing` (never re-entering the HTTP logger).
+//! matching PocketBase's fire-and-forget logger. The writer borrows a
+//! connection from the app's pooled auxiliary handle ([`App::aux_db`], the
+//! 20-connection pool PocketBase uses) for each batch instead of pinning a
+//! private SQLite connection; read/write errors are only reported through
+//! `tracing` (never re-entering the HTTP logger).
 //!
 //! [`RequestLogState::start_with_interval`] injects a custom cadence so tests
 //! can exercise the timer without waiting the real 3s.
@@ -62,7 +64,6 @@
 //! exactly the upstream ones.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,6 @@ use chrono::Utc;
 use ferrobase_core::App;
 use ferrobase_core::settings::TrustedProxyConfig;
 use ferrobase_jobs::logs::{LogEntry, LogLevel, LogStore};
-use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::ErrorLogData;
@@ -93,9 +93,6 @@ const WRITE_BATCH_SIZE: usize = 200;
 /// every accepted log, so a lone entry is written ~3s after the *last* one was
 /// enqueued.
 pub const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
-
-/// How long the writer waits for a concurrently locked auxiliary database.
-const AUXILIARY_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// PocketBase caps the stored `url` at 3000 bytes (`apis/middlewares.go`).
 const MAX_URL_LEN: usize = 3000;
@@ -131,9 +128,10 @@ pub struct RequestLogState {
 impl RequestLogState {
     /// Starts the background writer and returns the middleware state.
     ///
-    /// The writer task is started eagerly but opens `auxiliary.db` lazily on
-    /// the first entry. Outside a tokio runtime the queue has no consumer, so
-    /// every entry is dropped (request handling itself never fails).
+    /// The writer task is started eagerly and borrows one connection from the
+    /// app's pooled auxiliary handle per batch. Outside a tokio runtime the
+    /// queue has no consumer, so every entry is dropped (request handling
+    /// itself never fails).
     #[must_use]
     pub fn start(app: Arc<App>) -> Self {
         Self::start_with_interval(app, LOG_FLUSH_INTERVAL)
@@ -148,7 +146,6 @@ impl RequestLogState {
     pub fn start_with_interval(app: Arc<App>, flush_interval: Duration) -> Self {
         let (sender, receiver) = mpsc::channel(LOG_QUEUE_CAPACITY);
         let (control, control_receiver) = mpsc::unbounded_channel();
-        let data_dir = app.config().data_dir.clone();
         let writer_app = Arc::clone(&app);
 
         match tokio::runtime::Handle::try_current() {
@@ -157,7 +154,6 @@ impl RequestLogState {
                     receiver,
                     control_receiver,
                     writer_app,
-                    data_dir,
                     flush_interval,
                 ));
             }
@@ -281,14 +277,17 @@ fn enqueue(sender: &mpsc::Sender<LogEntry>, entry: LogEntry) -> bool {
 /// every accepted entry — expires. Closing every sender, an explicit
 /// [`RequestLogState::shutdown`], and a queued [`RequestLogState::flush`] all
 /// write the pending tail before returning control to the caller.
+///
+/// The writer keeps no connection of its own: each flush borrows one from the
+/// app's pooled auxiliary handle (see [`App::aux_db`]), so the background task
+/// shares PocketBase's 20-connection auxiliary pool with the logs API and the
+/// retention jobs.
 async fn writer_loop(
     mut receiver: mpsc::Receiver<LogEntry>,
     mut control: mpsc::UnboundedReceiver<WriterControl>,
     app: Arc<App>,
-    data_dir: PathBuf,
     flush_interval: Duration,
 ) {
-    let mut connection: Option<Connection> = None;
     let mut batch: Vec<LogEntry> = Vec::with_capacity(WRITE_BATCH_SIZE);
     let mut control_open = true;
     let mut deadline: Option<Instant> = None;
@@ -310,12 +309,12 @@ async fn writer_loop(
                     Some(WriterControl::Flush(done)) => {
                         deadline = None;
                         drain_ready(&mut receiver, &mut batch);
-                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        flush_batch(&app, &mut batch).await;
                         let _ = done.send(());
                     }
                     Some(WriterControl::Shutdown(done)) => {
                         drain_ready(&mut receiver, &mut batch);
-                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        flush_batch(&app, &mut batch).await;
                         let _ = done.send(());
                         break;
                     }
@@ -333,13 +332,13 @@ async fn writer_loop(
                             // Batch threshold reached: flush without waiting
                             // for the tick, like Go's `Handle` -> `WriteAll`.
                             deadline = None;
-                            flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                            flush_batch(&app, &mut batch).await;
                         }
                     }
                     None => {
                         // Every sender was dropped: write the tail before the
                         // task ends so a dropped state never loses rows.
-                        flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                        flush_batch(&app, &mut batch).await;
                         break;
                     }
                 }
@@ -349,7 +348,7 @@ async fn writer_loop(
                 // Go's ticker writes everything accumulated when it fires, not
                 // only what the writer drained so far.
                 drain_ready(&mut receiver, &mut batch);
-                flush_batch(&mut connection, &data_dir, &app, &mut batch).await;
+                flush_batch(&app, &mut batch).await;
             }
         }
     }
@@ -378,13 +377,11 @@ fn drain_ready(receiver: &mut mpsc::Receiver<LogEntry>, batch: &mut Vec<LogEntry
 /// - the data-size cap applied to a queued entry is the one in effect when it
 ///   reaches the database.
 ///
-/// A failure to open or write is logged and never re-enters the HTTP logger.
-async fn flush_batch(
-    connection: &mut Option<Connection>,
-    data_dir: &Path,
-    app: &App,
-    batch: &mut Vec<LogEntry>,
-) {
+/// The batch runs on a connection borrowed from the pooled auxiliary handle
+/// ([`App::aux_db`]), so the writer shares the 20-connection pool with the
+/// `/api/logs` API and the retention jobs. A failure is logged and never
+/// re-enters the HTTP logger.
+async fn flush_batch(app: &App, batch: &mut Vec<LogEntry>) {
     if batch.is_empty() {
         return;
     }
@@ -397,44 +394,24 @@ async fn flush_batch(
     let max_data_size = settings.logs.max_data_size;
     let entries: Vec<LogEntry> = std::mem::take(batch);
 
-    if connection.is_none() {
-        match open_auxiliary(data_dir) {
-            Ok(opened) => *connection = Some(opened),
-            Err(error) => {
-                // Never re-enter the HTTP request logger from here.
-                tracing::warn!(%error, "request logging: failed to open auxiliary database");
-                return;
-            }
-        }
-    }
-
-    let conn = connection.take().expect("connection was just checked");
-    let written = tokio::task::spawn_blocking(move || {
-        let result = LogStore::new(&conn)
-            .with_max_data_size(max_data_size)
-            .insert_batch(&entries);
-        (conn, result)
-    })
-    .await;
+    let written = app
+        .aux_db()
+        .with_conn_result(move |connection| {
+            let store = LogStore::new(connection).with_max_data_size(max_data_size);
+            store.ensure_schema()?;
+            store.insert_batch(&entries)
+        })
+        .await;
 
     match written {
-        Ok((conn, Ok(_))) => *connection = Some(conn),
-        Ok((conn, Err(error))) => {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
             tracing::warn!(%error, "request logging: failed to write logs");
-            *connection = Some(conn);
         }
         Err(error) => {
-            tracing::warn!(%error, "request logging: writer task failed");
+            tracing::warn!(%error, "request logging: auxiliary database unavailable");
         }
     }
-}
-
-/// Opens (and migrates) the auxiliary database used by `_logs`.
-fn open_auxiliary(data_dir: &Path) -> ferrobase_jobs::Result<Connection> {
-    let connection = Connection::open(data_dir.join("auxiliary.db"))?;
-    connection.busy_timeout(AUXILIARY_BUSY_TIMEOUT)?;
-    LogStore::new(&connection).ensure_schema()?;
-    Ok(connection)
 }
 
 /// Request metadata captured before the handler consumes the request.
@@ -686,6 +663,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request as HttpRequest, header};
     use http_body_util::BodyExt;
+    use rusqlite::Connection;
     use serde_json::Value;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt;
@@ -1336,6 +1314,46 @@ mod tests {
         }
         let unique: std::collections::HashSet<&str> = messages.iter().copied().collect();
         assert_eq!(unique.len(), total, "no duplicated rows");
+    }
+
+    /// The background writer borrows from the app's pooled auxiliary handle
+    /// (`App::aux_db`, PocketBase's 20-reader profile) instead of pinning a
+    /// private SQLite connection, and keeps the pool profile untouched.
+    #[tokio::test]
+    async fn log_flushes_use_the_pooled_auxiliary_handle() {
+        let app = test_app_with_interval(Duration::from_secs(60)).await;
+
+        // The app opens auxiliary.db with PocketBase's 20-reader pool.
+        assert_eq!(app.app.aux_db().read_pool_size(), 20);
+        assert_eq!(
+            app.app.aux_db().path(),
+            app.app.config().data_dir.join("auxiliary.db")
+        );
+
+        // Flushing a batch must check a connection out of that pool. The
+        // acquisition counter is shared by every clone of the handle, so a
+        // writer that opened its own `rusqlite::Connection` would leave it
+        // unchanged.
+        let before = app.app.aux_db().read_pool_acquisitions();
+        get_health(&app.router).await;
+        app.request_log.flush().await;
+        let after = app.app.aux_db().read_pool_acquisitions();
+        assert_eq!(
+            after,
+            before + 1,
+            "one flush must borrow exactly one App::aux_db connection"
+        );
+        assert_eq!(app.app.aux_db().read_pool_size(), 20);
+
+        // The row is readable through the same pooled handle.
+        let total = app
+            .app
+            .aux_db()
+            .with_conn_result(|connection| LogStore::new(connection).total())
+            .await
+            .expect("aux read")
+            .expect("log count");
+        assert_eq!(total, 1);
     }
 
     /// `OnBootstrapClear`-style shutdown writes the pending tail before the

@@ -18,8 +18,9 @@
 //! applies `Settings.Backups.CronMaxKeep` (`0` = unlimited) to the generated
 //! backups, newest first.
 //!
-//! [`CronRuntime`] owns the handles a job body needs ([`Database`], the shared
-//! settings snapshot, the collection cache and the auxiliary database path).
+//! [`CronRuntime`] owns the handles a job body needs ([`Database`] for
+//! `data.db`, the pooled auxiliary [`Database`] for `auxiliary.db`, the shared
+//! settings snapshot and the collection cache).
 //! [`register_default_jobs`] installs the four unconditional jobs into an
 //! existing [`Scheduler`] and [`register_autobackup_job`] synchronizes the
 //! conditional one; neither starts the ticker. Starting is an explicit app/CLI
@@ -85,6 +86,12 @@ const OPTIMIZE_SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;";
 /// scheduler only extends their lifetime until it is dropped.
 pub struct CronRuntime {
     db: Database,
+    /// Pooled auxiliary handle (`auxiliary.db`, 20 readers + one writer).
+    ///
+    /// Log retention, `PRAGMA optimize` and the auxiliary backup snapshot run
+    /// through this handle instead of opening private SQLite connections, like
+    /// PocketBase's `AuxDB()`/`AuxConcurrentDB()`.
+    aux_db: Database,
     settings: Arc<ArcSwap<Settings>>,
     collections: Arc<CollectionsCache>,
     data_dir: PathBuf,
@@ -94,18 +101,25 @@ pub struct CronRuntime {
 
 impl CronRuntime {
     /// Creates the runtime for `data_dir`'s `auxiliary.db`.
+    ///
+    /// `aux_db` must be the app's existing pooled auxiliary handle
+    /// ([`crate::App::aux_db`]); the runtime never opens a second connection to
+    /// the file.
     pub fn new(
         db: Database,
+        aux_db: Database,
         settings: Arc<ArcSwap<Settings>>,
         collections: Arc<CollectionsCache>,
         data_dir: &Path,
     ) -> Self {
+        let auxiliary_path = aux_db.path().to_path_buf();
         Self {
             db,
+            aux_db,
             settings,
             collections,
             data_dir: data_dir.to_path_buf(),
-            auxiliary_path: data_dir.join("auxiliary.db"),
+            auxiliary_path,
             backup_activity: BackupActivity::new(),
         }
     }
@@ -122,6 +136,9 @@ impl CronRuntime {
     }
 
     /// Path of the auxiliary database holding `_logs`.
+    ///
+    /// Diagnostic only: every operation must use [`CronRuntime::aux_db`]'s
+    /// pooled handle, not this path.
     #[must_use]
     pub fn auxiliary_path(&self) -> &Path {
         &self.auxiliary_path
@@ -157,24 +174,32 @@ impl CronRuntime {
             }
         };
         let name = manager.generate_backup_name(AUTO_BACKUP_NAME_PREFIX);
-        let aux_path = self.auxiliary_path.clone();
 
-        let created = self
-            .db
-            // The automatic backup's `VACUUM INTO` is intentionally outside
-            // the `--queryTimeout` budget, like Go's unbounded Execute().
-            .with_conn_unbounded(|connection| {
-                // The logs DB is optional (it only exists once a log was
-                // written); VACUUM INTO it when present like PocketBase does.
-                let aux = aux_path
-                    .is_file()
-                    .then(|| rusqlite::Connection::open(&aux_path).ok())
-                    .flatten();
-                manager
-                    .create_with_snapshot(Some(&name), connection, aux.as_ref())
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-            })
-            .await;
+        // PocketBase snapshots both databases on its concurrent (pooled)
+        // builders (`ConcurrentDB()`/`AuxConcurrentDB()`, `core/backup_create.go`).
+        // The manager needs both connections at once, so the auxiliary one is
+        // borrowed from the app's pool before the data snapshot starts; it is
+        // never a private connection.
+        let snapshot = manager.clone();
+        let snapshot_name = name.clone();
+        let created = match self.aux_db.acquire_conn().await {
+            Ok(aux) => {
+                self.db
+                    // The automatic backup's `VACUUM INTO` is intentionally
+                    // outside the `--queryTimeout` budget, like Go's unbounded
+                    // Execute(); the pooled auxiliary connection also has no
+                    // per-query deadline.
+                    .with_conn_unbounded(move |connection| {
+                        snapshot
+                            .create_with_snapshot(Some(&snapshot_name), connection, Some(&aux))
+                            .map_err(|error| {
+                                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                            })
+                    })
+                    .await
+            }
+            Err(error) => Err(error),
+        };
 
         match created {
             Ok(info) => {
@@ -292,15 +317,17 @@ impl CronRuntime {
             min_level: Some(min_level),
             max_rows: None,
         };
-        let path = self.auxiliary_path.clone();
-
-        let deleted = tokio::task::spawn_blocking(move || {
-            let connection = rusqlite::Connection::open(&path)?;
-            let store = LogStore::new(&connection);
-            store.ensure_schema()?;
-            store.cleanup(&policy, Utc::now())
-        })
-        .await;
+        // Run on the pooled auxiliary handle, like the `/api/logs` truncate
+        // endpoint; deleting through the same 20-connection pool avoids a
+        // private connection racing the background log writer.
+        let deleted = self
+            .aux_db
+            .with_conn_result(move |connection| {
+                let store = LogStore::new(connection);
+                store.ensure_schema()?;
+                store.cleanup(&policy, Utc::now())
+            })
+            .await;
 
         match deleted {
             Ok(Ok(deleted)) => {
@@ -328,27 +355,20 @@ impl CronRuntime {
             );
         }
 
-        let path = self.auxiliary_path.clone();
-        let optimized = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-            let connection = rusqlite::Connection::open(&path)?;
-            connection.execute_batch(OPTIMIZE_SQL)
-        })
-        .await;
-
-        match optimized {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    %error,
-                    "Failed to run periodic PRAGMA optimize for the auxiliary DB"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "Failed to run periodic PRAGMA optimize for the auxiliary DB"
-                );
-            }
+        // PocketBase runs the optimize job on `AuxNonconcurrentDB()` (its single
+        // non-concurrent connection), so this uses the auxiliary handle's
+        // serialized writer rather than the read pool: `wal_checkpoint(TRUNCATE)`
+        // and `PRAGMA optimize` are maintenance statements with no per-query
+        // deadline, matching Go's unbounded `Execute()`.
+        if let Err(error) = self
+            .aux_db
+            .with_write(|connection| connection.execute_batch(OPTIMIZE_SQL))
+            .await
+        {
+            tracing::warn!(
+                %error,
+                "Failed to run periodic PRAGMA optimize for the auxiliary DB"
+            );
         }
     }
 }
@@ -654,6 +674,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The six-hourly logs cleanup and the daily optimize job run against the
+    /// app's pooled auxiliary handle; the 20-reader profile is unchanged.
+    #[tokio::test]
+    async fn log_maintenance_jobs_use_the_pooled_auxiliary_handle() {
+        let (app, dir) = test_app("aux-pool-maintenance").await;
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+
+        // Seed one row through the pooled handle; the job under test must not
+        // need a private connection to see it.
+        app.aux_db()
+            .with_conn_result(|connection| {
+                let store = LogStore::new(connection);
+                store.ensure_schema()?;
+                store.insert(&LogEntry::new(LogLevel::Info, "pooled seed"))
+            })
+            .await
+            .expect("seed log")
+            .expect("insert log");
+
+        let before = app.aux_db().read_pool_acquisitions();
+        run_job(&app, LOGS_CLEANUP_JOB).await;
+        assert_eq!(
+            app.aux_db().read_pool_acquisitions(),
+            before + 1,
+            "log cleanup must run through App::aux_db"
+        );
+
+        // `__pbDBOptimize__` runs both PRAGMAs through the auxiliary handle's
+        // serialized writer (PocketBase's `AuxNonconcurrentDB()`); it must
+        // complete without opening a second connection or wedging the pool.
+        run_job(&app, DB_OPTIMIZE_JOB).await;
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn scheduler_starts_only_when_explicitly_enabled() {
         let (app, dir) = test_app("explicit").await;
@@ -777,6 +834,30 @@ mod tests {
             stamp.chars().all(|c| c.is_ascii_digit()),
             "unexpected timestamp: {stamp}"
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// PocketBase snapshots both databases with `VACUUM INTO` on its concurrent
+    /// (pooled) builders (`ConcurrentDB()`/`AuxConcurrentDB()`); the automatic
+    /// backup must borrow the auxiliary connection from `App::aux_db` instead
+    /// of opening a private one.
+    #[tokio::test]
+    async fn autobackup_snapshots_auxiliary_through_the_pooled_handle() {
+        let (app, dir) = test_app("autobackup-aux-pool").await;
+        configure_backups(&app, "0 * * * *", 3).await;
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+
+        let before = app.aux_db().read_pool_acquisitions();
+        run_job(&app, AUTO_BACKUP_JOB).await;
+        assert_eq!(
+            app.aux_db().read_pool_acquisitions(),
+            before + 1,
+            "the auxiliary VACUUM INTO must borrow from App::aux_db"
+        );
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+        assert_eq!(auto_backup_keys(&dir).len(), 1);
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

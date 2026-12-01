@@ -355,6 +355,7 @@ impl App {
         let runtime = Arc::new(
             CronRuntime::new(
                 self.db().clone(),
+                self.aux_db().clone(),
                 Arc::clone(&self.settings),
                 Arc::clone(&self.collections),
                 &self.config.data_dir,
@@ -860,9 +861,13 @@ impl App {
         let Some(db) = self.try_db() else {
             return;
         };
+        let Some(aux_db) = self.aux_db.as_ref() else {
+            return;
+        };
         let runtime = Arc::new(
             CronRuntime::new(
                 db.clone(),
+                aux_db.clone(),
                 Arc::clone(&self.settings),
                 Arc::clone(&self.collections),
                 &self.config.data_dir,

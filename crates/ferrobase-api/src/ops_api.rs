@@ -153,21 +153,29 @@ async fn create_backup(app: Arc<App>, request: Request) -> Response {
         }
     }
 
-    // PocketBase archives the live databases through VACUUM INTO (data.db and,
-    // when present, auxiliary.db) and then uploads the resulting zip.
-    let aux_path = app.config().data_dir.join("auxiliary.db");
+    // PocketBase archives the live databases through `VACUUM INTO` on the
+    // *concurrent* (pooled) builders — `ConcurrentDB()` for data.db and
+    // `AuxConcurrentDB()` for auxiliary.db in `core/backup_create.go` — and
+    // then uploads the resulting zip. Both snapshots therefore borrow from the
+    // app's pooled handles; the auxiliary snapshot in particular must not open
+    // a private connection, because PocketBase takes it from the same
+    // 20-connection auxiliary pool the log writer uses (`App::aux_db`).
+    let aux = match app.aux_db().acquire_conn().await {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(%error, "create backup failed: auxiliary database unavailable");
+            return ApiError::bad_request("Failed to create backup.").into_response();
+        }
+    };
     let result = app
         .db()
         // Go's backup runs `VACUUM INTO` on `ConcurrentDB()` without a
         // per-query context, so a large backup must not be cut off by
-        // `--queryTimeout`.
+        // `--queryTimeout`; the pooled auxiliary connection has no deadline for
+        // the same reason.
         .with_conn_unbounded(move |conn| {
-            let aux = aux_path
-                .is_file()
-                .then(|| rusqlite::Connection::open(&aux_path).ok())
-                .flatten();
             manager
-                .create_with_snapshot(name.as_deref(), conn, aux.as_ref())
+                .create_with_snapshot(name.as_deref(), conn, Some(&aux))
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
         .await;
@@ -1778,6 +1786,42 @@ mod tests {
             value["message"],
             "An error occurred while validating the submitted data."
         );
+    }
+
+    /// PocketBase takes the auxiliary snapshot with `VACUUM INTO` on
+    /// `AuxConcurrentDB()` (its pooled builder); `POST /api/backups` must
+    /// borrow that connection from `App::aux_db` instead of opening a private
+    /// one.
+    #[tokio::test]
+    async fn backups_create_snapshots_auxiliary_through_the_pooled_handle() {
+        let (app, router) = test_app().await;
+        let token = superuser_token(&app).await;
+
+        // Disable request logging so a background `_logs` flush cannot add an
+        // unrelated auxiliary acquisition while this test measures.
+        let mut settings = (*app.settings()).clone();
+        settings.logs.max_days = 0;
+        app.save_settings(settings).await.expect("disable logs");
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+
+        let before = app.aux_db().read_pool_acquisitions();
+        let (status, _, _) = send_body(
+            &router,
+            Method::POST,
+            "/api/backups",
+            &token,
+            "application/json",
+            br#"{"name":"aux-pool.zip"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            app.aux_db().read_pool_acquisitions(),
+            before + 1,
+            "the auxiliary VACUUM INTO must borrow from App::aux_db"
+        );
+        assert_eq!(app.aux_db().read_pool_size(), 20);
+        assert_eq!(backup_keys(&router, &token).await, vec!["aux-pool.zip"]);
     }
 
     #[tokio::test]
