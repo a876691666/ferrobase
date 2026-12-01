@@ -13,7 +13,7 @@ use ferrobase_dbx::{
     And, BuildContext, Builder, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr,
     SqliteBuilder, is_in, params as dbx_params, quote_identifier as dbx_quote_identifier,
 };
-use ferrobase_filter::{FilterError, RelationJoin};
+use ferrobase_filter::{FilterError, RelationConstraint, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{
     Collection, Field, FieldType, GeoPoint, find_single_column_unique_index, quote_identifier,
@@ -340,6 +340,26 @@ async fn list(
         }
     }
 
+    // Sorting is resolved before the WHERE clause because Go's field resolver
+    // appends the joined collections' `listRule`s to the same query that
+    // carries the sort joins (`RecordFieldResolver.UpdateQuery`).
+    let sort_param = param(&params, "sort").map(String::as_str);
+    let sort = match client_sort(
+        &collection,
+        collections.as_slice(),
+        sort_param,
+        is_superuser(auth.as_ref()),
+    ) {
+        Ok(sort) => sort,
+        Err(error) => return error.into_response(),
+    };
+    for constraint in &sort.constraints {
+        clauses.push(RawExpr::new(
+            format!("({})", constraint.sql),
+            constraint.params.clone(),
+        ));
+    }
+
     let table = quote_identifier(&collection.name);
     let where_expr = match combine_filter_clauses(clauses) {
         Ok(where_expr) => where_expr,
@@ -356,16 +376,6 @@ async fn list(
 
     let expand_spec = param(&params, "expand").cloned();
     let fields_spec = param(&params, "fields").cloned();
-    let sort_param = param(&params, "sort").map(String::as_str);
-    let sort = match client_sort(
-        &collection,
-        collections.as_slice(),
-        sort_param,
-        is_superuser(auth.as_ref()),
-    ) {
-        Ok(sort) => sort,
-        Err(error) => return error.into_response(),
-    };
     let offset = (page - 1).saturating_mul(per_page);
     // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
     // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
@@ -407,9 +417,13 @@ async fn list(
     .bind(json!(per_page))
     .bind(json!(offset));
     // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
-    // stable when a multi-value relation sort duplicates rows.
+    // stable when a multi-value relation sort duplicates rows. The sort joins
+    // are included because a sort-path `listRule` constraint pinned in
+    // `where_sql` references their aliases (Go's count query is a clone of the
+    // data query before pagination, so it carries the same joins).
     let count = Query::new(format!(
-        "SELECT COUNT(DISTINCT {table}.id) FROM {table}{where_sql}"
+        "SELECT COUNT(DISTINCT {table}.id) FROM {table}{}{where_sql}",
+        sort.join_sql(),
     ))
     .bind_all(where_params);
 
@@ -2277,6 +2291,10 @@ fn client_filter_error(error: FilterError) -> ApiError {
 struct ClientSort {
     order_by: String,
     joins: Vec<RelationJoin>,
+    /// Joined-collection `listRule`s registered by dotted sort paths. Go's
+    /// `RecordFieldResolver.UpdateQuery` ANDs them into the same query that
+    /// carries the joins, so they also narrow the count query.
+    constraints: Vec<RelationConstraint>,
 }
 
 impl ClientSort {
@@ -2320,6 +2338,7 @@ fn client_sort(
         return Ok(ClientSort {
             order_by: default_record_sort(collection),
             joins: Vec::new(),
+            constraints: Vec::new(),
         });
     };
 
@@ -2327,6 +2346,8 @@ fn client_sort(
     let mut parts = Vec::with_capacity(raw.split(',').count());
     let mut joins: Vec<RelationJoin> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut constraints: Vec<RelationConstraint> = Vec::new();
+    let mut constraint_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for field in raw.split(',') {
         let field = field.trim();
@@ -2357,6 +2378,11 @@ fn client_sort(
                         joins.push(join);
                     }
                 }
+                for constraint in resolved.constraints {
+                    if constraint_seen.insert(constraint.alias.clone()) {
+                        constraints.push(constraint);
+                    }
+                }
                 parts.push(format!("{} {direction}", resolved.sql));
             }
         }
@@ -2364,6 +2390,7 @@ fn client_sort(
     Ok(ClientSort {
         order_by: parts.join(", "),
         joins,
+        constraints,
     })
 }
 
@@ -14697,5 +14724,114 @@ mod cascade_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
         assert_eq!(count_rows(&app, "cascade_deep_posts").await, 1);
         assert_eq!(count_rows(&app, "cascade_deep_comments").await, 1);
+    }
+
+    #[tokio::test]
+    async fn http_client_filter_and_sort_apply_joined_collection_list_rule() {
+        let app = test_app().await;
+        let authors = save_collection(&app, {
+            let mut collection = base_collection("join_rule_authors", vec![Field::text("name")]);
+            // Non-empty joined list rule: only Alice is visible to guests.
+            collection.list_rule = Some("name = 'Alice'".to_owned());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "join_rule_posts",
+                vec![
+                    Field::text("title"),
+                    Field::relation("author", &authors.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        insert_record(
+            &app,
+            &authors,
+            json!({"id": "joinruleau01", "name": "Alice"}),
+        )
+        .await;
+        insert_record(&app, &authors, json!({"id": "joinruleau02", "name": "Bob"})).await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "joinrulepo01", "title": "one", "author": "joinruleau01"}),
+        )
+        .await;
+        insert_record(
+            &app,
+            &posts,
+            json!({"id": "joinrulepo02", "title": "two", "author": "joinruleau02"}),
+        )
+        .await;
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let token = superuser_token(&app, "su_join_rule_01").await;
+        let get = |uri: &str, authorization: Option<&str>| {
+            let mut builder = axum::http::Request::builder().uri(uri);
+            if let Some(token) = authorization {
+                builder = builder.header(axum::http::header::AUTHORIZATION, token);
+            }
+            builder.body(Body::empty()).expect("get request")
+        };
+
+        // The client filter joins `join_rule_authors`; the joined collection's
+        // non-empty list rule is ANDed into the comparison, so Bob (invisible
+        // to guests) cannot satisfy `author.name = 'Bob'`.
+        let (status, body) = send(
+            &router,
+            get(
+                "/api/collections/join_rule_posts/records?perPage=50&sort=id&filter=author.name%3D%27Alice%27",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert_eq!(body["items"][0]["id"], "joinrulepo01");
+
+        let (status, body) = send(
+            &router,
+            get(
+                "/api/collections/join_rule_posts/records?perPage=50&sort=id&filter=author.name%3D%27Bob%27",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["totalItems"], 0, "{body:?}");
+
+        // Sort joins register the same rule: a guest `sort=author.name`
+        // excludes the post whose author is not visible.
+        let (status, body) = send(
+            &router,
+            get(
+                "/api/collections/join_rule_posts/records?perPage=50&sort=author.name",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["totalItems"], 1, "{body:?}");
+        assert_eq!(body["items"][0]["id"], "joinrulepo01");
+
+        // Superusers resolve sorts with `allowHiddenFields=true`, so no joined
+        // list-rule constraint is registered.
+        let (status, body) = send(
+            &router,
+            get(
+                "/api/collections/join_rule_posts/records?perPage=50&sort=author.name",
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["totalItems"], 2, "{body:?}");
     }
 }

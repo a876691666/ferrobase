@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::ast::{CompareOp, Filter, LogicalOp, Modifier, Operand};
 use crate::resolver::{
-    Join, NullFallback, RelationJoin, RelationPath, ResolvedField, Resolver, quote_identifier,
+    Join, NullFallback, RelationConstraint, RelationJoin, RelationPath, ResolvedField, Resolver,
+    quote_identifier,
 };
 use crate::{Compiled, ExprNode, FilterError};
 
@@ -399,17 +400,17 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     return Ok(base);
                 };
                 let alias = self.next_alias("each");
-                let mut joins = base.path.take().map(|path| path.joins).unwrap_or_default();
+                let mut path = base.path.take().unwrap_or_default();
                 let mut join = RelationJoin::new(format!("json_each({array})"), alias.clone(), "1");
                 join.params = base.params.clone();
-                joins.push(join);
+                path.joins.push(join);
                 Ok(OperandSql {
                     sql: quote_identifier(&alias).to_string() + ".value",
                     params: Vec::new(),
                     null_fallback: base.null_fallback,
                     multi_value: true,
                     array_sql: None,
-                    path: Some(RelationPath::new(joins)),
+                    path: Some(path),
                     guard: base.guard,
                     no_multi_match: false,
                 })
@@ -434,20 +435,29 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
             "strftime" => self.render_strftime(call),
             "geoDistance" => self.render_geo_distance(call),
             _ => {
-                let mut args = Vec::with_capacity(call.args.len());
+                let mut operands = Vec::with_capacity(call.args.len());
                 for arg in &call.args {
-                    let operand = self.resolve_operand(arg)?;
-                    if operand.path.is_some() {
-                        return Err(FilterError::Unsupported(
-                            "relation paths are not supported inside function arguments",
-                        ));
+                    operands.push(self.resolve_operand(arg)?);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in &operands {
+                    let mut resolved = ResolvedField::expression(operand.sql.clone())
+                        .with_params(operand.params.iter().cloned())
+                        .with_null_fallback(operand.null_fallback)
+                        .with_multi_value(operand.multi_value);
+                    if let Some(path) = operand.path.clone() {
+                        resolved = resolved.with_relation_path(path);
                     }
-                    args.push(
-                        ResolvedField::expression(operand.sql)
-                            .with_params(operand.params)
-                            .with_null_fallback(operand.null_fallback)
-                            .with_multi_value(operand.multi_value),
-                    );
+                    if let Some(array) = operand.array_sql.clone() {
+                        resolved = resolved.with_array_sql(array);
+                    }
+                    if let Some(guard) = operand.guard.clone() {
+                        resolved = resolved.with_guard(guard);
+                    }
+                    if operand.no_multi_match {
+                        resolved = resolved.with_no_multi_match();
+                    }
+                    args.push(resolved);
                 }
                 let field = self.resolver.resolve_function(&call.name, &args)?;
                 self.register(&field);
@@ -456,14 +466,60 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     params.extend(arg.params().iter().cloned());
                 }
                 params.extend(field.params().iter().cloned());
+
+                // The resolver builds SQL from the rendered arguments, so any
+                // relation path those arguments traverse must be carried by
+                // the result. Otherwise the argument's join aliases would be
+                // out of scope once the renderer wraps the comparison in its
+                // correlated product.
+                let mut path_joins: Vec<RelationJoin> = Vec::new();
+                let mut path_seen = std::collections::BTreeSet::new();
+                let mut path_constraints: Vec<RelationConstraint> = Vec::new();
+                let mut constraint_seen = std::collections::BTreeSet::new();
+                for path in operands
+                    .iter()
+                    .filter_map(|operand| operand.path.as_ref())
+                    .chain(field.relation_path())
+                {
+                    for join in &path.joins {
+                        if path_seen.insert(join.alias.clone()) {
+                            path_joins.push(join.clone());
+                        }
+                    }
+                    for constraint in &path.constraints {
+                        if constraint_seen.insert(constraint.alias.clone()) {
+                            path_constraints.push(constraint.clone());
+                        }
+                    }
+                }
+                let path = (!path_joins.is_empty() || !path_constraints.is_empty()).then_some(
+                    RelationPath {
+                        joins: path_joins,
+                        constraints: path_constraints,
+                    },
+                );
+
+                let mut guards: Vec<String> = operands
+                    .iter()
+                    .filter_map(|operand| operand.guard.clone())
+                    .collect();
+                if let Some(guard) = field.guard() {
+                    guards.push(guard.to_owned());
+                }
+                let guard = (!guards.is_empty()).then(|| guards.join(" AND "));
+
+                // A multi-valued argument keeps PocketBase's multi-match
+                // constraint unless the resolver explicitly disables it.
+                let multi_value =
+                    field.is_multi_value() || operands.iter().any(|operand| operand.multi_value);
                 Ok(OperandSql {
                     sql: field.sql().to_string(),
                     params,
                     null_fallback: field.null_fallback(),
-                    multi_value: field.is_multi_value(),
+                    multi_value,
                     array_sql: field.array_sql().map(str::to_owned),
-                    path: field.relation_path().cloned(),
-                    guard: field.guard().map(str::to_owned),
+                    path,
+                    guard,
                     no_multi_match: field.no_multi_match(),
                 })
             }
@@ -685,6 +741,14 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 }
             }
         }
+        // Joined-collection `listRule`s registered for any path in the shared
+        // product are AND-ed into its body (Go's top-level `AndWhere`). They
+        // deliberately stay out of the per-comparison multi-match guards.
+        let shared_constraints = collect_constraints(
+            comparisons
+                .iter()
+                .flat_map(|(_, left, right)| left.path.iter().chain(right.path.iter())),
+        );
         let shared_product = join_product_root(&shared, "__fb_path");
 
         let mut base: Option<Frag> = None;
@@ -742,6 +806,10 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         }
 
         let base = base.unwrap_or_else(|| Frag::new("1=1"));
+        let base = match constraint_frag(&shared_constraints) {
+            Some(constraints) => join_fragments(constraints, " AND ", base),
+            None => base,
+        };
         let mut frag = relation_exists(&shared_product, &shared, base);
         // Go's `AfterBuild` (auth email visibility) is AND-ed outside the
         // multi-match guard, so it only needs any visible joined row.
@@ -863,8 +931,11 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         let both_multi = left.multi_value && right.multi_value;
         let left_guard = left.guard.take();
         let right_guard = right.guard.take();
-        let left_joins = left.path.take().map(|path| path.joins).unwrap_or_default();
-        let right_joins = right.path.take().map(|path| path.joins).unwrap_or_default();
+        let left_path = left.path.take();
+        let right_path = right.path.take();
+        let mut constraints = collect_constraints(left_path.iter().chain(right_path.iter()));
+        let left_joins = left_path.map(|path| path.joins).unwrap_or_default();
+        let right_joins = right_path.map(|path| path.joins).unwrap_or_default();
 
         let all_check = !any && !no_multi_match;
 
@@ -894,6 +965,14 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 })
                 .collect();
             right.sql = renamed_sql;
+            // The right path's `listRule` constraint refers to the renamed
+            // aliases too.
+            for constraint in &mut constraints {
+                if let Some(new) = mapping.get(&constraint.alias) {
+                    constraint.sql = rename_quoted_alias(&constraint.sql, &constraint.alias, new);
+                    constraint.alias = new.clone();
+                }
+            }
             let right_guard = right_guard.map(|guard| {
                 mapping
                     .iter()
@@ -909,11 +988,11 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 join_product_root(&joins[left_count..], "__fb_path_r")
             );
             let predicate = render_base(op, &left, &right)?;
-            let predicate_copy = Frag {
-                sql: predicate.sql.clone(),
-                params: predicate.params.clone(),
+            let body = match constraint_frag(&constraints) {
+                Some(constraints) => join_fragments(constraints, " AND ", predicate.clone()),
+                None => predicate.clone(),
             };
-            let mut frag = relation_exists(&product, &joins, predicate_copy);
+            let mut frag = relation_exists(&product, &joins, body);
             if let Some(guard) = left_guard {
                 frag = join_fragments(
                     frag,
@@ -928,6 +1007,9 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                     relation_exists(&product, &joins, Frag::new(guard)),
                 );
             }
+            // Go deliberately omits the joined-collection `listRule` joins
+            // from the multi-match guard, so only the plain comparison is
+            // negated here.
             frag = join_fragments(
                 frag,
                 " AND ",
@@ -954,13 +1036,13 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         // Render the comparison against the path leaves; the operands no
         // longer carry a path, so `render_cmp` returns the base comparison.
         let predicate = self.render_cmp(op, left, right)?;
-        let predicate_copy = Frag {
-            sql: predicate.sql.clone(),
-            params: predicate.params.clone(),
+        let body = match constraint_frag(&constraints) {
+            Some(constraints) => join_fragments(constraints, " AND ", predicate.clone()),
+            None => predicate.clone(),
         };
         let product = join_product_root(&joins, "__fb_path");
 
-        let mut frag = relation_exists(&product, &joins, predicate_copy);
+        let mut frag = relation_exists(&product, &joins, body);
         // A guarded operand (auth email) is PocketBase's `AfterBuild`: the
         // guard is AND-ed outside the multi-match "all values" check, so the
         // NOT EXISTS below deliberately omits it.
@@ -973,6 +1055,9 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
         }
 
         if all_check {
+            // Joined-collection `listRule` constraints are intentionally not
+            // part of the negated "all values match" guard (Go's
+            // `updateQueryWithCollectionListRule` comment).
             frag = join_fragments(
                 frag,
                 " AND ",
@@ -1040,8 +1125,8 @@ fn rename_quoted_alias(sql: &str, old: &str, new: &str) -> String {
     )
 }
 
-/// Combines the relation paths of several operands, de-duplicating joins by
-/// alias.
+/// Combines the relation paths of several operands, de-duplicating joins and
+/// alias-bound constraints.
 fn combine_paths(operands: &[OperandSql]) -> Option<RelationPath> {
     let mut joins: Vec<RelationJoin> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1054,7 +1139,39 @@ fn combine_paths(operands: &[OperandSql]) -> Option<RelationPath> {
             }
         }
     }
-    (!joins.is_empty()).then(|| RelationPath::new(joins))
+    let constraints =
+        collect_constraints(operands.iter().filter_map(|operand| operand.path.as_ref()));
+    (!joins.is_empty() || !constraints.is_empty()).then_some(RelationPath { joins, constraints })
+}
+
+/// De-duplicates the alias-bound constraints of several relation paths.
+fn collect_constraints<'a>(
+    paths: impl IntoIterator<Item = &'a RelationPath>,
+) -> Vec<RelationConstraint> {
+    let mut constraints: Vec<RelationConstraint> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        for constraint in &path.constraints {
+            if seen.insert(constraint.alias.clone()) {
+                constraints.push(constraint.clone());
+            }
+        }
+    }
+    constraints
+}
+
+/// Renders alias-bound constraints as an `AND` chain.
+fn constraint_frag(constraints: &[RelationConstraint]) -> Option<Frag> {
+    let mut combined: Option<Frag> = None;
+    for constraint in constraints {
+        let mut current = Frag::new(format!("({})", constraint.sql));
+        current.params.extend(constraint.params.iter().cloned());
+        combined = Some(match combined {
+            Some(previous) => join_fragments(previous, " AND ", current),
+            None => current,
+        });
+    }
+    combined
 }
 
 /// Combines row-level guards with `AND`.

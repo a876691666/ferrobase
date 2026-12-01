@@ -72,8 +72,8 @@ pub use ast::{
     Modifier, NumberLiteral, Operand, TimeMacro,
 };
 pub use resolver::{
-    Join, NullFallback, RelationJoin, RelationPath, ResolvedField, Resolver, SimpleResolver,
-    quote_identifier, quote_path,
+    Join, NullFallback, RelationConstraint, RelationJoin, RelationPath, ResolvedField, Resolver,
+    SimpleResolver, quote_identifier, quote_path,
 };
 
 pub(crate) use ast::ExprNode;

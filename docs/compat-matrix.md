@@ -188,14 +188,18 @@ Known deviations (none block normal BaaS/dashboard use):
   `@random`/`@rowid` multi-field sorts are supported. Client `?sort=` resolves
   dotted relation paths (shared `LEFT JOIN`s with Go's aliases) and JSON/geoPoint
   paths (`JSON_EXTRACT`) exactly like `search.ParseSortFromString` +
-  `SortField.BuildExpr`; joined collections still follow the same
-  `nil`-`listRule` gate as filters. Remaining deviations: a joined collection's
-  non-empty `listRule` is only gated, not applied as an extra constraint like
-  Go does, and SQL functions with relation-path arguments are rejected. The
-  standalone `:each` modifier keeps the compiler crate's
-  documented any-value semantics (Go additionally applies its all-match guard
-  for multi-valued fields) and `:length` keeps `LENGTH()` for non-multi
-  fields (Go ignores the modifier there).
+  `SortField.BuildExpr`; joined collections follow the same
+  `nil`-`listRule` gate as filters, and a joined collection's non-empty
+  `listRule` is applied as an extra constraint (`COALESCE(alias.id, '') = ''
+  OR RULE`) exactly like Go's `updateQueryWithCollectionListRule` — for client
+  filters it is evaluated in the comparison's join product (sharing the related
+  row) but outside the multi-match guard, and dotted sort joins carry it into
+  the list `WHERE` and count query. `strftime`/`geoDistance` (PocketBase's only
+  token functions) accept relation-path arguments, and resolver-supplied SQL
+  functions receive their arguments' relation paths instead of being rejected.
+  `:each` follows Go's multi-value all-match guard (including the empty-array
+  `!=` quirk) and `:length` is ignored on non-multi fields, matching
+  PocketBase's `MultiValuer` handling.
 - **Admin UI** assets support `Range`; `ETag`/`Last-Modified` are emitted for
   cached assets when unchanged (304), matching Go.
 - **CLI** adds `migrate up/down/history/create`; Ferrobase migrations are

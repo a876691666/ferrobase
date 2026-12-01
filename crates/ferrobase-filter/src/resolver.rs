@@ -106,6 +106,43 @@ impl RelationJoin {
     }
 }
 
+/// A constraint that applies to one alias of a [`RelationPath`].
+///
+/// PocketBase's `RecordFieldResolver.updateQueryWithCollectionListRule` binds a
+/// joined collection's `listRule` to the resolved join alias as an extra
+/// predicate (prefixed with an empty-relation escape:
+/// `COALESCE(alias.id, '') = '' OR (rule)`). The predicate is evaluated
+/// alongside the comparison inside the join product, but outside the
+/// multi-match `NOT EXISTS` guard, exactly like Go's top-level `AndWhere`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationConstraint {
+    /// Alias of the joined table the predicate refers to.
+    pub alias: String,
+    /// Trusted resolver SQL, including the empty-relation escape.
+    pub sql: String,
+    /// Values for `?` placeholders in [`RelationConstraint::sql`].
+    pub params: Vec<Value>,
+}
+
+impl RelationConstraint {
+    /// Creates a constraint for `alias` with no bound parameters.
+    #[must_use]
+    pub fn new(alias: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self {
+            alias: alias.into(),
+            sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Adds bound parameters referenced by the predicate.
+    #[must_use]
+    pub fn with_params(mut self, params: impl IntoIterator<Item = Value>) -> Self {
+        self.params.extend(params);
+        self
+    }
+}
+
 /// A correlated relation path that must be traversed before a field can be
 /// compared.
 ///
@@ -122,19 +159,31 @@ impl RelationJoin {
 pub struct RelationPath {
     /// `LEFT JOIN` steps, in order, each targeting a unique alias.
     pub joins: Vec<RelationJoin>,
+    /// Extra predicates bound to a join alias (joined-collection `listRule`s).
+    pub constraints: Vec<RelationConstraint>,
 }
 
 impl RelationPath {
     /// Creates a path from its join steps.
     #[must_use]
     pub fn new(joins: Vec<RelationJoin>) -> Self {
-        Self { joins }
+        Self {
+            joins,
+            constraints: Vec::new(),
+        }
     }
 
     /// Adds a join step.
     #[must_use]
     pub fn with_join(mut self, join: RelationJoin) -> Self {
         self.joins.push(join);
+        self
+    }
+
+    /// Adds an alias-bound constraint.
+    #[must_use]
+    pub fn with_constraint(mut self, constraint: RelationConstraint) -> Self {
+        self.constraints.push(constraint);
         self
     }
 

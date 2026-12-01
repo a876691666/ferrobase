@@ -381,6 +381,74 @@
       "expected_status": 403
     },
     {
+      "name": "filters.joined_list_rule_setup",
+      "description": "Restricts the joined authors collection listRule so client filters/sorts on a post relation must honor it (Go's updateQueryWithCollectionListRule).",
+      "method": "PATCH",
+      "path": "/api/collections/compat_filters_authors",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "listRule": "name = \"Alice\""
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_filter_allowed",
+      "description": "author.name = Alice joins a visible author; the joined listRule is satisfied by the same row.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.name%20%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_filter_denied",
+      "description": "Bob is hidden by the joined listRule, so author.name = Bob returns nothing.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.name%20%3D%20%22Bob%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_empty_relation",
+      "description": "Go's id='' escape keeps the record whose relation is empty.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=author.name%20%3D%20%22%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_multi_split",
+      "description": "A multi-relation any-match requires one related row to satisfy both the filter and the joined listRule (Bob is not visible).",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=reviewers.name%20%3F%3D%20%22Bob%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_multi_allowed",
+      "description": "reviewers.name ?= Alice matches the visible reviewer row.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=id&filter=reviewers.name%20%3F%3D%20%22Alice%22",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_sort",
+      "description": "A dotted sort join also carries the joined listRule: guests lose the Bob-authored post but keep the empty-relation escape row.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=50&sort=author.name,id",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.joined_list_rule_restore",
+      "description": "Restores the public authors listRule after the joined-rule checks.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_filters_authors",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "listRule": ""
+      },
+      "expected_status": 200
+    },
+    {
       "name": "filters.relation_rule_setup",
       "description": "Applies a relation-join listRule so the next case exercises rule compilation.",
       "method": "PATCH",

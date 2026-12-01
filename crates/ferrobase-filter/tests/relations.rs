@@ -199,3 +199,63 @@ fn relation_path_inside_function_arguments_is_rendered() {
         vec![json!("%Y"), json!("2024"), json!("%Y"), json!("2024")]
     );
 }
+
+/// Resolver that renders one custom SQL function from already resolved
+/// arguments, like a resolver forwarding a function to a SQLite extension.
+struct FunctionPathResolver;
+
+impl Resolver for FunctionPathResolver {
+    fn resolve(&mut self, identifier: &str) -> Result<ResolvedField, FilterError> {
+        RelationResolver.resolve(identifier)
+    }
+
+    fn resolve_function(
+        &mut self,
+        name: &str,
+        args: &[ResolvedField],
+    ) -> Result<ResolvedField, FilterError> {
+        if name != "concat" {
+            return Err(FilterError::UnsupportedFunction {
+                name: name.to_owned(),
+            });
+        }
+        let sql = args
+            .iter()
+            .map(ResolvedField::sql)
+            .collect::<Vec<_>>()
+            .join(" || ");
+        Ok(ResolvedField::expression(format!("({sql})")))
+    }
+}
+
+#[test]
+fn resolver_function_arguments_can_traverse_relation_paths() {
+    // A resolver-supplied SQL function receives each argument already
+    // resolved. When an argument is a relation path, the function result must
+    // carry that path so the renderer keeps the join alias in scope and
+    // applies Go's multi-match semantics to the whole expression.
+    let expr = parse("concat(author.name, '!') = 'Alice!'").expect("parse");
+    let compiled = expr.compile(&mut FunctionPathResolver).expect("compile");
+    assert!(
+        compiled
+            .sql
+            .contains("LEFT JOIN \"users\" AS \"posts_author\" ON"),
+        "function result lost its relation path: {}",
+        compiled.sql
+    );
+    assert!(
+        compiled.sql.contains("NOT EXISTS"),
+        "non-? operator must keep the all-match guard: {}",
+        compiled.sql
+    );
+    assert_eq!(
+        compiled.params,
+        vec![json!("!"), json!("Alice!"), json!("!"), json!("Alice!")]
+    );
+
+    // `?` keeps any-value semantics through the same path.
+    let expr = parse("concat(author.name, '!') ?= 'Alice!'").expect("parse");
+    let compiled = expr.compile(&mut FunctionPathResolver).expect("compile");
+    assert!(compiled.sql.starts_with("EXISTS"), "{}", compiled.sql);
+    assert_eq!(compiled.params, vec![json!("!"), json!("Alice!")]);
+}

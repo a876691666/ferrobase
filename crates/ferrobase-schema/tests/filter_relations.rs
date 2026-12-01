@@ -368,6 +368,18 @@ impl Fixture {
             .expect("fixture collection")
     }
 
+    /// Overrides one collection's `listRule`, exercising joined-collection
+    /// rules for non-superuser client filters.
+    fn with_list_rule(mut self, name: &str, rule: Option<&str>) -> Self {
+        let collection = self
+            .collections
+            .iter_mut()
+            .find(|collection| collection.name == name)
+            .expect("fixture collection");
+        collection.list_rule = rule.map(str::to_owned);
+        self
+    }
+
     fn compile(
         &self,
         collection: &str,
@@ -1194,4 +1206,97 @@ fn sort_field_modifiers_match_go() {
     let upper = FilterCompiler::new(&fixture.collections, fixture.collection("probe_authors"))
         .resolve_sort("name:upper");
     assert!(upper.is_err(), "unknown sort modifiers must be rejected");
+}
+
+#[test]
+fn joined_collection_list_rule_is_an_extra_constraint() {
+    // Go's `updateQueryWithCollectionListRule` ANDs the joined collection's
+    // non-empty listRule into a non-superuser client filter.
+    let fixture = Fixture::new().with_list_rule("probe_authors", Some("name = \"Alice\""));
+
+    assert_eq!(
+        fixture.ids_client("probe_posts", "author.name = \"Alice\""),
+        sorted(&[P1])
+    );
+    // The joined row must satisfy both the client comparison and the rule.
+    assert_eq!(
+        fixture.ids_client("probe_posts", "author.name = \"Bob\""),
+        Vec::<String>::new()
+    );
+    // Go's `id='' || (RULE)` escape keeps records with a missing relation.
+    assert_eq!(
+        fixture.ids_client("probe_posts", "author.name = \"\""),
+        sorted(&[P3])
+    );
+    // Filters that do not traverse the relation are unaffected.
+    assert_eq!(
+        fixture.ids_client("probe_posts", "title != \"\""),
+        sorted(&[P1, P2, P3, P4])
+    );
+
+    // Collection rules are compiled with allowHiddenFields=true, so a rule
+    // that traverses the same relation keeps unrestricted semantics.
+    assert_eq!(
+        fixture.ids("probe_posts", "author.name = \"Bob\""),
+        sorted(&[P2])
+    );
+}
+
+#[test]
+fn joined_collection_list_rule_shares_the_multi_relation_row() {
+    // With a rule that only admits Alice, a Bob reviewer row must not satisfy
+    // a `?=` any-value comparison: Go's shared join requires one row to match
+    // both the client filter and the rule, so split rows do not match.
+    let fixture = Fixture::new().with_list_rule("probe_authors", Some("name = \"Alice\""));
+
+    assert_eq!(
+        fixture.ids_client("probe_posts", "reviewers.name ?= \"Bob\""),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        fixture.ids_client("probe_posts", "reviewers.name ?= \"Alice\""),
+        sorted(&[P1])
+    );
+}
+
+#[test]
+fn joined_collection_list_rule_follows_nested_relation_paths() {
+    // The rule may itself traverse a relation; its joins are rendered as
+    // correlated subqueries rooted at the joined alias.
+    let fixture = Fixture::new()
+        .with_list_rule("probe_authors", Some(""))
+        .with_list_rule("probe_companies", Some("city = \"Berlin\""));
+    assert_eq!(
+        fixture.ids_client("probe_posts", "author.company.name = \"Acme\""),
+        sorted(&[P1])
+    );
+    assert_eq!(
+        fixture.ids_client("probe_posts", "author.company.name = \"Globex\""),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn sort_joins_carry_the_joined_collection_list_rule() {
+    let fixture = Fixture::new().with_list_rule("probe_authors", Some("name = \"Alice\""));
+    let sort = FilterCompiler::new(&fixture.collections, fixture.collection("probe_posts"))
+        .with_allow_hidden_fields(false)
+        .resolve_sort("author.name")
+        .expect("client sort");
+    assert_eq!(sort.joins.len(), 1);
+    assert_eq!(sort.constraints.len(), 1);
+    assert_eq!(sort.constraints[0].alias, "probe_posts_author");
+    assert!(
+        sort.constraints[0]
+            .sql
+            .contains("COALESCE(\"probe_posts_author\".\"id\", '') = ''"),
+        "{}",
+        sort.constraints[0].sql
+    );
+
+    // A superuser sort (or a rule compiler) never registers rule constraints.
+    let unrestricted = FilterCompiler::new(&fixture.collections, fixture.collection("probe_posts"))
+        .resolve_sort("author.name")
+        .expect("unrestricted sort");
+    assert!(unrestricted.constraints.is_empty());
 }

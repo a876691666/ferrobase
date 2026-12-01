@@ -85,8 +85,8 @@
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
 use ferrobase_filter::{
-    FilterError, MacroKind, MacroRef, NullFallback, RelationJoin, RelationPath, ResolvedField,
-    Resolver, TimeMacro, parse, quote_identifier,
+    FilterError, MacroKind, MacroRef, NullFallback, RelationConstraint, RelationJoin, RelationPath,
+    ResolvedField, Resolver, TimeMacro, parse, quote_identifier,
 };
 use serde_json::Value;
 
@@ -134,6 +134,13 @@ pub struct CompiledSortField {
     pub sql: String,
     /// `LEFT JOIN` steps required by a dotted relation path, in order.
     pub joins: Vec<ferrobase_filter::RelationJoin>,
+    /// Extra predicates bound to one of [`CompiledSortField::joins`]' aliases.
+    ///
+    /// Go's `RecordFieldResolver.UpdateQuery` ANDs each joined collection's
+    /// `listRule` into the query even when the join was registered by a sort
+    /// field, so callers must append these to their `WHERE` clause whenever
+    /// [`CompiledSortField::joins`] is non-empty.
+    pub constraints: Vec<ferrobase_filter::RelationConstraint>,
 }
 
 /// Compiles filter expressions against a collection schema.
@@ -299,6 +306,10 @@ impl<'a> FilterCompiler<'a> {
             .relation_path()
             .map(|path| path.joins.clone())
             .unwrap_or_default();
+        let constraints = field
+            .relation_path()
+            .map(|path| path.constraints.clone())
+            .unwrap_or_default();
         // The joins generated for plain relation/JSON paths never bind
         // parameters. A parameterized join would need its values interleaved
         // before the caller's filter parameters, which no supported sort path
@@ -312,6 +323,7 @@ impl<'a> FilterCompiler<'a> {
         Ok(CompiledSortField {
             sql: field.sql().to_owned(),
             joins,
+            constraints,
         })
     }
 
@@ -320,6 +332,7 @@ impl<'a> FilterCompiler<'a> {
         RecordFilterResolver {
             collections: self.collections,
             base: self.base,
+            base_alias: None,
             auth: self.auth.clone(),
             now: self.now.clone(),
             context: self.context.clone(),
@@ -413,6 +426,9 @@ fn apply_sort_modifier(
 pub struct RecordFilterResolver<'a> {
     collections: &'a [Collection],
     base: &'a Collection,
+    /// SQL alias of the base collection when this resolver compiles a joined
+    /// collection's `listRule` (Go's `baseCollectionAlias`).
+    base_alias: Option<String>,
     auth: Option<FilterAuth>,
     now: String,
     context: String,
@@ -430,6 +446,7 @@ impl<'a> RecordFilterResolver<'a> {
         Self {
             collections,
             base,
+            base_alias: None,
             auth: None,
             now: crate::now_timestamp(),
             context: "default".to_owned(),
@@ -518,6 +535,65 @@ impl<'a> RecordFilterResolver<'a> {
         Ok(())
     }
 
+    /// Builds Go's joined-collection `listRule` extra predicate for `alias`.
+    ///
+    /// `RecordFieldResolver.updateQueryWithCollectionListRule` compiles the
+    /// joined collection's rule with `baseCollection = <joined collection>`,
+    /// `baseCollectionAlias = <join alias>` and `allowHiddenFields = true`,
+    /// then ANDs `id='' || (RULE)` at the top query level. The empty-id escape
+    /// keeps client filters usable when a referenced relation is missing: the
+    /// `LEFT JOIN` produces a `NULL`-extended row there, so `COALESCE(id, '')`
+    /// is `''` and the constraint passes.
+    ///
+    /// The predicate is returned as an alias-bound [`RelationConstraint`] so
+    /// the renderer can evaluate it *inside* the comparison's join product
+    /// (sharing the related row) but outside the multi-match guard, which is
+    /// the same relationship Go's top-level `AndWhere` + shared aliases have.
+    fn rule_constraint(
+        &self,
+        collection: &'a Collection,
+        alias: &str,
+    ) -> Result<Option<RelationConstraint>, FilterError> {
+        if self.allow_hidden_fields {
+            return Ok(None);
+        }
+        let Some(rule) = collection
+            .list_rule
+            .as_deref()
+            .filter(|rule| !rule.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let expr = parse(rule)?;
+        let mut resolver = RecordFilterResolver {
+            collections: self.collections,
+            base: collection,
+            base_alias: Some(alias.to_owned()),
+            auth: self.auth.clone(),
+            now: self.now.clone(),
+            context: self.context.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            query: self.query.clone(),
+            body: self.body.clone(),
+            // Go's clone resolver intentionally allows hidden fields so a
+            // collection's own rule can reference its hidden columns.
+            allow_hidden_fields: true,
+        };
+        let compiled = expr.compile(&mut resolver)?;
+        let sql = format!(
+            "(COALESCE({}.{}, '') = '' OR ({}))",
+            quote_identifier(alias),
+            quote_identifier("id"),
+            compiled.sql
+        );
+        Ok(Some(RelationConstraint {
+            alias: alias.to_owned(),
+            sql,
+            params: compiled.params,
+        }))
+    }
+
     fn find_collection(&self, name_or_id: &str) -> Option<&'a Collection> {
         self.collections
             .iter()
@@ -582,6 +658,9 @@ impl<'a> RecordFilterResolver<'a> {
         let target = self
             .find_collection(&options.collection_id)
             .ok_or_else(|| unresolved(canonical))?;
+        // Go's `registerJoin` gate applies to `@request.body.<relation>` joins
+        // as well.
+        self.check_join_collection(target)?;
         let ids = self.body_relation_ids(&field.name);
         if ids.is_empty() {
             return Ok(null_field());
@@ -605,8 +684,9 @@ impl<'a> RecordFilterResolver<'a> {
         .with_params(ids.into_iter().map(Value::String));
         let state = WalkState {
             collection: target,
-            alias,
+            alias: alias.clone(),
             joins: vec![join],
+            constraints: self.rule_constraint(target, &alias)?.into_iter().collect(),
             multi: false,
             guard_auth_email: true,
         };
@@ -679,8 +759,12 @@ impl<'a> RecordFilterResolver<'a> {
         let segments: Vec<&str> = identifier.split('.').collect();
         let state = WalkState {
             collection: self.base,
-            alias: columnify(&self.base.name),
+            alias: self
+                .base_alias
+                .clone()
+                .unwrap_or_else(|| columnify(&self.base.name)),
             joins: Vec::new(),
+            constraints: Vec::new(),
             multi: false,
             guard_auth_email: true,
         };
@@ -711,9 +795,10 @@ impl<'a> RecordFilterResolver<'a> {
             alias: alias.clone(),
             joins: vec![RelationJoin::new(
                 quote_identifier(&target.name),
-                alias,
+                alias.clone(),
                 "1",
             )],
+            constraints: self.rule_constraint(target, &alias)?.into_iter().collect(),
             multi: false,
             guard_auth_email: true,
         };
@@ -767,8 +852,12 @@ impl<'a> RecordFilterResolver<'a> {
         .with_param(auth.record_id);
         let state = WalkState {
             collection,
-            alias,
+            alias: alias.clone(),
             joins: vec![auth_join],
+            constraints: self
+                .rule_constraint(collection, &alias)?
+                .into_iter()
+                .collect(),
             multi: false,
             // `@request.auth.email` is bound from the auth record with
             // `IgnoreEmailVisibility(true)` in Go, so it never carries the
@@ -880,7 +969,10 @@ impl<'a> RecordFilterResolver<'a> {
             ));
         }
         state.collection = target;
-        state.alias = alias;
+        state.alias = alias.clone();
+        if let Some(constraint) = self.rule_constraint(target, &alias)? {
+            state.constraints.push(constraint);
+        }
         Ok(())
     }
 
@@ -951,7 +1043,10 @@ impl<'a> RecordFilterResolver<'a> {
             ));
         }
         state.collection = back_collection;
-        state.alias = alias;
+        state.alias = alias.clone();
+        if let Some(constraint) = self.rule_constraint(back_collection, &alias)? {
+            state.constraints.push(constraint);
+        }
         Ok(())
     }
 
@@ -1079,18 +1174,24 @@ struct WalkState<'a> {
     collection: &'a Collection,
     alias: String,
     joins: Vec<RelationJoin>,
+    /// Alias-bound constraints (joined-collection `listRule`s) collected along
+    /// the path.
+    constraints: Vec<RelationConstraint>,
     /// A multiple relation or back relation was traversed.
     multi: bool,
     /// Whether an auth `email` leaf gets PocketBase's `emailVisibility` guard.
     guard_auth_email: bool,
 }
 
-/// Attaches the accumulated relation joins to a resolved leaf field.
+/// Attaches the accumulated relation joins and their constraints to a resolved
+/// leaf field.
 fn attach_path(field: ResolvedField, state: &WalkState<'_>) -> ResolvedField {
-    if state.joins.is_empty() {
+    if state.joins.is_empty() && state.constraints.is_empty() {
         return field;
     }
-    field.with_relation_path(RelationPath::new(state.joins.clone()))
+    let mut path = RelationPath::new(state.joins.clone());
+    path.constraints = state.constraints.clone();
+    field.with_relation_path(path)
 }
 
 /// Resolves a `true`/`false`/`null` keyword like PocketBase: a real field with
