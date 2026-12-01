@@ -1,6 +1,6 @@
 # T10 — Match PocketBase SQLite operating profile
 
-- **Status:** todo
+- **Status:** **partial** — database layer done; core/CLI wiring pending.
 - **Blocked by:** none
 - **Blocks:** T15
 
@@ -28,5 +28,124 @@ Audit: missing journal_size_limit/cache_size/_defensive; busy_timeout derived fr
 ## Files
 
 - `crates/ferrobase-db/src/lib.rs`
+- `crates/ferrobase-db/tests/sqlite_profile.rs`
 - `crates/ferrobase-core/src/app.rs`
 - `crates/ferrobase-cli/src/main.rs`
+
+## Implementation record (database layer, done)
+
+`crates/ferrobase-db/src/lib.rs` + `crates/ferrobase-db/tests/sqlite_profile.rs`.
+
+### Pragmas — matches `core/db_connect.go`
+
+`configure` now applies, on **every** connection (writer, pooled readers,
+transaction scopes), in PocketBase's order:
+
+1. `sqlite3_db_config(SQLITE_DBCONFIG_DEFENSIVE, on)` — Go's `_defensive=1`.
+   rusqlite exposes the same entry point as
+   `Connection::set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)`
+   (`rusqlite::config`), so this is a real implementation, not a stubbed
+   config: `PRAGMA writable_schema=ON` is silently ignored and
+   `PRAGMA journal_mode=OFF` returns `wal`.
+2. `busy_timeout` (first, because the connection must block on busy before the
+   WAL switch, exactly like PB's DSN comment).
+3. `journal_mode = WAL`, `journal_size_limit = 200000000`,
+   `synchronous = NORMAL`, `foreign_keys = ON`, `temp_store = MEMORY`,
+   `cache_size = -32000`.
+
+`_defensive=1` is applied before the pragmas, matching modernc's
+`applyDefensiveConfig` order. `PRAGMA writable_schema=ON` therefore cannot be
+used by collection sync; no Ferrobase code depends on it.
+
+### Lock wait vs query deadline — separated
+
+New `DatabaseOptions { busy_timeout, query_timeout: Option<Duration>,
+read_pool_size }` and `Database::open_with_options(path, options)`. The other
+constructors delegate:
+
+- `open` → defaults: 10 s busy, 30 s query, 120 readers.
+- `open_with_busy_timeout` → caller value, defaults otherwise.
+- `open_with_timeouts(path, busy, query)` → both, zero query disables only the
+  deadline (unchanged contract).
+- `DatabaseOptions::auxiliary()` → same profile with a 20-connection pool.
+- `Database::read_pool_size()` exposes the configured size.
+- A zero pool size is rejected with `Error::Build`.
+
+The query deadline stays a SQLite progress-handler interrupt
+(`Error::QueryTimeout`, "context deadline exceeded") and never influences the
+`busy_timeout` pragma. `with_conn_retry` arms **one** deadline across all
+attempts, like PB's single `context.WithTimeout` around `execLockRetry`.
+
+### Busy/locked retry — matches `core/db_retry.go`
+
+- `LOCK_RETRY_INTERVALS_MS = [50, 100, 150, 200, 300, 400, 500, 700, 1000]`
+  and `LOCK_RETRY_MAX_ATTEMPTS = 12` (13 total executions).
+- `lock_retry_delay(attempt)` reproduces Go's 1-based indexing quirk (first
+  sleep is 100 ms; 50 ms is never reached) and clamps to 1 s.
+- `is_locked_sqlite_error` / `Error::is_lock_error` match the primary
+  `SQLITE_BUSY`/`SQLITE_LOCKED` codes **and** PB's `database is locked` /
+  `table is locked` texts.
+- `retry_on_lock(op)` is the public async helper (non-lock errors are terminal).
+- `Database::with_conn_retry` retries a read, returning the pooled connection
+  before each sleep.
+- `Database::with_write_retry` retries a single-statement write, releasing the
+  writer lock before each sleep.
+- `Database::transaction` now takes `FnMut` and retries the whole unit after a
+  rollback (a failed `COMMIT` is rolled back by rusqlite's drop handler), so a
+  retry can never apply a partial transaction.
+- Inside a `TransactionScope`, `with_write_retry` executes once: only the scope
+  owner can retry a doomed batch transaction.
+
+### Tests
+
+`cargo test -p ferrobase-db` — 30 tests, all passing (17 unit + 4 migrations
+parity + 9 `sqlite_profile`), including:
+
+- exact pragma profile read back from the writer and a pooled reader;
+- defensive mode enabled on both, with `writable_schema` / `journal_mode=OFF`
+  suppression;
+- default 120 pool, `DatabaseOptions::auxiliary()` = 20, custom size, zero-size
+  rejection;
+- 10 s `busy_timeout` with a 120 ms query deadline (long query interrupted
+  fast);
+- full retry schedule/policy (12 retries, 100 ms … 1 s);
+- real `SQLITE_BUSY` contention from a second connection, for
+  `with_write_retry` and `transaction`, asserting retry and exactly-once
+  application.
+
+`cargo fmt -p ferrobase-db` and
+`cargo clippy -p ferrobase-db --all-targets -- -D warnings` are clean.
+(`cargo fmt --all -- --check` still reports an unrelated pre-existing
+formatting diff in `crates/ferrobase-files/src/mime.rs`, owned by T11; it was
+not touched.)
+
+## Remaining — core/CLI wiring (parent, not done here)
+
+The database layer is done and callable; **T10 is not complete** until the
+server and CLI use the new profile:
+
+1. `crates/ferrobase-core/src/app.rs::bootstrap` still calls
+   `Database::open_with_timeouts(db_path, self.config.query_timeout,
+   self.config.query_timeout)`, which makes `--queryTimeout` the lock-wait
+   budget too. Replace with:
+
+   ```rust
+   let db = Database::open_with_options(
+       db_path,
+       DatabaseOptions::default() // fixed 10 s lock wait, 120 readers
+           .with_query_timeout(self.config.query_timeout),
+   )
+   .await?;
+   ```
+
+2. When the auxiliary database is wired, open it with
+   `DatabaseOptions::auxiliary()` (20 readers); the constant/option already
+   exists.
+3. Core/CLI write and read hot paths should move to `with_write_retry` /
+   `with_conn_retry` / `transaction` (the dbx `DualBuilder` in T03/T06 is the
+   natural place) so the retry loop is actually on the request path. Until
+   then the retry API is available but not used by the record layer.
+4. T15 updates `rust-overview` / `rust-database` / docs parity for the profile.
+
+No commits were made (user constraint); the working-tree changes are limited
+to this ticket's database-layer files plus this ticket document.

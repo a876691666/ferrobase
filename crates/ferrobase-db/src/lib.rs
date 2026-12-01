@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, Transaction, params};
 use tokio::sync::Mutex;
 
@@ -167,6 +168,19 @@ impl Error {
         matches!(self, Self::QueryTimeout { .. })
     }
 
+    /// Returns `true` when SQLite could not obtain a lock on the database
+    /// (`SQLITE_BUSY` / `SQLITE_LOCKED`).
+    ///
+    /// PocketBase retries exactly these failures (`core/db_retry.go`); see
+    /// [`is_locked_sqlite_error`] and [`retry_on_lock`].
+    #[must_use]
+    pub fn is_lock_error(&self) -> bool {
+        match self {
+            Self::Sqlite(error) => is_locked_sqlite_error(error),
+            _ => false,
+        }
+    }
+
     /// Returns `true` when SQLite reports a missing table (`no such table`).
     ///
     /// This is the observable fingerprint of PocketBase's phantom-collection
@@ -243,10 +257,114 @@ CREATE TABLE IF NOT EXISTS _migrations (
 "#;
 
 /// Default SQLite lock wait for callers that do not pass an explicit budget.
+///
+/// PocketBase hard-codes this in `core/db_connect.go`
+/// (`_pragma=busy_timeout(10000)`) and keeps it independent of
+/// `--queryTimeout`. It is the time SQLite itself waits for a competing
+/// writer before returning `SQLITE_BUSY`; [`retry_on_lock`] then adds the
+/// application-level retries on top.
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// PocketBase's default SELECT deadline (`core.DefaultQueryTimeout`).
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// PocketBase's read-pool size for `data.db`
+/// (`core.DefaultDataMaxOpenConns`).
+pub const DEFAULT_READ_POOL_SIZE: usize = 120;
+
+/// PocketBase's read-pool size for `auxiliary.db`
+/// (`core.DefaultAuxMaxOpenConns`).
+///
+/// Wiring the auxiliary database through [`DatabaseOptions::auxiliary`] is a
+/// follow-up in the core/CLI layer; the constant and the option exist so that
+/// wiring does not need another database-layer change.
+pub const DEFAULT_AUX_READ_POOL_SIZE: usize = 20;
+
+/// PocketBase's lock-retry backoff table (`defaultRetryIntervals` in
+/// `core/db_retry.go`), in milliseconds.
+pub const LOCK_RETRY_INTERVALS_MS: [u64; 9] = [50, 100, 150, 200, 300, 400, 500, 700, 1000];
+
+/// Number of retries after the first busy/locked failure
+/// (`defaultMaxLockRetries` in `core/db_retry.go`).
+///
+/// PocketBase therefore executes a statement at most 13 times (the initial
+/// attempt plus 12 retries).
+pub const LOCK_RETRY_MAX_ATTEMPTS: u32 = 12;
+
+/// PocketBase's delay before retry number `attempt`.
+///
+/// `attempt` is 1-based, exactly like Go's `baseLockRetry` counter. Go indexes
+/// [`LOCK_RETRY_INTERVALS_MS`] with that counter (`getDefaultRetryInterval`),
+/// which is why PocketBase's first sleep is **100 ms**, not the 50 ms table
+/// entry: index `0` is never reached by the retry loop. Values beyond the
+/// table are clamped to the last entry (1 s).
+#[must_use]
+pub fn lock_retry_delay(attempt: u32) -> Duration {
+    let last = LOCK_RETRY_INTERVALS_MS[LOCK_RETRY_INTERVALS_MS.len() - 1];
+    let millis = usize::try_from(attempt)
+        .ok()
+        .and_then(|index| LOCK_RETRY_INTERVALS_MS.get(index))
+        .copied()
+        .unwrap_or(last);
+    Duration::from_millis(millis)
+}
+
+/// Returns `true` when `error` is SQLite's busy/locked lock-contention error.
+///
+/// PocketBase compares the driver error text because codes vary between
+/// drivers (`core/db_retry.go`: `database is locked`, `table is locked`).
+/// Ferrobase checks both the primary result code and the same two texts so a
+/// wrapped/driver-mapped error still retries.
+#[must_use]
+pub fn is_locked_sqlite_error(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(inner, message) => {
+            matches!(
+                inner.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) || message.as_deref().is_some_and(|message| {
+                message.contains("database is locked") || message.contains("table is locked")
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The backoff to apply before retrying, or `None` when the failure is
+/// terminal for the retry loop.
+///
+/// This is the single place that decides the retry budget: a busy/locked
+/// [`Error`] is retried while fewer than [`LOCK_RETRY_MAX_ATTEMPTS`] retries
+/// have been used, with the PocketBase backoff for the next attempt (1-based,
+/// exactly like Go's counter). All retry loops in this crate go through it.
+fn next_lock_retry(attempt: u32, error: &Error) -> Option<Duration> {
+    (attempt < LOCK_RETRY_MAX_ATTEMPTS && error.is_lock_error())
+        .then(|| lock_retry_delay(attempt + 1))
+}
+
+/// Runs `op`, retrying busy/locked failures with PocketBase's schedule.
+///
+/// Only [`Error::is_lock_error`] failures are retried; every other error is
+/// returned immediately. `op` can run up to
+/// `1 + LOCK_RETRY_MAX_ATTEMPTS` times, so it must be side-effect free or
+/// idempotent. Async callers that also need to re-acquire a pooled connection
+/// should use [`Database::with_conn_retry`] /
+/// [`Database::with_write_retry`] instead.
+pub async fn retry_on_lock<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let Some(delay) = next_lock_retry(attempt, &error) else {
+                    return Err(error);
+                };
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
 
 /// Approximate SQLite VM instructions between two deadline checks.
 ///
@@ -272,11 +390,26 @@ fn with_query_deadline<T>(
     timeout: Option<Duration>,
     f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> Result<T> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    with_query_deadline_at(conn, timeout, deadline, f)
+}
+
+/// Cancels the statement on `conn` once `deadline` elapses.
+///
+/// `deadline` is passed in so that a retried read keeps PocketBase's single
+/// per-query budget across attempts: Go wraps the whole `execLockRetry` loop
+/// in one `context.WithTimeout`, so retries cannot extend the deadline.
+fn with_query_deadline_at<T>(
+    conn: &mut Connection,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T> {
     let Some(timeout) = timeout else {
         return f(conn).map_err(Error::Sqlite);
     };
 
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + timeout);
     let timed_out = Arc::new(AtomicBool::new(false));
     let expired = Arc::clone(&timed_out);
     conn.progress_handler(
@@ -328,22 +461,50 @@ impl Manager for SqliteManager {
     }
 }
 
-/// Applies the connection-level PRAGMAs PocketBase relies on.
+/// Applies PocketBase's connection-level operating profile.
 ///
-/// `busy_timeout` bounds how long a statement waits for a competing writer
-/// before returning `SQLITE_BUSY`. PocketBase keeps this at 10s independently
-/// of `--queryTimeout`; Ferrobase derives it from the same flag for historical
-/// reasons. The per-query cancellation budget is enforced separately by
+/// This mirrors `DefaultDBConnect` in `core/db_connect.go`:
+///
+/// ```text
+/// ?_pragma=busy_timeout(10000)
+/// &_pragma=journal_mode(WAL)
+/// &_pragma=journal_size_limit(200000000)
+/// &_pragma=synchronous(NORMAL)
+/// &_pragma=foreign_keys(ON)
+/// &_pragma=temp_store(MEMORY)
+/// &_pragma=cache_size(-32000)
+/// &_defensive=1
+/// ```
+///
+/// The order matters in two places:
+///
+/// * `busy_timeout` is applied **first**. PocketBase's comment explains why: a
+///   connection must block on busy before it tries to switch the database to
+///   WAL, otherwise a concurrent open can fail instead of waiting.
+/// * `_defensive=1` is applied **before any pragma**. Go's modernc driver maps
+///   it to `sqlite3_db_config(SQLITE_DBCONFIG_DEFENSIVE, on)` right after
+///   `sqlite3_open_v2` and before user pragmas; SQLite then silently ignores
+///   dangerous pragmas such as `journal_mode=OFF` and `writable_schema=ON`.
+///
+/// The per-query deadline is deliberately *not* a pragma: PocketBase's
+/// `--queryTimeout` is a context deadline, not the lock-wait budget. See
 /// [`with_query_deadline`].
 fn configure(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
+    // `_defensive=1`: reference SQLite's defensive mode so a corrupted or
+    // tampered schema cannot be rewritten through pragmas/virtual-table shadow
+    // rows. rusqlite exposes the same `sqlite3_db_config` entry point Go uses.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+
+    conn.busy_timeout(busy_timeout)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
+         PRAGMA journal_size_limit = 200000000;
          PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;",
     )?;
-    register_math_functions(conn)?;
-    conn.busy_timeout(busy_timeout)
+    register_math_functions(conn)
 }
 
 /// Registers the SQLite math functions PocketBase's `geoDistance` filter
@@ -375,6 +536,83 @@ fn register_math_functions(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Connection, timeout and pool profile used by
+/// [`Database::open_with_options`].
+///
+/// The defaults mirror PocketBase's `DefaultDBConnect` DSN and
+/// `BaseAppConfig`: a fixed 10 s lock wait ([`DEFAULT_BUSY_TIMEOUT`]), a 30 s
+/// per-query deadline ([`DEFAULT_QUERY_TIMEOUT`]) and 120 read connections
+/// ([`DEFAULT_READ_POOL_SIZE`]). [`DatabaseOptions::auxiliary`] is the same
+/// profile with PocketBase's 20-connection auxiliary pool; the core/CLI layer
+/// must pass it explicitly when it opens `auxiliary.db`.
+///
+/// The lock-wait budget and the query deadline are independent knobs, exactly
+/// like `busy_timeout(10000)` and `--queryTimeout` upstream. The writer is
+/// always a single connection; only the read pool size is configurable.
+#[derive(Debug, Clone)]
+pub struct DatabaseOptions {
+    /// SQLite lock-wait budget (`PRAGMA busy_timeout`).
+    pub busy_timeout: Duration,
+    /// Per-read-statement deadline. `None` disables it.
+    pub query_timeout: Option<Duration>,
+    /// Maximum number of pooled read connections.
+    pub read_pool_size: usize,
+}
+
+impl Default for DatabaseOptions {
+    fn default() -> Self {
+        Self {
+            busy_timeout: DEFAULT_BUSY_TIMEOUT,
+            query_timeout: Some(DEFAULT_QUERY_TIMEOUT),
+            read_pool_size: DEFAULT_READ_POOL_SIZE,
+        }
+    }
+}
+
+impl DatabaseOptions {
+    /// PocketBase's default data-database profile.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// PocketBase's auxiliary-database profile (20 read connections).
+    #[must_use]
+    pub fn auxiliary() -> Self {
+        Self::default().with_read_pool_size(DEFAULT_AUX_READ_POOL_SIZE)
+    }
+
+    /// Sets the SQLite lock-wait budget, leaving the query deadline untouched.
+    #[must_use]
+    pub fn with_busy_timeout(mut self, busy_timeout: Duration) -> Self {
+        self.busy_timeout = busy_timeout;
+        self
+    }
+
+    /// Sets the per-query deadline. A zero duration disables it, matching
+    /// [`Database::open_with_timeouts`].
+    #[must_use]
+    pub fn with_query_timeout(mut self, query_timeout: Duration) -> Self {
+        self.query_timeout = (!query_timeout.is_zero()).then_some(query_timeout);
+        self
+    }
+
+    /// Disables the per-query deadline (PocketBase's `/api/sql` and backup
+    /// snapshot paths run outside `--queryTimeout`).
+    #[must_use]
+    pub fn without_query_timeout(mut self) -> Self {
+        self.query_timeout = None;
+        self
+    }
+
+    /// Sets the read-pool size. The writer stays a single connection.
+    #[must_use]
+    pub fn with_read_pool_size(mut self, read_pool_size: usize) -> Self {
+        self.read_pool_size = read_pool_size;
+        self
+    }
+}
+
 /// A clonable SQLite handle with a serialized writer and a read pool.
 #[derive(Clone)]
 pub struct Database {
@@ -383,6 +621,7 @@ pub struct Database {
     busy_timeout: Duration,
     /// Per-read-statement deadline (`--queryTimeout`). `None` disables it.
     query_timeout: Option<Duration>,
+    read_pool_size: usize,
     /// `None` once [`Database::close`] released the writer.
     write: Arc<Mutex<Option<Connection>>>,
 }
@@ -397,19 +636,27 @@ impl std::fmt::Debug for Database {
 
 impl Database {
     /// Opens (or creates) the SQLite file and ensures the bootstrap schema.
+    ///
+    /// Uses PocketBase's default profile: 10 s lock wait, 30 s per-query
+    /// deadline, 120 read connections.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_timeouts(path, DEFAULT_BUSY_TIMEOUT, DEFAULT_QUERY_TIMEOUT).await
+        Self::open_with_options(path, DatabaseOptions::default()).await
     }
 
     /// Opens the database with an explicit SQLite lock-wait budget.
     ///
     /// The per-query deadline stays at PocketBase's
-    /// [`DEFAULT_QUERY_TIMEOUT`].
+    /// [`DEFAULT_QUERY_TIMEOUT`] and the read pool stays at
+    /// [`DEFAULT_READ_POOL_SIZE`].
     pub async fn open_with_busy_timeout(
         path: impl Into<PathBuf>,
         busy_timeout: Duration,
     ) -> Result<Self> {
-        Self::open_with_timeouts(path, busy_timeout, DEFAULT_QUERY_TIMEOUT).await
+        Self::open_with_options(
+            path,
+            DatabaseOptions::default().with_busy_timeout(busy_timeout),
+        )
+        .await
     }
 
     /// Opens the database with explicit lock-wait and query budgets.
@@ -418,34 +665,62 @@ impl Database {
     /// through [`Database::with_conn`] is cancelled once it elapses. A zero
     /// duration disables the deadline (the CLI/config layer normalizes `0` and
     /// negative values to [`DEFAULT_QUERY_TIMEOUT`] like Go's `BaseAppConfig`).
+    /// Passing it here separately from `busy_timeout` is intentional: upstream
+    /// `--queryTimeout` never changes the 10 s `busy_timeout` pragma.
     pub async fn open_with_timeouts(
         path: impl Into<PathBuf>,
         busy_timeout: Duration,
         query_timeout: Duration,
     ) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            DatabaseOptions::default()
+                .with_busy_timeout(busy_timeout)
+                .with_query_timeout(query_timeout),
+        )
+        .await
+    }
+
+    /// Opens the database with an explicit [`DatabaseOptions`] profile.
+    ///
+    /// This is the single constructor the other `open*` variants delegate to,
+    /// and the one the core/CLI layer should use to pass PocketBase's 10 s
+    /// lock wait, `--queryTimeout` deadline and 120/20 pool sizes
+    /// independently.
+    pub async fn open_with_options(
+        path: impl Into<PathBuf>,
+        options: DatabaseOptions,
+    ) -> Result<Self> {
+        if options.read_pool_size == 0 {
+            return Err(Error::Build(
+                "read pool size must be greater than zero".to_owned(),
+            ));
+        }
+
         let path = path.into();
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         let write_conn = Connection::open(&path)?;
-        configure(&write_conn, busy_timeout)?;
+        configure(&write_conn, options.busy_timeout)?;
         write_conn.execute_batch(BOOTSTRAP_SCHEMA)?;
 
         let manager = SqliteManager {
             path: path.clone(),
-            busy_timeout,
+            busy_timeout: options.busy_timeout,
         };
         let read_pool = Pool::builder(manager)
-            .max_size(8)
+            .max_size(options.read_pool_size)
             .build()
             .map_err(|err| Error::Build(err.to_string()))?;
 
         Ok(Self {
             path,
             read_pool,
-            busy_timeout,
-            query_timeout: (!query_timeout.is_zero()).then_some(query_timeout),
+            busy_timeout: options.busy_timeout,
+            query_timeout: options.query_timeout.filter(|timeout| !timeout.is_zero()),
+            read_pool_size: options.read_pool_size,
             write: Arc::new(Mutex::new(Some(write_conn))),
         })
     }
@@ -466,6 +741,12 @@ impl Database {
     #[must_use]
     pub fn query_timeout(&self) -> Option<Duration> {
         self.query_timeout
+    }
+
+    /// Configured maximum number of pooled read connections.
+    #[must_use]
+    pub fn read_pool_size(&self) -> usize {
+        self.read_pool_size
     }
 
     /// Closes the writer and the read pool.
@@ -542,6 +823,64 @@ impl Database {
         with_query_deadline(&mut conn, deadline, f)
     }
 
+    /// Runs a read with PocketBase's busy/locked retry loop.
+    ///
+    /// This is [`Database::with_conn`] plus the application-level retry from
+    /// PocketBase's `execLockRetry`: a `SQLITE_BUSY`/`SQLITE_LOCKED` failure is
+    /// retried with [`lock_retry_delay`] up to [`LOCK_RETRY_MAX_ATTEMPTS`]
+    /// times. Because the closure can run more than once it must be a pure
+    /// read; for writes use [`Database::with_write_retry`] or
+    /// [`Database::transaction`], which retries a unit of work that SQLite
+    /// rolled back.
+    ///
+    /// PocketBase arms one per-query `context.WithTimeout` around the whole
+    /// retry loop, so the [`Database::query_timeout`] budget is shared across
+    /// attempts here too: a retry cannot extend the deadline. The pooled
+    /// connection is returned before each backoff sleep, so a retry never pins
+    /// a pool slot while waiting.
+    pub async fn with_conn_retry<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let deadline = self.query_timeout.map(|timeout| Instant::now() + timeout);
+        let mut attempt = 0;
+        loop {
+            let result = self
+                .with_conn_attempt(self.query_timeout, deadline, &mut f)
+                .await;
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let Some(delay) = next_lock_retry(attempt, &error) else {
+                        return Err(error);
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    async fn with_conn_attempt<T>(
+        &self,
+        timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        f: &mut impl FnMut(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+            let mut conn = conn
+                .lock()
+                .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
+            return with_query_deadline_at(&mut conn, timeout, deadline, f);
+        }
+
+        let mut conn = self.read_pool.get().await.map_err(|err| match err {
+            deadpool::managed::PoolError::Closed => Error::Closed,
+            other => Error::Pool(other.to_string()),
+        })?;
+        with_query_deadline_at(&mut conn, timeout, deadline, f)
+    }
+
     /// Runs a closure against the single serialized write connection.
     ///
     /// When a [`TransactionScope`] is active in the current task the write is
@@ -560,6 +899,49 @@ impl Database {
         let mut guard = self.write.lock().await;
         let conn = guard.as_mut().ok_or(Error::Closed)?;
         f(conn).map_err(Error::Sqlite)
+    }
+
+    /// Runs a write with PocketBase's busy/locked retry loop.
+    ///
+    /// The closure can run more than once, so it must be a single statement
+    /// (autocommit makes a retried single statement atomic) or an idempotent
+    /// operation. For a multi-statement unit of work use
+    /// [`Database::transaction`]: it rolls the whole transaction back before a
+    /// retry, so nothing is applied twice.
+    ///
+    /// Inside a [`TransactionScope`] the closure runs exactly once: a busy
+    /// statement usually dooms the surrounding transaction, which only the
+    /// scope owner can retry as a unit (matching PocketBase, where the batch
+    /// transaction is rolled back and retried by its caller).
+    ///
+    /// The writer lock is released before each backoff sleep, so a 1 s retry
+    /// delay does not stall unrelated writers.
+    pub async fn with_write_retry<T>(
+        &self,
+        mut f: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        if self.in_transaction_scope() {
+            return self.with_write(f).await;
+        }
+
+        let mut attempt = 0;
+        loop {
+            let result = {
+                let mut guard = self.write.lock().await;
+                let conn = guard.as_mut().ok_or(Error::Closed)?;
+                f(conn).map_err(Error::Sqlite)
+            };
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let Some(delay) = next_lock_retry(attempt, &error) else {
+                        return Err(error);
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     /// Reports whether the current task already runs inside a
@@ -593,16 +975,51 @@ impl Database {
         })
     }
 
-    /// Runs a closure inside an immediate transaction on the write connection.
+    /// Runs a closure inside a transaction on the write connection.
     ///
     /// The closure returns [`Result`]; an `Err` rolls the transaction back.
-    pub async fn transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut guard = self.write.lock().await;
-        let conn = guard.as_mut().ok_or(Error::Closed)?;
-        let tx = conn.transaction()?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
+    ///
+    /// A `SQLITE_BUSY`/`SQLITE_LOCKED` failure is retried with PocketBase's
+    /// schedule ([`lock_retry_delay`], up to [`LOCK_RETRY_MAX_ATTEMPTS`]).
+    /// Retrying is safe because the transaction is dropped (and therefore
+    /// rolled back) before the backoff sleep, so a failed attempt leaves no
+    /// partial write behind; the closure can run more than once and must not
+    /// have non-database side effects. The writer lock is released between
+    /// attempts. A failed `COMMIT` is rolled back by rusqlite's drop handler
+    /// as well, so it is retried as a whole rather than half-applied.
+    pub async fn transaction<T>(
+        &self,
+        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            let result = {
+                let mut guard = self.write.lock().await;
+                let conn = guard.as_mut().ok_or(Error::Closed)?;
+                let tx = conn.transaction()?;
+                match f(&tx) {
+                    Ok(value) => tx.commit().map(|()| value).map_err(Error::Sqlite),
+                    Err(error) => {
+                        // `tx` drops here and rolls back, including the
+                        // implicit rollback rusqlite performs when a
+                        // statement already aborted the transaction.
+                        drop(tx);
+                        Err(error)
+                    }
+                }
+            };
+
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let Some(delay) = next_lock_retry(attempt, &error) else {
+                        return Err(error);
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     /// Returns the SQLite version string.
@@ -827,6 +1244,8 @@ fn now_unix_micros() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1348,5 +1767,99 @@ mod tests {
         assert!(matches!(error, Error::QueryTimeout { .. }), "{error:?}");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn busy_sqlite_error() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseBusy,
+                extended_code: 5, // SQLITE_BUSY
+            },
+            Some("database is locked".to_owned()),
+        )
+    }
+
+    #[test]
+    fn lock_retry_policy_matches_pocketbase() {
+        // `defaultMaxLockRetries = 12`, and Go's 1-based counter means the
+        // first sleep is 100 ms (intervals[1]).
+        assert_eq!(LOCK_RETRY_MAX_ATTEMPTS, 12);
+        assert_eq!(lock_retry_delay(1), Duration::from_millis(100));
+        assert_eq!(lock_retry_delay(2), Duration::from_millis(150));
+        assert_eq!(lock_retry_delay(3), Duration::from_millis(200));
+        assert_eq!(lock_retry_delay(4), Duration::from_millis(300));
+        assert_eq!(lock_retry_delay(5), Duration::from_millis(400));
+        assert_eq!(lock_retry_delay(6), Duration::from_millis(500));
+        assert_eq!(lock_retry_delay(7), Duration::from_millis(700));
+        assert_eq!(lock_retry_delay(8), Duration::from_millis(1000));
+        assert_eq!(lock_retry_delay(12), Duration::from_millis(1000));
+
+        let busy = Error::Sqlite(busy_sqlite_error());
+        assert!(busy.is_lock_error());
+        // Retry 1 (attempt counter 0) sleeps 100 ms, ... retry 11 sleeps 1 s,
+        // and the 13th call is terminal: 12 retries after the first attempt.
+        assert_eq!(next_lock_retry(0, &busy), Some(Duration::from_millis(100)));
+        assert_eq!(next_lock_retry(1, &busy), Some(Duration::from_millis(150)));
+        assert_eq!(next_lock_retry(6, &busy), Some(Duration::from_millis(700)));
+        assert_eq!(next_lock_retry(7, &busy), Some(Duration::from_millis(1000)));
+        assert_eq!(
+            next_lock_retry(11, &busy),
+            Some(Duration::from_millis(1000))
+        );
+        assert_eq!(next_lock_retry(12, &busy), None);
+
+        // Only busy/locked errors are retried.
+        assert!(!Error::Closed.is_lock_error());
+        assert!(
+            !Error::QueryTimeout {
+                timeout: Duration::from_secs(1)
+            }
+            .is_lock_error()
+        );
+        assert_eq!(next_lock_retry(0, &Error::Closed), None);
+    }
+
+    #[test]
+    fn lock_error_detection_covers_codes_and_driver_text() {
+        assert!(is_locked_sqlite_error(&busy_sqlite_error()));
+        assert!(is_locked_sqlite_error(&rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseLocked,
+                extended_code: 6, // SQLITE_LOCKED
+            },
+            None,
+        )));
+        // PocketBase matches the driver text too; a differing code must still
+        // be treated as contention.
+        assert!(is_locked_sqlite_error(&rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::InternalMalfunction,
+                extended_code: 1,
+            },
+            Some("table is locked".to_owned()),
+        )));
+        assert!(!is_locked_sqlite_error(&rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::InternalMalfunction,
+                extended_code: 1,
+            },
+            Some("no such table: ghost".to_owned()),
+        )));
+    }
+
+    #[tokio::test]
+    async fn retry_on_lock_does_not_retry_non_lock_errors() {
+        // The 12-retry budget itself is pinned by the policy test above; this
+        // asserts the terminal branch runs `op` exactly once.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let error = retry_on_lock(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(Error::Closed)
+        })
+        .await
+        .expect_err("non-lock errors are terminal");
+        assert!(matches!(error, Error::Closed));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
