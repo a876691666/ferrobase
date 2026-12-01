@@ -1,5 +1,11 @@
 # Release archives (P0.2)
 
+> **2026-12-02 update:** a newer four-target set was built and verified at
+> `c0feb5f` in `/tmp/fb-release-r5` (4/4 PASS). That commit predates the
+> TLS/HTTPS `OnServe` commit `ace4964`; a rebuild/verify from the current tree
+> is pending. The matrix below documents the earlier `/tmp/fb-release-final`
+> set from `44507eb` and is kept as historical evidence.
+
 Produced and verified on 2026-12-01 from final tree **`44507eb`** (the
 packaging tool was introduced in **`a800c12`**). Built with
 `tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). This closes

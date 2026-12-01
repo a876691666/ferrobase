@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs5` (from `integration/pb-core-alignment`,
-`fad2245`; request-hooks commit `cca4a1f`)
+**HEAD at this pass:** `feat/docs8` (from `master` `ace4964`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are built and smoke-tested (P0.2), the
+work is mostly done: release archives are built and smoke-tested at `c0feb5f`
+(P0.2; rebuild after the newer TLS `OnServe` commit is pending), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -13,13 +13,15 @@ JS-migration path is **decided, not open**: no runner, new projects only
 ([ADR 0005](adr/0005-no-js-migrations.md)).
 
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
-lifecycle, the expanded route/request API, the public record service/model, the
+lifecycle (plain HTTP and HTTPS), the expanded route/request API, the public
+record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, startup migrations, delete/truncate semantics and the record-pipeline
 model hooks (`OnModel*`, records only). It is **not finished**: collection
-model hooks, the CLI registry, the plugin route ABI and TLS OnServe remain. See
+model hooks, the CLI registry, the plugin route ABI, hook priority ordering and
+`html/template` autoescaping remain. See
 the P2 section; do not read this page as a completion claim.
 
 Related evidence:
@@ -40,16 +42,17 @@ Current verified headline (historical merged-tree gates are kept as the baseline
 of record; after the record/mailer/file/realtime/auto-backup hook merges the
 integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
 the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
-ignored, and a master run before the staged-upload commit passed 2,045 / 0 / 9;
-the current tree at `6e6c39c` passes **2,047 / 0 / 9** with the oracle re-run at
-**537/537 exact**):
+ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
+the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
+commit `ace4964` passes **2,048 / 0 / 9** with the oracle at **537/537
+exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); re-run at the staged-upload commit `6e6c39c` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `ace4964` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,047 passing / 0 failed / 9 ignored** at `6e6c39c`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8 |
+| Workspace tests | **2,048 passing / 0 failed / 9 ignored** at `ace4964`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -79,8 +82,9 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **done** (`a800c12`) — four targets packaged, checksummed and
-smoke-tested; GitHub release upload remains the only manual sub-item
+**Status:** **done at `c0feb5f`** — four targets packaged, checksummed and
+smoke-tested; the TLS `OnServe` commit `ace4964` is newer, so rebuild/verify is
+pending. GitHub release upload remains the only manual sub-item
 
 **Owner:** release
 
@@ -90,14 +94,16 @@ smoke-tested; GitHub release upload remains the only manual sub-item
       `.sha256`, and verifies gzip magic, checksum, exact tar members, no
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
-- [x] All four targets build and pass `--version` from the extracted archive:
+- [x] All four targets build and pass `--version` from the extracted archive
+      (current set rebuilt at `c0feb5f`; the TLS `OnServe` commit `ace4964` is
+      newer, so these hashes are pre-TLS):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,065,451 | `2595e4f607c0eb81bd197ebbb786525bbe1cf19dd8ad960e6ba3956bd8d6c9e3` |
-| `aarch64-unknown-linux-gnu` | 10,540,437 | `a48a08d37263fe040b66890851958d137715ef65744b3e7c363661a339e4a84e` |
-| `aarch64-apple-darwin` | 9,833,497 | `769bae80a9e011b6e5cc7f71b677a792391e6884ada1e8ab2e79b56ec3e5bfa4` |
-| `x86_64-apple-darwin` | 10,485,664 | `fc80264ecb29fe61beb28d07cfcd643c8969e8d13f8fb0969899e844e1a2064e` |
+| `x86_64-unknown-linux-gnu` | 11,236,581 | `a5e08136551f0fba8bd0678800df2803da7a425a5e0859204bef9488369da39c` |
+| `aarch64-unknown-linux-gnu` | 10,751,853 | `749d094cfffa8a1c2880643738a9dc33aa948d590c84e62219f2f76e22893b72` |
+| `aarch64-apple-darwin` | 10,029,663 | `d60d9912df9019d103335c0a786ff5bc12efab1aa19e21df70835b65d3c2ed5f` |
+| `x86_64-apple-darwin` | 10,703,268 | `8baf2aabfc716baac2894d51cd4e8026d8398cc25c72e3bde426be51c2b7a969` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
@@ -105,7 +111,9 @@ smoke-tested; GitHub release upload remains the only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      Archives live in `/tmp/fb-release-final` and are **not** committed.
+      The current set in `/tmp/fb-release-r5` was built at `c0feb5f`, which
+      predates the TLS `OnServe` commit `ace4964`; rebuild/verify is pending.
+      Archives live outside the repository and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
 smoke test — met. Publishing is the remaining manual step.
@@ -242,11 +250,12 @@ is tracked work, not a product boundary:
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
   `ServerBuilder` host lifecycle (bind → OnServe → freeze → accept →
   terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
-  `bind_addr`, the plain-HTTP CLI adoption, and the expanded
+  `bind_addr`, plain-HTTP CLI adoption, HTTPS CLI adoption through
+  `prepare_with_listener` (the hook runs after the TLS listener is bound and
+  before accept; the CLI still owns TLS/ACME termination), and the expanded
   `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS adoption on the
-  HTTPS path (the HTTPS CLI path does not run
-  `OnServe`).
+  `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
+  configuration (mTLS, custom certificate sources).
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
   startup-applied compiled Rust migrations (per-migration
@@ -255,14 +264,15 @@ is tracked work, not a product boundary:
   plugin template API; `html/template` autoescaping is a deliberate limit.
 - **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots cover
   records and collection writes), the plugin
-  `RouteSpec`/`on_serve` ABI, TLS `OnServe`, hook priority ordering and the CLI
+  `RouteSpec`/`on_serve` ABI, hook priority ordering and the CLI
   command registry.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
-commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The current
-tree at `6e6c39c` passed **2,047 / 0 / 9 ignored** with the curated oracle
-re-run at **537/537 exact**.
+commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The
+staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
+`OnServe` commit `ace4964` passes **2,048 / 0 / 9 ignored** with the curated
+oracle at **537/537 exact**.
 
 ---
 

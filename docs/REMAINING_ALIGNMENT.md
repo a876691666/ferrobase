@@ -16,9 +16,10 @@
 > passed / 0 failed / 8 ignored**; the request-hooks commit adds **9** more
 > tests, and the curated oracle was reported at **537/537 exact** at that
 > commit. A `cargo test --workspace` re-run in the docs5 worktree passed
-> **2,026 / 0 failed / 8 ignored**, and the current tree at `6e6c39c` (staged
-> file uploads landed) passed **2,047 / 0 failed / 9 ignored** with the curated
-> oracle re-run at **537/537 exact**. Those are reported/re-run evidence, not a
+> **2,026 / 0 failed / 8 ignored**, the staged-upload commit `6e6c39c` passed
+> **2,047 / 0 failed / 9 ignored**, and the TLS/HTTPS `OnServe` commit
+> `ace4964` passes **2,048 / 0 failed / 9 ignored** with the curated oracle at
+> **537/537 exact**. Those are reported/re-run evidence, not a
 > new certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
@@ -47,9 +48,15 @@
 > JavaScript still rejected), collection-delete reference pre-scan,
 > truncate-via-cascade, the record-pipeline model hooks, the W23
 > `RecordProxy` derive and staged file uploads in `RecordService`.
+> A later commit (`ace4964`) added the HTTPS CLI adoption: the CLI builds
+> `ServeTls::Local`/`Acme`, binds the HTTPS listener, calls
+> `ServerBuilder::prepare_with_listener` (which runs `OnServe` with the real
+> listener and TLS metadata, then freezes the router) and hands the prepared
+> router plus listener to `serve_tls`; TLS/ACME termination stays in the CLI.
 > **Not landed:** the two-phase
-> CLI registry, the plugin `RouteSpec`/`on_serve` ABI, TLS OnServe, hook
-> priority ordering, `html/template` autoescaping and generic arbitrary-table
+> CLI registry, the plugin `RouteSpec`/`on_serve` ABI, hook
+> priority ordering, a caller-supplied TLS configuration (mTLS, custom
+> certificate sources), `html/template` autoescaping and generic arbitrary-table
 > model hooks. Do not describe the program as complete.
 
 ## Scope rule
@@ -63,8 +70,10 @@ non-intentional architecture gap, plus the approved core-alignment work:
   `RecordProxy` derive and staged file uploads in `save`; the plugin-ABI
   re-export and a transaction handle remain (RFC 0003).
 - Router/lifecycle/plugin route bridge (RFC 0002): route table, host lifecycle
-  and request/response API landed; the plugin `RouteSpec`/`OnServe` ABI and TLS
-  OnServe remain. Templates/CLI/migrations/data semantics (RFC 0004): template
+  and request/response API landed on both plain HTTP and HTTPS (the CLI adopts
+  `prepare_with_listener`); the plugin `RouteSpec`/`OnServe` ABI, hook priority
+  ordering and a caller-supplied TLS configuration remain. Templates/CLI/
+  migrations/data semantics (RFC 0004): template
   mail layout, startup migrations, delete pre-scan and truncate-via-cascade
   landed; the CLI registry remains.
 
@@ -254,22 +263,25 @@ pre-scan and truncate-via-cascade are in place
 Still open — do not overclaim: generic model hooks for arbitrary tables (the
 `OnModel*` slots cover records and collection writes), the plugin-ABI re-export
 of the record types/service and a transaction handle, the two-phase CLI
-registry, the plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe` (the HTTPS path
-does not run it), hook priority ordering and Go `html/template` autoescaping.
+registry, the plugin `RouteSpec`/`on_serve` ABI, hook priority ordering, a
+caller-supplied TLS configuration (mTLS, custom certificate sources) and Go
+`html/template` autoescaping.
 The W23 `RecordProxy` derive macro, staged file uploads in `save`, the five
-request-level `OnRecord*Request` hooks and the record-pipeline model hooks have
-landed.
+request-level `OnRecord*Request` hooks, the record-pipeline model hooks and
+HTTPS `OnServe` have landed.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. Current evidence at `6e6c39c`: `cargo test --workspace`
-**2,047 passed / 0 failed / 9 ignored** and the curated oracle **537/537
+merged-tree gates. Current evidence at `ace4964`: `cargo test --workspace`
+**2,048 passed / 0 failed / 9 ignored** and the curated oracle **537/537
 exact**. Earlier figures stay historical: the integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
-worktree re-run passed **2,026 / 0 / 8 ignored**, and the master run before the
-staged-upload commit reported **2,045 / 0 / 9**. These are evidence, not a new
+worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
+staged-upload commit reported **2,045 / 0 / 9**, and the staged-upload commit
+`6e6c39c` reported **2,047 / 0 / 9**. These are evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
-[`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS
-(P0.2); the Docker image is locally verified but its clean-CI build is not
+[`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
+`c0feb5f` (P0.2); that tree predates `ace4964`, so a rebuild is pending. The
+Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).
 
@@ -285,8 +297,9 @@ remaining stages are not complete):
    `Record`. Staged file uploads in `save` have landed; keep 537/537 and the
    workspace suite green at every stage.
 3. **RFC 0002** — the host `ServerBuilder`/`RouteTable`/`ServeEvent` lifecycle
-   is implemented; the plugin `RouteSpec`/`on_serve` ABI, hook priority ordering
-   and TLS adoption on the HTTPS path remain.
+   is implemented on plain HTTP and HTTPS (the CLI adopts
+   `prepare_with_listener`); the plugin `RouteSpec`/`on_serve` ABI, hook
+   priority ordering and a caller-supplied TLS configuration remain.
 4. **RFC 0004** — template mail layout, startup migrations, delete pre-scan and
    truncate-via-cascade are implemented; the CLI two-phase registry remains.
 5. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).

@@ -8,7 +8,7 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the recorded baseline (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the recorded baseline (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested (at `c0feb5f`; a rebuild after the newer TLS `OnServe` commit is pending), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
@@ -26,8 +26,9 @@ branch, not a re-certification of the release artifacts, which were built from
 the earlier tree. A `cargo test --workspace` re-run in the docs5 worktree passed
 **2,026 / 0 failed / 8 ignored**; after the request hooks, model hooks, typed
 `RecordProxy` derive and collection model hooks, a fresh `master` run passed
-**2,045 / 0 failed / 9 ignored**, and at the staged-upload commit `6e6c39c` the
-workspace passed **2,047 / 0 failed / 9 ignored** with the oracle re-run at
+**2,045 / 0 failed / 9 ignored**, at the staged-upload commit `6e6c39c` the
+workspace passed **2,047 / 0 failed / 9 ignored**, and the TLS/HTTPS `OnServe`
+commit `ace4964` passes **2,048 / 0 failed / 9 ignored** with the oracle at
 **537/537 exact**. Those are current-tree
 evidence, not a re-certification of the older release archives.
 
@@ -40,7 +41,7 @@ evidence, not a re-certification of the older release archives.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5` | **PASS (current tree)** — 4/4 targets rebuilt at `c0feb5f`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `a5e08136…`, `aarch64-unknown-linux-gnu` `749d094c…`, `aarch64-apple-darwin` `d60d9912…`, `x86_64-apple-darwin` `8baf2aab…`) |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5` | **PASS at `c0feb5f`** — 4/4 targets rebuilt and verified: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `a5e08136…`, `aarch64-unknown-linux-gnu` `749d094c…`, `aarch64-apple-darwin` `d60d9912…`, `x86_64-apple-darwin` `8baf2aab…`). That tree **predates** the TLS `OnServe` commit `ace4964`; rebuild/verify is pending. |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5` set was verified with extracted `--version` per target |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
@@ -75,11 +76,11 @@ evidence, not a re-certification of the older release archives.
 - **P0.1 — clean-CI Docker build.** Re-run the official workflow (or an
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
-- **P0.2 — publish.** The four archives were rebuilt and verified from the
-  current `c0feb5f` tree in `/tmp/fb-release-r5`; attach them and their
-  `.sha256` files to
-  a `v0.1.0` GitHub release once a tag exists. Until then they are build
-  artifacts, not a release.
+- **P0.2 — publish.** The four archives in `/tmp/fb-release-r5` were rebuilt
+  and verified from the `c0feb5f` tree, which predates the TLS `OnServe` commit
+  `ace4964`; rebuild/verify them from the current tree before attaching them and
+  their `.sha256` files to a `v0.1.0` GitHub release once a tag exists. Until
+  then they are build artifacts, not a release.
 
 ## Known residuals (accepted; not GA blockers by themselves)
 
@@ -109,10 +110,13 @@ evidence, not a re-certification of the older release archives.
 - **Core alignment (in scope; partially landed, not a boundary):**
   - RFC 0002 — host `ServerBuilder` lifecycle (bind → OnServe → freeze → accept
     → terminate), `ServeEvent`/`ServeTls`/`ServeError`, listener factory,
-    `bind_addr`, plain-HTTP CLI adoption and the expanded
+    `bind_addr`, plain-HTTP CLI adoption, HTTPS CLI adoption through
+    `prepare_with_listener` (the hook runs after bind and before accept; TLS/
+    ACME termination stays in the CLI) and the expanded
     `RouteTable`/`RouteContext`/`Response` API are implemented. Plugin
-    `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS OnServe remain;
-    the HTTPS CLI path keeps its own listener and does not run `OnServe`.
+    `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
+    configuration (mTLS, custom certificate sources) remain. `prepare_with_listener`
+    itself does not terminate TLS.
   - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord` and the derive macro,
     public `RecordService` find/save/delete, the record hooks wired from the
     shared pipeline for HTTP

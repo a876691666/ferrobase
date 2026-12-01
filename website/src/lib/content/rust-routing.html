@@ -2,21 +2,25 @@
 <p class="lede">PocketBase lets a Go extension add HTTP routes through
 <code>OnServe</code>. Ferrobase now implements the host-side equivalent:
 <code>ServerBuilder</code> owns bind → <code>OnServe</code> → freeze → accept →
-terminate, and an embedder can register routes before the lifecycle starts or
-from an <code>OnServe</code> hook. The plugin-facing route ABI is still missing.</p>
+terminate on plain HTTP and HTTPS, and an embedder can register routes before
+the lifecycle starts or from an <code>OnServe</code> hook. The plugin-facing
+route ABI is still missing.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented; the plugin route ABI is still missing (RFC 0002).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented on plain HTTP and HTTPS; the plugin route ABI is still missing (RFC 0002).</strong>
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>ServeEvent</code>,
 <code>ServeTls</code>, <code>ServeError</code>, <code>on_serve</code>, the
-listener factory and <code>bind_addr</code> exist and are tested. The plain HTTP
-CLI path uses <code>ServerBuilder::serve()</code>, so <strong>host
-<code>OnServe</code> is done and pinned by
-<code>serve_lifecycle.rs</code></strong> (bind before hooks, routes inherit the
-global layers, typed errors release the port). The HTTPS path keeps its own
-TLS listener and <strong>does not run <code>OnServe</code></strong>. A compiled
+listener factory, <code>bind_addr</code> and
+<code>prepare_with_listener</code> exist and are tested. The plain HTTP CLI path
+uses <code>ServerBuilder::serve()</code>, so host <code>OnServe</code> is pinned
+by <code>serve_lifecycle.rs</code> (bind before hooks, routes inherit the
+global layers, typed errors release the port). The HTTPS path binds its TLS
+listener, calls <code>prepare_with_listener</code> (OnServe runs there with
+<code>ServeTls</code> metadata), then hands the prepared router and listener to
+<code>serve_tls</code>; TLS/ACME termination still stays in the CLI. A compiled
 <code>Plugin</code> still cannot register a route, because the axum-free plugin
-<code>RouteSpec</code>/<code>on_serve</code> ABI has not landed. Custom routes
-are an embedder API today, not a plugin API.</p></div></div>
+<code>RouteSpec</code>/<code>on_serve</code> ABI has not landed, and a
+caller-supplied TLS configuration (mTLS, custom certificate sources) cannot be
+adopted yet. Custom routes are an embedder API today, not a plugin API.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>In a Go extension, <code>OnServe</code> receives a
@@ -55,11 +59,23 @@ values.</p>
   <li><code>listener(factory)</code> adopts a pre-bound
   <code>std::net::TcpListener</code>; <code>bind_addr(addr)</code> sets the
   listen address; <code>tls(ServeTls::Local{..} | ServeTls::Acme{..})</code> is
-  metadata reported to hooks (the plain HTTP path does not terminate TLS).</li>
+  metadata reported to hooks (the builder does not terminate TLS itself).</li>
+  <li><code>prepare_with_listener(listener)</code> is the TLS/embedder
+  counterpart of <code>serve</code>: it reserves built-in routes, runs
+  <code>OnServe</code> with the bound listener and <code>ServeTls</code>,
+  validates again, freezes the router and returns
+  <code>(Router, RequestLogState, TcpListener)</code> with the listener set to
+  non-blocking. It does <strong>not</strong> terminate TLS; the caller still
+  accepts on the returned listener. Failures tear the app down like
+  <code>serve</code>.</li>
   <li>The CLI's plain HTTP <code>serve</code> uses this builder. The HTTPS path
-  deliberately reuses only the router composition
-  (<code>build_with_request_log</code>) so its TLS redirect/ACME plumbing is
-  unchanged — and consequently <code>OnServe</code> does not fire there.</li>
+  builds <code>ServeTls::Local</code> from
+  <code>ensure_local_certificate</code> (the certificate is generated before
+  the hook) or <code>ServeTls::Acme</code>, binds the HTTPS listener, calls
+  <code>prepare_with_listener</code> and passes the prepared router plus
+  listener to <code>serve_tls</code>. <code>OnServe</code> therefore runs on
+  HTTPS after bind and before accept; <code>serve_tls</code> no longer binds or
+  registers <code>OnServe</code> and still owns TLS/ACME termination.</li>
 </ul>
 
 <h3 id="route-api">Route and request API</h3>
@@ -116,6 +132,17 @@ builder.on_serve(|event: &amp;mut ServeEvent&lt;'_&gt;| {
 builder.bind_addr(&quot;127.0.0.1:0&quot;.parse().expect(&quot;addr&quot;));
 builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
 
+<h3 id="https">OnServe on HTTPS</h3>
+<p>The lifecycle is transport-agnostic. The CLI adopts it by binding the HTTPS
+listener itself and calling <code>prepare_with_listener</code>; the returned
+router and listener go to <code>serve_tls</code>, which performs the rustls/ACME
+handshake. <code>OnServe</code> runs after bind and before the first accept, and
+the event carries <code>ServeTls::Local { cert_path, key_path }</code> (the local
+certificate is generated before the hook, so the paths are real) or
+<code>ServeTls::Acme { domains }</code>. <code>prepare_with_listener</code> only
+prepares and freezes the router; it does not terminate TLS and the caller keeps
+ownership of the non-blocking listener.</p>
+
 <h2 id="not-yet">What is not available yet</h2>
 <ul>
   <li><strong>Plugin route registration.</strong> The <code>Plugin</code> trait
@@ -130,10 +157,11 @@ builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
   <li><strong>Plugin <code>on_serve</code> ABI.</strong> Hooks exist on
   <code>ServerBuilder</code> for host embedders; the plugin ABI does not expose
   them. PocketBase's <code>e.Next()</code> middleware chain has no equivalent.</li>
-  <li><strong>TLS <code>OnServe</code>.</strong> The HTTPS CLI path does not fire
-  <code>OnServe</code>, and a caller-supplied TLS configuration cannot be adopted
-  through the host lifecycle yet; <code>ServeTls</code> is metadata on the plain
-  HTTP path.</li>
+  <li><strong>Caller-supplied TLS configuration.</strong> <code>ServeTls</code>
+  is metadata and <code>prepare_with_listener</code> returns the raw listener;
+  mTLS terminators and custom certificate sources cannot be adopted through the
+  host lifecycle yet. The CLI still owns TLS/ACME termination on its HTTPS
+  path.</li>
   <li><strong>Hook priorities and runtime registration.</strong> <code>OnServe</code>
   hooks run in registration order; PocketBase's default/cron/UI priorities
   (<code>0</code>/<code>999</code>/<code>9999</code>) are not modelled. The table
@@ -163,8 +191,8 @@ builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
 <h2 id="planned">What remains</h2>
 <p>RFC 0002 tracks the remaining work: the axum-free plugin <code>RouteSpec</code>
 and its adapter/auth guards, the plugin-visible <code>on_serve</code> hook, the
-priority-ordered hooks, TLS adoption on
-the HTTPS path and tests that a plugin route gets the same auth, CORS,
+priority-ordered hooks, a caller-supplied TLS configuration (mTLS/custom
+certificate sources) and tests that a plugin route gets the same auth, CORS,
 body-limit and request-log treatment as a built-in route. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
 and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported

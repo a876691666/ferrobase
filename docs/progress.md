@@ -2,6 +2,42 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — TLS/HTTPS `OnServe` landed
+
+- **Landed on master `ace4964`:**
+  `ferrobase-api::server::ServerBuilder::prepare_with_listener(listener) ->
+  Result<(Router, RequestLogState, std::net::TcpListener), ServeError>` is the
+  TLS/embedder counterpart of `serve`. It reserves built-in routes, validates,
+  fires `OnServe` with the bound listener and `ServeTls` metadata, validates
+  again, freezes the router and returns a non-blocking caller-owned listener.
+  It does **not** terminate TLS; failures tear the app down like `serve`.
+- **CLI HTTPS path:** builds `ServeTls::Local` from
+  `ensure_local_certificate` (the certificate is generated before the hook, so
+  hooks see real cert/key paths) or `ServeTls::Acme`, binds the HTTPS listener,
+  calls `prepare_with_listener`, then hands the prepared router plus listener
+  to `serve_tls`. `OnServe` now runs on HTTPS after bind and before accept;
+  `serve_tls` no longer binds or registers `OnServe` and still owns TLS/ACME
+  termination.
+- **Plain HTTP:** unchanged, still `ServerBuilder::serve`.
+- **Tests:** `crates/ferrobase-api/tests/serve_lifecycle.rs` adds
+  `prepare_with_listener_runs_tls_on_serve_and_returns_router` and now has
+  **7** tests. Current evidence: `cargo test --workspace` **2,048 passed / 0
+  failed / 9 ignored**; curated oracle **537/537 exact**; clippy/fmt clean.
+- **Docs corrected:** the stale "TLS `OnServe` pending / the HTTPS path does not
+  run `OnServe`" claims are replaced in the README, `PARITY_STATUS`,
+  `DOCS_PARITY`, `release-readiness`, `todo`, `REMAINING_ALIGNMENT`, RFC 0002
+  (status and P4) and the website `rust-routing` / `rust-overview` pages.
+  `prepare_with_listener` is described as preparation, not TLS termination, and
+  plugin ABI/CLI registry claims are unchanged.
+- **P0.2 archives:** the four-target verification in `/tmp/fb-release-r5` was
+  built at `c0feb5f`, which predates this commit (archive mtimes are older than
+  `ace4964`); a rebuild/verify after `ace4964` is **pending** and not claimed.
+- **Remaining (unchanged otherwise):** plugin `RouteSpec`/`on_serve` ABI, CLI
+  registry, hook priority ordering, `html/template` autoescaping, generic
+  arbitrary-table model hooks, plugin-ABI record re-export/transaction,
+  P0.3/P0.4. TLS `OnServe` is no longer on the remaining list; a
+  caller-supplied TLS configuration (mTLS/custom certificate sources) still is.
+
 ## 2026-12-02 — staged file uploads landed in `RecordService`
 
 - **Landed on master `6e6c39c` (`feat/record-staged-files`):**
@@ -29,10 +65,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   0003, `REMAINING_ALIGNMENT` (W22/W23), `PARITY_STATUS`, `DOCS_PARITY`,
   `todo`, `release-readiness`, the README and the website
   `rust-record-operations`, `rust-record-proxy` and `rust-overview` pages.
-  Remaining list unchanged: plugin ABI, TLS `OnServe`, CLI registry, hook
-  priority ordering, `html/template` autoescaping, generic arbitrary-table
-  model hooks, and the GA blockers P0.3/P0.4 (P0.2's four archives are 4/4
-  PASS).
+  Remaining list at that commit (TLS `OnServe` has since landed; see the entry
+  above): plugin ABI, TLS `OnServe`, CLI registry, hook priority ordering,
+  `html/template` autoescaping, generic arbitrary-table model hooks, and the GA
+  blockers P0.3/P0.4 (P0.2's four archives are 4/4 PASS at `c0feb5f`).
 
 ## 2026-12-02 — P0.2 archives rebuilt from the current tree
 
@@ -189,8 +225,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   status docs.** `feat/core-serve`: `ServerBuilder` owns
   bind → `OnServe` → freeze → accept → terminate, with `ServeEvent`,
   `ServeTls`, `ServeError`, `on_serve`, a listener factory and `bind_addr`; the
-  plain HTTP CLI path uses `ServerBuilder::serve()`, while the HTTPS path keeps
-  its own TLS listener and **does not run `OnServe`** (`serve_lifecycle.rs`).
+  plain HTTP CLI path uses `ServerBuilder::serve()`, while the HTTPS path kept
+  its own TLS listener and **did not run `OnServe`** (`serve_lifecycle.rs`).
+  That HTTPS limitation was since closed by `ace4964` (see the top entry).
   `feat/router-api`: `RouteContext` json/form/query/multipart/path/auth helpers,
   `Response` json/text/bytes/redirect/sse/no_content, `RouteTable`
   any/method-set/`body_limit`/`layer` (tests in `server_router_api.rs`).

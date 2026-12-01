@@ -46,10 +46,13 @@ Landed pieces and remaining work per RFC:
 - [RFC 0002](rfc/0002-core-server-lifecycle.md) — the host `ServerBuilder`
   lifecycle (bind → `OnServe` → freeze → accept → terminate), `ServeEvent`/
   `ServeTls`/`ServeError`, `bind_addr`/listener factory and the expanded
-  `RouteContext`/`Response`/`RouteTable` API are implemented, and the plain HTTP
-  CLI path uses `ServerBuilder::serve()`. The plugin `RouteSpec`/`on_serve` ABI,
-  hook priority ordering and TLS `OnServe` (the HTTPS path does not run it)
-  remain.
+  `RouteContext`/`Response`/`RouteTable` API are implemented. The plain HTTP
+  CLI path uses `ServerBuilder::serve()`; the HTTPS CLI path binds its TLS
+  listener, calls `prepare_with_listener` (so `OnServe` runs after bind and
+  before accept with `ServeTls` metadata) and hands the prepared router plus
+  listener to `serve_tls`, which still owns TLS/ACME termination. The plugin
+  `RouteSpec`/`on_serve` ABI, hook priority ordering and a caller-supplied TLS
+  configuration (mTLS, custom certificate sources) remain.
 - [RFC 0003](rfc/0003-record-service-and-proxy.md) — the authoritative
   `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
   `RecordService` find/save/delete facade and the record hooks (ABI v3) are
@@ -79,19 +82,22 @@ record. After the record/mailer/file/realtime/auto-backup hook merges, the
 0 failed / 8 ignored**; the request-hooks commit adds **9** tests, and the
 curated oracle was reported **537/537 exact** at that commit. The docs5 worktree
 re-run passed **2,026 / 0 / 8 ignored**, and the master tree before the
-staged-upload commit passed **2,045 / 0 / 9**. The current tree at `6e6c39c`
-passed **2,047 / 0 / 9 ignored** with the oracle re-run at **537/537 exact**.
+staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
+`6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS `OnServe` commit
+`ace4964` passes **2,048 / 0 / 9 ignored** with the oracle at **537/537
+exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
 | Workspace tests (historical) | `cargo test --workspace` | **1,790 passed / 0 failed** (3 `#[ignore]` slow runs: two zip64 archives + a store microbenchmark) |
 | Workspace tests (integration report) | `cargo test --workspace` on `integration/pb-core-alignment` | **2,016 passed / 0 failed / 8 ignored** — reported by the integration run after the hook merges; the request-hooks commit adds 9 tests |
 | Workspace tests (docs5 re-run) | `cargo test --workspace` in `feat/docs5` | **2,026 passed / 0 failed / 8 ignored** — re-run in that worktree (88 test targets), including the nine request-hook tests |
-| Workspace tests (current) | `cargo test --workspace` at `6e6c39c` | **2,047 passed / 0 failed / 9 ignored** — includes the 13 `record_service.rs` tests (create/update staged uploads) |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the staged-upload commit `6e6c39c`; also reported at the request-hooks commit |
+| Workspace tests (staged uploads) | `cargo test --workspace` at `6e6c39c` | **2,047 passed / 0 failed / 9 ignored** — includes the 13 `record_service.rs` tests (create/update staged uploads) |
+| Workspace tests (current) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the TLS `OnServe` commit `ace4964`; also reported at the request-hooks commit |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5` | 4/4 targets PASS at `c0feb5f` (checksum, members, payload, extracted `--version`); health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5` | 4/4 targets PASS at `c0feb5f` (checksum, members, payload, extracted `--version`); that tree predates the TLS `OnServe` commit, so a rebuild/verify after `ace4964` is pending; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean on the last recorded tree; not re-run here |

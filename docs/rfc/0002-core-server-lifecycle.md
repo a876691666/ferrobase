@@ -1,10 +1,10 @@
 # RFC 0002 — Core server lifecycle, route table and plugin route bridge
 
-- **Status:** Accepted design (2026-12-02); host lifecycle, route table and
-  request/response API implemented, plugin route bridge in progress (updated
-  2026-12-02).
-- **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
-  `fad2245`); PocketBase v0.42.3.
+- **Status:** Accepted design (2026-12-02); host lifecycle (plain HTTP and the
+  HTTPS CLI path), route table and request/response API implemented, plugin
+  route bridge in progress (updated 2026-12-02).
+- **Baseline:** Ferrobase master `ace4964` (`feat/docs8` worktree); PocketBase
+  v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -25,18 +25,29 @@
   supply a pre-bound socket or an explicit address. `ServeError` distinguishes
   `Build`, `Bind`, `ListenerFactory`, `Listener`, `OnServe` and `Server`
   failures. Coverage is
-  `crates/ferrobase-api/tests/serve_lifecycle.rs` (six tests:
+  `crates/ferrobase-api/tests/serve_lifecycle.rs` (seven tests:
   `on_serve_runs_after_bind_and_before_accept`,
   `on_serve_routes_inherit_global_layers`,
   `on_serve_error_prevents_accept_releases_port_and_terminates`,
   `graceful_shutdown_drains_in_flight_and_terminates_once`,
   `bind_failure_returns_typed_error_and_does_not_leak_port`,
-  `listener_factory_error_is_typed_and_terminates`).
+  `listener_factory_error_is_typed_and_terminates`,
+  `prepare_with_listener_runs_tls_on_serve_and_returns_router`).
+- **Landed — caller-owned listener preparation:**
+  `prepare_with_listener(listener)` is the TLS/embedder counterpart of `serve`:
+  it reserves built-in routes, validates, fires `OnServe` with the bound
+  listener and `ServeTls` metadata, validates again, freezes the router and
+  returns `(Router, RequestLogState, std::net::TcpListener)` with the listener
+  set to non-blocking. It does **not** terminate TLS; the caller accepts on the
+  returned listener. Any failure tears the app down exactly like `serve`.
 - **Landed — CLI wiring:** the plain HTTP `serve` path uses
-  `ServerBuilder::serve()`. The HTTPS path deliberately keeps its own TLS
-  listener/redirect/ACME plumbing and only reuses the router composition via
-  `build_with_request_log()`, so **`OnServe` does not run on the HTTPS path**.
-  That asymmetry is a known gap, not a design goal.
+  `ServerBuilder::serve()`. The HTTPS path builds `ServeTls::Local` from
+  `ensure_local_certificate` (the certificate is generated before the hook, so
+  hooks see real cert/key paths) or `ServeTls::Acme`, binds the HTTPS listener,
+  calls `prepare_with_listener` and hands the prepared router plus listener to
+  `serve_tls`. `OnServe` therefore runs on HTTPS after bind and before accept;
+  `serve_tls` no longer binds or registers `OnServe` and still owns TLS/ACME
+  termination.
 - **Landed — route/request API:** `ferrobase-api::server` exposes
   `ServerBuilder`, `RouteTable`, `RouteGroup`, `MethodSet`, `RouteAuth`,
   `RouteContext`, `Response`, `ServeEvent`, `ServeTls`, `RouteManifest` and
@@ -52,8 +63,10 @@
 - **Not landed:** the axum-free plugin `RouteSpec` and its `OnServe`/plugin ABI
   (a compiled `Plugin` still cannot register a route), hook priority ordering
   on `OnServe` (hooks run in registration order; PocketBase priorities
-  `0/999/9999` are not reproduced), adopting a caller-supplied TLS listener on
-  the HTTPS path (the CLI keeps its own), and an explicit frozen-table marker
+  `0/999/9999` are not reproduced), adopting a caller-supplied TLS
+  **configuration** through the host lifecycle (mTLS terminators, custom
+  certificate sources; the CLI still terminates TLS), and an explicit
+  frozen-table marker
   (the table is consumed at build time, so post-build mutation is impossible by
   ownership rather than by a `freeze()` flag). The implemented `RouteAuth` covers the design's
   `Public`/`Optional`/`Auth`/`Superuser` split with `None`, `Optional`, `Record`
@@ -98,7 +111,7 @@ PocketBase's lifecycle is split across three places:
 | Event definition | `core/events.go:106-147` (`ServeEvent` with `Router`, `Server`, `CertManager`, `Listener`, `InstallerFunc`) | `ferrobase-api::server::ServeEvent` (`routes`, `listener`, `tls`, `installer`, `banner`); `ferrobase-core::AppHooks` still has no `on_serve` (`crates/ferrobase-core/src/app.rs:82-171`) — the host hook lives on `ServerBuilder` |
 | Hook accessor | `core/base.go:884-886` | `ServerBuilder::on_serve` |
 | Route building | `apis/base.go:19-57` builds the router, binds global middleware at `:29-37`, then registers API groups at `:40-52` | built-in routes stay in `crates/ferrobase-api/src/router.rs`; `ServerBuilder` merges a custom `RouteTable` before the global layers (`freeze_router`) |
-| Migration + serve order | `apis/serve.go:61-75` runs all migrations, builds the router, binds CORS at `:77-80`; `OnServe` triggers at `:220-272`; `BuildMux` at `:224`; listener at `:252-259` | `crates/ferrobase-cli/src/main.rs:485-560`: bootstrap, compiled migrations, installer, `Arc::new`, `ServerBuilder::serve()` (bind → OnServe → freeze → accept → terminate) |
+| Migration + serve order | `apis/serve.go:61-75` runs all migrations, builds the router, binds CORS at `:77-80`; `OnServe` triggers at `:220-272`; `BuildMux` at `:224`; listener at `:252-259` | `crates/ferrobase-cli/src/main.rs:540-590`: bootstrap, compiled migrations, installer, `Arc::new`; plain HTTP uses `ServerBuilder::serve()` (bind → OnServe → freeze → accept → terminate), HTTPS binds its TLS listener then uses `prepare_with_listener` (OnServe) + `serve_tls` |
 | Plugin integration | JSVM binds an OnServe middleware at `plugins/jsvm/jsvm.go:299-303`; Go plugins mutate `Router`/`ServeEvent` directly | embedders can add routes through `ServerBuilder`; a compiled `Plugin` still has only `register(&mut App)` (`crates/ferrobase-core/src/app.rs:178-189`) — plugin `RouteSpec` not landed |
 | Default cron start | OnServe handler with priority `999` (`core/base.go:1433-1440`) | `app.start_cron()` is still called directly in `serve` before bind; no priority-ordered OnServe hook |
 | UI extension routes | OnServe handler priority `9999` (`apis/extensions.go:22-30`) | compiled into the axum router |
@@ -302,30 +315,40 @@ The implemented rules:
 This also avoids a reference cycle if a future plugin facade stores the app:
 the facade must hold `Weak<App>` too.
 
-### 7. Host listener and TLS (partially landed)
+### 7. Host listener and TLS (listener adoption landed; custom TLS config not)
 
-`ServerConfig` carries the default addresses. The plain-HTTP builder now
-supports:
+`ServerConfig` carries the default addresses. The host builder supports:
 
 - `bind_addr(addr)` for the listen address (defaults to `App::config`'s
   `http_addr`);
 - `listener(factory)` to adopt a pre-bound `std::net::TcpListener` (tests,
   systemd socket activation, a privileged parent process); the factory runs
   after route validation and before `OnServe`, so hooks see the real port;
+- `prepare_with_listener(listener)` for a caller-owned listener: it runs
+  `OnServe` with the real bound address and `ServeTls` metadata, freezes the
+  router and returns `(Router, RequestLogState, TcpListener)`; the listener is
+  non-blocking and still needs `accept`/`serve`. The builder does **not**
+  terminate TLS;
 - `tls(ServeTls)` metadata (`Local { cert_path, key_path }` or
-  `Acme { domains }`) reported to `OnServe`; the plain-HTTP path does not
-  terminate TLS.
+  `Acme { domains }`) reported to `OnServe`; the builder does not terminate TLS.
 
-Still separate/not landed:
+The HTTPS CLI path now uses this order: build `ServeTls` metadata (generating a
+local certificate first when applicable), bind the HTTPS listener, call
+`prepare_with_listener`, then hand the router and listener to `serve_tls`.
+`serve_tls` keeps its `rustls`/ACME listener, PocketBase's plain-HTTP redirect
+listener and www redirects (`crates/ferrobase-cli/src/main.rs:658+`), and
+terminates TLS itself.
 
-- the HTTPS CLI path (`serve_tls`) keeps its own `rustls`/ACME listener,
-  PocketBase's plain-HTTP redirect listener and www redirects
-  (`crates/ferrobase-cli/src/main.rs:627+`), and does **not** fire `OnServe`;
-- adopting a caller-supplied TLS configuration through the host lifecycle
-  (mTLS terminators, custom certificate sources) is not implemented.
+Still not landed:
 
-Custom listeners are owned by the builder and closed on shutdown; a listener
-provided by a plugin is not closed by the plugin.
+- adopting a caller-supplied TLS **configuration** through the host lifecycle
+  (mTLS terminators, custom certificate sources) is not implemented; `ServeTls`
+  is metadata and `prepare_with_listener` returns the raw listener.
+
+Custom listeners adopted through `listener(factory)` are owned by the builder
+and closed on shutdown; a listener passed to `prepare_with_listener` stays
+caller-owned and is returned. A listener provided by a plugin is not closed by
+the plugin.
 
 ## Compatibility invariants
 
@@ -347,7 +370,7 @@ provided by a plugin is not closed by the plugin.
 | P1 | `RouteTable` + freeze/merge; custom routes without behavior change | 537/537, 1,790 tests | done (built-ins stay in the axum router; custom routes merge before the layers) |
 | P2 | `ServerBuilder` lifecycle (bind → OnServe → freeze) and `ServeEvent` | new lifecycle tests; differential unchanged | done (`serve_lifecycle.rs`) |
 | P3 | Plugin route adapter + `RouteAuth` guards | plugin route integration tests | in progress: route-level `RouteAuth` and auth envelopes exist for host routes; the plugin `RouteSpec` adapter is not landed |
-| P4 | Custom listener/TLS adoption, Arc/shutdown fix | leak/shutdown tests | partial: listener factory and the Arc/shutdown fix are done; caller-supplied TLS adoption and HTTPS `OnServe` are not |
+| P4 | Custom listener/TLS adoption, Arc/shutdown fix | leak/shutdown tests | partial: listener factory, `prepare_with_listener`, HTTPS `OnServe` and the Arc/shutdown fix are done; adopting a caller-supplied TLS configuration (mTLS/custom certificate sources) is not |
 | P5 | Docs: `rust-routing`, `DOCS_PARITY`, migration note for plugins | site build | in progress (this pass) |
 
 ## Acceptance gates
@@ -363,6 +386,10 @@ Landed and locked by `crates/ferrobase-api/tests/serve_lifecycle.rs`:
 - `graceful_shutdown_drains_in_flight_and_terminates_once`.
 - `bind_failure_returns_typed_error_and_does_not_leak_port`.
 - `listener_factory_error_is_typed_and_terminates`.
+- `prepare_with_listener_runs_tls_on_serve_and_returns_router` — a caller-owned
+  listener plus `ServeTls::Acme` reaches `OnServe` with the real address and
+  metadata, the route added there is served by the returned router, and the
+  listener is set to non-blocking.
 
 Landed and locked by `crates/ferrobase-api/tests/server_router_api.rs` /
 `server_builder.rs`:
@@ -398,9 +425,11 @@ Compatibility (unchanged historical gates):
   realtime/auto-backup hook merges, `integration/pb-core-alignment` reported
   **2,016 passed / 0 failed / 8 ignored**, and the request-hooks commit adds
   **9** tests; the docs5 worktree re-ran the suite at **2,026 passed / 0
-  failed / 8 ignored** (oracle not re-run).
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed, reported
-  at the request-hooks commit.
+  failed / 8 ignored** (oracle not re-run), the staged-upload commit `6e6c39c`
+  passed **2,047 / 0 / 9**, and the TLS `OnServe` commit `ace4964` passes
+  **2,048 / 0 / 9 ignored**.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed; current
+  at `ace4964`, also reported at the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 
 ## Risks
