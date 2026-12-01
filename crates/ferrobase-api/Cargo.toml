@@ -20,6 +20,7 @@ rusqlite.workspace = true
 regex = "1"
 chrono.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -42,3 +43,8 @@ url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls = "0.26"

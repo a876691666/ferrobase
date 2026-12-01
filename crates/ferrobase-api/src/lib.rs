@@ -44,7 +44,10 @@ mod s3_mock;
 #[cfg(test)]
 mod s3_wire_test;
 
-pub use connection::{ConnectionAbort, abort_aware_make_service};
+pub use connection::{
+    AbortAwareAcceptor, AbortService, ConnectionAbort, abort_aware_acceptor,
+    abort_aware_make_service,
+};
 pub use error::ApiError;
 pub use router::{router, router_with_request_log};
 

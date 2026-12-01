@@ -588,11 +588,15 @@ async fn serve_tls(
                 plan.http_addr,
                 tls::redirect_router(plan.allowed_hosts.clone(), None),
             );
-            let server = axum_server::from_tcp_rustls(
-                listener,
+            // `abort_aware_acceptor` captures the accepted socket before the
+            // TLS handshake so `/api/realtime` can abort the connection with
+            // Go's post-handler body semantics (see `ferrobase_api::connection`).
+            let tls_acceptor = axum_server::tls_rustls::RustlsAcceptor::new(
                 axum_server::tls_rustls::RustlsConfig::from_config(config),
-            )?
-            .serve(make_service);
+            );
+            let server = axum_server::from_tcp(listener)?
+                .acceptor(ferrobase_api::abort_aware_acceptor(tls_acceptor))
+                .serve(make_service);
 
             let result = tokio::select! {
                 result = server => result,
@@ -621,7 +625,7 @@ async fn serve_tls(
                 tls::redirect_router(plan.allowed_hosts.clone(), Some(resolver)),
             );
             let server = axum_server::from_tcp(listener)?
-                .acceptor(acceptor)
+                .acceptor(ferrobase_api::abort_aware_acceptor(acceptor))
                 .serve(make_service);
 
             let result = tokio::select! {
