@@ -41,10 +41,10 @@ divergence, not a compatibility defect.
 ## What was closed in this round
 
 - **Release archives (P0.2).** `tools/release/package.mjs` built and verified
-  four targets — `x86_64-unknown-linux-gnu` (11,079,037 B, sha256 `a318bced…`),
-  `aarch64-unknown-linux-gnu` (10,548,557 B, `91dc138e…`),
-  `aarch64-apple-darwin` (9,839,690 B, `a7a12013…`) and
-  `x86_64-apple-darwin` (10,492,911 B, `15dc8e00…`). Every archive passed
+  four targets — `x86_64-unknown-linux-gnu` (11,065,451 B, sha256 `2595e4f6…`),
+  `aarch64-unknown-linux-gnu` (10,540,437 B, `a48a08d3…`),
+  `aarch64-apple-darwin` (9,833,497 B, `769bae80…`) and
+  `x86_64-apple-darwin` (10,485,664 B, `fc80264e…`). Every archive passed
   checksum, member, payload, extracted `--version`, `/api/health` and `/_/`
   smoke. Full matrix and reproduction commands:
   [../release-archives.md](../release-archives.md).

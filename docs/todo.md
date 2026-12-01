@@ -1,7 +1,7 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-01
-**HEAD at this pass:** `2e9519e` (`docs-final-work`, based on current `main`)
+**HEAD at this pass:** `44507eb` (`main`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are built and smoke-tested (P0.2), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
@@ -77,10 +77,10 @@ smoke-tested; GitHub release upload remains the only manual sub-item
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,079,037 | `a318bceda6cc4da281917a19711119ef569bc833e49dc999d14182f6d50fac2a` |
-| `aarch64-unknown-linux-gnu` | 10,548,557 | `91dc138ebd65a1318ae0917355e9851483990c68545d8e69cbafba4475043764` |
-| `aarch64-apple-darwin` | 9,839,690 | `a7a12013445d775f16a8ae81364e0594aa9a52d6ebad74296224baed7bca9e0c` |
-| `x86_64-apple-darwin` | 10,492,911 | `15dc8e00502cc8fc95941f51b032970624604a7bb740f2a56663ec8f36f7ba74` |
+| `x86_64-unknown-linux-gnu` | 11,065,451 | `2595e4f607c0eb81bd197ebbb786525bbe1cf19dd8ad960e6ba3956bd8d6c9e3` |
+| `aarch64-unknown-linux-gnu` | 10,540,437 | `a48a08d37263fe040b66890851958d137715ef65744b3e7c363661a339e4a84e` |
+| `aarch64-apple-darwin` | 9,833,497 | `769bae80a9e011b6e5cc7f71b677a792391e6884ada1e8ab2e79b56ec3e5bfa4` |
+| `x86_64-apple-darwin` | 10,485,664 | `fc80264ecb29fe61beb28d07cfcd643c8969e8d13f8fb0969899e844e1a2064e` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
@@ -88,7 +88,7 @@ smoke-tested; GitHub release upload remains the only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      Archives live in `/tmp/fb-release-dist` and are **not** committed.
+      Archives live in `/tmp/fb-release-final` and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
 smoke test — met. Publishing is the remaining manual step.

@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-01  
-**Base:** `2e9519e` (`docs-final-work`)  
+**Base:** `44507eb` (`main`)  
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
 ## Verdict
@@ -13,7 +13,7 @@
 
 The RC can be built, installed and exercised. It must not be advertised as
 production-ready until P0.3 and P0.4 close. Do not describe the archives as
-“published”: they live in `/tmp/fb-release-dist` and the upload step was not
+“published”: they live in `/tmp/fb-release-final` and the upload step was not
 run.
 
 ## Pass / fail checklist
@@ -25,7 +25,7 @@ run.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-dist` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS** — `/api/health` and `/_/` on all four targets |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **UNVERIFIED** — not run; the first local attempt failed fetching the `docker.io` frontend |

@@ -11,10 +11,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   link/anchor check passes. The docs now use these numbers everywhere.
 - **P0.2 done (`a800c12`):** `tools/release/package.mjs` produced and verified
   all four archives; `docs/release-archives.md` records the matrix. Linux
-  x86_64 is 11,079,037 B / `a318bced…`, Linux arm64 10,548,557 B / `91dc138e…`,
-  macOS arm64 9,839,690 B / `a7a12013…`, macOS x86_64 10,492,911 B /
-  `15dc8e00…`. All pass extracted `--version` and clean-dir health/dashboard
-  smoke. Archives are in `/tmp/fb-release-dist`, not committed; the GitHub
+  x86_64 is 11,065,451 B / `2595e4f6…`, Linux arm64 10,540,437 B / `a48a08d3…`,
+  macOS arm64 9,833,497 B / `769bae80…`, macOS x86_64 10,485,664 B /
+  `fc80264e…`. All pass extracted `--version` and clean-dir health/dashboard
+  smoke. Archives are in `/tmp/fb-release-final`, not committed; the GitHub
   release upload remains the only manual step.
 - **P0.1 remains local-only:** the Docker image builds and passes the uid-1000,
   license-file, health/dashboard and create/read/restart smoke locally, after an

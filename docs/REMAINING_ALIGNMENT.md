@@ -182,7 +182,7 @@ mutated-CDF regressions. W24's only residual is
 intentional `RawExpr` wrappers and test helpers. W22/W23 are intentional
 non-goals (frozen dbx, no dynamic record proxy).
 
-Final gates on the merged tree (`2e9519e`): **1,790 passed / 0 failed**;
+Final gates on the merged tree (`44507eb`): **1,790 passed / 0 failed**;
 **537 differential cases, 537 exact + 0 tracked xfail, 0 failed**; clippy
 `--workspace --all-targets -D warnings` clean; `cargo fmt --all -- --check`
 clean; `npm run site:build` 40 HTML pages OK. Release archives are 4/4 PASS
