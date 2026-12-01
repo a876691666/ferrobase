@@ -13,12 +13,15 @@ use std::sync::Arc;
 
 use ferrobase_core::App;
 use ferrobase_core::view_fields::{MISSING_ID_COLUMN, derive_view_fields};
-use ferrobase_schema::{Collection, Field, FieldType, ValidationError, quote_identifier};
+use ferrobase_dbx::{
+    HashExp, Join, ListQuery, Query, SelectQuery, SqlExpr, json_each_source, params as dbx_params,
+};
+use ferrobase_schema::{Collection, Field, FieldType, ValidationError};
 use rusqlite::Connection;
-use rusqlite::types::Value as SqlValue;
+use rusqlite::params_from_iter;
 use serde_json::{Map, Value, json};
 
-use crate::records::query_one;
+use crate::records::{dbx_bind_values, query_one};
 
 /// Result of a successful dry-run.
 pub struct DryRunViewResult {
@@ -65,13 +68,11 @@ pub(crate) async fn dry_run(
         }
     }
 
-    let sql = format!(
-        "SELECT * FROM ({}) LIMIT {sample_size}",
-        derived.normalized_query
-    );
+    let statement = sample_subquery_statement(&derived.normalized_query, sample_size)
+        .map_err(|error| error.to_string())?;
     let sample = app
         .db()
-        .with_conn_retry(move |conn| Ok(sample_records(conn, &temp_collection, &sql)))
+        .with_conn_retry(move |conn| Ok(sample_records(conn, &temp_collection, &statement)))
         .await
         .map_err(|error| error.to_string())?;
 
@@ -81,13 +82,29 @@ pub(crate) async fn dry_run(
     })
 }
 
+/// `SELECT * FROM (<view>) LIMIT ?1`.
+///
+/// dbx owns the outer wrapper and binds the sample size; the normalized view
+/// query is trusted superuser input (same rule as Go's `RecordQuery.From`).
+fn sample_subquery_statement(
+    normalized_query: &str,
+    sample_size: usize,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    Query::sample_subquery(normalized_query, sample_size).to_sql()
+}
+
 fn sample_records(
     conn: &Connection,
     collection: &Collection,
-    sql: &str,
+    statement: &SqlExpr,
 ) -> Result<Vec<Value>, String> {
-    let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
-    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+    let values = dbx_bind_values(statement);
+    let mut statement_handle = conn
+        .prepare(&statement.sql)
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement_handle
+        .query(params_from_iter(values.iter()))
+        .map_err(|error| error.to_string())?;
 
     let mut sample = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -329,49 +346,57 @@ pub(crate) async fn find_view_file_record(
     source: &ViewFileField,
     filename: &str,
 ) -> Option<String> {
-    let table = quote_identifier(&source.collection.name);
-    let column = quote_identifier(&source.field.name);
-    let multiple = source
-        .field
-        .as_file()
-        .is_ok_and(|options| options.max_select > 1);
-
-    let sql = if multiple {
-        format!(
-            "SELECT {table}.* FROM {table} INNER JOIN {} AS _je_file \
-             ON _je_file.value = ?1 LIMIT 1",
-            json_each_expr(&column)
-        )
-    } else {
-        format!("SELECT * FROM {table} WHERE {column} = ?1 LIMIT 1")
-    };
+    let statement = find_view_file_statement(source, filename).ok()?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
 
     let collection = Arc::new(source.collection.clone());
     let record = app
         .db()
-        .with_conn_retry(move |conn| {
-            query_one(
-                conn,
-                &sql,
-                &[SqlValue::Text(filename.to_owned())],
-                &collection,
-            )
-        })
+        .with_conn_retry(move |conn| query_one(conn, &sql, &values, &collection))
         .await
         .ok()??;
 
     record.get("id").and_then(Value::as_str).map(str::to_owned)
 }
 
-/// Go's `dbutils.JSONEach(column)` guard.
+/// Renders the base-record probe for a view file projection.
 ///
-/// It coerces a legacy scalar or empty value into an array so the join works
-/// for records written before a field became multi-value.
-fn json_each_expr(column: &str) -> String {
-    format!(
-        "json_each(CASE WHEN iif(json_valid({column}), json_type({column}) = 'array', FALSE) \
-         THEN {column} ELSE json_array({column}) END)"
-    )
+/// Single-value fields use `SELECT * FROM "table" WHERE "field" = ?1 LIMIT ?2`;
+/// multi-value fields use PocketBase's `INNER JOIN json_each(...) AS "_je_file"`
+/// with the filename bound to the join condition. The table and column are
+/// trusted schema identifiers; the filename and the `LIMIT` are always bound.
+fn find_view_file_statement(
+    source: &ViewFileField,
+    filename: &str,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let multiple = source
+        .field
+        .as_file()
+        .is_ok_and(|options| options.max_select > 1);
+
+    if multiple {
+        ListQuery::new(source.collection.name.clone())
+            .join(
+                Join::inner(
+                    json_each_source(&source.field.name).sql,
+                    "_je_file",
+                    "_je_file.value = ?",
+                )
+                .with_params([json!(filename)]),
+            )
+            .limit(1)
+            .to_sql()
+    } else {
+        SelectQuery::new(&["*"])
+            .from_table(source.collection.name.clone())
+            .where_(HashExp::new(dbx_params([(
+                source.field.name.clone(),
+                json!(filename),
+            )])))
+            .limit(1)
+            .to_sql()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -715,4 +740,58 @@ fn trim_raw_identifier(raw: &str, extra: &str) -> String {
         .map(|part| part.trim_matches(|ch| trim_chars.contains(ch)))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(collection: &str, field: &str, max_select: i64) -> ViewFileField {
+        ViewFileField {
+            collection: Collection::new_base(collection),
+            field: Field::file(field, 0).with_option("maxSelect", json!(max_select)),
+        }
+    }
+
+    #[test]
+    fn sample_statement_wraps_the_view_and_binds_the_limit() {
+        let statement = sample_subquery_statement("SELECT id FROM posts", 10).expect("sample");
+        assert_eq!(
+            statement.sql,
+            "SELECT * FROM (SELECT id FROM posts) LIMIT ?1"
+        );
+        assert_eq!(statement.params, vec![json!(10)]);
+    }
+
+    #[test]
+    fn single_file_field_probe_quotes_identifiers_and_binds_values() {
+        let statement =
+            find_view_file_statement(&source("posts", "doc", 1), "a'b.txt").expect("probe");
+        assert_eq!(
+            statement.sql,
+            r#"SELECT * FROM "posts" WHERE "doc" = ?1 LIMIT ?2"#
+        );
+        assert_eq!(statement.params, vec![json!("a'b.txt"), json!(1)]);
+    }
+
+    #[test]
+    fn multi_file_field_probe_renders_inner_json_each_join() {
+        let statement =
+            find_view_file_statement(&source("posts", "doc", 2), "a'b.txt").expect("probe");
+        assert_eq!(
+            statement.sql,
+            r#"SELECT "posts".* FROM "posts" INNER JOIN json_each(CASE WHEN iif(json_valid("doc"), json_type("doc") = 'array', FALSE) THEN "doc" ELSE json_array("doc") END) AS "_je_file" ON _je_file.value = ?1 LIMIT ?2"#
+        );
+        assert_eq!(statement.params, vec![json!("a'b.txt"), json!(1)]);
+    }
+
+    #[test]
+    fn file_field_probe_never_interpolates_the_filename() {
+        let filename = "x' OR 1=1 --";
+        let single =
+            find_view_file_statement(&source("posts", "doc", 1), filename).expect("single");
+        let multi = find_view_file_statement(&source("posts", "doc", 5), filename).expect("multi");
+        assert!(!single.sql.contains(filename));
+        assert!(!multi.sql.contains(filename));
+    }
 }

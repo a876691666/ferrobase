@@ -521,3 +521,53 @@ impl Expression for JsonEachExists {
         Ok(())
     }
 }
+
+/// PocketBase's `dbutils.JSONEach(column)` table-valued source.
+///
+/// Multi-valued fields are stored as JSON arrays, but records written before a
+/// field became multi-value may hold a legacy scalar (or an empty value). Like
+/// Go, this source coerces a non-array value into a one-element array so the
+/// join still matches. `column` is an unquoted column name; every occurrence is
+/// quoted by the renderer and the fragment carries no bound values.
+///
+/// ```
+/// use ferrobase_dbx::json_each_source;
+///
+/// assert_eq!(
+///     json_each_source("doc").sql,
+///     r#"json_each(CASE WHEN iif(json_valid("doc"), json_type("doc") = 'array', FALSE) THEN "doc" ELSE json_array("doc") END)"#
+/// );
+/// ```
+pub fn json_each_source(column: impl Into<String>) -> SqlExpr {
+    let column = quote_identifier(&column.into());
+    SqlExpr::new(
+        format!(
+            "json_each(CASE WHEN iif(json_valid({column}), json_type({column}) = 'array', FALSE) \
+             THEN {column} ELSE json_array({column}) END)"
+        ),
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_each_source_renders_pocketbase_guard_and_quotes_the_column() {
+        let source = json_each_source("doc");
+        assert_eq!(
+            source.sql,
+            r#"json_each(CASE WHEN iif(json_valid("doc"), json_type("doc") = 'array', FALSE) THEN "doc" ELSE json_array("doc") END)"#
+        );
+        assert!(source.params.is_empty());
+
+        // An identifier with an embedded double quote is escaped, not spliced.
+        let quoted = json_each_source(r#"a"b"#);
+        assert!(
+            quoted.sql.contains(r#"json_valid("a""b")"#),
+            "{}",
+            quoted.sql
+        );
+    }
+}

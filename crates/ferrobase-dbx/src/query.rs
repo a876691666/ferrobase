@@ -363,6 +363,25 @@ impl Query {
         ctx.push_sql(")");
         Self::from_sql_expr(ctx.finish())
     }
+
+    /// Build PocketBase's dry-run view sample:
+    /// `SELECT * FROM (<inner>) LIMIT ?1`.
+    ///
+    /// `<inner>` is a trusted, already-normalized view query (the
+    /// superuser-only view editor's input). Wrapping it in an outer `SELECT`
+    /// is Go's rudimentary multiple-inline-statement discouragement; the
+    /// sample size is bound instead of interpolated. This is the only dbx
+    /// shape with a subquery in `FROM`, which [`SelectQuery`]/[`ListQuery`]
+    /// cannot express.
+    pub fn sample_subquery(inner: impl Into<String>, limit: usize) -> Self {
+        let mut ctx = BuildContext::new();
+        ctx.push_sql("SELECT * FROM (");
+        ctx.push_sql(&inner.into());
+        ctx.push_sql(") LIMIT ");
+        let placeholder = ctx.bind(Value::from(limit));
+        ctx.push_sql(&placeholder);
+        Self::from_sql_expr(ctx.finish())
+    }
 }
 
 /// A structured `SELECT`.
@@ -1212,5 +1231,36 @@ impl Executable for SelectQuery {
 
     fn cancellation(&self) -> Option<&CancellationToken> {
         SelectQuery::cancellation(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sample_subquery_wraps_the_view_and_binds_the_limit() {
+        let statement = Query::sample_subquery(
+            r#"SELECT "id", "title" FROM "posts" WHERE published = 1"#,
+            10,
+        )
+        .to_sql()
+        .expect("sample statement");
+
+        assert_eq!(
+            statement.sql,
+            r#"SELECT * FROM (SELECT "id", "title" FROM "posts" WHERE published = 1) LIMIT ?1"#
+        );
+        assert_eq!(statement.params, vec![json!(10)]);
+    }
+
+    #[test]
+    fn sample_subquery_keeps_the_inner_query_verbatim() {
+        let statement = Query::sample_subquery("SELECT 1 AS id", 0)
+            .to_sql()
+            .expect("sample statement");
+        assert_eq!(statement.sql, "SELECT * FROM (SELECT 1 AS id) LIMIT ?1");
+        assert_eq!(statement.params, vec![json!(0)]);
     }
 }

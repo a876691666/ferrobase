@@ -48,28 +48,67 @@ use crate::error::{DbxError, Result};
 use crate::expression::{
     BuildContext, Expression, SqlExpr, quote_identifier, quote_simple_table_name,
 };
+use crate::raw::RawExpr;
 
-/// One trusted `LEFT JOIN` step appended to a [`ListQuery`].
+/// The join keyword a [`Join`] renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinKind {
+    /// `LEFT JOIN` (the resolver's dotted-sort join shape).
+    #[default]
+    Left,
+    /// `INNER JOIN` (PocketBase's `RecordQuery.InnerJoin`, e.g. the
+    /// `json_each` multi-value file probe).
+    Inner,
+}
+
+/// One trusted join step appended to a [`ListQuery`].
 ///
 /// Mirrors the resolver's join shape (`table` may be a quoted table name or a
 /// table-valued expression such as `json_each(...)`); `on` is trusted resolver
 /// SQL. The alias is quoted by the renderer, exactly like the resolver's own
-/// `LEFT JOIN` rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `LEFT JOIN` rendering. [`Join::with_params`] adds bound values for an `ON`
+/// condition that uses anonymous `?` placeholders (for the multi-value file
+/// probe, where the searched filename must not be interpolated).
+#[derive(Debug, Clone, PartialEq)]
 pub struct Join {
     table: String,
     alias: String,
     on: String,
+    kind: JoinKind,
+    params: Vec<Value>,
 }
 
 impl Join {
-    /// Create a join step from trusted SQL pieces.
+    /// Create a `LEFT JOIN` step from trusted SQL pieces.
     pub fn new(table: impl Into<String>, alias: impl Into<String>, on: impl Into<String>) -> Self {
         Self {
             table: table.into(),
             alias: alias.into(),
             on: on.into(),
+            kind: JoinKind::Left,
+            params: Vec::new(),
         }
+    }
+
+    /// Create an `INNER JOIN` step from trusted SQL pieces.
+    pub fn inner(
+        table: impl Into<String>,
+        alias: impl Into<String>,
+        on: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: JoinKind::Inner,
+            ..Self::new(table, alias, on)
+        }
+    }
+
+    /// Bind the values for anonymous `?` placeholders in the `ON` condition.
+    ///
+    /// The placeholders are renumbered into the enclosing statement's `?N`
+    /// sequence, the same way [`crate::RawExpr`] rebases filter fragments.
+    pub fn with_params(mut self, params: impl IntoIterator<Item = Value>) -> Self {
+        self.params = params.into_iter().collect();
+        self
     }
 
     /// The joined table name or table-valued expression.
@@ -82,9 +121,20 @@ impl Join {
         &self.alias
     }
 
-    /// The trusted `ON` condition.
+    /// The trusted `ON` condition (with anonymous `?` placeholders when
+    /// [`Join::with_params`] supplied values).
     pub fn on(&self) -> &str {
         &self.on
+    }
+
+    /// The join keyword.
+    pub fn kind(&self) -> JoinKind {
+        self.kind
+    }
+
+    /// Values bound to the `ON` condition's anonymous placeholders.
+    pub fn params(&self) -> &[Value] {
+        &self.params
     }
 }
 
@@ -196,12 +246,15 @@ impl ListQuery {
         ctx.push_sql(&table);
 
         for join in &self.joins {
-            ctx.push_sql(" LEFT JOIN ");
+            ctx.push_sql(match join.kind {
+                JoinKind::Left => " LEFT JOIN ",
+                JoinKind::Inner => " INNER JOIN ",
+            });
             ctx.push_sql(&join.table);
             ctx.push_sql(" AS ");
             ctx.push_sql(&quote_identifier(&join.alias));
             ctx.push_sql(" ON ");
-            ctx.push_sql(&join.on);
+            RawExpr::new(join.on.clone(), join.params.clone()).build(&mut ctx)?;
         }
 
         if let Some(filter) = &self.filter {
@@ -336,6 +389,74 @@ mod tests {
                 .unwrap_err(),
             DbxError::RawParamCountMismatch {
                 placeholders: 1,
+                params: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn inner_join_renders_pocketbase_json_each_probe() {
+        let page = ListQuery::new("posts")
+            .join(
+                Join::inner(
+                    r#"json_each(CASE WHEN iif(json_valid("doc"), json_type("doc") = 'array', FALSE) THEN "doc" ELSE json_array("doc") END)"#,
+                    "_je_file",
+                    "_je_file.value = ?",
+                )
+                .with_params([json!("file_ab12.txt")]),
+            )
+            .limit(1);
+
+        let expression = page.to_sql().expect("inner join probe");
+        assert_eq!(
+            expression.sql,
+            r#"SELECT "posts".* FROM "posts" INNER JOIN json_each(CASE WHEN iif(json_valid("doc"), json_type("doc") = 'array', FALSE) THEN "doc" ELSE json_array("doc") END) AS "_je_file" ON _je_file.value = ?1 LIMIT ?2"#
+        );
+        assert_eq!(expression.params, vec![json!("file_ab12.txt"), json!(1)]);
+        assert_eq!(
+            page.to_count_sql().expect("count").params,
+            vec![json!("file_ab12.txt")]
+        );
+    }
+
+    #[test]
+    fn join_kind_defaults_to_left_and_on_values_are_rebased() {
+        let left = Join::new(
+            r#""authors""#,
+            "posts_author",
+            r#""posts_author"."id" = "posts"."author""#,
+        );
+        assert_eq!(left.kind(), JoinKind::Left);
+        assert!(left.params().is_empty());
+
+        let inner = Join::inner(r#""authors""#, "posts_author", r#""posts_author"."id" = ?"#)
+            .with_params([json!("a1")]);
+        assert_eq!(inner.kind(), JoinKind::Inner);
+        assert_eq!(inner.params(), [json!("a1")]);
+
+        let page = ListQuery::new("posts")
+            .join(inner)
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .to_sql()
+            .expect("rebased join values");
+        assert_eq!(
+            page.sql,
+            r#"SELECT "posts".* FROM "posts" INNER JOIN "authors" AS "posts_author" ON "posts_author"."id" = ?1 WHERE published = ?2"#
+        );
+        assert_eq!(page.params, vec![json!("a1"), json!(true)]);
+    }
+
+    #[test]
+    fn join_on_placeholder_and_value_counts_must_match() {
+        let query = ListQuery::new("posts").join(Join::inner(
+            r#""authors""#,
+            "posts_author",
+            r#""posts_author"."id" = ? AND "posts_author"."email" = ?"#,
+        ));
+        assert_eq!(
+            query.to_sql().unwrap_err(),
+            DbxError::RawParamCountMismatch {
+                placeholders: 2,
                 params: 0,
             }
         );
