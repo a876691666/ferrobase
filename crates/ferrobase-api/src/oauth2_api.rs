@@ -331,11 +331,10 @@ pub(crate) async fn redirect(State(app): State<Arc<App>>, request: Request) -> R
     match serde_json::to_value(&data) {
         Ok(payload) => match ferrobase_realtime::Message::oauth2(&payload) {
             Ok(message) => {
-                // PocketBase sends on its unbuffered channel from the handler
-                // and blocks until the connection loop receives; use the
-                // broker's blocking delivery (default = no deadline) so a slow
-                // connection cannot silently lose the redirect payload.
-                if let Err(send_error) = broker.send_to_async(&state, message).await {
+                // Fire-and-forget: the payload is appended to the client's
+                // unbounded outbox, so a slow connection can neither block the
+                // redirect response nor lose the payload while it is connected.
+                if let Err(send_error) = broker.send_to(&state, message) {
                     tracing::warn!(%send_error, "failed to relay OAuth2 redirect data");
                 }
             }
@@ -4555,7 +4554,7 @@ mod tests {
     // -- /api/oauth2-redirect --------------------------------------------
 
     fn subscribe_client(app: &App, state: &str) -> Arc<Client> {
-        let client = Arc::new(Client::with_id(state, 8));
+        let client = Arc::new(Client::with_id(state));
         client.subscribe([OAUTH2_TOPIC]);
         // `register` returns the previously registered client with this id.
         let _ = app.realtime_broker().register(Arc::clone(&client));
@@ -4617,7 +4616,7 @@ mod tests {
     #[tokio::test]
     async fn redirect_client_without_subscription_fails() {
         let (app, router) = test_app("users", vec![]).await;
-        let client = Arc::new(Client::with_id("state-plain", 8));
+        let client = Arc::new(Client::with_id("state-plain"));
         let _ = app.realtime_broker().register(client);
 
         let (status, _, location) = send(

@@ -12,40 +12,17 @@ use crate::message::Message;
 
 /// Error returned when a message cannot be enqueued for a client.
 ///
-/// The [`Message`] payload is given back for [`SendError::Full`] and
-/// [`SendError::Closed`] so callers can retry it or account for it.
+/// Both variants mean the connection is already gone: the client was
+/// [`Discarded`](SendError::Discarded) (Go's recovered "send on closed
+/// channel"), or the connection task dropped the receiver
+/// ([`Closed`](SendError::Closed)). A connected client never rejects a message,
+/// because its outbox is unbounded.
 #[derive(Debug, Error)]
 pub enum SendError {
-    /// The client was discarded (connection closed); messages are dropped by
-    /// design, matching Go's "graceful" channel-send after `Discard()`.
+    /// The client was discarded (connection closed); later messages are
+    /// rejected by design, matching Go's recovered send after `Discard()`.
     #[error("client {client_id} has been discarded")]
     Discarded {
-        /// Id of the affected client.
-        client_id: String,
-    },
-
-    /// The client's bounded channel is full (slow or stalled consumer).
-    ///
-    /// PocketBase uses an unbuffered Go channel and blocks `Send`; Ferrobase
-    /// keeps a small buffer for burst absorption and surfaces the full channel
-    /// so the broker can apply the configured
-    /// [`crate::broker::SlowClientPolicy`] (waiting by default).
-    #[error("client {client_id} has a full message channel")]
-    Full {
-        /// Id of the affected client.
-        client_id: String,
-        /// The message that could not be enqueued.
-        message: Message,
-    },
-
-    /// The configured bounded slow-client wait expired.
-    ///
-    /// Only produced when a broker opts into
-    /// [`crate::broker::Broker::with_wait_timeout`]; the default wait is
-    /// unbounded, exactly like PocketBase. The undelivered message is not
-    /// returned because the timed-out future owned it.
-    #[error("client {client_id} did not accept the message before the wait deadline")]
-    TimedOut {
         /// Id of the affected client.
         client_id: String,
     },
@@ -65,21 +42,8 @@ impl SendError {
     /// Returns the id of the client that rejected the message.
     pub fn client_id(&self) -> &str {
         match self {
-            Self::Discarded { client_id }
-            | Self::Full { client_id, .. }
-            | Self::TimedOut { client_id }
-            | Self::Closed { client_id, .. } => client_id,
+            Self::Discarded { client_id } | Self::Closed { client_id, .. } => client_id,
         }
-    }
-
-    /// Returns `true` when the failure was caused by a full channel.
-    pub fn is_full(&self) -> bool {
-        matches!(self, Self::Full { .. })
-    }
-
-    /// Returns `true` when the broker's opt-in wait deadline expired.
-    pub fn is_timed_out(&self) -> bool {
-        matches!(self, Self::TimedOut { .. })
     }
 
     /// Returns `true` when the client has been discarded.
@@ -95,8 +59,8 @@ impl SendError {
     /// Recovers the undelivered message, when the variant carries one.
     pub fn into_message(self) -> Option<Message> {
         match self {
-            Self::Discarded { .. } | Self::TimedOut { .. } => None,
-            Self::Full { message, .. } | Self::Closed { message, .. } => Some(message),
+            Self::Discarded { .. } => None,
+            Self::Closed { message, .. } => Some(message),
         }
     }
 }
@@ -133,7 +97,6 @@ impl BrokerError {
             Self::ClientNotFound { .. } => 404,
             Self::AuthMismatch => 403,
             Self::Send(error) => match error {
-                SendError::Full { .. } | SendError::TimedOut { .. } => 503,
                 SendError::Discarded { .. } | SendError::Closed { .. } => 410,
             },
         }

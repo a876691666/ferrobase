@@ -107,16 +107,15 @@ ACME, backups), **internal** (not observable by clients).
    switch reuses the certificate. A PocketBase cache with separate per-host
    certificates cannot be merged without re-issuance; startup warns
    explicitly instead of silently ignoring it.
-6. **Realtime slow clients — resolved (T13).** PocketBase's channel is
-   unbuffered/blocking; Ferrobase now defaults to the same
-   blocking/backpressure delivery (no deadline, no silent drop). The previous
-   bounded/drop policy remains an explicit opt-in
-   (`Broker::with_policy(SlowClientPolicy::Drop)`), and an optional wait
-   deadline (`Broker::with_wait_timeout`) bounds the stall for operators who
-   need it. Deliberate deviations (64-slot burst buffer, concurrent per-client
-   fan-out) are documented in `crates/ferrobase-realtime/src/broker.rs`; W19
-   tracks their removal and currently records why the one-slot attempt was
-   reverted.
+6. **Realtime slow clients — resolved (T13/W19).** PocketBase's channel is
+   unbuffered, but `apis/realtime.go` dispatches every broadcast with
+   `routine.FireAndForget(func() { client.Send(message) })`, so a mutation never
+   waits for a slow consumer. Ferrobase now mirrors that with one unbounded
+   outbox per client: `Client::send` appends and returns, the connection task is
+   the single ordered consumer, and a stalled client only grows its own queue.
+   The 64-slot bounded buffer, the `SlowClientPolicy` wait/drop/disconnect
+   modes, the opt-in wait deadline and the concurrent `join_all` fan-out were
+   removed; see `crates/ferrobase-realtime/src/broker.rs`.
 7. **Filter parser diagnostics.** Semantics are covered; exact error text and
    positions are not. `:upper` and `:excerpt` are accepted Ferrobase
    extensions that PocketBase rejects.

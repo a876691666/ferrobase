@@ -2577,7 +2577,7 @@ mod tests {
         subscriptions: &[&str],
     ) -> (
         Arc<ferrobase_realtime::Client>,
-        tokio::sync::mpsc::Receiver<ferrobase_realtime::Message>,
+        tokio::sync::mpsc::UnboundedReceiver<ferrobase_realtime::Message>,
     ) {
         let client = ferrobase_realtime::Client::new().shared();
         client.subscribe(subscriptions.iter().copied());
@@ -2587,7 +2587,7 @@ mod tests {
     }
 
     fn drain_events(
-        receiver: &mut tokio::sync::mpsc::Receiver<ferrobase_realtime::Message>,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ferrobase_realtime::Message>,
     ) -> Vec<(String, Value)> {
         let mut events = Vec::new();
         while let Ok(message) = receiver.try_recv() {

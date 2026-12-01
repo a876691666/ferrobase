@@ -2,6 +2,32 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — W19 fire-and-forget realtime per-client outbox
+
+- **W19 — Go-style realtime delivery closed.** Each `Client` now owns an
+  unbounded `tokio::sync::mpsc` outbox: `Client::send` appends and returns
+  immediately, so a stalled SSE consumer can never block a record mutation or
+  another client, and the connection task is the single ordered consumer. The
+  64-slot bounded buffer, `SlowClientPolicy::Wait`/`Drop`/`Disconnect`, the
+  opt-in wait deadline, `Client::with_capacity`/`send_async` and the concurrent
+  `join_all` fan-out were removed. Record broadcasts (`send_record_events`) and
+  the OAuth2 redirect relay are fire-and-forget like Go's
+  `routine.FireAndForget`; a discarded/closed connection is reported as
+  `BroadcastReport::failed`.
+- **Evidence:** `crates/ferrobase-realtime/tests/slow_client_backpressure.rs`
+  (256-message stalled-consumer bursts return immediately and drain in order,
+  200-frame SSE envelope with `PB_CONNECT` first, per-client isolation,
+  discarded client report) and
+  `records::realtime_tests::stalled_realtime_consumer_does_not_block_record_mutations`
+  (80 sequential HTTP creates with an unpolled receiver, all events drained in
+  order). The previously hanging
+  `batch::tests::rolled_back_batches_emit_no_realtime_events` and
+  `records::cascade_tests::cascade_emits_post_order_delete_events_and_update_events`
+  pass.
+- **Validation:** `cargo fmt --all`, `cargo test -p ferrobase-realtime`
+  (74+6+5+3), `cargo test -p ferrobase-api --lib` (621), targeted hang tests
+  under timeouts, clippy on the touched crates.
+
 ## 2026-12-01 — W15/W16/W17 rate limiter, OTP and cron parity
 
 - **W15 (ordering):** split Go's `loadAuthToken` from `rejectUnknownToken`.

@@ -5,10 +5,10 @@
 //! found in `apis/realtime.go` and `tools/subscriptions`:
 //!
 //! - [`Client`] — subscriptions, parsed per-topic options, optional auth record
-//!   identity, metadata store and a bounded message channel with Go-compatible
-//!   discard semantics;
-//! - [`Broker`] — thread-safe registry and topic fan-out with explicit
-//!   slow-client policy and counters;
+//!   identity, metadata store and an unbounded fire-and-forget outbox with
+//!   Go-compatible discard semantics;
+//! - [`Broker`] — thread-safe registry and synchronous, non-blocking topic
+//!   fan-out with counters;
 //! - [`Message`] — `{name, data}` plus byte-exact SSE framing
 //!   (`id:<clientId>\nevent:<name>\ndata:<json>\n\n`) and the `PB_CONNECT`
 //!   payload;
@@ -31,7 +31,11 @@
 //! 3. The server pushes one SSE frame per (client, matching subscription).
 //!    The SSE `event:` name is the client's raw subscription string, the
 //!    `id:` field is the client id, and `data:` is JSON such as
-//!    `{"record":{...},"action":"create"}` for record changes.
+//!    `{"record":{...},"action":"create"}` for record changes. Broadcasts are
+//!    fire-and-forget: they append to each client's unbounded outbox and return
+//!    without waiting for the SSE consumer, like PocketBase's
+//!    `routine.FireAndForget`; the connection task drains its own outbox in
+//!    order.
 //! 4. Idle (5 min) or maximum lifetime (30 min) expiry, client disconnect or a
 //!    slow-client disconnect ends the connection and unregisters the client.
 //!
@@ -66,7 +70,7 @@
 //! use ferrobase_realtime::{Broker, Client, ClientSession, Message, Topic};
 //!
 //! # async fn example() {
-//! // Default = strict PocketBase delivery: blocking/backpressure, no drop.
+//! // Default = PocketBase fire-and-forget delivery: enqueue and return.
 //! let broker = Arc::new(Broker::new());
 //!
 //! let client = Client::new().shared();
@@ -76,18 +80,13 @@
 //! client.subscribe(["users/rec1"]);
 //! assert!(client.has_subscription("users/rec1"));
 //!
-//! // Fan out a record event to everyone subscribed to that record.
-//! let report = broker
-//!     .broadcast_topic(
-//!         &Topic::record("users", "rec1"),
-//!         br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
-//!     )
-//!     .await;
+//! // Fan out a record event to everyone subscribed to that record. The call
+//! // returns immediately even if the consumer never reads.
+//! let report = broker.broadcast_topic(
+//!     &Topic::record("users", "rec1"),
+//!     br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
+//! );
 //! assert_eq!(report.delivered, 1);
-//!
-//! // Opt-in bounded/drop policy (Ferrobase extension, not PocketBase):
-//! let dropping = Broker::with_policy(ferrobase_realtime::SlowClientPolicy::Drop);
-//! assert_eq!(dropping.policy().as_str(), "drop");
 //!
 //! // The API layer later drives the connection loop with the session timers.
 //! let mut session = ClientSession::defaults();
@@ -110,11 +109,9 @@ pub mod topic;
 #[cfg(feature = "axum")]
 pub mod sse;
 
-pub use broker::{
-    BroadcastReport, Broker, BrokerMetricsSnapshot, SUGGESTED_WAIT_TIMEOUT, SlowClientPolicy,
-};
+pub use broker::{BroadcastReport, Broker, BrokerMetricsSnapshot};
 pub use client::{
-    AUTH_METADATA_KEY, AuthIdentity, CLIENT_IP_METADATA_KEY, Client, DEFAULT_CLIENT_BUFFER,
+    AUTH_METADATA_KEY, AuthIdentity, CLIENT_IP_METADATA_KEY, Client,
     OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, auth_transition_allowed,
 };
 #[cfg(feature = "axum")]

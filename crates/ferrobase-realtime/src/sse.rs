@@ -14,7 +14,7 @@
 //! # Contract
 //!
 //! - The stream ends (`None`) when the session expires, the client is discarded
-//!   (for example by [`crate::broker::SlowClientPolicy::Disconnect`]), or the
+//!   (for example by an explicit [`crate::Broker::unregister`]), or the
 //!   receiver is closed.
 //! - Dropping the stream (including dropping the [`axum::body::Body`] built by
 //!   [`RealtimeSse::into_body`]) removes the client from the broker.
@@ -83,7 +83,7 @@ pub fn sse_response_headers() -> HeaderMap {
 pub struct RealtimeSse {
     broker: Arc<Broker>,
     client: Arc<Client>,
-    receiver: mpsc::Receiver<Message>,
+    receiver: mpsc::UnboundedReceiver<Message>,
     session: ClientSession,
     sleep: Pin<Box<Sleep>>,
     done: bool,
@@ -255,7 +255,6 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::broker::SlowClientPolicy;
     use crate::message::PB_CONNECT;
     use crate::session::DEFAULT_IDLE_TIMEOUT;
 
@@ -297,8 +296,8 @@ mod tests {
         let mut stream =
             RealtimeSse::new(Arc::clone(&broker), Arc::clone(&client)).expect("stream");
 
-        broker.broadcast("users/rec1?", "one").await;
-        broker.broadcast("users/rec1?", "two").await;
+        broker.broadcast("users/rec1?", "one");
+        broker.broadcast("users/rec1?", "two");
 
         let first = next_frame(&mut stream).await.expect("first frame");
         assert_eq!(
@@ -342,9 +341,7 @@ mod tests {
 
         // Keep the connection busy, but the max lifetime must still end it.
         for index in 0..2 {
-            broker
-                .broadcast("users/rec1?", format!("{index}").into_bytes())
-                .await;
+            broker.broadcast("users/rec1?", format!("{index}").into_bytes());
             assert!(next_frame(&mut stream).await.is_some());
             advance(Duration::from_secs(5)).await;
         }
@@ -354,21 +351,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn disconnect_policy_ends_stream() {
-        let broker = Arc::new(Broker::with_policy(SlowClientPolicy::Disconnect));
-        let client = Client::with_capacity(1).shared();
+    async fn unregistering_the_client_ends_the_stream() {
+        let broker = Arc::new(Broker::new());
+        let client = Client::new().shared();
         client.subscribe(["users/rec1"]);
 
         let mut stream =
             RealtimeSse::new(Arc::clone(&broker), Arc::clone(&client)).expect("stream");
 
-        // Nobody reads between the two broadcasts, so the second one trips the
-        // disconnect policy.
-        broker.broadcast("users/rec1?", "1").await;
-        let report = broker.broadcast("users/rec1?", "2").await;
-        assert_eq!(report.disconnected, 1);
-
-        // The client was discarded, so the stream ends without draining.
+        // A queued frame is not lost by the unregister, but the stream still
+        // ends: the connection is gone.
+        broker.broadcast("users/rec1?", "1");
+        assert!(broker.unregister(client.id()));
+        assert!(client.is_discarded());
         assert!(next_frame(&mut stream).await.is_none());
     }
 

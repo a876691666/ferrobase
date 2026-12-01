@@ -12,22 +12,35 @@
 //!   record payload to the integration layer);
 //! - an arbitrary metadata map (PocketBase's `Set`/`Get`/`Unset` store, used
 //!   for `pbRealtimeClientIP`, `pbRealtimeOAuth2SubscriptionClientIP`, ...);
-//! - a bounded message channel consumed by the connection task;
-//! - discard semantics: once discarded, the client is inert and its channel
-//!   closes after the buffered messages are drained.
+//! - an unbounded per-client outbox consumed by the connection task;
+//! - discard semantics: once discarded, the client is inert and its outbox
+//!   closes after the queued messages are drained.
 //!
-//! # Channel semantics vs Go
+//! # Delivery semantics vs Go
 //!
-//! Go's `DefaultClient` uses an **unbuffered** `chan Message`; `Send` blocks
-//! until the connection loop receives, and `Discard` closes the channel (a
-//! later send panics and is recovered). Ferrobase uses a bounded
-//! `tokio::sync::mpsc` channel ([`DEFAULT_CLIENT_BUFFER`] by default) because a
-//! zero-capacity Tokio channel does not exist. The buffer absorbs bursts; when
-//! it fills, [`Client::send_async`] waits for capacity, so the default delivery
-//! path never drops a message. [`Client::send`] is the non-blocking primitive
-//! that returns [`crate::error::SendError::Full`] instead of waiting; the broker
-//! uses it as a fast path and falls back to [`Client::send_async`] under
-//! [`crate::broker::SlowClientPolicy::Wait`] (the default).
+//! Go's `DefaultClient` uses an **unbuffered** `chan Message`, but
+//! `apis/realtime.go` never sends on it from a request handler: every broadcast
+//! goes through `routine.FireAndForget(func() { client.Send(message) })`. The
+//! record mutation returns immediately, and a blocked `Send` only parks a
+//! throw-away goroutine, so one stalled SSE consumer can never delay a mutation
+//! or another client (and a later `Discard` makes that `Send` panic, which the
+//! routine recovers).
+//!
+//! Ferrobase mirrors that with one unbounded `tokio::sync::mpsc` **outbox** per
+//! client:
+//!
+//! - [`Client::send`] appends the message and returns immediately; it never
+//!   waits for the consumer and never drops a message while the client is
+//!   connected.
+//! - The connection task is the **single consumer** of the outbox
+//!   ([`Client::take_receiver`]), so the frames it writes keep strict FIFO
+//!   order - stronger than Go's one-goroutine-per-message sends.
+//! - A stalled consumer only grows its own queue, exactly like a blocked Go
+//!   `Send` holds one pending goroutine per message. Other clients and the
+//!   publishing mutation are unaffected.
+//! - [`Client::discard`] closes the outbox: queued messages still drain, and a
+//!   later [`Client::send`] reports [`crate::error::SendError::Discarded`]
+//!   (Go's recovered "send on closed channel").
 
 use std::collections::HashMap;
 use std::fmt;
@@ -83,23 +96,14 @@ impl AuthIdentity {
     }
 }
 
-/// Default bounded-channel capacity for a client connection.
-///
-/// PocketBase's channel is unbuffered; 64 gives the connection task enough
-/// slack to batch frames. The buffer does not change the lossless default: when
-/// it fills, the broker's [`crate::broker::SlowClientPolicy::Wait`] path blocks
-/// the publisher until the connection task drains a slot.
-pub const DEFAULT_CLIENT_BUFFER: usize = 64;
-
 /// A realtime subscription client.
 ///
 /// The client is usually wrapped in an [`Arc`] and shared between the
 /// [`crate::broker::Broker`], the connection task and the API layer.
 pub struct Client {
     id: ClientId,
-    capacity: usize,
-    sender: Mutex<Option<mpsc::Sender<Message>>>,
-    receiver: Mutex<Option<mpsc::Receiver<Message>>>,
+    outbox: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    receiver: Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
     subscriptions: RwLock<HashMap<String, SubscriptionOptions>>,
     metadata: RwLock<HashMap<String, Value>>,
     auth: RwLock<Option<AuthIdentity>>,
@@ -108,39 +112,24 @@ pub struct Client {
 }
 
 impl Client {
-    /// Creates a client with a generated id and the default buffer size.
+    /// Creates a client with a generated id and an empty outbox.
     ///
     /// # Panics
     ///
     /// Panics when the OS random source is unavailable; see
     /// [`ClientId::generate`].
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CLIENT_BUFFER)
+        Self::with_id(ClientId::generate())
     }
 
-    /// Creates a client with a generated id and a custom buffer size.
-    ///
-    /// A capacity of `0` is clamped to `1` because `tokio::sync::mpsc` cannot
-    /// create zero-capacity channels.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the OS random source is unavailable; see
-    /// [`ClientId::generate`].
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self::with_id(ClientId::generate(), capacity)
-    }
-
-    /// Creates a client with an explicit id and buffer size.
-    pub fn with_id(id: impl Into<ClientId>, capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        let (sender, receiver) = mpsc::channel(capacity);
+    /// Creates a client with an explicit id and an empty outbox.
+    pub fn with_id(id: impl Into<ClientId>) -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (closed_tx, _closed_rx) = watch::channel(false);
 
         Self {
             id: id.into(),
-            capacity,
-            sender: Mutex::new(Some(sender)),
+            outbox: Mutex::new(Some(sender)),
             receiver: Mutex::new(Some(receiver)),
             subscriptions: RwLock::new(HashMap::new()),
             metadata: RwLock::new(HashMap::new()),
@@ -163,11 +152,6 @@ impl Client {
     /// The unique client id as a typed value.
     pub fn client_id(&self) -> &ClientId {
         &self.id
-    }
-
-    /// The bounded channel capacity.
-    pub fn capacity(&self) -> usize {
-        self.capacity
     }
 
     // ---------------------------------------------------------------
@@ -331,11 +315,12 @@ impl Client {
     // Channel / lifecycle
     // ---------------------------------------------------------------
 
-    /// Takes the receiving end of the client channel.
+    /// Takes the receiving end of the client outbox.
     ///
     /// Returns `None` on the second call: exactly one connection task owns the
-    /// receiver, like a Go channel has a single consumer loop.
-    pub fn take_receiver(&self) -> Option<mpsc::Receiver<Message>> {
+    /// receiver, like a Go channel has a single consumer loop. That task is the
+    /// single writer that preserves frame order.
+    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<Message>> {
         lock(&self.receiver).take()
     }
 
@@ -344,20 +329,20 @@ impl Client {
         self.discarded.load(Ordering::SeqCst)
     }
 
-    /// Marks the client as discarded and closes its channel.
+    /// Marks the client as discarded and closes its outbox.
     ///
-    /// Safe to call multiple times. Buffered messages can still be drained by
-    /// the receiver before it yields `None`, mirroring a closed Go channel.
+    /// Safe to call multiple times. Queued messages can still be drained by the
+    /// receiver before it yields `None`, mirroring a closed Go channel.
     pub fn discard(&self) {
         if self.discarded.swap(true, Ordering::SeqCst) {
             return;
         }
 
-        // Dropping the stored sender closes the channel once no cloned senders
-        // are alive (in-flight `send_async` clones finish or observe `closed`).
-        drop(lock(&self.sender).take());
+        // Dropping the stored sender closes the outbox; a draining receiver
+        // still yields every message queued before this point.
+        drop(lock(&self.outbox).take());
 
-        // Wake every `closed()`/`send_async` waiter.
+        // Wake every `closed()` waiter.
         let _ = self.closed_tx.send_replace(true);
     }
 
@@ -373,63 +358,25 @@ impl Client {
         let _ = receiver.changed().await;
     }
 
-    /// Non-blocking send: the fast path used by the broker before it falls back
-    /// to waiting.
+    /// Enqueues a message in the client's unbounded outbox and returns
+    /// immediately (PocketBase's `routine.FireAndForget` send).
     ///
-    /// Returns [`SendError::Discarded`] when the client is inert,
-    /// [`SendError::Full`] when the bounded buffer is saturated, and
-    /// [`SendError::Closed`] when the connection task is gone. Callers that
-    /// want PocketBase's blocking `Send` semantics must await
-    /// [`Client::send_async`] on [`SendError::Full`] instead of dropping the
-    /// message.
+    /// The call never waits for the consumer, so a stalled SSE connection only
+    /// grows its own queue. Returns [`SendError::Discarded`] when the client is
+    /// inert and [`SendError::Closed`] when the connection task dropped the
+    /// receiver; both mean the connection is already gone.
     pub fn send(&self, message: Message) -> Result<(), SendError> {
         let client_id = self.id.to_string();
-        let guard = lock(&self.sender);
+        let guard = lock(&self.outbox);
 
         let Some(sender) = guard.as_ref() else {
             return Err(SendError::Discarded { client_id });
         };
 
-        match sender.try_send(message) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(message)) => {
-                Err(SendError::Full { client_id, message })
-            }
-            Err(mpsc::error::TrySendError::Closed(message)) => {
-                Err(SendError::Closed { client_id, message })
-            }
-        }
-    }
-
-    /// Send that waits for capacity, i.e. the closest match to Go's blocking
-    /// `Send` on an unbuffered channel.
-    ///
-    /// The future is cancel-safe (it either sends the whole message or nothing)
-    /// and aborts with [`SendError::Discarded`] if the client is discarded while
-    /// waiting.
-    pub async fn send_async(&self, message: Message) -> Result<(), SendError> {
-        let client_id = self.id.to_string();
-
-        if self.is_discarded() {
-            return Err(SendError::Discarded { client_id });
-        }
-
-        let sender = { lock(&self.sender).clone() };
-        let Some(sender) = sender else {
-            return Err(SendError::Discarded { client_id });
-        };
-
-        tokio::select! {
-            biased;
-            () = self.closed() => Err(SendError::Discarded { client_id }),
-            permit = sender.reserve() => match permit {
-                Ok(permit) => {
-                    permit.send(message);
-                    Ok(())
-                }
-                Err(_) => Err(SendError::Closed { client_id, message }),
-            },
-        }
+        sender.send(message).map_err(|error| SendError::Closed {
+            client_id,
+            message: error.0,
+        })
     }
 }
 
@@ -447,7 +394,6 @@ impl fmt::Debug for Client {
             .field("discarded", &self.is_discarded())
             .field("subscriptions", &self.subscription_count())
             .field("auth_id", &self.auth_id())
-            .field("capacity", &self.capacity)
             .finish()
     }
 }
@@ -495,7 +441,6 @@ mod tests {
         let client = Client::new();
 
         assert_eq!(client.id().len(), 40);
-        assert_eq!(client.capacity(), DEFAULT_CLIENT_BUFFER);
         assert_eq!(client.subscription_count(), 0);
         assert_eq!(client.auth_id(), None);
         assert!(client.metadata_map().is_empty());
@@ -606,27 +551,45 @@ mod tests {
     }
 
     #[test]
-    fn channel_is_bounded_and_discard_closes_it() {
-        let client = Client::with_capacity(2);
+    fn outbox_is_unbounded_and_send_never_waits_for_the_consumer() {
+        let client = Client::with_id("outbox-client");
+        let mut receiver = client.take_receiver().expect("receiver");
+
+        // Nobody polls the receiver: every send still succeeds immediately and
+        // is queued in order, exactly like Go's fire-and-forget goroutine.
+        for index in 0..1_000 {
+            client
+                .send(Message::new(format!("m{index}"), format!("{index}")))
+                .expect("send to outbox");
+        }
+        assert_eq!(receiver.len(), 1_000);
+
+        for index in 0..1_000 {
+            let message = receiver.try_recv().expect("queued message");
+            assert_eq!(message.name, format!("m{index}"));
+            assert_eq!(message.data.as_ref(), format!("{index}").as_bytes());
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn discard_closes_the_outbox_and_reports_later_sends() {
+        let client = Client::with_id("discard-client");
         let mut receiver = client.take_receiver().expect("receiver");
 
         client.send(Message::new("m1", "1")).expect("send m1");
         client.send(Message::new("m2", "2")).expect("send m2");
 
-        let error = client.send(Message::new("m3", "3")).expect_err("full");
-        assert!(error.is_full());
-        assert_eq!(error.into_message().expect("message").name, "m3");
-
         client.discard();
         assert!(client.is_discarded());
         assert!(
             client
-                .send(Message::new("m4", "4"))
+                .send(Message::new("m3", "3"))
                 .expect_err("discarded")
                 .is_discarded()
         );
 
-        // Buffered messages drain, then the receiver reports the close.
+        // Queued messages drain, then the receiver reports the close.
         assert_eq!(receiver.try_recv().expect("m1").name, "m1");
         assert_eq!(receiver.try_recv().expect("m2").name, "m2");
         assert!(receiver.try_recv().is_err());
@@ -636,48 +599,31 @@ mod tests {
         assert!(client.take_receiver().is_none());
     }
 
-    #[tokio::test]
-    async fn send_async_waits_for_capacity() {
-        let client = Client::with_capacity(1).shared();
-        let mut receiver = client.take_receiver().expect("receiver");
+    #[test]
+    fn send_after_receiver_drop_reports_closed_and_keeps_the_message() {
+        let client = Client::with_id("closed-client");
+        drop(client.take_receiver().expect("receiver"));
 
-        client.send(Message::new("m1", "1")).expect("queue m1");
-        assert!(
-            client
-                .send(Message::new("m2", "2"))
-                .expect_err("full")
-                .is_full()
-        );
-
-        let sender_client = Arc::clone(&client);
-        let handle =
-            tokio::spawn(async move { sender_client.send_async(Message::new("m2", "2")).await });
-
-        assert_eq!(receiver.recv().await.expect("m1").name, "m1");
-        assert_eq!(receiver.recv().await.expect("m2").name, "m2");
-        handle.await.expect("task").expect("send_async");
+        let error = client
+            .send(Message::new("m1", "1"))
+            .expect_err("receiver dropped");
+        assert!(error.is_closed());
+        assert_eq!(error.into_message().expect("message").name, "m1");
     }
 
     #[tokio::test]
-    async fn discard_wakes_closed_and_send_async_waiters() {
-        let client = Client::with_capacity(1).shared();
+    async fn discard_wakes_closed_waiters() {
+        let client = Client::with_id("discard-waiter").shared();
 
         let waiter = Arc::clone(&client);
         let closed_waiter = tokio::spawn(async move { waiter.closed().await });
-
-        // Saturate the channel so send_async has to wait.
-        client.send(Message::new("queued", "1")).expect("queue");
-
-        let blocked = Arc::clone(&client);
-        let send_waiter =
-            tokio::spawn(async move { blocked.send_async(Message::new("blocked", "2")).await });
 
         tokio::task::yield_now().await;
         client.discard();
 
         closed_waiter.await.expect("closed waiter");
-        let result = send_waiter.await.expect("send waiter");
-        assert!(result.expect_err("discarded").is_discarded());
+        // A waiter that starts after the discard returns immediately.
+        client.closed().await;
     }
 
     #[test]

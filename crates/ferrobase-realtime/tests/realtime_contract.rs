@@ -46,12 +46,10 @@ async fn end_to_end_connect_subscribe_broadcast() -> TestResult {
     //    SSE event name is the raw subscription string.
     let prefixes = record_broadcast_prefixes("users_col_id", "users", "rec1");
     let record_prefix = prefixes.first().ok_or("missing prefix")?;
-    let report = broker
-        .broadcast(
-            record_prefix,
-            br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
-        )
-        .await;
+    let report = broker.broadcast(
+        record_prefix,
+        br#"{"record":{"id":"rec1"},"action":"create"}"#.to_vec(),
+    );
     assert_eq!(report.delivered, 1);
     assert_eq!(report.matched_clients, 1);
 
@@ -69,9 +67,8 @@ async fn end_to_end_connect_subscribe_broadcast() -> TestResult {
     );
 
     // 5. `@oauth2` is its own topic and is not delivered to record subscribers.
-    let oauth2_report = broker
-        .broadcast_topic(&Topic::oauth2(), br#"{"code":"c","state":"s"}"#.to_vec())
-        .await;
+    let oauth2_report =
+        broker.broadcast_topic(&Topic::oauth2(), br#"{"code":"c","state":"s"}"#.to_vec());
     assert_eq!(oauth2_report.delivered, 1);
     assert_eq!(
         messages.recv().await.ok_or("missing oauth2 message")?.name,
@@ -117,7 +114,7 @@ async fn connection_loop_drives_session_timers_and_unregisters() -> TestResult {
     // Let the driver task start and block on select.
     tokio::task::yield_now().await;
 
-    broker.broadcast("users/rec1?", b"hello".to_vec()).await;
+    broker.broadcast("users/rec1?", b"hello".to_vec());
     tokio::task::yield_now().await;
 
     // Idle timeout (5 minutes) ends the connection.

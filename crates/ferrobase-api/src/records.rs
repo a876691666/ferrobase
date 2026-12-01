@@ -4245,10 +4245,10 @@ pub(crate) fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
 /// Synchronous part of [`apply_realtime_effect`] for non-transactional paths.
 fn apply_realtime_effect_now(app: &App, effect: RealtimeEffect) {
     match effect {
-        // `Send` effects carry prepared realtime messages and must be applied
-        // asynchronously (`apply_realtime_effect`) so a slow client applies
-        // PocketBase-style backpressure. The synchronous dispatcher is only
-        // used for auth/file effects.
+        // `Send` effects carry prepared realtime messages. They are enqueued
+        // through `apply_realtime_effect` (which also runs the async record
+        // preparation); the synchronous dispatcher is only used for auth/file
+        // effects.
         RealtimeEffect::Send(_) => {
             debug_assert!(
                 false,
@@ -4284,11 +4284,11 @@ pub(crate) async fn apply_realtime_effect(app: &App, effect: RealtimeEffect) {
                 deferred.action,
             )
             .await;
-            send_record_events(app, pending).await;
+            send_record_events(app, pending);
         }
-        // Prepared record messages (delete dry-cache). They must be delivered
-        // with the broker's slow-client policy, never a lossy fire-and-forget.
-        RealtimeEffect::Send(pending) => send_record_events(app, pending).await,
+        // Prepared record messages (delete dry-cache), enqueued fire-and-forget
+        // like every other record broadcast.
+        RealtimeEffect::Send(pending) => send_record_events(app, pending),
         RealtimeEffect::CleanupRecordFiles {
             collection,
             record_id,
@@ -4379,7 +4379,7 @@ async fn broadcast_record(
     }
 
     let pending = prepare_record_broadcast(app, collection, record, action).await;
-    send_record_events(app, pending).await;
+    send_record_events(app, pending);
 }
 
 /// Evaluates rules and builds the per-client messages without sending them.
@@ -4463,34 +4463,30 @@ pub(crate) async fn prepare_record_broadcast(
     pending
 }
 
-/// Delivers prepared events through the broker's slow-client policy.
+/// Enqueues prepared events fire-and-forget, like PocketBase's
+/// `routine.FireAndForget(func() { client.Send(message) })`.
 ///
-/// The default broker policy is PocketBase's blocking/backpressure behaviour, so
-/// a slow consumer delays its own delivery instead of losing the event. The
-/// broker serves clients concurrently, so one slow client does not delay the
-/// others. A non-default policy (`Drop`/`Disconnect`, or an opt-in wait
-/// deadline) is reported in the returned counters and logged here.
-async fn send_record_events(app: &App, pending: Vec<PendingRecordEvent>) {
+/// Every message is appended to its client's unbounded outbox (see
+/// [`ferrobase_realtime::Client::send`]) and the mutation returns immediately:
+/// a stalled SSE consumer cannot delay it or another client. Message order is
+/// preserved per client by the connection task, which is the single consumer of
+/// the outbox. Only a connection that is already gone reports `failed`.
+fn send_record_events(app: &App, pending: Vec<PendingRecordEvent>) {
     if pending.is_empty() {
         return;
     }
 
-    let report = app
-        .realtime_broker()
-        .deliver_many(
-            pending
-                .into_iter()
-                .map(|event| (event.client, event.message)),
-        )
-        .await;
+    let report = app.realtime_broker().deliver_many(
+        pending
+            .into_iter()
+            .map(|event| (event.client, event.message)),
+    );
 
-    if report.dropped > 0 || report.timed_out > 0 || report.failed > 0 {
+    if report.failed > 0 {
         tracing::warn!(
             delivered = report.delivered,
-            dropped = report.dropped,
-            timed_out = report.timed_out,
             failed = report.failed,
-            "realtime record delivery was not fully successful"
+            "realtime record delivery missed a disconnected client"
         );
     }
 }
@@ -6490,7 +6486,7 @@ async fn cleanup_uploads(
 #[cfg(test)]
 mod realtime_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ferrobase_realtime::{AuthIdentity, Client, Message, RecordAction};
     use ferrobase_schema::Field;
@@ -6621,7 +6617,7 @@ mod realtime_tests {
 
     struct TestClient {
         client: Arc<Client>,
-        receiver: mpsc::Receiver<Message>,
+        receiver: mpsc::UnboundedReceiver<Message>,
     }
 
     impl TestClient {
@@ -9475,6 +9471,64 @@ mod realtime_tests {
         let guest_record = &guest_messages[0].1["record"];
         assert_eq!(guest_record["email"], "bob@example.com");
         assert!(!has_key(guest_record, "role"), "{guest_record:?}");
+    }
+
+    /// W19: PocketBase dispatches realtime broadcasts fire-and-forget, so a
+    /// stalled SSE consumer can never delay a record mutation. The broker's
+    /// per-client unbounded outbox queues every event while the receiver is not
+    /// polled - more events than the retired 64-slot buffer - and the consumer
+    /// then drains them all in creation order.
+    #[tokio::test]
+    async fn stalled_realtime_consumer_does_not_block_record_mutations() {
+        const EVENTS: usize = 80;
+
+        let app = test_app().await;
+        save_collection(&app, {
+            let mut collection = base_collection("slow_consumer_posts", vec![Field::text("title")]);
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection.create_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        let mut client = register_client(&app, &["slow_consumer_posts/*".to_owned()]);
+        let router = crate::router(Arc::new(app));
+
+        // The receiver is never polled during the mutation loop: each create
+        // must still complete. The timeout turns the old 64-slot backpressure
+        // hang into a failure instead of a hanging test.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for index in 0..EVENTS {
+                let (status, body) = send(
+                    &router,
+                    json_request(
+                        "POST",
+                        "/api/collections/slow_consumer_posts/records",
+                        json!({"title": format!("event-{index}")}),
+                        None,
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body:?}");
+                assert_eq!(body["title"], format!("event-{index}"));
+            }
+        })
+        .await
+        .expect("a stalled realtime consumer must not block a record mutation");
+
+        assert_eq!(
+            client.receiver.len(),
+            EVENTS,
+            "every mutation must queue its event for the stalled consumer"
+        );
+        let events = client.drain();
+        assert_eq!(events.len(), EVENTS, "no queued event may be lost");
+        for (index, (name, data)) in events.iter().enumerate() {
+            assert_eq!(name, "slow_consumer_posts/*");
+            assert_eq!(data["action"], json!("create"));
+            assert_eq!(data["record"]["title"], format!("event-{index}"));
+        }
     }
 
     #[tokio::test]
@@ -14049,7 +14103,7 @@ mod cascade_tests {
     }
 
     struct TestClient {
-        receiver: mpsc::Receiver<Message>,
+        receiver: mpsc::UnboundedReceiver<Message>,
     }
 
     impl TestClient {

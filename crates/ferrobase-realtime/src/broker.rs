@@ -1,4 +1,5 @@
-//! The realtime broker: client registry, topic fan-out and slow-client policy.
+//! The realtime broker: client registry, topic fan-out and fire-and-forget
+//! delivery.
 //!
 //! Mirrors `tools/subscriptions/broker.go` (`Register`, `Unregister`,
 //! `ClientById`, `Clients`, `ChunkedClients`, `TotalClients`) plus the fan-out
@@ -18,118 +19,51 @@
 //! crate. The API layer decides *whether* a client may receive a record, then
 //! calls [`Broker::broadcast`] with the matching prefix.
 //!
-//! # Slow clients
+//! # Delivery semantics (fire-and-forget, like Go)
 //!
-//! PocketBase uses an unbuffered channel and a blocking `Send`, so a slow
-//! consumer applies backpressure and no message is lost. Ferrobase's default is
-//! the same: [`SlowClientPolicy::Wait`] is the [`Broker::new`] policy and a full
-//! per-client buffer makes the publisher wait for capacity instead of dropping.
+//! PocketBase's `apis/realtime.go` sends every broadcast through
+//! `routine.FireAndForget(func() { client.Send(message) })`: the record mutation
+//! returns immediately, and a stalled consumer only parks its own goroutine.
+//! Ferrobase gives every [`Client`] an unbounded outbox (see
+//! [`crate::client`]), so delivery is synchronous and non-blocking:
 //!
-//! Deliberate differences from Go, documented because they matter to operators:
+//! - [`Broker::broadcast`], [`Broker::broadcast_message`] and
+//!   [`Broker::deliver_many`] append to each matching client's outbox and return
+//!   a [`BroadcastReport`] immediately. They are **not** `async`: a stalled SSE
+//!   consumer can never delay a record mutation.
+//! - The connection task is the single consumer of its client's outbox, so the
+//!   frames it writes keep strict FIFO order. Deliveries for one client are
+//!   appended in input order (Go's one-goroutine-per-message sends do not even
+//!   guarantee that).
+//! - A stalled client accumulates its own queue and cannot delay the delivery
+//!   to other clients, because enqueueing never waits.
+//! - Nothing is dropped for a connected client. The only failures are a
+//!   discarded client or a dropped receiver (`BroadcastReport::failed`), i.e.
+//!   the same "connection already gone" race Go recovers from a closed-channel
+//!   panic.
 //!
-//! - The client channel is a bounded `tokio::sync::mpsc` channel
-//!   ([`crate::client::DEFAULT_CLIENT_BUFFER`] slots) because a zero-capacity
-//!   Tokio channel does not exist. The buffer only absorbs bursts; once it is
-//!   full, sends wait exactly like Go's unbuffered `Send`.
-//! - Fan-out is concurrent per client (`futures_util::future::join_all`), so a
-//!   stalled client cannot delay the delivery to the other clients. Go gets the
-//!   same isolation by spawning one goroutine per message.
-//! - PocketBase's API layer fires each send in a goroutine and returns
-//!   immediately (`routine.FireAndForget`); Ferrobase's API layer awaits
-//!   [`Broker::deliver_many`] instead, so a record mutation whose broadcast is
-//!   blocked on a stalled client waits for that client (until it drains or is
-//!   discarded). This avoids unbounded background-task growth; opt into
-//!   [`Broker::with_wait_timeout`] to bound the wait.
-//! - The default wait is unbounded, exactly like Go: the publisher waits until
-//!   the client drains or is discarded. Operators who need a ceiling can opt in
-//!   to a deadline with [`Broker::with_wait_timeout`] (for example
-//!   `Some(Duration::from_secs(30))`); after it expires the client is
-//!   disconnected and the timeout is reported instead of pinning the publishing
-//!   task forever.
-//!
-//! The bounded/drop behaviour remains available as an explicit opt-in:
-//!
-//! - [`SlowClientPolicy::Drop`]: drop the message for that client, keep the
-//!   connection alive, and count it as dropped (the previous Ferrobase
-//!   default);
-//! - [`SlowClientPolicy::Disconnect`]: unregister and discard the slow client
-//!   (the connection task observes the closed channel and ends).
-//!
-//! Select the policy once on the broker ([`Broker::with_policy`]); it applies to
-//! every broadcast and prepared delivery. `*_with_policy` methods override it
-//! for a single call.
+//! A consumer that never reads again therefore grows memory for its own outbox
+//! until the connection ends (idle/max-lifetime expiry, disconnect or
+//! unregister) - the same pending work a blocked Go `Send` goroutine would hold.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::join_all;
 
 use crate::client::{AuthIdentity, Client};
 use crate::error::{BrokerError, SendError};
 use crate::message::Message;
 use crate::topic::Topic;
 
-/// Suggested deadline for operators who opt into a bounded slow-client wait.
-///
-/// The default is [`None`] (block indefinitely, exactly like PocketBase), so
-/// this constant is a convenience for
-/// `Broker::with_wait_timeout(Some(SUGGESTED_WAIT_TIMEOUT))`: after the deadline
-/// the message is abandoned, the client is unregistered and the timeout is
-/// counted, which prevents a dead connection from pinning a publishing task
-/// forever at the cost of a deliberate, reported deviation from PB.
-pub const SUGGESTED_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// What to do when a client's bounded channel is full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SlowClientPolicy {
-    /// Wait for capacity: lossless backpressure, the PocketBase default.
-    #[default]
-    Wait,
-    /// Drop the message for that client and keep it connected (opt-in: the
-    /// previous Ferrobase default).
-    Drop,
-    /// Unregister and discard the slow client (opt-in).
-    Disconnect,
-}
-
-impl SlowClientPolicy {
-    /// Stable lowercase name, useful for logs and tests.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Wait => "wait",
-            Self::Drop => "drop",
-            Self::Disconnect => "disconnect",
-        }
-    }
-
-    /// Returns `true` when the policy can never silently lose a message
-    /// ([`SlowClientPolicy::Wait`]).
-    pub fn is_lossless(&self) -> bool {
-        matches!(self, Self::Wait)
-    }
-}
-
 /// Outcome of one [`Broker::broadcast`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BroadcastReport {
     /// Clients that had at least one matching subscription.
     pub matched_clients: usize,
-    /// Messages successfully enqueued.
+    /// Messages appended to a client outbox.
     pub delivered: usize,
-    /// Messages dropped because the client buffer was full
-    /// ([`SlowClientPolicy::Drop`] or a lost [`SlowClientPolicy::Disconnect`]
-    /// race).
-    pub dropped: usize,
-    /// Clients unregistered because they were too slow
-    /// ([`SlowClientPolicy::Disconnect`] or a
-    /// [`SlowClientPolicy::Wait`] deadline expiry).
-    pub disconnected: usize,
-    /// Messages abandoned because a [`SlowClientPolicy::Wait`] send exceeded the
-    /// broker's wait deadline. The client is disconnected on the first timeout.
-    pub timed_out: usize,
     /// Messages that could not be enqueued because the client was discarded or
     /// its receiver is gone.
     pub failed: usize,
@@ -138,7 +72,7 @@ pub struct BroadcastReport {
 impl BroadcastReport {
     /// Total number of delivery attempts.
     pub fn attempted(&self) -> usize {
-        self.delivered + self.dropped + self.timed_out + self.failed
+        self.delivered + self.failed
     }
 
     /// Returns `true` when no client matched the prefix.
@@ -158,14 +92,8 @@ pub struct BrokerMetricsSnapshot {
     pub unregistered_total: u64,
     /// Broadcast calls.
     pub broadcast_total: u64,
-    /// Messages successfully enqueued.
+    /// Messages appended to a client outbox.
     pub messages_delivered: u64,
-    /// Messages dropped because of a full client buffer.
-    pub messages_dropped: u64,
-    /// Clients disconnected for being too slow (including deadline expiry).
-    pub clients_disconnected: u64,
-    /// Slow-client waits that exceeded the broker deadline.
-    pub clients_timed_out: u64,
     /// Messages that could not be enqueued (discarded/closed client).
     pub messages_failed: u64,
 }
@@ -176,30 +104,7 @@ struct BrokerMetrics {
     unregistered: AtomicU64,
     broadcasts: AtomicU64,
     delivered: AtomicU64,
-    dropped: AtomicU64,
-    disconnected: AtomicU64,
-    timed_out: AtomicU64,
     failed: AtomicU64,
-}
-
-/// Outcome of delivering one client's message list.
-#[derive(Debug, Default, Clone, Copy)]
-struct ClientDelivery {
-    delivered: usize,
-    dropped: usize,
-    disconnected: usize,
-    timed_out: usize,
-    failed: usize,
-}
-
-/// Result of one blocking send attempt.
-enum WaitOutcome {
-    /// The message was enqueued.
-    Delivered,
-    /// The client was discarded or its receiver closed while waiting.
-    Failed(SendError),
-    /// The broker wait deadline expired; the message was abandoned.
-    TimedOut,
 }
 
 /// Registry and fan-out hub for realtime clients.
@@ -210,8 +115,6 @@ enum WaitOutcome {
 pub struct Broker {
     clients: RwLock<HashMap<String, Arc<Client>>>,
     metrics: BrokerMetrics,
-    policy: SlowClientPolicy,
-    wait_timeout: Option<Duration>,
 }
 
 impl Default for Broker {
@@ -221,51 +124,12 @@ impl Default for Broker {
 }
 
 impl Broker {
-    /// Creates an empty broker with the strict PocketBase delivery policy:
-    /// [`SlowClientPolicy::Wait`] with an unbounded wait (no deadline), exactly
-    /// like Go's blocking channel send.
+    /// Creates an empty broker with PocketBase's fire-and-forget delivery.
     pub fn new() -> Self {
-        Self::with_policy(SlowClientPolicy::Wait)
-    }
-
-    /// Creates an empty broker with an explicit slow-client policy.
-    ///
-    /// Use [`SlowClientPolicy::Drop`] to opt back into the old bounded/drop
-    /// behaviour, or [`SlowClientPolicy::Disconnect`] to evict slow clients.
-    /// The default wait is unbounded (PocketBase parity); opt into a deadline
-    /// with [`Broker::with_wait_timeout`].
-    pub fn with_policy(policy: SlowClientPolicy) -> Self {
         Self {
             clients: RwLock::new(HashMap::new()),
             metrics: BrokerMetrics::default(),
-            policy,
-            wait_timeout: None,
         }
-    }
-
-    /// Opts into a deadline applied to one [`SlowClientPolicy::Wait`] send.
-    ///
-    /// `None` (the default) waits until the client drains or is discarded,
-    /// which is the exact PocketBase behaviour. `Some(timeout)` is a deliberate
-    /// extension for operators who prefer a bounded wait: when it expires the
-    /// message is abandoned, the client is unregistered and the timeout is
-    /// reported ([`BroadcastReport::timed_out`] /
-    /// [`BrokerMetricsSnapshot::clients_timed_out`]) instead of pinning the
-    /// publishing task forever.
-    pub fn with_wait_timeout(mut self, wait_timeout: Option<Duration>) -> Self {
-        self.wait_timeout = wait_timeout;
-        self
-    }
-
-    /// The slow-client policy applied by default to broadcasts and deliveries.
-    pub fn policy(&self) -> SlowClientPolicy {
-        self.policy
-    }
-
-    /// The deadline applied to one blocking send, or `None` for an unbounded
-    /// wait (PocketBase parity).
-    pub fn wait_timeout(&self) -> Option<Duration> {
-        self.wait_timeout
     }
 
     /// Registers a client, replacing any client with the same id.
@@ -347,34 +211,17 @@ impl Broker {
             .collect()
     }
 
-    /// Broadcasts `data` to every client subscription matching `prefix` using
-    /// the broker's configured [`SlowClientPolicy`] (PocketBase-blocking by
-    /// default).
+    /// Broadcasts `data` to every client subscription matching `prefix`.
     ///
     /// `prefix` is one of the values produced by [`Topic::prefix`] or
     /// [`crate::topic::record_broadcast_prefixes`]. For each matching
     /// subscription the event name is the raw subscription string, matching
     /// PocketBase.
     ///
-    /// Clients are served concurrently: a slow client delays only its own
-    /// messages and the returned future (bounded by the broker's wait deadline),
-    /// never the delivery to the other clients.
-    ///
-    /// # Cancel safety
-    ///
-    /// The future is cancel-safe: messages already enqueued stay enqueued, and
-    /// dropping it early simply stops the remaining fan-out.
-    pub async fn broadcast(&self, prefix: &str, data: impl Into<Bytes>) -> BroadcastReport {
-        self.broadcast_with_policy(prefix, data, self.policy).await
-    }
-
-    /// [`Broker::broadcast`] with a one-call policy override.
-    pub async fn broadcast_with_policy(
-        &self,
-        prefix: &str,
-        data: impl Into<Bytes>,
-        policy: SlowClientPolicy,
-    ) -> BroadcastReport {
+    /// Delivery is fire-and-forget: every message is appended to its client's
+    /// outbox and the call returns without waiting for any consumer. A stalled
+    /// client cannot delay the publisher or the other clients.
+    pub fn broadcast(&self, prefix: &str, data: impl Into<Bytes>) -> BroadcastReport {
         let data: Bytes = data.into();
         let plans = self
             .clients_vec()
@@ -404,26 +251,15 @@ impl Broker {
             })
             .collect();
 
-        self.deliver_plans(plans, policy).await
+        self.deliver_plans(plans)
     }
 
     /// Broadcasts `data` to the subscribers of `topic`.
     ///
     /// Convenience wrapper around [`Broker::broadcast`] using
     /// [`Topic::prefix`].
-    pub async fn broadcast_topic(&self, topic: &Topic, data: impl Into<Bytes>) -> BroadcastReport {
-        self.broadcast(&topic.prefix(), data).await
-    }
-
-    /// [`Broker::broadcast_topic`] with a one-call policy override.
-    pub async fn broadcast_topic_with_policy(
-        &self,
-        topic: &Topic,
-        data: impl Into<Bytes>,
-        policy: SlowClientPolicy,
-    ) -> BroadcastReport {
-        self.broadcast_with_policy(&topic.prefix(), data, policy)
-            .await
+    pub fn broadcast_topic(&self, topic: &Topic, data: impl Into<Bytes>) -> BroadcastReport {
+        self.broadcast(&topic.prefix(), data)
     }
 
     /// Broadcasts a fixed-name message to every subscription matching `prefix`.
@@ -432,18 +268,7 @@ impl Broker {
     /// recipients. Useful for custom/administrative events; PocketBase record
     /// broadcasts should use [`Broker::broadcast`] so the event name stays the
     /// raw subscription.
-    pub async fn broadcast_message(&self, prefix: &str, message: Message) -> BroadcastReport {
-        self.broadcast_message_with_policy(prefix, message, self.policy)
-            .await
-    }
-
-    /// [`Broker::broadcast_message`] with a one-call policy override.
-    pub async fn broadcast_message_with_policy(
-        &self,
-        prefix: &str,
-        message: Message,
-        policy: SlowClientPolicy,
-    ) -> BroadcastReport {
+    pub fn broadcast_message(&self, prefix: &str, message: Message) -> BroadcastReport {
         let plans = self
             .clients_vec()
             .into_iter()
@@ -451,17 +276,16 @@ impl Broker {
             .map(|client| (client, vec![message.clone()]))
             .collect();
 
-        self.deliver_plans(plans, policy).await
+        self.deliver_plans(plans)
     }
 
-    /// Delivers already-prepared per-client messages with the broker's
-    /// configured policy.
+    /// Delivers already-prepared per-client messages.
     ///
     /// This is the delivery entry point for the API layer's record broadcasts,
     /// which evaluate access rules and build one [`Message`] per matching
-    /// subscription before sending. Messages for the same client are delivered
-    /// in input order; different clients are served concurrently.
-    pub async fn deliver_many(
+    /// subscription before sending. Messages for the same client are appended
+    /// to its outbox in input order; the call never waits for a consumer.
+    pub fn deliver_many(
         &self,
         messages: impl IntoIterator<Item = (Arc<Client>, Message)>,
     ) -> BroadcastReport {
@@ -477,159 +301,50 @@ impl Broker {
             }
         }
 
-        self.deliver_plans(plans, self.policy).await
+        self.deliver_plans(plans)
     }
 
-    /// Sends a message to a single client by id without blocking.
+    /// Sends a message to a single client by id, fire-and-forget.
     ///
-    /// Used for `PB_CONNECT` on a fresh channel and by callers that opt into a
-    /// non-blocking send. The default/PocketBase-parity path for established
-    /// connections is [`Broker::send_to_async`], which waits for capacity.
+    /// Used for `PB_CONNECT`, the OAuth2 redirect relay and custom events: the
+    /// message is appended to the client's outbox without waiting for the
+    /// connection task. Returns [`BrokerError::ClientNotFound`] for an unknown
+    /// id and [`BrokerError::Send`] when the connection is already gone.
     pub fn send_to(&self, client_id: &str, message: Message) -> Result<(), BrokerError> {
         self.client_by_id(client_id)?.send(message)?;
         Ok(())
     }
 
-    /// Sends a message to a single client by id, waiting for capacity when the
-    /// client's buffer is full (PocketBase's blocking `Send`).
+    /// Appends every client plan to the matching client outbox and folds the
+    /// outcomes into one report and the broker counters.
     ///
-    /// Returns [`SendError::TimedOut`](crate::error::SendError::TimedOut) when
-    /// the wait exceeds the broker deadline; the client is unregistered and
-    /// discarded in that case.
-    pub async fn send_to_async(
-        &self,
-        client_id: &str,
-        message: Message,
-    ) -> Result<(), BrokerError> {
-        let client = self.client_by_id(client_id)?;
-
-        match self.wait_for_send(&client, message).await {
-            WaitOutcome::Delivered => Ok(()),
-            WaitOutcome::Failed(error) => Err(BrokerError::Send(error)),
-            WaitOutcome::TimedOut => {
-                self.unregister(client.id());
-                Err(BrokerError::Send(SendError::TimedOut {
-                    client_id: client_id.to_owned(),
-                }))
-            }
-        }
-    }
-
-    /// Runs one client's message list through the slow-client policy.
-    async fn deliver_client(
-        &self,
-        client: Arc<Client>,
-        messages: Vec<Message>,
-        policy: SlowClientPolicy,
-    ) -> ClientDelivery {
-        let mut outcome = ClientDelivery::default();
-
-        for message in messages {
-            match client.send(message) {
-                Ok(()) => outcome.delivered += 1,
-                Err(SendError::Full { message, .. }) => match policy {
-                    SlowClientPolicy::Drop => outcome.dropped += 1,
-                    SlowClientPolicy::Disconnect => {
-                        if self.unregister(client.id()) {
-                            outcome.disconnected += 1;
-                        } else {
-                            outcome.dropped += 1;
-                        }
-                        break;
-                    }
-                    SlowClientPolicy::Wait => match self.wait_for_send(&client, message).await {
-                        WaitOutcome::Delivered => outcome.delivered += 1,
-                        WaitOutcome::Failed(_) => {
-                            outcome.failed += 1;
-                            break;
-                        }
-                        WaitOutcome::TimedOut => {
-                            if self.unregister(client.id()) {
-                                outcome.disconnected += 1;
-                            }
-                            outcome.timed_out += 1;
-                            break;
-                        }
-                    },
-                },
-                // `Client::send` never times out (that is a wait outcome), but
-                // keep the match exhaustive so a future primitive cannot fall
-                // through silently.
-                Err(SendError::TimedOut { .. }) => {
-                    outcome.timed_out += 1;
-                    break;
-                }
-                Err(SendError::Discarded { .. } | SendError::Closed { .. }) => {
-                    outcome.failed += 1;
-                    break;
-                }
-            }
-        }
-
-        outcome
-    }
-
-    /// Waits for capacity (or the deadline) and sends one message.
-    async fn wait_for_send(&self, client: &Client, message: Message) -> WaitOutcome {
-        let send = client.send_async(message);
-
-        match self.wait_timeout {
-            Some(deadline) => match tokio::time::timeout(deadline, send).await {
-                Ok(Ok(())) => WaitOutcome::Delivered,
-                Ok(Err(error)) => WaitOutcome::Failed(error),
-                Err(_) => WaitOutcome::TimedOut,
-            },
-            None => match send.await {
-                Ok(()) => WaitOutcome::Delivered,
-                Err(error) => WaitOutcome::Failed(error),
-            },
-        }
-    }
-
-    /// Delivers every client plan concurrently and folds the outcomes into one
-    /// report and the broker counters.
-    async fn deliver_plans(
-        &self,
-        plans: Vec<(Arc<Client>, Vec<Message>)>,
-        policy: SlowClientPolicy,
-    ) -> BroadcastReport {
+    /// Enqueueing is synchronous and non-blocking, so plans are served
+    /// sequentially: one stalled consumer cannot delay the others.
+    fn deliver_plans(&self, plans: Vec<(Arc<Client>, Vec<Message>)>) -> BroadcastReport {
         self.metrics.broadcasts.fetch_add(1, Ordering::Relaxed);
         let mut report = BroadcastReport {
             matched_clients: plans.len(),
             ..BroadcastReport::default()
         };
 
-        let deliveries = plans
-            .into_iter()
-            .map(|(client, messages)| self.deliver_client(client, messages, policy));
-
-        for outcome in join_all(deliveries).await {
-            report.delivered += outcome.delivered;
-            report.dropped += outcome.dropped;
-            report.disconnected += outcome.disconnected;
-            report.timed_out += outcome.timed_out;
-            report.failed += outcome.failed;
+        for (client, messages) in plans {
+            for message in messages {
+                match client.send(message) {
+                    Ok(()) => report.delivered += 1,
+                    // The connection is gone (discarded/unregistered receiver):
+                    // the remaining messages cannot be enqueued either.
+                    Err(SendError::Discarded { .. } | SendError::Closed { .. }) => {
+                        report.failed += 1;
+                        break;
+                    }
+                }
+            }
         }
 
         if report.delivered > 0 {
             self.metrics
                 .delivered
                 .fetch_add(report.delivered as u64, Ordering::Relaxed);
-        }
-        if report.dropped > 0 {
-            self.metrics
-                .dropped
-                .fetch_add(report.dropped as u64, Ordering::Relaxed);
-        }
-        if report.disconnected > 0 {
-            self.metrics
-                .disconnected
-                .fetch_add(report.disconnected as u64, Ordering::Relaxed);
-        }
-        if report.timed_out > 0 {
-            self.metrics
-                .timed_out
-                .fetch_add(report.timed_out as u64, Ordering::Relaxed);
         }
         if report.failed > 0 {
             self.metrics
@@ -732,9 +447,6 @@ impl Broker {
             unregistered_total: self.metrics.unregistered.load(Ordering::Relaxed),
             broadcast_total: self.metrics.broadcasts.load(Ordering::Relaxed),
             messages_delivered: self.metrics.delivered.load(Ordering::Relaxed),
-            messages_dropped: self.metrics.dropped.load(Ordering::Relaxed),
-            clients_disconnected: self.metrics.disconnected.load(Ordering::Relaxed),
-            clients_timed_out: self.metrics.timed_out.load(Ordering::Relaxed),
             messages_failed: self.metrics.failed.load(Ordering::Relaxed),
         }
     }
@@ -757,8 +469,8 @@ mod tests {
     use crate::form::SubscribeForm;
     use crate::topic::record_broadcast_prefixes;
 
-    fn registered(broker: &Broker, capacity: usize, subscriptions: &[&str]) -> Arc<Client> {
-        let client = Client::with_capacity(capacity).shared();
+    fn registered(broker: &Broker, subscriptions: &[&str]) -> Arc<Client> {
+        let client = Client::new().shared();
         client.subscribe(subscriptions.iter().copied());
         broker.register(Arc::clone(&client));
         client
@@ -793,8 +505,8 @@ mod tests {
     #[test]
     fn register_replaces_same_id_without_discarding_new_client() {
         let broker = Broker::new();
-        let first = Client::with_id("same", 4).shared();
-        let second = Client::with_id("same", 4).shared();
+        let first = Client::with_id("same").shared();
+        let second = Client::with_id("same").shared();
 
         broker.register(Arc::clone(&first));
         let previous = broker.register(Arc::clone(&second)).expect("previous");
@@ -803,17 +515,15 @@ mod tests {
         assert_eq!(broker.total_clients(), 1);
         assert!(!second.is_discarded());
         assert_eq!(
-            broker.client_by_id("same").expect("registered").capacity(),
-            4
+            broker.client_by_id("same").expect("registered").id(),
+            "same"
         );
     }
 
     #[test]
     fn clients_copy_chunks_and_metrics() {
         let broker = Broker::new();
-        let clients: Vec<Arc<Client>> = (0..3)
-            .map(|_| registered(&broker, 4, &["users/1"]))
-            .collect();
+        let clients: Vec<Arc<Client>> = (0..3).map(|_| registered(&broker, &["users/1"])).collect();
 
         let copy = broker.clients();
         assert_eq!(copy.len(), 3);
@@ -836,27 +546,24 @@ mod tests {
         assert_eq!(broker.metrics().unregistered_total, 3);
     }
 
-    #[tokio::test]
-    async fn broadcast_fans_out_to_matching_clients_only() {
+    #[test]
+    fn broadcast_fans_out_to_matching_clients_only() {
         let broker = Broker::new();
-        let alice = registered(&broker, 8, &["users/rec1"]);
-        let bob = registered(&broker, 8, &["users/rec1", "users/*"]);
-        let carol = registered(&broker, 8, &["posts/rec1"]);
+        let alice = registered(&broker, &["users/rec1"]);
+        let bob = registered(&broker, &["users/rec1", "users/*"]);
+        let carol = registered(&broker, &["posts/rec1"]);
 
         let mut alice_rx = alice.take_receiver().expect("alice receiver");
         let mut bob_rx = bob.take_receiver().expect("bob receiver");
         let mut carol_rx = carol.take_receiver().expect("carol receiver");
 
-        let report = broker
-            .broadcast(
-                &crate::topic::record_topic_prefix("users", "rec1"),
-                "payload",
-            )
-            .await;
+        let report = broker.broadcast(
+            &crate::topic::record_topic_prefix("users", "rec1"),
+            "payload",
+        );
 
         assert_eq!(report.matched_clients, 2);
         assert_eq!(report.delivered, 2); // alice (1 sub) + bob (1 matching sub)
-        assert_eq!(report.dropped, 0);
         assert_eq!(report.failed, 0);
 
         let alice_message = alice_rx.try_recv().expect("alice message");
@@ -871,21 +578,21 @@ mod tests {
         assert_eq!(broker.metrics().messages_delivered, 2);
     }
 
-    #[tokio::test]
-    async fn broadcast_delivers_once_per_matching_subscription() {
+    #[test]
+    fn broadcast_delivers_once_per_matching_subscription() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &["users/rec1", "users/*", "users"]);
+        let client = registered(&broker, &["users/rec1", "users/*", "users"]);
         let mut receiver = client.take_receiver().expect("receiver");
 
-        let report = broker.broadcast("users/rec1?", b"payload".to_vec()).await;
+        let report = broker.broadcast("users/rec1?", b"payload".to_vec());
 
         assert_eq!(report.delivered, 1);
 
         // The wildcard and collection-wide prefixes match their own subscriptions.
-        let report = broker.broadcast("users/*?", b"payload".to_vec()).await;
+        let report = broker.broadcast("users/*?", b"payload".to_vec());
         assert_eq!(report.delivered, 1);
 
-        let report = broker.broadcast("users?", b"payload".to_vec()).await;
+        let report = broker.broadcast("users?", b"payload".to_vec());
         assert_eq!(report.delivered, 1);
 
         let mut names = Vec::new();
@@ -897,99 +604,79 @@ mod tests {
         // A client subscribed through options receives the same event name.
         let options_client = registered(
             &broker,
-            8,
             &[r#"users/rec1?options={"query":{"filter":"a=b"}}"#],
         );
         let mut options_rx = options_client.take_receiver().expect("receiver");
-        broker.broadcast("users/rec1?", b"payload".to_vec()).await;
+        broker.broadcast("users/rec1?", b"payload".to_vec());
         assert_eq!(
             options_rx.try_recv().expect("message").name,
             r#"users/rec1?options={"query":{"filter":"a=b"}}"#
         );
     }
 
-    #[tokio::test]
-    async fn unsubscribing_stops_delivery() {
+    #[test]
+    fn unsubscribing_stops_delivery() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &["users/rec1"]);
+        let client = registered(&broker, &["users/rec1"]);
         let mut receiver = client.take_receiver().expect("receiver");
 
-        broker.broadcast("users/rec1?", b"first".to_vec()).await;
+        broker.broadcast("users/rec1?", b"first".to_vec());
         assert_eq!(receiver.try_recv().expect("first").data.as_ref(), b"first");
 
         client.unsubscribe_all();
-        let report = broker.broadcast("users/rec1?", b"second".to_vec()).await;
+        let report = broker.broadcast("users/rec1?", b"second".to_vec());
 
         assert!(report.is_empty());
         assert_eq!(report.delivered, 0);
         assert!(receiver.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn opt_in_drop_policy_keeps_client() {
-        let broker = Broker::with_policy(SlowClientPolicy::Drop);
-        assert_eq!(broker.policy(), SlowClientPolicy::Drop);
-        let client = registered(&broker, 1, &["users/rec1"]);
-        let _receiver = client.take_receiver().expect("receiver");
-
-        let first = broker.broadcast("users/rec1?", b"1".to_vec()).await;
-        assert_eq!(first.delivered, 1);
-
-        let second = broker.broadcast("users/rec1?", b"2".to_vec()).await;
-        assert_eq!(second.dropped, 1);
-        assert_eq!(second.delivered, 0);
-        assert!(broker.contains(client.id()));
-        assert!(!client.is_discarded());
-        assert_eq!(broker.metrics().messages_dropped, 1);
-        assert_eq!(broker.metrics().messages_delivered, 1);
-    }
-
-    #[tokio::test]
-    async fn opt_in_disconnect_policy_unregisters() {
-        let broker = Broker::with_policy(SlowClientPolicy::Disconnect);
-        let client = registered(&broker, 1, &["users/rec1"]);
-        let _receiver = client.take_receiver().expect("receiver");
-
-        broker.broadcast("users/rec1?", b"1".to_vec()).await;
-        let report = broker.broadcast("users/rec1?", b"2".to_vec()).await;
-
-        assert_eq!(report.disconnected, 1);
-        assert!(!broker.contains(client.id()));
-        assert!(client.is_discarded());
-        assert_eq!(broker.metrics().clients_disconnected, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn default_wait_policy_is_lossless() {
+    #[test]
+    fn fire_and_forget_delivery_never_waits_for_a_stalled_consumer() {
         let broker = Broker::new();
-        assert_eq!(broker.policy(), SlowClientPolicy::Wait);
-        assert_eq!(broker.wait_timeout(), None);
-        let client = registered(&broker, 1, &["users/rec1"]);
+        let client = registered(&broker, &["users/rec1"]);
         let mut receiver = client.take_receiver().expect("receiver");
 
-        broker.broadcast("users/rec1?", b"1".to_vec()).await;
+        // The consumer never polls: every broadcast must still return
+        // immediately and queue its message in order.
+        for index in 0..256 {
+            let report = broker.broadcast("users/rec1?", format!("{index}").into_bytes());
+            assert_eq!(report.delivered, 1);
+            assert_eq!(report.failed, 0);
+        }
+        assert_eq!(receiver.len(), 256);
 
-        // Second broadcast fills the buffer, then must wait for the reader.
-        let broadcast_broker = Arc::new(broker);
-        let broker_for_task = Arc::clone(&broadcast_broker);
-        let handle = tokio::spawn(async move {
-            broker_for_task
-                .broadcast("users/rec1?", b"2".to_vec())
-                .await
-        });
+        for index in 0..256 {
+            let message = receiver.try_recv().expect("queued message");
+            assert_eq!(message.data.as_ref(), format!("{index}").as_bytes());
+        }
+        assert!(receiver.try_recv().is_err());
 
-        assert_eq!(receiver.recv().await.expect("1").data.as_ref(), b"1");
-        assert_eq!(receiver.recv().await.expect("2").data.as_ref(), b"2");
+        let metrics = broker.metrics();
+        assert_eq!(metrics.broadcast_total, 256);
+        assert_eq!(metrics.messages_delivered, 256);
+        assert_eq!(metrics.messages_failed, 0);
+    }
 
-        let report = handle.await.expect("broadcast task");
-        assert_eq!(report.delivered, 1);
-        assert_eq!(report.dropped, 0);
+    #[test]
+    fn discarded_client_is_reported_without_blocking() {
+        let broker = Broker::new();
+        let client = registered(&broker, &["users/rec1"]);
+
+        // A discarded-but-still-registered client must not block the publisher;
+        // its message is reported as failed.
+        client.discard();
+        let report = broker.broadcast("users/rec1?", b"lost".to_vec());
+        assert_eq!(report.matched_clients, 1);
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(broker.metrics().messages_failed, 1);
     }
 
     #[tokio::test]
     async fn send_to_and_auth_helpers() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &[]);
+        let client = registered(&broker, &[]);
         let mut receiver = client.take_receiver().expect("receiver");
         client.set_auth(Some(AuthIdentity::new("users_collection", "user1")));
 
@@ -1016,7 +703,7 @@ mod tests {
     #[test]
     fn update_subscriptions_replaces_and_checks_auth() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &["old"]);
+        let client = registered(&broker, &["old"]);
         let user1 = AuthIdentity::new("users_collection", "user1");
         client.set_auth(Some(user1.clone()));
 
@@ -1047,7 +734,7 @@ mod tests {
         assert!(matches!(error, BrokerError::ClientNotFound { .. }));
 
         // Guest->auth is allowed.
-        let guest = registered(&broker, 4, &[]);
+        let guest = registered(&broker, &[]);
         broker
             .update_subscriptions(
                 guest.id(),
@@ -1059,7 +746,7 @@ mod tests {
 
         // Same record id in a different auth collection is a different user:
         // Go's isSameAuth compares the collection id too.
-        let shared_id = registered(&broker, 4, &[]);
+        let shared_id = registered(&broker, &[]);
         broker
             .update_subscriptions(
                 shared_id.id(),
@@ -1087,7 +774,7 @@ mod tests {
     #[tokio::test]
     async fn form_validation_feeds_update_subscriptions() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &[]);
+        let client = registered(&broker, &[]);
         let form = SubscribeForm::from_json(
             format!(
                 r#"{{"clientId":"{}","subscriptions":["users/rec1","@oauth2"]}}"#,
@@ -1110,12 +797,11 @@ mod tests {
     #[tokio::test]
     async fn broadcast_message_uses_fixed_name() {
         let broker = Broker::new();
-        let client = registered(&broker, 8, &["custom-topic"]);
+        let client = registered(&broker, &["custom-topic"]);
         let mut receiver = client.take_receiver().expect("receiver");
 
-        let report = broker
-            .broadcast_message("custom-topic?", Message::new("server-event", "payload"))
-            .await;
+        let report =
+            broker.broadcast_message("custom-topic?", Message::new("server-event", "payload"));
 
         assert_eq!(report.delivered, 1);
         let message = receiver.try_recv().expect("message");
@@ -1133,7 +819,7 @@ mod tests {
         let mut receivers = Vec::new();
 
         for _ in 0..CLIENTS {
-            let client = Client::with_capacity(MESSAGES * 2).shared();
+            let client = Client::new().shared();
             client.subscribe(["users/rec1"]);
             broker.register(Arc::clone(&client));
             receivers.push(client.take_receiver().expect("receiver"));
@@ -1144,16 +830,14 @@ mod tests {
             let broker = Arc::clone(&broker);
             let prefix = record_prefix.clone();
             tasks.push(tokio::spawn(async move {
-                broker
-                    .broadcast(&prefix, format!("payload-{index}").into_bytes())
-                    .await
+                broker.broadcast(&prefix, format!("payload-{index}").into_bytes())
             }));
         }
 
         for task in tasks {
             let report = task.await.expect("broadcast task");
             assert_eq!(report.delivered, CLIENTS);
-            assert_eq!(report.dropped, 0);
+            assert_eq!(report.failed, 0);
         }
 
         for mut receiver in receivers {
