@@ -63,6 +63,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p ferrobase-cli --target "${{ matrix.target }}"
 
+      # Fails if docs/RUST_DEPENDENCIES.md is stale or if a crate falls outside
+      # the permissive license policy. `python3` is preinstalled on the
+      # GitHub-hosted Linux and macOS runners used by this matrix.
+      - name: Verify Rust dependency license bundle
+        run: python3 scripts/gen_rust_licenses.py --check
+
       - name: Package tarball
         shell: bash
         run: |
@@ -75,6 +81,10 @@ jobs:
           cp "target/${{ matrix.target }}/release/ferrobase" "${STAGING}/ferrobase"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md "${STAGING}/"
           cp docs/production.md "${STAGING}/"
+          # Keep the Rust license bundle at its repository path so the links in
+          # THIRD_PARTY_NOTICES.md and docs/licensing.md still resolve.
+          mkdir -p "${STAGING}/docs"
+          cp docs/RUST_DEPENDENCIES.md "${STAGING}/docs/"
           tar -C "${STAGING}" -czf "dist/${NAME}.tar.gz" .
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "dist/${NAME}.tar.gz" > "dist/${NAME}.tar.gz.sha256"

@@ -21,7 +21,8 @@ ARG VERSION=0.1.0
 WORKDIR /build
 
 # Copy only what the workspace needs to build. `.dockerignore` keeps `target/`,
-# `pb_data/`, tests and docs out of the context.
+# `pb_data/`, tests and most docs out of the context; the generated license
+# report is the one doc imported into the runtime stage below.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
@@ -56,7 +57,12 @@ RUN apt-get update \
     && chown ferrobase:ferrobase /pb_data
 
 COPY --from=builder /build/ferrobase /usr/local/bin/ferrobase
-COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/ferrobase/
+
+# License bundle required for binary redistribution: the root MIT license, the
+# PocketBase-derived notices, and the generated Rust dependency report that
+# lists every crate in the binary with its license text.
+COPY LICENSE THIRD_PARTY_NOTICES.md docs/RUST_DEPENDENCIES.md \
+     /usr/share/licenses/ferrobase/
 
 # The data directory is the only writable path. Named volumes inherit this
 # ownership on first use; bind mounts must be chowned to uid/gid 1000.

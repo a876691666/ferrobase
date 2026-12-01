@@ -27,9 +27,12 @@ pb_plugins/
 *.db-wal
 *.db-journal
 
-# Tests, docs and generated fixtures are not needed to compile the binary
+# Tests, docs and generated fixtures are not needed to compile the binary. The
+# one exception is the generated Rust license bundle, which the runtime stage
+# installs under /usr/share/licenses/ferrobase/.
 tests/
-docs/
+docs/*
+!docs/RUST_DEPENDENCIES.md
 scripts/
 tests/playwright/node_modules/
 **/node_modules/

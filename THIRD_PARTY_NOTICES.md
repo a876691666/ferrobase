@@ -61,11 +61,34 @@ and inventory details.
 
 ## Rust dependencies
 
-Direct and transitive Rust dependencies are pinned in `Cargo.lock` and carry
-their own licenses (predominantly MIT and Apache-2.0). Run `cargo metadata` or a
-license-audit tool against `Cargo.lock` when producing a formal distribution
-notice bundle. This file covers the PocketBase-derived portions and the
-dashboard assets that are vendored into the repository.
+The complete Rust dependency inventory is generated into
+[`docs/RUST_DEPENDENCIES.md`](docs/RUST_DEPENDENCIES.md) by
+[`scripts/gen_rust_licenses.py`](scripts/gen_rust_licenses.py) from `Cargo.lock`
+(via `cargo metadata`). It lists every registry/git crate the workspace
+resolves — direct and transitive, including build-time and platform-specific
+crates — with its SPDX license expression, upstream repository and the
+deduplicated license texts the crate ships. Ferrobase's own `ferrobase-*`
+workspace crates are MIT code covered by [`LICENSE`](LICENSE) and are excluded.
+The report is shipped in release archives and in the container image at
+`/usr/share/licenses/ferrobase/`.
+
+The pinned graph is licensed under permissive families only:
+
+| License family | Obligation |
+|---|---|
+| MIT, MIT-0, ISC, 0BSD, Zlib, Unlicense | Keep the copyright/permission notice |
+| Apache-2.0 (incl. `LLVM-exception`), BSL-1.0 | Keep the license text and attribution notices |
+| BSD-2-Clause, BSD-3-Clause | Keep the copyright notice and disclaimer |
+| Unicode-3.0 (Unicode-DFS), CC0-1.0, CDLA-Permissive-2.0 | Attribution or notice retention only |
+
+No GPL, AGPL, SSPL, CPAL, OSL or EPL dependency is linked into the binary. Every
+crate is used under an MIT/Apache-2.0-compatible branch, so the combined binary
+can be distributed under MIT, including inside closed-source products; the usual
+notice-retention obligations apply to the files listed in the report.
+
+`python3 scripts/gen_rust_licenses.py --check` regenerates the report in memory
+and fails on drift or on a dependency outside the policy allowlist, so a new
+copyleft or unlicensed crate cannot reach a release unnoticed.
 
 ## Trademarks
 

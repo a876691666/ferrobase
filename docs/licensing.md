@@ -12,6 +12,7 @@ PocketBase.
 | PocketBase-derived code/behavior | MIT, © Gani Georgiev | Keep the upstream MIT notice for copied/ported/substantial portions |
 | Embedded dashboard (`ui/dist` derivative) | MIT + bundled third-party licenses | Keep `crates/ferrobase-ui/NOTICE.md`, the bundled license files, and mark modifications |
 | `types.d.ts` | MIT | Keep `crates/ferrobase-core/NOTICE.md` and the upstream notice |
+| Rust dependencies (crates.io) | Permissive only — see [`RUST_DEPENDENCIES.md`](RUST_DEPENDENCIES.md) | Keep the notices/texts the generated bundle lists |
 | Ferrobase name / iron-box logo | No trademark license from PocketBase | Use Ferrobase branding; do not imply official PocketBase endorsement |
 | PocketBase name / logo | PocketBase's marks | Descriptive compatibility references only; do not use as product identity |
 
@@ -91,8 +92,12 @@ Before publishing a binary, container image, or hosted static build:
 - [ ] Modified dashboard files are described as modified (the NOTICE does this).
 - [ ] No PocketBase logo or name is used as the Ferrobase product identity.
 - [ ] Compatibility claims are accurate and not phrased as official endorsement.
-- [ ] Rust dependency licenses are included in a formal notice bundle if your
-      distribution policy requires it (`cargo metadata` / license audit).
+- [ ] [`docs/RUST_DEPENDENCIES.md`](RUST_DEPENDENCIES.md) is regenerated from
+      `Cargo.lock` (`python3 scripts/gen_rust_licenses.py`) and included in the
+      archive/image.
+- [ ] `python3 scripts/gen_rust_licenses.py --check` passes — the
+      license-policy gate fails on a stale bundle or on any dependency outside
+      the permissive allowlist. The release workflow runs it before packaging.
 
 ## What this project already does
 
@@ -101,8 +106,15 @@ Before publishing a binary, container image, or hosted static build:
   MIT text, the dashboard inventory and the browser-library/font table.
 - The dashboard NOTICE records the upstream version, path, modification scope
   and byte inventory.
-- Release tarballs copy `LICENSE` and `THIRD_PARTY_NOTICES.md`; the Docker image
-  installs them under `/usr/share/licenses/ferrobase/`.
+- Release tarballs copy `LICENSE`, `THIRD_PARTY_NOTICES.md` and
+  `docs/RUST_DEPENDENCIES.md`; the Docker image installs them under
+  `/usr/share/licenses/ferrobase/`.
+- [`docs/RUST_DEPENDENCIES.md`](RUST_DEPENDENCIES.md) is the generated Rust
+  dependency bundle: every crate pinned in `Cargo.lock`, its SPDX expression,
+  upstream repository and deduplicated license texts, plus the policy verdict.
+- `python3 scripts/gen_rust_licenses.py --check` is the license-policy gate: it
+  fails on drift and on any dependency outside the permissive allowlist, and the
+  release workflow runs it before packaging.
 - The static site links to the license and notices from its footer.
 
 This document is a practical compliance guide, not legal advice. For a
