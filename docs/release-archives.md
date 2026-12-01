@@ -1,10 +1,8 @@
 # Release archives (P0.2)
 
 > **2026-12-02 update:** the four-target set was rebuilt and verified at
-> `122f1f8` in `/tmp/fb-release-r5e` after the TLS/HTTPS `OnServe` landing
-> (4/4 PASS). That set predates the model-hooks-for-`_logs` commit `122f1f8`;
-> a rebuild/verify after `122f1f8` is pending. The matrix below documents the
-> earlier `/tmp/fb-release-final`
+> `dd2b313` in `/tmp/fb-release-r5f` after the declarative host `RouteSpec`
+> (4/4 PASS). The matrix below documents the earlier `/tmp/fb-release-final`
 > set from `44507eb` and is kept as historical evidence.
 
 Produced and verified on 2026-12-01 from final tree **`44507eb`** (the

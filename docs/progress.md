@@ -30,10 +30,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Evidence:** workspace **2,053 passed / 0 failed / 9 ignored**; curated
   oracle **537/537 exact**; clippy/fmt clean. These are reported at `dd2b313`
   (the full workspace suite was not re-run in this docs worktree).
-- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5e` was built and
-  verified **4/4 PASS at `122f1f8`** (checksum, members, payload, extracted
-  `--version`). That build predates `dd2b313`; a rebuild/verify after
-  `dd2b313` is pending, and no newer build is claimed.
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5f` was rebuilt
+  and verified **4/4 PASS at `dd2b313`** (checksum, members, payload,
+  extracted `--version`).
 - **Docs corrected:** README core-alignment row, `PARITY_STATUS` (RFC 0002
   records and gates), `DOCS_PARITY` (Routing row and rust-overview deviation),
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002 (status,
@@ -76,9 +75,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   observe the logger's rows; the record pipeline itself is unchanged.
 - **Evidence:** workspace **2,052 passed / 0 failed / 9 ignored**; curated
   oracle **537/537 exact**; clippy/fmt clean. These are reported at `122f1f8`.
-- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5e` was rebuilt
-  and verified **4/4 PASS** at `122f1f8` (checksum, members, payload,
-  extracted `--version`).
+- **P0.2 archives (historical):** this entry's four-target set was verified at
+  `122f1f8`; the current post-`RouteSpec` set is recorded above.
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, `architecture`, RFC 0003,
   `release-archives` and the website `rust-event-hooks`, `rust-overview`,

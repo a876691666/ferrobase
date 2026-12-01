@@ -116,7 +116,7 @@ oracle at **537/537 exact**.
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at `122f1f8` and `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5e` | 4/4 targets PASS at `122f1f8` (checksum, members, payload, extracted `--version`); a rebuild after `dd2b313` is pending; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5f` | 4/4 targets PASS at `dd2b313` (checksum, members, payload, extracted `--version`); health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `dd2b313`; not re-run here |

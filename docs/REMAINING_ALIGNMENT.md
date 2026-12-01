@@ -315,8 +315,7 @@ and model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9**. These are
 evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`122f1f8` (P0.2; four-target verify), built before the `RouteSpec` commit
-`dd2b313`; a rebuild/verify after `dd2b313` is pending. The
+`dd2b313` (P0.2; four-target verify after the host `RouteSpec`). The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).
