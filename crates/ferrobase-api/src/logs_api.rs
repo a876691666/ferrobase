@@ -15,17 +15,35 @@ use crate::error::ApiError;
 
 /// Dispatches `/api/logs` and `/api/logs/stats`.
 pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = crate::auth::require_superuser(&request) {
-        return error.into_response();
+    if request.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
     }
     let path = request.uri().path().to_owned();
     if path.ends_with("/stats") {
+        // Go registers only GET for `/api/logs/stats`; an unsupported method is
+        // answered by the router's generic resource 404 (before auth), so a
+        // DELETE can never truncate the logs.
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return ApiError::not_found().into_response();
+        }
+        if let Err(error) = crate::auth::require_superuser(&request) {
+            return error.into_response();
+        }
         return stats(State(app), request).await;
     }
     match *request.method() {
-        Method::GET => list(State(app), request).await,
-        Method::DELETE => truncate(State(app), request).await,
-        Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
+        Method::GET | Method::HEAD => {
+            if let Err(error) = crate::auth::require_superuser(&request) {
+                return error.into_response();
+            }
+            list(State(app), request).await
+        }
+        Method::DELETE => {
+            if let Err(error) = crate::auth::require_superuser(&request) {
+                return error.into_response();
+            }
+            truncate(State(app), request).await
+        }
         _ => ApiError::not_found().into_response(),
     }
 }
@@ -817,5 +835,68 @@ mod tests {
             })
         );
         assert_eq!(log.unwrap().details, json!("sql: no rows in result set"));
+    }
+
+    async fn send_method(
+        router: &axum::Router,
+        method: Method,
+        token: Option<&str>,
+        uri: &str,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    /// C: Go registers only GET for `/api/logs/stats`; other methods are the
+    /// router's generic 404 (before auth), and a DELETE must never truncate the
+    /// logs. OPTIONS stays 204.
+    #[tokio::test]
+    async fn stats_only_answers_get_and_options() {
+        let (router, app, token) = test_router().await;
+        seed_logs(&app, 2);
+
+        let (status, body, _) = get(&router, &token, "/api/logs/stats").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.as_array().expect("stats array").is_empty(), "{body}");
+
+        let (status, body) = send_method(&router, Method::OPTIONS, None, "/api/logs/stats").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for auth in [Some(token.as_str()), None] {
+                let (status, body) =
+                    send_method(&router, method.clone(), auth, "/api/logs/stats").await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method:?} auth={auth:?}: {body}"
+                );
+                assert_eq!(
+                    body["message"], "The requested resource wasn't found.",
+                    "{method:?} auth={auth:?}: {body}"
+                );
+            }
+        }
+
+        // DELETE /api/logs/stats must not reach the truncate handler.
+        let (status, body, _) = get(&router, &token, "/api/logs?perPage=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 2, "{body}");
     }
 }

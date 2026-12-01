@@ -352,7 +352,11 @@ impl<'a, R: Resolver + ?Sized> Renderer<'a, R> {
                 self.register(&field);
                 Ok(OperandSql::from_field(field))
             }
-            Err(FilterError::UnresolvedIdentifier { .. }) => {
+            // Go's `resolveToken` falls back to the normalized keyword when
+            // the field resolver rejects the identifier, regardless of the
+            // resolver's error flavor (the simple resolvers report
+            // `failed to resolve field`).
+            Err(FilterError::UnresolvedIdentifier { .. } | FilterError::UnresolvedField { .. }) => {
                 Ok(OperandSql::bare(literal.to_string()))
             }
             Err(error) => Err(error),

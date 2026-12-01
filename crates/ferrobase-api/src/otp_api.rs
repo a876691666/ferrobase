@@ -14,8 +14,9 @@
 //!    the expiration and the code, deletes the one-time row and returns the
 //!    regular `{token, record}` auth response.
 //!
-//! `/auth-request-otp` is registered as an alias of `/request-otp` by the
-//! router; the canonical PocketBase route is `/request-otp`.
+//! Only `/request-otp` is registered: PocketBase v0.42.3 has no
+//! `/auth-request-otp` route (the old Ferrobase alias was removed for
+//! drop-in route parity).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1168,8 +1169,10 @@ mod tests {
         assert_eq!(otp_count(&app).await, 0);
     }
 
+    /// PocketBase v0.42.3 does not register `/auth-request-otp`; POST is the
+    /// router's generic 404 and GET the static-file 404.
     #[tokio::test]
-    async fn auth_request_otp_alias_is_registered() {
+    async fn auth_request_otp_alias_is_gone() {
         let (app, router) = test_app(true).await;
         seed_user(&app, "test@example.com", false).await;
 
@@ -1180,8 +1183,28 @@ mod tests {
             r#"{"email":"test@example.com"}"#,
         )
         .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "The requested resource wasn't found.");
 
-        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-request-otp",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "File not found.");
+
+        // The canonical route keeps working.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["otpId"].as_str().is_some());
     }
 

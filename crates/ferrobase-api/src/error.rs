@@ -99,6 +99,20 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "File not found.", json!({}))
     }
 
+    /// Go's router fallback for an unregistered method on a known path.
+    ///
+    /// GET/HEAD miss the API route table and reach the static-file catch-all
+    /// (`ErrFileNotFound` -> 404 `File not found.`); every other method gets
+    /// the router's generic resource 404 envelope.
+    #[must_use]
+    pub fn unsupported_method(method: &axum::http::Method) -> Self {
+        if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+            Self::file_not_found()
+        } else {
+            Self::not_found()
+        }
+    }
+
     /// PocketBase's default 400 payload.
     #[must_use]
     pub fn bad_request(message: impl Into<String>) -> Self {

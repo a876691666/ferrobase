@@ -516,8 +516,7 @@ fn classify(method: &str, path: &str) -> Option<RouteLimit> {
                 "/api/collections/{collection}/auth-with-oauth2",
                 false,
             )),
-            // `auth-request-otp` is a Ferrobase alias for `request-otp`.
-            ("POST", "request-otp" | "auth-request-otp") => Some(route(
+            ("POST", "request-otp") => Some(route(
                 collection,
                 &["requestOTP"],
                 "/api/collections/{collection}/request-otp",

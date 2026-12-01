@@ -42,14 +42,16 @@ pub(crate) async fn cron_run(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    if let Err(error) = crate::auth::require_superuser(&request) {
-        return error.into_response();
-    }
     if request.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
     }
     if request.method() != Method::POST {
-        return ApiError::not_found().into_response();
+        // Go registers only POST for this path; GET/HEAD reach the static file
+        // catch-all (`File not found.`) and other methods get the generic 404.
+        return ApiError::unsupported_method(request.method()).into_response();
+    }
+    if let Err(error) = crate::auth::require_superuser(&request) {
+        return error.into_response();
     }
 
     match app.cron().spawn_now(&id) {
@@ -2329,6 +2331,30 @@ mod tests {
             .map(|item| item["key"].as_str().unwrap())
             .collect();
         assert_eq!(keys, ["manual_probe.zip"]);
+    }
+
+    /// D: `GET /api/crons/{id}` is the static-file `File not found.` 404 (the
+    /// path only has a POST route); other unsupported methods are the generic
+    /// resource 404. Both happen before auth.
+    #[tokio::test]
+    async fn cron_run_unsupported_methods_match_go() {
+        let (_app, router) = test_app().await;
+
+        let (status, body) = send(&router, Method::GET, "/api/crons/foo", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["message"], "File not found.");
+
+        let (status, _body) = send(&router, Method::HEAD, "/api/crons/foo", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            let (status, body) = send(&router, method, "/api/crons/foo", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["message"], "The requested resource wasn't found.");
+        }
+
+        let (status, _body) = send(&router, Method::POST, "/api/crons/foo", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
 

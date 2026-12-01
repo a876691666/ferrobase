@@ -2392,7 +2392,7 @@ fn field_to_sql(field: &Field, value: Value) -> SqlValue {
     }
 }
 
-fn json_to_sql(value: Value) -> SqlValue {
+pub(crate) fn json_to_sql(value: Value) -> SqlValue {
     match value {
         Value::Null => SqlValue::Null,
         Value::Bool(value) => SqlValue::Integer(i64::from(value)),
