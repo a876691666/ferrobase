@@ -42,9 +42,9 @@
 //!
 //! * the full `html/template` contextual analyzer. [`TemplateKind::Html`]
 //!   implements text/attribute escaping, event-handler/`<script>` JS escaping,
-//!   basic `javascript:` URL rejection and `Value::Html` pass-through; CSS
-//!   contexts and nuanced URL normalization are not analyzed. Use
-//!   `js`/`urlquery` explicitly where needed.
+//!   CSS-escaped `<style>`/`style`, a conservative URL scheme allowlist and
+//!   `Value::Html` pass-through; there is no CSS/JS parser and URL
+//!   normalization is conservative. Use `js`/`urlquery` explicitly where needed.
 //! * Methods on values, function values and custom Go method sets.
 //! * `break` / `continue` actions and `{{else with}}` / `{{else range}}`.
 //! * Channels, structs, pointers and non-`i64`/`f64` numeric types.

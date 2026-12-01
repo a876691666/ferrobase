@@ -25,10 +25,11 @@ use crate::value::Value;
 /// [`TemplateKind::Text`] renders Go's `text/template` semantics. [`TemplateKind::Html`]
 /// enables **basic contextual autoescaping**: action results are HTML-escaped
 /// in text/attribute contexts, JavaScript-escaped in event handlers and
-/// `<script>` bodies, and script URLs are replaced with `#ZgotmplZ`. Already
-/// safe [`Value::Html`] values (from `raw` or `html`) are emitted verbatim.
-/// This is not Go's full `html/template` parser: CSS contexts and nuanced URL
-/// normalization are not analyzed; use `js`/`urlquery` explicitly where needed.
+/// `<script>` bodies, CSS-escaped in `<style>`/`style`, and URLs outside the
+/// allowlist are replaced with `#ZgotmplZ`. Already safe [`Value::Html`] values
+/// (from `raw` or `html`) are emitted verbatim. This is not Go's full
+/// `html/template` parser: there is no CSS/JS parser and URL normalization is
+/// intentionally conservative; use `js`/`urlquery` explicitly where needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateKind {
     /// Plain text; no escaping.

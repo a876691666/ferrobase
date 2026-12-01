@@ -593,3 +593,35 @@ fn html_kind_script_body_uses_javascript_escaping() {
     assert!(!rendered.contains("</script><b>"), "{rendered}");
     assert!(rendered.contains(r"\u003C/script\u003E"), "{rendered}");
 }
+
+#[test]
+fn html_kind_escapes_css_contexts_and_url_schemes() {
+    let registry = TemplateRegistry::new();
+    let style = registry.load_string_with_kind(
+        "<div style=\"color: {{.Color}}\">x</div>",
+        TemplateKind::Html,
+    );
+    let rendered = style
+        .render(&map(&[(
+            "Color",
+            Value::Str("red;}</style><script>".into()),
+        )]))
+        .unwrap();
+    assert!(!rendered.contains("</style><script>"), "{rendered}");
+    assert!(rendered.contains(r"\3b "), "{rendered}");
+
+    let href = registry.load_string_with_kind("<a href=\"{{.Url}}\">x</a>", TemplateKind::Html);
+    assert_eq!(
+        href.render(&map(&[("Url", Value::Str("data:text/html,x".into()))]))
+            .unwrap(),
+        "<a href=\"#ZgotmplZ\">x</a>"
+    );
+    assert_eq!(
+        href.render(&map(&[(
+            "Url",
+            Value::Str("https://example.com/a?b=1".into())
+        )]))
+        .unwrap(),
+        "<a href=\"https://example.com/a?b=1\">x</a>"
+    );
+}

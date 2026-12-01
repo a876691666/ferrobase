@@ -455,7 +455,8 @@ enum HtmlMode {
 /// It recognizes text, tag names, attribute values, comments and raw
 /// `<script>`/`<style>` bodies. It is deliberately not Go's full contextual
 /// analyzer (no CSS/JS parser); it selects the appropriate escaper for the
-/// current syntactic position and rejects `javascript:`/`vbscript:` URLs.
+/// current syntactic position, rejects non-navigational URL schemes and
+/// CSS-escapes values in `<style>`/`style`.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -610,22 +611,51 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
     }
     match state.mode {
         HtmlMode::Script => escape_js(text),
-        HtmlMode::Style => escape_html(text),
+        HtmlMode::Style => escape_css(text),
         HtmlMode::AttrValue if state.is_event_attribute() => escape_js(text),
         HtmlMode::AttrValue if state.is_url_attribute() => safe_url(text),
+        HtmlMode::AttrValue if state.attr == "style" => escape_css(text),
         _ => escape_html(text),
     }
 }
 
-/// Rejects script URLs (Go's `#ZgotmplZ` placeholder) and HTML-escapes the rest.
+/// Rejects script/data URLs (Go's `#ZgotmplZ` placeholder) and HTML-escapes
+/// the rest. Relative URLs and the common navigational schemes are allowed.
 fn safe_url(text: &str) -> String {
     let compact: String = text
         .chars()
         .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
         .collect();
     let lower = compact.to_ascii_lowercase();
-    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") {
+    let relative = lower.is_empty()
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with('#')
+        || lower.starts_with('?');
+    if !relative
+        && let Some((scheme, _)) = lower.split_once(':')
+        && !matches!(scheme, "http" | "https" | "mailto" | "tel" | "ftp")
+    {
         return "#ZgotmplZ".to_owned();
     }
     escape_html(text)
+}
+
+/// Minimal CSS value escaping for `<style>` bodies and `style` attributes.
+///
+/// Alphanumerics, spaces, tabs, `-`, `_`, `.`, `#` and `%` pass through; every
+/// other character is emitted as a CSS hex escape (`\XX `). This is not a CSS
+/// parser, but it prevents breaking out of the declaration into markup.
+fn escape_css(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.' | '#' | '%') {
+            out.push(ch);
+        } else {
+            out.push('\\');
+            out.push_str(&format!("{:x} ", ch as u32));
+        }
+    }
+    out
 }
