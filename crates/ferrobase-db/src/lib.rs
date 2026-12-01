@@ -567,13 +567,11 @@ fn configure_with_journal(
 
     conn.busy_timeout(busy_timeout)?;
     if journal {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA journal_size_limit = 200000000;",
-        )?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     }
     conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
+        "PRAGMA journal_size_limit = 200000000;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -32000;",
