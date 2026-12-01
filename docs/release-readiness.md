@@ -8,7 +8,7 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the recorded baseline (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) and the GitHub release artifact upload are also still unverified/manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
