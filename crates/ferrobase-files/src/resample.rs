@@ -26,6 +26,10 @@
 //! `a += alpha*weight`, which is enough to flip `clamp` on exact `.5` ties and
 //! produce +/-1 pixel differences. Reproducing the three contractions exactly
 //! is what makes the output pixel-identical; do not "simplify" them.
+//!
+//! amd64 builds of Go do *not* contract, and the resulting pixels genuinely
+//! differ from arm64 for some thumbnails, so the contraction is applied only on
+//! `aarch64` (see [`fma`]) and the golden fixtures are kept per architecture.
 
 /// A straight-alpha RGBA8 image, the equivalent of Go's `image.NRGBA`.
 #[derive(Clone, Debug)]
@@ -115,6 +119,31 @@ fn clamp_byte(x: f64) -> u8 {
     }
 }
 
+/// Fused multiply-add helper that reproduces Go's contraction choice.
+///
+/// The Go spec allows an implementation to fuse `a*b + c` into a single
+/// rounding step, and the gc compiler's backends disagree: arm64 contracts to
+/// `FMADD`/`FMSUB`, while amd64 emits separate `MULSD`/`ADDSD` instructions.
+/// Rust never contracts implicitly (no fast-math), so `a * b + c` already
+/// matches the amd64 backend exactly; on aarch64 the fusion has to be spelled
+/// out with [`f64::mul_add`].
+///
+/// Getting this wrong shifts a handful of samples by one ulp at 8-bit
+/// precision, which flips `clamp` on `.5` ties and changes individual output
+/// pixels (and therefore the encoded bytes). The oracle matrices for the two
+/// architectures genuinely differ, so the golden files are kept per-arch.
+#[inline(always)]
+fn fma(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+
 #[derive(Clone, Copy)]
 struct IndexWeight {
     index: usize,
@@ -129,9 +158,9 @@ fn precompute_weights(dst_size: usize, src_size: usize) -> Vec<Vec<IndexWeight>>
 
     let mut out = Vec::with_capacity(dst_size);
     for v in 0..dst_size {
-        // Go on arm64 fuses `(v+0.5)*du - 0.5` into a single FMA, so the
-        // intermediate product is never rounded.
-        let fu = (v as f64 + 0.5).mul_add(du, -0.5);
+        // Go fuses `(v+0.5)*du - 0.5` into a single FMA on arm64 only; the
+        // amd64 backend rounds the product first. See [`fma`].
+        let fu = fma(v as f64 + 0.5, du, -0.5);
 
         let mut begin = (fu - ru).ceil() as i64;
         if begin < 0 {
@@ -178,13 +207,13 @@ fn resize_horizontal(src: &Nrgba, width: usize) -> Nrgba {
                 let s = src.pixel(w.index, y);
                 let aw = f64::from(s[3]) * w.weight;
                 // Go: `r += channel*aw`, contracted to FMADD against the
-                // rounded `aw`.
-                r = f64::from(s[0]).mul_add(aw, r);
-                g = f64::from(s[1]).mul_add(aw, g);
-                b = f64::from(s[2]).mul_add(aw, b);
+                // rounded `aw` on arm64.
+                r = fma(f64::from(s[0]), aw, r);
+                g = fma(f64::from(s[1]), aw, g);
+                b = fma(f64::from(s[2]), aw, b);
                 // Go: `a += aw`, re-materialised as a fused
                 // `a + alpha*weight` (the product is *not* rounded first).
-                a = f64::from(s[3]).mul_add(w.weight, a);
+                a = fma(f64::from(s[3]), w.weight, a);
             }
             if a != 0.0 {
                 let a_inv = 1.0 / a;
@@ -213,10 +242,10 @@ fn resize_vertical(src: &Nrgba, height: usize) -> Nrgba {
                 let s = src.pixel(x, w.index);
                 let aw = f64::from(s[3]) * w.weight;
                 // Same contractions as `resize_horizontal` (see above).
-                r = f64::from(s[0]).mul_add(aw, r);
-                g = f64::from(s[1]).mul_add(aw, g);
-                b = f64::from(s[2]).mul_add(aw, b);
-                a = f64::from(s[3]).mul_add(w.weight, a);
+                r = fma(f64::from(s[0]), aw, r);
+                g = fma(f64::from(s[1]), aw, g);
+                b = fma(f64::from(s[2]), aw, b);
+                a = fma(f64::from(s[3]), w.weight, a);
             }
             if a != 0.0 {
                 let a_inv = 1.0 / a;

@@ -116,12 +116,15 @@
 #![forbid(unsafe_code)]
 
 pub mod async_storage;
+pub mod deflate;
 pub mod error;
 mod gif_encoder;
+pub mod jpeg_decoder;
 mod jpeg_encoder;
 pub mod mime;
 pub mod name;
 pub mod object_store;
+mod png_encoder;
 mod resample;
 pub mod s3;
 pub mod storage;
