@@ -52,6 +52,7 @@ mod builder;
 mod dual;
 mod error;
 mod expression;
+mod list;
 mod model;
 mod params;
 mod query;
@@ -62,10 +63,12 @@ pub use builder::{Builder, QueryBuilder, SqliteBuilder};
 pub use dual::DualBuilder;
 pub use error::{DbxError, Result};
 pub use expression::{
-    And, Between, BuildContext, Exists, Expression, HashExp, In, Like, NewExp, Not, Or, SqlExpr,
-    between, exists, generate_placeholder, is_in, like, not, not_between, not_exists, not_in,
-    not_like, quote_identifier, quote_simple_column_name, quote_simple_table_name,
+    And, Between, BuildContext, Exists, Expression, HashExp, In, JsonEachExists, Like, NewExp, Not,
+    Or, SqlExpr, between, exists, generate_placeholder, is_in, json_each_exists, like, not,
+    not_between, not_exists, not_in, not_like, quote_identifier, quote_simple_column_name,
+    quote_simple_table_name,
 };
+pub use list::{Join, ListQuery};
 pub use model::{Model, ModelQuery};
 pub use params::{Params, params};
 pub use query::{Executable, FromRow, FromValue, Json, Query, Row, SelectQuery, ToValue};

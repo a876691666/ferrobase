@@ -478,3 +478,46 @@ impl Expression for Exists {
         Ok(())
     }
 }
+
+/// `EXISTS (SELECT 1 FROM json_each("table"."column") WHERE value = ?)`.
+///
+/// PocketBase stores multi-valued relations/selects as a JSON array column and
+/// tests membership with SQLite's set-returning `json_each`. `SelectQuery` has
+/// no set-returning-function join, so this expression keeps the trusted
+/// table/column identifiers here while the searched value stays bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonEachExists {
+    table: String,
+    column: String,
+    value: Value,
+}
+
+/// `EXISTS (SELECT 1 FROM json_each("table"."column") WHERE value = ?)`.
+///
+/// `table` is an unquoted table name and `column` an unquoted column name;
+/// both are quoted by the renderer. `value` is bound, never interpolated.
+pub fn json_each_exists(
+    table: impl Into<String>,
+    column: impl Into<String>,
+    value: impl Into<Value>,
+) -> JsonEachExists {
+    JsonEachExists {
+        table: table.into(),
+        column: column.into(),
+        value: value.into(),
+    }
+}
+
+impl Expression for JsonEachExists {
+    fn build(&self, ctx: &mut BuildContext) -> Result<()> {
+        ctx.push_sql("EXISTS (SELECT 1 FROM json_each(");
+        ctx.push_sql(&quote_identifier(&self.table));
+        ctx.push_sql(".");
+        ctx.push_sql(&quote_identifier(&self.column));
+        ctx.push_sql(") WHERE value = ");
+        let placeholder = ctx.bind(self.value.clone());
+        ctx.push_sql(&placeholder);
+        ctx.push_sql(")");
+        Ok(())
+    }
+}

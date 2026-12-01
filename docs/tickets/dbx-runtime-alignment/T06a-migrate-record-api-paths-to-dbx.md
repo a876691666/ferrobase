@@ -1,6 +1,6 @@
 # T06a — Migrate record API paths to dbx
 
-- **Status:** done (2026-12-01) — production record/cascade SQL migrated; trusted structural skeletons inventoried below.
+- **Status:** done (2026-12-01) — production record/cascade SQL migrated; trusted structural skeletons inventoried below. **2026-12-01 (`w24-sql-work`):** list page/count, `SELECT 1`, `COUNT(*)`, `json_each` EXISTS, no-op update and both installer `_superusers` deletes now render through dbx helpers (`ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql`, `json_each_exists`); view/file SQL remains listed below.
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
@@ -69,27 +69,34 @@ interpolated; only trusted identifiers and structural keywords are text.
 | Cascade reference select (`cascade::select_reference_ids`) | `format!` `SELECT id ...` with literal batch limit | `SelectQuery` over `id` with `HashExp`/`json_each` `RawExpr` (+ optional `id <> ?`), batch size bound via `limit`. |
 | Cascade auth side rows (`cascade::delete_auth_side_rows`) | `format!` `DELETE FROM {table} ...` | `dbx.Builder::delete` + `HashExp` on `collectionRef`/`recordRef`. |
 
-### Remaining raw SQL (documented, trusted structure only)
+### Slice 3 (`w24-sql-work`): structural skeleton close-out
 
-- **List page/count skeleton**: `format!` still assembles `DISTINCT`,
-  base-table qualifier, `sort.join_sql()` `LEFT JOIN`s and `ORDER BY`
-  expressions (`RANDOM()`, `"_rowid_" ASC`). Those pieces are resolver-produced
-  SQL, not values; filters and paging are bound.
-- **Aggregate skeletons**: `SELECT COUNT(*) FROM ...` and
-  `SELECT 1 ... LIMIT 1` wrappers remain text around dbx-rendered predicates,
-  because `SelectQuery` has no aggregate/`LIMIT`-literal model.
-- **`json_each` subqueries**: `EXISTS (SELECT 1 FROM json_each(...) WHERE value = ?)`
-  is a trusted fragment with the value bound; the builder has no set-returning
-  function join.
-- **No-op update fallback**: `UPDATE {table} SET id = id WHERE id = ?1` for a
-  partial update with no changed fields (dbx `Builder::update` returns
-  `EmptyParams`).
-- **Installer placeholder cleanup**: two fixed
-  ``DELETE FROM `_superusers` WHERE email = ?1`` statements in `create` /
-  `update_record_internal`. The table/column are fixed constants and the email
-  is bound; left literal because it is an auxiliary installer hook, not a
-  record-table query.
-- **Test/seed helpers** in `records.rs` that intentionally issue raw SQL.
+| Path | Before | After |
+| --- | --- | --- |
+| List page/count (`records::list`) | `format!` assembled `DISTINCT`, `"table".*`, `sort.join_sql()` `LEFT JOIN`s, raw `ORDER BY`, and manually numbered `LIMIT`/`OFFSET` | `dbx::ListQuery` + `dbx::Join` (`record path: list_statement`): base projection, DISTINCT, resolver joins and ORDER BY stay trusted SQL; filter values and paging are bound in one render order. `to_count_sql()` renders `COUNT(DISTINCT "table".id)` over the same joins/filter. |
+| Record existence probe (`record_exists`) | `Query::new("SELECT 1 ... LIMIT 1")` + manual bind | `dbx::Query::exists` + `HashExp` id; placeholder/param sequence unchanged. |
+| Rule/filter count probe (`record_satisfies_statement`) | `Query::new("SELECT COUNT(*) ...")` around a rendered predicate | `SelectQuery::to_count_sql` (new public aggregate renderer) over `And(HashExp id, RawExpr rule)`. |
+| Unique storage probe (`unique_value_count_statement`) | `Query::new("SELECT COUNT(*) ...")` | `SelectQuery::to_count_sql` over `And(HashExp field, optional RawExpr id != ?)`; the caller now passes the unquoted collection name. |
+| Create-rule dummy row + count (`create_rule_dummy_row`) | `BuildContext` with `SELECT COUNT(*) FROM (SELECT ` text | `dbx::Query::count_row`: the derived-row projection and `COUNT(*)` skeleton live in dbx; field values then rule values keep the original `?N` order. |
+| `json_each` EXISTS (`back_relation_statement`, `cascade::select_reference_ids`) | `RawExpr::new(format!("EXISTS (SELECT 1 FROM json_each(...) ..."))` | `dbx::json_each_exists(table, column, value)`; identifiers quoted by the expression, searched value bound. |
+| No-op partial update (`update_statement`) | `Query::new("UPDATE {table} SET id = id WHERE id = ?1")` | `dbx::Query::record_no_op_update`; generated SQL byte-identical. |
+| Installer placeholder cleanup (`create`, `update_record_internal`) | two literal ``DELETE FROM `_superusers` WHERE email = ?1`` executions | one documented `installer_cleanup_statement` (`dbx::Builder::delete` + `HashExp` email) shared by both call sites. The two-statement installer write (INSERT + placeholder DELETE in one transaction) is kept deliberately: `_superusers` must never expose both accounts, even transiently. |
+
+The existence probe and installer cleanup now render quoted identifiers
+(`"id"`, `"email"`) where the old literals were unquoted/backtick-quoted. SQLite
+treats those as the same identifiers, row counts and SQLite error text are
+unchanged, and the focused tests pin the rendered SQL and bound values.
+
+### Remaining raw SQL outside this slice (documented)
+
+- `crates/ferrobase-api/src/view_query.rs`: view sampling
+  (`SELECT * FROM (<view>) LIMIT <sample>`), the file-field `json_each` join and
+  the single-field probe. These are view/file paths, not the record list/count
+  shapes covered here.
+- Filter/resolver fragments still enter as `RawExpr`/`RawExpr`-like anonymous
+  `?` SQL by design (`compile_rule`, `compile_client_filter`, sort constraints);
+  every value is bound and rebased into the enclosing statement.
+- Test/seed helpers in `records.rs` that intentionally issue raw SQL.
 
 ## Implementation notes
 
@@ -105,8 +112,10 @@ interpolated; only trusted identifiers and structural keywords are text.
   deliberately: dbx `Row` is JSON-shaped while record hydration needs
   rusqlite's typed decoding (geoPoint text, hidden auth columns, BLOB rules).
   dbx is the SQL/param renderer here, not the row decoder.
-- Raw structural SQL (table/joins/DISTINCT/ORDER BY) remains as text built
-  from trusted identifiers; it never interpolates user values.
+- Raw structural SQL (table/joins/DISTINCT/ORDER BY/aggregate skeletons) now
+  lives in the dbx `ListQuery`/`Query`/expression helpers; the API call sites
+  only supply trusted identifiers and resolver fragments, and never interpolate
+  user values.
 - `EXPLAIN QUERY PLAN`: the migrated statements keep the same access shape
   (primary-key equality, `LIMIT`/`OFFSET`, `json_each` EXISTS); the only plan
   variables that changed are column ordering inside `INSERT`/`UPDATE` (no

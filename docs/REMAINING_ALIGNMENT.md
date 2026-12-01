@@ -137,7 +137,7 @@ unaffected.
 |---|---|---|---|
 | **W22** | Public plugin record pipeline is partial: dbx `Model`/queries/DDL exist, but no `app.Save`-equivalent running validation, rules, files and realtime effects. | If scheduled: public record API with parity tests for validation/rules/files/realtime; otherwise move this row to intentional non-goals in `PARITY_STATUS.md`. | — |
 | **W23** | No `Record` proxy/dynamic field access equivalent. | If scheduled: typed proxy with field/file/relation helpers and plugin migration note; otherwise classify as intentional. | W22 |
-| **W24** | Internal record/cascade SQL still has structural skeletons: list page/count, `sort.join_sql()`, `COUNT(*)`/`SELECT 1` wrappers, `json_each EXISTS`, no-op update, two installer `_superusers` deletes. Values are bound. | Every site represented by a dbx expression/helper; no value interpolation; SQL/error-text tests unchanged. | — |
+| **W24** | Internal record/cascade SQL still has structural skeletons: list page/count, `sort.join_sql()`, `COUNT(*)`/`SELECT 1` wrappers, `json_each EXISTS`, no-op update, two installer `_superusers` deletes. Values are bound. **2026-12-01 (`w24-sql-work`):** record/cascade skeletons now render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. Remaining W24 surface: `view_query.rs` view/file SQL and intentional test/seed helpers. | Every site represented by a dbx expression/helper; no value interpolation; SQL/error-text tests unchanged. | — |
 
 ## P3 — verification gaps
 

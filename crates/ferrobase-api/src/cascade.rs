@@ -44,8 +44,8 @@ use std::sync::Arc;
 
 use ferrobase_core::App;
 use ferrobase_dbx::{
-    And, Builder, Expression, HashExp, RawExpr, SelectQuery, SqliteBuilder, params as dbx_params,
-    quote_identifier as dbx_quote_identifier,
+    And, Builder, Expression, HashExp, RawExpr, SelectQuery, SqliteBuilder, json_each_exists,
+    params as dbx_params,
 };
 use ferrobase_realtime::RecordAction;
 use ferrobase_schema::{Collection, Field, FieldType};
@@ -494,15 +494,14 @@ async fn select_reference_ids(
     multiple: bool,
     same_collection: bool,
 ) -> Result<Vec<String>, CascadeError> {
-    let table = dbx_quote_identifier(&collection.name);
-    let column = dbx_quote_identifier(&field.name);
-    // `json_each` is outside the builder's modelled expressions; it enters as
-    // a `RawExpr` with the deleted id bound. A single-value relation uses the
-    // equality `HashExp` instead.
+    // Multi-value relations use the dbx `json_each` EXISTS expression with the
+    // deleted id bound; a single-value relation uses the equality `HashExp`
+    // instead.
     let mut terms: Vec<Box<dyn Expression>> = if multiple {
-        vec![Box::new(RawExpr::new(
-            format!("EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?)"),
-            vec![json!(deleted_id)],
+        vec![Box::new(json_each_exists(
+            &collection.name,
+            &field.name,
+            json!(deleted_id),
         ))]
     } else {
         vec![Box::new(HashExp::new(dbx_params([(

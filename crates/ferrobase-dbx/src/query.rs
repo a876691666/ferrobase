@@ -285,6 +285,84 @@ impl Query {
         }
         Self::from_sql_expr(ctx.finish())
     }
+
+    /// Build PocketBase's `SELECT 1 FROM "table" WHERE <expression> LIMIT 1`
+    /// record-existence probe.
+    ///
+    /// `SelectQuery` cannot express the constant projection (the literal `1`
+    /// would be quoted as a column name), so the shape lives here and the
+    /// expression supplies the bound predicate.
+    pub fn exists(table: impl Into<String>, expression: impl Expression + 'static) -> Self {
+        let table = table.into();
+        let mut ctx = BuildContext::new();
+        ctx.push_sql("SELECT 1 FROM ");
+        ctx.push_sql(&quote_simple_table_name(&table));
+        ctx.push_sql(" WHERE ");
+        if let Err(error) = expression.build(&mut ctx) {
+            return Self::invalid(error);
+        }
+        ctx.push_sql(" LIMIT 1");
+        Self::from_sql_expr(ctx.finish())
+    }
+
+    /// Build a no-op record `UPDATE`: `UPDATE "table" SET id = id WHERE id = ?1`.
+    ///
+    /// PocketBase's record update always issues an UPDATE, even when the
+    /// submitted body only contains the id. `Builder::update` rejects an empty
+    /// column list ([`DbxError::EmptyParams`]), so the record-model skeleton is
+    /// kept here with the primary key bound.
+    pub fn record_no_op_update(table: impl Into<String>, id: impl Into<Value>) -> Self {
+        let table = table.into();
+        let mut ctx = BuildContext::new();
+        ctx.push_sql("UPDATE ");
+        ctx.push_sql(&quote_simple_table_name(&table));
+        ctx.push_sql(" SET id = id WHERE id = ");
+        let placeholder = ctx.bind(id.into());
+        ctx.push_sql(&placeholder);
+        Self::from_sql_expr(ctx.finish())
+    }
+
+    /// Build PocketBase's create-rule probe:
+    /// `SELECT COUNT(*) FROM (SELECT ?1 AS "column", ...) AS "alias" WHERE (<filter>)`.
+    ///
+    /// The submitted record is exported as a one-row derived table before the
+    /// create rule runs, because the rule may reference fields that are only
+    /// in the request body. `columns` are bound in order, then `filter`
+    /// continues the same `?N` sequence; the alias and column names are
+    /// trusted identifiers.
+    pub fn count_row(
+        alias: impl Into<String>,
+        columns: impl IntoIterator<Item = (String, Value)>,
+        filter: impl Expression + 'static,
+    ) -> Self {
+        let alias = alias.into();
+        let mut ctx = BuildContext::new();
+        let mut columns = columns.into_iter();
+        let Some((column, value)) = columns.next() else {
+            return Self::invalid(DbxError::EmptyParams);
+        };
+
+        ctx.push_sql("SELECT COUNT(*) FROM (SELECT ");
+        let placeholder = ctx.bind(value);
+        ctx.push_sql(&placeholder);
+        ctx.push_sql(" AS ");
+        ctx.push_sql(&quote_simple_column_name(&column));
+        for (column, value) in columns {
+            ctx.push_sql(", ");
+            let placeholder = ctx.bind(value);
+            ctx.push_sql(&placeholder);
+            ctx.push_sql(" AS ");
+            ctx.push_sql(&quote_simple_column_name(&column));
+        }
+        ctx.push_sql(") AS ");
+        ctx.push_sql(&quote_simple_table_name(&alias));
+        ctx.push_sql(" WHERE (");
+        if let Err(error) = filter.build(&mut ctx) {
+            return Self::invalid(error);
+        }
+        ctx.push_sql(")");
+        Self::from_sql_expr(ctx.finish())
+    }
 }
 
 /// A structured `SELECT`.
@@ -444,7 +522,12 @@ impl SelectQuery {
         self.render(false)
     }
 
-    fn count_sql(&self) -> Result<SqlExpr> {
+    /// Render `SELECT COUNT(*) FROM "table" [WHERE ...]` for the same filter.
+    ///
+    /// Ordering and paging are ignored, matching [`SelectQuery::count`]. This is
+    /// the aggregate form used by rule/unique probes that need the count SQL
+    /// without executing it through the write-side [`ferrobase_db::Database`].
+    pub fn to_count_sql(&self) -> Result<SqlExpr> {
         self.render(true)
     }
 
@@ -534,9 +617,9 @@ impl SelectQuery {
     ///
     /// Paging and ordering are ignored, matching `dbx.SelectQuery.Count`.
     pub async fn count(&self, db: &Database) -> Result<usize> {
-        // `count_sql` is already `SELECT COUNT(*)`; execute it directly rather
+        // `to_count_sql` is already `SELECT COUNT(*)`; execute it directly rather
         // than wrapping it again (which would count the single aggregate row).
-        let row = fetch_rows(db, self.count_sql()?, self.cancel.clone())
+        let row = fetch_rows(db, self.to_count_sql()?, self.cancel.clone())
             .await?
             .into_iter()
             .next()
@@ -1124,7 +1207,7 @@ impl Executable for SelectQuery {
     }
 
     fn count_sql_expr(&self) -> Result<SqlExpr> {
-        self.count_sql()
+        self.to_count_sql()
     }
 
     fn cancellation(&self) -> Option<&CancellationToken> {

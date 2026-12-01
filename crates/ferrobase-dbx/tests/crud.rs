@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrobase_db::Database;
 use ferrobase_dbx::{
-    Builder, DbxError, FromRow, HashExp, Params, Row, SqliteBuilder, between, is_in, params,
+    Builder, DbxError, FromRow, HashExp, Params, Query, RawExpr, Row, SqliteBuilder, between,
+    is_in, params,
 };
 use serde_json::{Value, json};
 
@@ -460,6 +461,47 @@ fn where_clauses_compose_in_call_order() {
         r#"SELECT * FROM "posts" WHERE "published" = ?1 OR "views" = ?2 AND "note" IS NULL"#
     );
     assert_eq!(query.to_sql().unwrap().params, vec![json!(true), json!(0)]);
+}
+
+#[test]
+fn record_helpers_render_bound_probe_count_and_noop_update() {
+    let probe = Query::exists("posts", HashExp::new(params([("id", json!("p1"))])));
+    assert_eq!(
+        probe.sql(),
+        r#"SELECT 1 FROM "posts" WHERE "id" = ?1 LIMIT 1"#
+    );
+    assert_eq!(probe.params(), &[json!("p1")]);
+
+    let noop = Query::record_no_op_update("posts", json!("p1"));
+    assert_eq!(noop.sql(), r#"UPDATE "posts" SET id = id WHERE id = ?1"#);
+    assert_eq!(noop.params(), &[json!("p1")]);
+
+    let count = Query::count_row(
+        "posts",
+        vec![
+            ("id".to_owned(), json!("p1")),
+            ("title".to_owned(), json!("Hello")),
+        ],
+        RawExpr::new("owner = ?", vec![json!("u1")]),
+    );
+    assert_eq!(
+        count.sql(),
+        r#"SELECT COUNT(*) FROM (SELECT ?1 AS "id", ?2 AS "title") AS "posts" WHERE (owner = ?3)"#
+    );
+    assert_eq!(count.params(), &[json!("p1"), json!("Hello"), json!("u1")]);
+
+    let select_count = SqliteBuilder
+        .select(&["*"])
+        .from_table("posts")
+        .where_(HashExp::new(params([("published", json!(true))])))
+        .limit(10)
+        .to_count_sql()
+        .expect("count SQL");
+    assert_eq!(
+        select_count.sql,
+        r#"SELECT COUNT(*) FROM "posts" WHERE "published" = ?1"#
+    );
+    assert_eq!(select_count.params, vec![json!(true)]);
 }
 
 #[tokio::test]

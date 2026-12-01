@@ -10,14 +10,14 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS;
 use ferrobase_dbx::{
-    And, BuildContext, Builder, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr,
-    SqliteBuilder, is_in, params as dbx_params, quote_identifier as dbx_quote_identifier,
+    And, Builder, Expression, HashExp, Join, ListQuery, Query, RawExpr, SelectQuery, SqlExpr,
+    SqliteBuilder, is_in, json_each_exists, params as dbx_params,
 };
 use ferrobase_filter::{FilterError, RelationConstraint, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
-use ferrobase_schema::{
-    Collection, Field, FieldType, GeoPoint, find_single_column_unique_index, quote_identifier,
-};
+#[cfg(test)]
+use ferrobase_schema::quote_identifier;
+use ferrobase_schema::{Collection, Field, FieldType, GeoPoint, find_single_column_unique_index};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
@@ -360,74 +360,21 @@ async fn list(
         ));
     }
 
-    let table = quote_identifier(&collection.name);
-    let where_expr = match combine_filter_clauses(clauses) {
-        Ok(where_expr) => where_expr,
+    let filter_expr = match combine_filter_clauses(clauses) {
+        Ok(filter_expr) => filter_expr,
         Err(error) => {
             tracing::warn!(%error, "list filter build failed");
             return ApiError::internal("Something went wrong while processing your request.")
                 .into_response();
         }
     };
-    let (where_sql, where_params) = match where_expr {
-        Some(expression) => (format!(" WHERE {}", expression.sql), expression.params),
-        None => (String::new(), Vec::new()),
-    };
 
     let expand_spec = param(&params, "expand").cloned();
     let fields_spec = param(&params, "fields").cloned();
     let offset = (page - 1).saturating_mul(per_page);
-    // Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like
-    // Go's `RecordFieldResolver.UpdateQuery`. The base table is selected
-    // explicitly so joined columns never leak into the serialized record.
-    //
-    // Any join (single relation, multi relation, back relation, `@collection`)
-    // makes Go call `updateQueryWithDeduplicateConstraint`, turning the page
-    // query into `SELECT DISTINCT base.* ... ORDER BY joined.field`. That is
-    // not cosmetic: a multi-valued relation or back-relation join produces one
-    // row per related record, so without DISTINCT a page is padded with
-    // duplicates of earlier base records while other base records are pushed
-    // past the LIMIT and never returned on any page at all.
-    //
-    // The sort key SQLite derives from the deduplicated row is Go's contract
-    // as well (a forward multi-relation orders by the first related record,
-    // i.e. the first id of the stored relation array; a back-relation orders
-    // by the aggregated related value), so reproducing the exact DISTINCT
-    // shape is what keeps ASC/DESC, multi-key and cross-page order identical.
-    let distinct_sql = if sort.joins.is_empty() {
-        ""
-    } else {
-        "DISTINCT "
-    };
-    let order_sql = if sort.order_by.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", sort.order_by)
-    };
-    // The WHERE fragment restored from `RawExpr` already numbers its values
-    // `?1..?N`; paging continues the same sequence so every value (filter and
-    // paging alike) reaches SQLite as a bound parameter.
-    let limit_index = where_params.len() + 1;
-    let offset_index = where_params.len() + 2;
-    let select = Query::new(format!(
-        "SELECT {distinct_sql}{table}.* FROM {table}{}{where_sql}{order_sql} LIMIT ?{limit_index} OFFSET ?{offset_index}",
-        sort.join_sql(),
-    ))
-    .bind_all(where_params.clone())
-    .bind(json!(per_page))
-    .bind(json!(offset));
-    // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
-    // stable when a multi-value relation sort duplicates rows. The sort joins
-    // are included because a sort-path `listRule` constraint pinned in
-    // `where_sql` references their aliases (Go's count query is a clone of the
-    // data query before pagination, so it carries the same joins).
-    let count = Query::new(format!(
-        "SELECT COUNT(DISTINCT {table}.id) FROM {table}{}{where_sql}",
-        sort.join_sql(),
-    ))
-    .bind_all(where_params);
+    let query = list_statement(&collection, &sort, filter_expr, per_page, offset);
 
-    let (select_sql, page_values) = match select.to_sql() {
+    let (select_sql, page_values) = match query.to_sql() {
         Ok(expression) => {
             let values = dbx_bind_values(&expression);
             (expression.sql, values)
@@ -438,7 +385,12 @@ async fn list(
                 .into_response();
         }
     };
-    let (count_sql, count_values) = match count.to_sql() {
+    // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
+    // stable when a multi-value relation sort duplicates rows. The sort joins
+    // are included because a sort-path `listRule` constraint in the filter
+    // references their aliases (Go's count query is a clone of the data query
+    // before pagination, so it carries the same joins).
+    let (count_sql, count_values) = match query.to_count_sql() {
         Ok(expression) => {
             let values = dbx_bind_values(&expression);
             (expression.sql, values)
@@ -818,17 +770,27 @@ async fn create(
             .get("email")
             .and_then(Value::as_str)
             .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+    let installer_cleanup = if delete_installer {
+        match installer_cleanup_statement() {
+            Ok(statement) => Some(statement),
+            Err(error) => {
+                tracing::warn!(%error, "installer cleanup statement build failed");
+                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+                return ApiError::internal("Something went wrong while processing your request.")
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     let collection_for_query = Arc::clone(&collection);
     let id_for_query = record_id.clone();
     let result = app
         .db()
         .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
-            if delete_installer {
-                conn.execute(
-                    "DELETE FROM `_superusers` WHERE email = ?1",
-                    [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
-                )?;
+            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
             }
             query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
@@ -1283,17 +1245,27 @@ pub(crate) async fn create_record_internal(
             .get("email")
             .and_then(Value::as_str)
             .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+    let installer_cleanup = if delete_installer {
+        match installer_cleanup_statement() {
+            Ok(statement) => Some(statement),
+            Err(error) => {
+                tracing::warn!(%error, "internal installer cleanup build failed");
+                return Err(ApiError::internal(
+                    "Something went wrong while processing your request.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let collection_for_query = Arc::new(collection.clone());
     let id_for_query = record_id.clone();
     let result = app
         .db()
         .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
-            if delete_installer {
-                conn.execute(
-                    "DELETE FROM `_superusers` WHERE email = ?1",
-                    [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
-                )?;
+            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
             }
             query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
@@ -1627,22 +1599,17 @@ pub(crate) async fn update_record_internal(
 /// Database errors are reported as "not found" because Go treats any lookup
 /// error as the create branch.
 ///
-/// The `SELECT 1 ... LIMIT 1` existence shape is not expressible with
-/// `SelectQuery` (it would quote `1` as a column name), so it goes through
-/// `SELECT 1 ... LIMIT 1` existence probe.
-///
-/// `SelectQuery` cannot express it (the literal `1` would be quoted as a
-/// column), so the statement goes through `Query` with a trusted table
-/// identifier and the id bound as `?1`.
+/// The `SELECT 1 ... LIMIT 1` shape is owned by [`Query::exists`]: the literal
+/// `1` cannot be expressed through `SelectQuery` (it would be quoted as a
+/// column name), so the probe keeps the id bound in a `HashExp`.
 fn record_exists_statement(
     collection: &Collection,
     id: &str,
 ) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
-    Query::new(format!(
-        "SELECT 1 FROM {} WHERE id = ?1 LIMIT 1",
-        dbx_quote_identifier(&collection.name)
-    ))
-    .bind(json!(id))
+    Query::exists(
+        collection.name.clone(),
+        HashExp::new(dbx_params([("id", json!(id))])),
+    )
     .to_sql()
 }
 
@@ -1930,7 +1897,8 @@ async fn ensure_create_rule(
 /// The renderer keeps the exact bind order the raw statement had: every field
 /// value first (in collection field order), then the rule fragment through
 /// [`RawExpr`] so its anonymous `?` placeholders continue the same `?N`
-/// sequence. Only trusted identifiers are interpolated.
+/// sequence. [`Query::count_row`] owns the derived-row and `COUNT(*)` skeleton;
+/// only trusted identifiers are interpolated.
 fn create_rule_dummy_row(
     collection: &Collection,
     data: &Map<String, Value>,
@@ -1939,10 +1907,8 @@ fn create_rule_dummy_row(
     rule_values: &[SqlValue],
 ) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
     let is_auth = collection.collection_type == ferrobase_schema::CollectionType::Auth;
-    let table_alias = dbx_quote_identifier(&collection.name);
-    let mut ctx = BuildContext::new();
-    ctx.push_sql("SELECT COUNT(*) FROM (SELECT ");
-    for (index, field) in collection.fields.iter().enumerate() {
+    let mut columns = Vec::with_capacity(collection.fields.len());
+    for field in &collection.fields {
         let value = if field.name == "id" {
             submitted_id.map_or_else(
                 || {
@@ -1958,24 +1924,20 @@ fn create_rule_dummy_row(
         } else {
             data.get(&field.name).cloned().unwrap_or(Value::Null)
         };
-        if index > 0 {
-            ctx.push_sql(", ");
-        }
-        let placeholder = ctx.bind(sql_value_to_json(&field_to_sql(field, value)));
-        ctx.push_sql(&placeholder);
-        ctx.push_sql(" AS ");
-        ctx.push_sql(&dbx_quote_identifier(&field.name));
+        columns.push((
+            field.name.clone(),
+            sql_value_to_json(&field_to_sql(field, value)),
+        ));
     }
-    ctx.push_sql(") AS ");
-    ctx.push_sql(&table_alias);
-    ctx.push_sql(" WHERE (");
-    RawExpr::new(
-        rule_sql.to_owned(),
-        rule_values.iter().map(sql_value_to_json).collect(),
+    Query::count_row(
+        collection.name.clone(),
+        columns,
+        RawExpr::new(
+            rule_sql.to_owned(),
+            rule_values.iter().map(sql_value_to_json).collect(),
+        ),
     )
-    .build(&mut ctx)?;
-    ctx.push_sql(")");
-    Ok(ctx.finish())
+    .to_sql()
 }
 
 pub(crate) async fn record_satisfies_rule(
@@ -2126,31 +2088,25 @@ async fn record_satisfies_filter(
 
 /// `SELECT COUNT(*) ... WHERE id = ?1 AND (<rule or filter>)`.
 ///
-/// `COUNT(*)` is not expressible through `SelectQuery`, so the aggregate
-/// skeleton wraps the dbx-rendered predicate. The predicate is the id
-/// `HashExp` followed by the rule/filter `RawExpr`, which keeps the original
-/// bind order (id first, then rule values).
+/// `SelectQuery::to_count_sql` owns the aggregate skeleton. The predicate is
+/// the id `HashExp` followed by the rule/filter `RawExpr`, which keeps the
+/// original bind order (id first, then rule values).
 fn record_satisfies_statement(
     collection: &Collection,
     id: &str,
     expression_sql: &str,
     values: &[SqlValue],
 ) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
-    let expression = And::new(vec![
-        Box::new(HashExp::new(dbx_params([("id", json!(id))]))),
-        Box::new(RawExpr::new(
-            format!("({expression_sql})"),
-            values.iter().map(sql_value_to_json).collect(),
-        )),
-    ])
-    .to_sql()?;
-    Query::new(format!(
-        "SELECT COUNT(*) FROM {} WHERE {}",
-        dbx_quote_identifier(&collection.name),
-        expression.sql
-    ))
-    .bind_all(expression.params)
-    .to_sql()
+    SelectQuery::new(&["*"])
+        .from_table(collection.name.clone())
+        .where_(And::new(vec![
+            Box::new(HashExp::new(dbx_params([("id", json!(id))]))),
+            Box::new(RawExpr::new(
+                format!("({expression_sql})"),
+                values.iter().map(sql_value_to_json).collect(),
+            )),
+        ]))
+        .to_count_sql()
 }
 
 async fn record_satisfies_expression(
@@ -2289,7 +2245,10 @@ fn client_filter_error(error: FilterError) -> ApiError {
 
 /// A compiled client `?sort=` clause.
 struct ClientSort {
-    order_by: String,
+    /// Trusted resolver `ORDER BY` terms, in call order. `ListQuery` renders
+    /// them verbatim because they are not always plain column names
+    /// (`RANDOM()`, `"_rowid_" ASC`, `"alias"."column" ASC`).
+    order_by: Vec<String>,
     joins: Vec<RelationJoin>,
     /// Joined-collection `listRule`s registered by dotted sort paths. Go's
     /// `RecordFieldResolver.UpdateQuery` ANDs them into the same query that
@@ -2298,19 +2257,55 @@ struct ClientSort {
 }
 
 impl ClientSort {
-    /// Renders the `LEFT JOIN` steps required by dotted relation sorts.
-    fn join_sql(&self) -> String {
-        let mut sql = String::new();
-        for join in &self.joins {
-            sql.push_str(" LEFT JOIN ");
-            sql.push_str(&join.table);
-            sql.push_str(" AS ");
-            sql.push_str(&quote_identifier(&join.alias));
-            sql.push_str(" ON ");
-            sql.push_str(&join.on);
-        }
-        sql
+    /// The resolver joins as dbx join steps, so the list statement owns the
+    /// `LEFT JOIN` rendering instead of the API crate.
+    fn dbx_joins(&self) -> impl Iterator<Item = Join> + '_ {
+        self.joins
+            .iter()
+            .map(|join| Join::new(join.table.clone(), join.alias.clone(), join.on.clone()))
     }
+}
+
+/// Builds the record-list page/count statement.
+///
+/// Dotted relation sorts append the resolver's `LEFT JOIN`s, exactly like Go's
+/// `RecordFieldResolver.UpdateQuery`. The base table is selected explicitly so
+/// joined columns never leak into the serialized record.
+///
+/// Any join (single relation, multi relation, back relation, `@collection`)
+/// makes Go call `updateQueryWithDeduplicateConstraint`, turning the page query
+/// into `SELECT DISTINCT base.* ... ORDER BY joined.field`. That is not
+/// cosmetic: a multi-valued relation or back-relation join produces one row per
+/// related record, so without DISTINCT a page is padded with duplicates of
+/// earlier base records while other base records are pushed past the LIMIT and
+/// never returned on any page at all.
+///
+/// The sort key SQLite derives from the deduplicated row is Go's contract as
+/// well (a forward multi-relation orders by the first related record, i.e. the
+/// first id of the stored relation array; a back-relation orders by the
+/// aggregated related value), so reproducing the exact DISTINCT shape is what
+/// keeps ASC/DESC, multi-key and cross-page order identical.
+///
+/// [`ListQuery`] renders the structural pieces (base projection, DISTINCT,
+/// resolver joins, raw ORDER BY) and numbers the filter values before the bound
+/// `LIMIT`/`OFFSET`, so every value still reaches SQLite as a parameter.
+fn list_statement(
+    collection: &Collection,
+    sort: &ClientSort,
+    filter: Option<Box<dyn Expression>>,
+    per_page: usize,
+    offset: usize,
+) -> ListQuery {
+    let mut query = ListQuery::new(collection.name.clone())
+        .with_distinct(!sort.joins.is_empty())
+        .joins(sort.dbx_joins())
+        .order_by_terms(sort.order_by.iter().cloned())
+        .limit(per_page)
+        .offset(offset);
+    if let Some(filter) = filter {
+        query = query.where_(filter);
+    }
+    query
 }
 
 /// Builds the `ORDER BY` clause for a client `?sort=` parameter.
@@ -2388,7 +2383,7 @@ fn client_sort(
         }
     }
     Ok(ClientSort {
-        order_by: parts.join(", "),
+        order_by: parts,
         joins,
         constraints,
     })
@@ -2399,11 +2394,11 @@ fn client_sort(
 /// Go leaves the search query without an `ORDER BY`, so a table scan returns
 /// rows in insertion (`_rowid_`) order. Views have no `_rowid_`; Go's view
 /// query also has no default order, so it is left to SQLite there as well.
-fn default_record_sort(collection: &Collection) -> String {
+fn default_record_sort(collection: &Collection) -> Vec<String> {
     if collection.is_view() {
-        String::new()
+        Vec::new()
     } else {
-        "\"_rowid_\" ASC".to_owned()
+        vec!["\"_rowid_\" ASC".to_owned()]
     }
 }
 
@@ -2499,9 +2494,11 @@ pub(crate) fn query_one(
 /// Each fragment already uses `ferrobase-filter`'s anonymous `?` placeholders;
 /// composing them through [`And`] rebases them into one `?1..?N` sequence while
 /// preserving rule-before-filter parameter order. `None` means no WHERE clause.
+/// The expression is rendered once here to validate it at the filter stage and
+/// then handed to [`ListQuery`], which renders the page and the count.
 fn combine_filter_clauses(
     clauses: Vec<RawExpr>,
-) -> Result<Option<SqlExpr>, ferrobase_dbx::DbxError> {
+) -> Result<Option<Box<dyn Expression>>, ferrobase_dbx::DbxError> {
     if clauses.is_empty() {
         return Ok(None);
     }
@@ -2509,7 +2506,9 @@ fn combine_filter_clauses(
         .into_iter()
         .map(|clause| Box::new(clause) as Box<dyn Expression>)
         .collect();
-    And::new(expressions).to_sql().map(Some)
+    let expression = And::new(expressions);
+    expression.to_sql()?;
+    Ok(Some(Box::new(expression)))
 }
 
 /// Build the point-read statement Go's `FindRecordById` issues:
@@ -2605,7 +2604,9 @@ mod t06a_query_tests {
 
         let expression = combine_filter_clauses(clauses)
             .expect("compose list filters")
-            .expect("a where clause");
+            .expect("a where clause")
+            .to_sql()
+            .expect("render filters");
 
         assert_eq!(
             expression.sql,
@@ -2623,7 +2624,23 @@ mod t06a_query_tests {
 
     #[test]
     fn no_filter_clauses_produce_no_where_clause() {
-        assert_eq!(combine_filter_clauses(Vec::new()).unwrap(), None);
+        assert!(combine_filter_clauses(Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_filter_keeps_the_raw_expression_error_text() {
+        let error = match combine_filter_clauses(vec![RawExpr::new(
+            "status = ? AND owner = ?",
+            vec![json!("active")],
+        )]) {
+            Err(error) => error,
+            Ok(_) => panic!("placeholder/param mismatch must be rejected"),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "raw expression has 2 `?` placeholders but 1 values"
+        );
     }
 
     #[test]
@@ -2711,11 +2728,87 @@ mod t06a_query_tests {
 
         assert_eq!(
             expression.sql,
-            r#"SELECT 1 FROM "posts" WHERE id = ?1 LIMIT 1"#
+            r#"SELECT 1 FROM "posts" WHERE "id" = ?1 LIMIT 1"#
         );
         assert_eq!(
             dbx_bind_values(&expression),
             vec![SqlValue::Text("rec1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn list_page_and_count_keep_the_resolver_joins_order_and_paging_bind_order() {
+        let collection = Collection::new_base("posts");
+        let sort = ClientSort {
+            order_by: vec![r#""posts_author"."name" ASC"#.to_owned()],
+            joins: vec![RelationJoin::new(
+                r#""authors""#,
+                "posts_author",
+                r#""posts_author"."id" = "posts"."author""#,
+            )],
+            constraints: Vec::new(),
+        };
+        let filter: Box<dyn Expression> =
+            Box::new(RawExpr::new("(status = ?)", vec![json!("active")]));
+
+        let query = list_statement(&collection, &sort, Some(filter), 30, 60);
+
+        let page = query.to_sql().expect("list page");
+        assert_eq!(
+            page.sql,
+            r#"SELECT DISTINCT "posts".* FROM "posts" LEFT JOIN "authors" AS "posts_author" ON "posts_author"."id" = "posts"."author" WHERE (status = ?1) ORDER BY "posts_author"."name" ASC LIMIT ?2 OFFSET ?3"#
+        );
+        assert_eq!(
+            dbx_bind_values(&page),
+            vec![
+                SqlValue::Text("active".to_owned()),
+                SqlValue::Integer(30),
+                SqlValue::Integer(60),
+            ]
+        );
+
+        let count = query.to_count_sql().expect("list count");
+        assert_eq!(
+            count.sql,
+            r#"SELECT COUNT(DISTINCT "posts".id) FROM "posts" LEFT JOIN "authors" AS "posts_author" ON "posts_author"."id" = "posts"."author" WHERE (status = ?1)"#
+        );
+        assert_eq!(
+            dbx_bind_values(&count),
+            vec![SqlValue::Text("active".to_owned())]
+        );
+    }
+
+    #[test]
+    fn list_without_joins_keeps_the_default_rowid_order() {
+        let collection = Collection::new_base("posts");
+        let sort = ClientSort {
+            order_by: default_record_sort(&collection),
+            joins: Vec::new(),
+            constraints: Vec::new(),
+        };
+
+        let query = list_statement(&collection, &sort, None, 30, 0);
+
+        assert_eq!(
+            query.to_sql().expect("list page").sql,
+            r#"SELECT "posts".* FROM "posts" ORDER BY "_rowid_" ASC LIMIT ?1 OFFSET ?2"#
+        );
+        assert_eq!(
+            query.to_count_sql().expect("list count").sql,
+            r#"SELECT COUNT(DISTINCT "posts".id) FROM "posts""#
+        );
+    }
+
+    #[test]
+    fn installer_cleanup_binds_the_installer_email_on_the_builtin_collection() {
+        let (sql, values) = installer_cleanup_statement().expect("installer cleanup");
+
+        assert_eq!(sql, r#"DELETE FROM "_superusers" WHERE "email" = ?1"#);
+        assert_eq!(
+            values,
+            vec![SqlValue::Text(
+                ferrobase_core::DEFAULT_INSTALLER_EMAIL.to_owned()
+            )]
         );
     }
 
@@ -2876,7 +2969,7 @@ mod t06a_query_tests {
     #[test]
     fn unique_probe_binds_the_value_and_the_excluded_id() {
         let expression = unique_value_count_statement(
-            r#""users""#,
+            "users",
             "email",
             &SqlValue::Text("a@example.com".to_owned()),
             Some("rec1"),
@@ -3078,8 +3171,9 @@ fn insert_statement(
 /// Builds the `UPDATE` through `dbx.Builder`.
 ///
 /// The no-op case (a partial update that only touches the primary key) cannot
-/// be expressed with `Builder::update`, which rejects empty params; it keeps a
-/// trusted structural skeleton with the id as a bound parameter.
+/// be expressed with `Builder::update`, which rejects empty params;
+/// [`Query::record_no_op_update`] owns that record-model skeleton with the id
+/// bound.
 fn update_statement(
     collection: &Collection,
     data: &Map<String, Value>,
@@ -3099,12 +3193,7 @@ fn update_statement(
         );
     }
     if fields.is_empty() {
-        return Query::new(format!(
-            "UPDATE {} SET id = id WHERE id = ?1",
-            dbx_quote_identifier(&collection.name)
-        ))
-        .bind(json!(id))
-        .to_sql();
+        return Query::record_no_op_update(&collection.name, json!(id)).to_sql();
     }
     SqliteBuilder::new()
         .update(
@@ -3113,6 +3202,28 @@ fn update_statement(
             Some(Box::new(HashExp::new(dbx_params([("id", json!(id))])))),
         )
         .to_sql()
+}
+
+/// Go's `pbSuperusersRecordSaveExec` installer placeholder cleanup.
+///
+/// This is the deliberate two-statement installer write: the record INSERT
+/// creates the first real superuser and, in the same write transaction, this
+/// DELETE removes the fixed installer placeholder row, so `_superusers` never
+/// exposes both accounts even transiently (`core/record_model_superusers.go`).
+/// Both statements must stay in one transaction; only the email is bound and
+/// `_superusers` is the fixed built-in collection name.
+fn installer_cleanup_statement() -> Result<(String, Vec<SqlValue>), ferrobase_dbx::DbxError> {
+    let statement = SqliteBuilder::new()
+        .delete(
+            SUPERUSERS_COLLECTION,
+            Some(Box::new(HashExp::new(dbx_params([(
+                "email",
+                json!(ferrobase_core::DEFAULT_INSTALLER_EMAIL),
+            )])))),
+        )
+        .to_sql()?;
+    let values = dbx_bind_values(&statement);
+    Ok((statement.sql, values))
 }
 
 /// Converts a field value into the exact SQLite representation Go writes.
@@ -3148,8 +3259,8 @@ pub(crate) fn json_to_sql(value: Value) -> SqlValue {
 
 /// `SELECT COUNT(*) ... WHERE <field> = ?[ AND id != ?]` unique probe.
 ///
-/// The table identifier and `COUNT(*)` skeleton are trusted text; the probed
-/// value and the excluded id are dbx bindings.
+/// `SelectQuery::to_count_sql` owns the table quoting and aggregate skeleton;
+/// the probed value and the excluded id are dbx bindings.
 fn unique_value_count_statement(
     table: &str,
     field: &str,
@@ -3163,13 +3274,10 @@ fn unique_value_count_statement(
     if let Some(id) = exclude_id {
         terms.push(Box::new(RawExpr::new("id != ?", vec![json!(id)])));
     }
-    let predicate = And::new(terms).to_sql()?;
-    Query::new(format!(
-        "SELECT COUNT(*) FROM {table} WHERE {}",
-        predicate.sql
-    ))
-    .bind_all(predicate.params)
-    .to_sql()
+    SelectQuery::new(&["*"])
+        .from_table(table.to_owned())
+        .where_(And::new(terms))
+        .to_count_sql()
 }
 
 async fn validate_storage_constraints(
@@ -3203,7 +3311,7 @@ async fn validate_storage_constraints(
         return Vec::new();
     }
 
-    let table = quote_identifier(&collection.name);
+    let table = collection.name.clone();
     // A unique index on a `geoPoint` column compares the canonical JSON text,
     // so the probe value must use the same representation as the stored rows.
     let geo_fields: std::collections::HashSet<String> = collection
@@ -3230,9 +3338,9 @@ async fn validate_storage_constraints(
                 } else {
                     json_to_sql(value.clone())
                 };
-                // `COUNT(*)` keeps its structural skeleton; the equality and
-                // optional `id !=` predicates are dbx expressions, so the
-                // probe value and the excluded id stay bound.
+                // The equality and optional `id !=` predicates are dbx
+                // expressions rendered into `SelectQuery::to_count_sql`, so
+                // the probe value and the excluded id stay bound.
                 let statement = unique_value_count_statement(
                     &table,
                     field,
@@ -4736,21 +4844,20 @@ fn relation_ids(value: Option<&Value>) -> Vec<String> {
 /// `SELECT id ... WHERE <back field matches parent> LIMIT 1000`.
 ///
 /// The back field can be a single text column or a JSON array depending on its
-/// `maxSelect`; Go uses `json_each` for multiple relations. The `json_each`
-/// subquery is not expressible in `SelectQuery`, so it enters through
-/// `RawExpr`; the parent id stays bound. Single-value relations use the
-/// equality `HashExp` so the column is quoted by the builder.
+/// `maxSelect`; Go uses `json_each` for multiple relations. The dbx
+/// [`json_each_exists`] expression owns that set-returning subquery with the
+/// parent id bound. Single-value relations use the equality `HashExp` so the
+/// column is quoted by the builder.
 fn back_relation_statement(
     back_collection: &Collection,
     back_field: &Field,
     parent_id: &str,
 ) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
-    let table = dbx_quote_identifier(&back_collection.name);
-    let column = dbx_quote_identifier(&back_field.name);
     let predicate: Box<dyn Expression> = if is_multi_field(back_field) {
-        Box::new(RawExpr::new(
-            format!("EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?)"),
-            vec![json!(parent_id)],
+        Box::new(json_each_exists(
+            &back_collection.name,
+            &back_field.name,
+            json!(parent_id),
         ))
     } else {
         Box::new(HashExp::new(dbx_params([(

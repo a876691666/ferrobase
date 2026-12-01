@@ -1,12 +1,24 @@
 use ferrobase_dbx::{
-    And, DbxError, Expression, HashExp, NewExp, Or, Params, between, exists, is_in, like, not,
-    not_between, not_exists, not_in, not_like, params, quote_identifier, quote_simple_column_name,
-    quote_simple_table_name,
+    And, DbxError, Expression, HashExp, NewExp, Or, Params, between, exists, is_in,
+    json_each_exists, like, not, not_between, not_exists, not_in, not_like, params,
+    quote_identifier, quote_simple_column_name, quote_simple_table_name,
 };
 use serde_json::{Value, json};
 
 fn p(pairs: &[(&str, Value)]) -> Params {
     params(pairs.iter().map(|(key, value)| (*key, value.clone())))
+}
+
+#[test]
+fn json_each_exists_binds_the_searched_value() {
+    let sql = json_each_exists("comments", "refs", json!("p1"))
+        .to_sql()
+        .expect("json_each expression");
+    assert_eq!(
+        sql.sql,
+        r#"EXISTS (SELECT 1 FROM json_each("comments"."refs") WHERE value = ?1)"#
+    );
+    assert_eq!(sql.params, vec![json!("p1")]);
 }
 
 #[test]
