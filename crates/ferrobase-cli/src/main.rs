@@ -528,13 +528,11 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
             tracing::info!(address = %local_addr, "Server started");
 
             // Expose the peer address so request logs can record `remoteIP`
-            // like PocketBase does.
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+            // like PocketBase does, plus the per-connection abort handle the
+            // realtime transport boundary needs (Go's unread-body RST).
+            axum::serve(listener, ferrobase_api::abort_aware_make_service(router))
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
         }
     }
 

@@ -14,6 +14,7 @@ pub mod batch;
 mod body_limit;
 mod cascade;
 pub mod collections;
+pub mod connection;
 pub mod email_api;
 pub mod error;
 pub mod files;
@@ -43,6 +44,7 @@ mod s3_mock;
 #[cfg(test)]
 mod s3_wire_test;
 
+pub use connection::{ConnectionAbort, abort_aware_make_service};
 pub use error::ApiError;
 pub use router::{router, router_with_request_log};
 
