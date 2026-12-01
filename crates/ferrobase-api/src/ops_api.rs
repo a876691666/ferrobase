@@ -366,13 +366,50 @@ pub(crate) async fn backup_item(
             // CSP, answers `Range` with a 206 (or a multipart body) and
             // `If-Modified-Since` with a 304.
             //
-            // Metadata is resolved first (a `stat`), so conditional/`HEAD`
-            // requests never read the archive; the body is opened only when
-            // bytes are actually going to be sent, and a local backup is then
-            // streamed from disk instead of being buffered.
-            let request_key = key.clone();
-            let stat_manager = Arc::clone(&manager);
-            let info =
+            // A remote (S3) `GET` whose byte offset is known up front is
+            // opened first: the ranged `GET Object` response carries both the
+            // bytes and the metadata (size/mtime), which is Go's single-`GET`
+            // shape. `HEAD`, conditional and suffix-range requests resolve
+            // metadata with a `stat` (no body read) and open the archive only
+            // when bytes are going to be sent; both backends then stream it.
+            let remote = manager.is_s3();
+            let stream_offset = if remote {
+                crate::files::remote_stream_offset(&request)
+            } else {
+                None
+            };
+            let mut preopened = None;
+            let info = if let Some(offset) = stream_offset {
+                let request_key = key.clone();
+                let open_manager = Arc::clone(&manager);
+                match tokio::task::spawn_blocking(move || {
+                    open_manager.open_range(&request_key, offset)
+                })
+                .await
+                {
+                    Ok(Ok(opened)) => {
+                        let info = opened.info.clone();
+                        preopened = Some(opened);
+                        info
+                    }
+                    Ok(Err(JobsError::BackupNotFound(_))) => {
+                        return ApiError::not_found().into_response();
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "download backup failed");
+                        return ApiError::bad_request(
+                            "Something went wrong while processing your request.",
+                        )
+                        .into_response();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "download backup task failed");
+                        return ApiError::internal("Failed to download backup.").into_response();
+                    }
+                }
+            } else {
+                let request_key = key.clone();
+                let stat_manager = Arc::clone(&manager);
                 match tokio::task::spawn_blocking(move || stat_manager.stat(&request_key)).await {
                     Ok(Ok(info)) => info,
                     Ok(Err(JobsError::BackupNotFound(_))) => {
@@ -394,7 +431,8 @@ pub(crate) async fn backup_item(
                         tracing::warn!(%error, "download backup task failed");
                         return ApiError::internal("Failed to download backup.").into_response();
                     }
-                };
+                }
+            };
 
             let name = key.rsplit('/').next().unwrap_or(key.as_str());
             let plan = crate::files::plan_content(
@@ -409,41 +447,61 @@ pub(crate) async fn backup_item(
                 },
             );
 
-            let source = if plan.needs_body() {
-                let request_key = key.clone();
-                let open_manager = Arc::clone(&manager);
-                match tokio::task::spawn_blocking(move || open_manager.open(&request_key)).await {
-                    Ok(Ok(opened)) => Some(match opened.body {
-                        ferrobase_jobs::backup::BackupBody::File(file) => {
-                            crate::files::ServedBody::File(file)
+            let body = if plan.needs_body() {
+                Some(if let Some(opened) = preopened.take() {
+                    served_backup_body(opened.body)
+                } else {
+                    // Open exactly at the negotiated range start so a remote
+                    // range download is one `Range: bytes=<start>-` GET.
+                    let offset = plan.stream_start().unwrap_or(0);
+                    let request_key = key.clone();
+                    let open_manager = Arc::clone(&manager);
+                    match tokio::task::spawn_blocking(move || {
+                        if remote {
+                            open_manager.open_range(&request_key, offset)
+                        } else {
+                            open_manager.open(&request_key)
                         }
-                        ferrobase_jobs::backup::BackupBody::Bytes(bytes) => {
-                            crate::files::ServedBody::Bytes(axum::body::Bytes::from(bytes))
+                    })
+                    .await
+                    {
+                        Ok(Ok(opened)) => served_backup_body(opened.body),
+                        Ok(Err(JobsError::BackupNotFound(_))) => {
+                            return ApiError::not_found().into_response();
                         }
-                    }),
-                    Ok(Err(JobsError::BackupNotFound(_))) => {
-                        return ApiError::not_found().into_response();
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "download backup failed");
+                            return ApiError::bad_request(
+                                "Something went wrong while processing your request.",
+                            )
+                            .into_response();
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "download backup task failed");
+                            return ApiError::internal("Failed to download backup.")
+                                .into_response();
+                        }
                     }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "download backup failed");
-                        return ApiError::bad_request(
-                            "Something went wrong while processing your request.",
-                        )
-                        .into_response();
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "download backup task failed");
-                        return ApiError::internal("Failed to download backup.").into_response();
-                    }
-                }
+                })
             } else {
                 None
             };
 
-            plan.finish(source)
+            plan.finish(body)
         }
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
+    }
+}
+
+/// Maps an opened backup body to the HTTP response body type.
+fn served_backup_body(body: ferrobase_jobs::backup::BackupBody) -> crate::files::ServedBody {
+    match body {
+        ferrobase_jobs::backup::BackupBody::File(file) => crate::files::ServedBody::File(file),
+        ferrobase_jobs::backup::BackupBody::Remote(body) => crate::files::ServedBody::Remote(body),
+        ferrobase_jobs::backup::BackupBody::Bytes(bytes) => {
+            crate::files::ServedBody::Bytes(axum::body::Bytes::from(bytes))
+        }
     }
 }
 

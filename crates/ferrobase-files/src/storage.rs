@@ -343,8 +343,9 @@ impl Storage {
     /// Whether files live in a remote object store (S3).
     ///
     /// A local `open` yields a seekable file handle without reading, whereas a
-    /// remote `open` falls back to buffering; handlers use this to resolve
-    /// metadata without opening a body they may not send.
+    /// remote `open` starts a streamed `GET Object`; handlers use this to
+    /// decide whether a metadata-only lookup (`HEAD`) comes first or whether
+    /// the body-carrying request can resolve the metadata itself.
     pub fn is_remote(&self) -> bool {
         self.store.is_remote()
     }
@@ -431,25 +432,38 @@ impl Storage {
 
     /// Opens a stored record file for streaming.
     ///
-    /// Unlike [`Storage::read`] this never buffers the body for local storage:
-    /// the returned [`StoredFileReader`] holds a seekable file handle, so a
-    /// download (and each `Range` slice`) is read straight from disk. Opening
-    /// does not read, so callers may open before negotiating conditional/range
-    /// responses; the body should only be consumed when bytes are actually
-    /// sent (`HEAD`/`304`/`412` stay body-free). Remote (S3) opens buffer, so
-    /// those responses should resolve via [`Storage::attributes`] first.
+    /// Unlike [`Storage::read`] this never buffers the body: local storage
+    /// returns a seekable file handle and S3 returns a ranged stream, so a
+    /// download (and each `Range` slice) uses bounded memory. Opening does not
+    /// transfer bytes for local storage; a remote open starts a `GET Object`
+    /// whose body should only be consumed when bytes are actually sent
+    /// (`HEAD`/`304`/`412` stay body-free by resolving metadata first).
     pub fn open(
         &self,
         collection_id: &str,
         record_id: &str,
         filename: &str,
     ) -> Result<StoredFileReader> {
-        let key = file_key(collection_id, record_id, filename)?;
-        self.open_key(&key, filename.to_string())
+        self.open_range(collection_id, record_id, filename, 0)
     }
 
-    fn open_key(&self, key: &str, name: String) -> Result<StoredFileReader> {
-        let reader = self.store.open(key)?;
+    /// [`Storage::open`] starting at a byte offset.
+    ///
+    /// For S3 this is a single `GET Object` with `Range: bytes=<offset>-`, so
+    /// a range download never pulls (or buffers) the leading bytes.
+    pub fn open_range(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        offset: u64,
+    ) -> Result<StoredFileReader> {
+        let key = file_key(collection_id, record_id, filename)?;
+        self.open_key_range(&key, filename.to_string(), offset)
+    }
+
+    fn open_key_range(&self, key: &str, name: String, offset: u64) -> Result<StoredFileReader> {
+        let reader = self.store.open_range(key, offset)?;
         Ok(StoredFileReader {
             name,
             content_type: reader.attributes.content_type,
@@ -617,29 +631,58 @@ impl Storage {
         size: &ThumbSize,
         options: &ThumbOptions,
     ) -> Result<Option<ThumbFileInfo>> {
+        self.ensure_thumb_with_source(collection_id, record_id, filename, size, options, None)
+    }
+
+    /// [`Storage::ensure_thumb`] with the original file's content type already
+    /// resolved by the caller.
+    ///
+    /// The download handler always looks the original up first (it needs the
+    /// attributes to decide whether the `thumb` query value is servable), so
+    /// passing that content type avoids a second `HEAD Object` on S3 while
+    /// preserving the same decisions.
+    pub fn ensure_thumb_with_source(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        size: &ThumbSize,
+        options: &ThumbOptions,
+        original_content_type: Option<&str>,
+    ) -> Result<Option<ThumbFileInfo>> {
         let original_key = file_key(collection_id, record_id, filename)?;
-        let original = self.store.attributes(&original_key)?;
-        if !mime::is_image_content_type(&original.content_type) {
+        let original_content_type = match original_content_type {
+            Some(content_type) => content_type.to_owned(),
+            None => self.store.attributes(&original_key)?.content_type,
+        };
+        if !mime::is_image_content_type(&original_content_type) {
             return Ok(None);
         }
 
         let key = thumb_key(collection_id, record_id, filename, size)?;
         let name = thumbs::thumb_filename(size, filename);
 
-        if self.store.exists(&key)? {
-            let attributes = self.store.attributes(&key)?;
-            return Ok(Some(ThumbFileInfo {
-                name,
-                key,
-                content_type: attributes.content_type,
-                size: attributes.size,
-                modified: attributes.modified,
-            }));
+        // One metadata lookup decides both existence and mtime. Go's
+        // `Exists` + reader attributes would be two calls; the attributes
+        // call carries the same information (and a missing object is just as
+        // conclusive).
+        match self.store.attributes(&key) {
+            Ok(attributes) => {
+                return Ok(Some(ThumbFileInfo {
+                    name,
+                    key,
+                    content_type: attributes.content_type,
+                    size: attributes.size,
+                    modified: attributes.modified,
+                }));
+            }
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(error),
         }
 
         let source = self.store.read(&original_key)?;
         let thumbnail =
-            thumbs::generate_thumbnail(&source.data, &original.content_type, size, options)?;
+            thumbs::generate_thumbnail(&source.data, &original_content_type, size, options)?;
         self.store.write(
             &key,
             &thumbnail.data,
@@ -700,9 +743,21 @@ impl Storage {
         filename: &str,
         size: &ThumbSize,
     ) -> Result<StoredFileReader> {
+        self.open_thumb_range(collection_id, record_id, filename, size, 0)
+    }
+
+    /// [`Storage::open_thumb`] starting at a byte offset.
+    pub fn open_thumb_range(
+        &self,
+        collection_id: &str,
+        record_id: &str,
+        filename: &str,
+        size: &ThumbSize,
+        offset: u64,
+    ) -> Result<StoredFileReader> {
         let key = thumb_key(collection_id, record_id, filename, size)?;
         let name = thumbs::thumb_filename(size, filename);
-        self.open_key(&key, name)
+        self.open_key_range(&key, name, offset)
     }
 
     /// Copies a stored object, preserving content type and metadata.

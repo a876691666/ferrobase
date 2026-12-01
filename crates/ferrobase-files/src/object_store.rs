@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -111,16 +111,18 @@ impl ObjectData {
 ///
 /// The local backend returns [`ObjectBody::File`]: a seekable handle that
 /// streams the bytes on demand, so serving a 50 MiB file never buffers it.
-/// Backends that cannot seek (currently the S3 store, which downloads through
-/// the buffered [`ObjectStore::read`] path) fall back to
-/// [`ObjectBody::Buffered`]; both variants implement [`Read`] + [`Seek`] so
-/// `http.ServeContent`-style range handling works uniformly.
+/// The S3 backend returns [`ObjectBody::Remote`]: a seekable body that pulls
+/// bounded chunks from a `GET Object` (a `Range` request when the caller
+/// opened at an offset) and issues a new ranged request if the body is seeked
+/// backwards. [`ObjectBody::Buffered`] remains for in-memory callers.
 #[derive(Debug)]
 pub enum ObjectBody {
     /// A real file on disk, seekable without reading it into memory.
     File(fs::File),
     /// An in-memory body used by backends without a seekable stream.
     Buffered(Cursor<Vec<u8>>),
+    /// A seekable body streamed from a remote object store (S3).
+    Remote(RemoteObject),
 }
 
 impl ObjectBody {
@@ -129,11 +131,18 @@ impl ObjectBody {
         matches!(self, ObjectBody::File(_))
     }
 
+    /// Returns `true` when the body is streamed (locally or remotely) instead
+    /// of being fully resident in memory.
+    pub fn is_streaming(&self) -> bool {
+        matches!(self, ObjectBody::File(_) | ObjectBody::Remote(_))
+    }
+
     /// Total number of bytes in the body.
     pub fn len(&self) -> u64 {
         match self {
             ObjectBody::File(file) => file.metadata().map(|metadata| metadata.len()).unwrap_or(0),
             ObjectBody::Buffered(cursor) => cursor.get_ref().len() as u64,
+            ObjectBody::Remote(remote) => remote.len(),
         }
     }
 
@@ -146,14 +155,14 @@ impl ObjectBody {
     pub fn into_file(self) -> Option<fs::File> {
         match self {
             ObjectBody::File(file) => Some(file),
-            ObjectBody::Buffered(_) => None,
+            ObjectBody::Buffered(_) | ObjectBody::Remote(_) => None,
         }
     }
 
     /// Consumes the body, returning the buffered bytes when it is not a file.
     pub fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
-            ObjectBody::File(_) => None,
+            ObjectBody::File(_) | ObjectBody::Remote(_) => None,
             ObjectBody::Buffered(cursor) => Some(cursor.into_inner()),
         }
     }
@@ -164,6 +173,7 @@ impl Read for ObjectBody {
         match self {
             ObjectBody::File(file) => file.read(buf),
             ObjectBody::Buffered(cursor) => cursor.read(buf),
+            ObjectBody::Remote(remote) => remote.read(buf),
         }
     }
 }
@@ -173,7 +183,182 @@ impl Seek for ObjectBody {
         match self {
             ObjectBody::File(file) => file.seek(position),
             ObjectBody::Buffered(cursor) => cursor.seek(position),
+            ObjectBody::Remote(remote) => remote.seek(position),
         }
+    }
+}
+
+/// Buffered number of chunks held ahead of the consumer of a remote body.
+const REMOTE_STREAM_BUFFER: usize = crate::s3::OBJECT_STREAM_BUFFER;
+
+/// A seekable object body streamed from S3.
+///
+/// The object is never buffered in memory: reads pull bounded chunks from a
+/// `GET Object` (with a `Range: bytes=<offset>-` header when the body was
+/// opened at an offset, see [`ObjectStore::open_range`]). Seeking discards the
+/// active stream; the next read starts a fresh ranged request at the new
+/// position, so backwards seeks re-fetch only the bytes they need. Dropping
+/// the body stops the transfer.
+pub struct RemoteObject {
+    client: Arc<S3Client>,
+    key: String,
+    size: u64,
+    position: u64,
+    stream: Option<RemoteStream>,
+    pending: Option<PendingChunk>,
+}
+
+struct RemoteStream {
+    receiver: tokio::sync::mpsc::Receiver<std::result::Result<Vec<u8>, S3Error>>,
+}
+
+struct PendingChunk {
+    data: Vec<u8>,
+    consumed: usize,
+}
+
+impl std::fmt::Debug for RemoteObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteObject")
+            .field("key", &self.key)
+            .field("size", &self.size)
+            .field("position", &self.position)
+            .field("streaming", &self.stream.is_some())
+            .finish()
+    }
+}
+
+impl RemoteObject {
+    fn new(
+        client: Arc<S3Client>,
+        key: String,
+        size: u64,
+        offset: u64,
+        receiver: tokio::sync::mpsc::Receiver<std::result::Result<Vec<u8>, S3Error>>,
+    ) -> Self {
+        RemoteObject {
+            client,
+            key,
+            size,
+            position: offset,
+            stream: Some(RemoteStream { receiver }),
+            pending: None,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// Starts a new `GET Object` stream at [`RemoteObject::position`].
+    fn start_stream(&mut self) -> std::io::Result<()> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(REMOTE_STREAM_BUFFER);
+        let client = Arc::clone(&self.client);
+        let key = self.key.clone();
+        let offset = self.position;
+        s3_runtime().spawn(async move {
+            match client.stream_object(&key, offset, &sender).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = sender
+                        .send(Err(S3Error::Transport(
+                            "the S3 object disappeared while it was being read".to_owned(),
+                        )))
+                        .await;
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error)).await;
+                }
+            }
+        });
+        self.stream = Some(RemoteStream { receiver });
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(pending) = self.pending.as_mut() {
+                let available = pending.data.len() - pending.consumed;
+                let take = available.min(buf.len());
+                buf[..take]
+                    .copy_from_slice(&pending.data[pending.consumed..pending.consumed + take]);
+                pending.consumed += take;
+                if pending.consumed == pending.data.len() {
+                    self.pending = None;
+                }
+                self.position += take as u64;
+                return Ok(take);
+            }
+            if self.position >= self.size {
+                return Ok(0);
+            }
+            if self.stream.is_none() {
+                self.start_stream()?;
+            }
+            let receiver = &mut self
+                .stream
+                .as_mut()
+                .expect("the remote stream was just started")
+                .receiver;
+            // `read` is only reached from blocking contexts (the API layer
+            // pumps bodies in `spawn_blocking`); `blocking_recv` keeps the
+            // consumer's thread parked instead of busy-spinning.
+            match receiver.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.pending = Some(PendingChunk {
+                        data: chunk,
+                        consumed: 0,
+                    });
+                }
+                Some(Err(error)) => {
+                    self.stream = None;
+                    return Err(std::io::Error::other(error.to_string()));
+                }
+                None => {
+                    self.stream = None;
+                    if self.position >= self.size {
+                        return Ok(0);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the remote object ended before the promised size",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match position {
+            std::io::SeekFrom::Start(offset) => i64::try_from(offset).unwrap_or(i64::MAX),
+            std::io::SeekFrom::Current(delta) => i64::try_from(self.position)
+                .unwrap_or(i64::MAX)
+                .saturating_add(delta),
+            std::io::SeekFrom::End(delta) => i64::try_from(self.size)
+                .unwrap_or(i64::MAX)
+                .saturating_add(delta),
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot seek before the start of the object",
+            ));
+        }
+        // Like Go's blob.Reader, seeking past the end clamps to EOF; the next
+        // read then returns 0 instead of issuing a doomed ranged request.
+        let target = u64::try_from(target).unwrap_or(u64::MAX).min(self.size);
+        if target != self.position {
+            self.stream = None;
+            self.pending = None;
+        }
+        self.position = target;
+        Ok(self.position)
     }
 }
 
@@ -235,14 +420,33 @@ pub trait ObjectStore: Send + Sync {
     ///
     /// Unlike [`ObjectStore::read`] this must not force the whole object into
     /// memory when the backend can stream it: [`LocalObjectStore`] returns a
-    /// real file handle, so a download of an arbitrarily large object uses
-    /// constant memory and range requests seek instead of slicing a buffer.
+    /// real file handle and [`S3ObjectStore`] returns a ranged stream, so a
+    /// download of an arbitrarily large object uses bounded memory and range
+    /// requests read only the requested slice.
     ///
-    /// The trait has no async variant; backends that need I/O to start the
-    /// transfer (S3) may return an [`ObjectBody::Buffered`] body, but callers
+    /// The trait has no async variant; the S3 backend starts its transfer on
+    /// the dedicated S3 runtime and hands back a streaming body. Callers
     /// should only call `open` when the bytes are actually going to be sent
     /// (never for `HEAD`, `304` or `412` responses).
     fn open(&self, key: &str) -> Result<ObjectReader>;
+
+    /// Opens the object for streaming starting at `offset`.
+    ///
+    /// This is [`ObjectStore::open`] with a byte offset: the local backend
+    /// seeks the file handle without reading, and the S3 backend issues a
+    /// single `GET Object` with `Range: bytes=<offset>-` so a `Range` download
+    /// transfers only the requested tail. The returned attributes always
+    /// describe the **whole** object (size, content type, metadata).
+    ///
+    /// The default implementation opens and seeks, which is exact for body
+    /// types that can seek without a transfer.
+    fn open_range(&self, key: &str, offset: u64) -> Result<ObjectReader> {
+        let mut reader = self.open(key)?;
+        if offset > 0 {
+            reader.body.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(reader)
+    }
 
     /// Atomically writes `data`, replacing any existing object.
     fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()>;
@@ -768,8 +972,14 @@ impl std::fmt::Debug for S3Config {
 /// - user metadata is escaped on write and unescaped on read exactly like
 ///   PocketBase's `s3blob` driver, so a bucket shared with PocketBase keeps its
 ///   `original-filename` metadata;
-/// - multipart uploads and server-side paging optimization are not implemented
-///   yet (see the crate docs for the remaining wiring).
+/// - `open`/`open_range` stream the object into a seekable body
+///   ([`ObjectBody::Remote`]) instead of buffering it: a download (or a
+///   `Range` slice) keeps a few hundred KiB resident and transfers only the
+///   bytes from the requested offset. `read` remains the buffered path for
+///   callers that genuinely need the whole object in memory (thumbnail
+///   decoding, restore pre-checks);
+/// - multipart uploads are sent with up to five concurrent `UploadPart`
+///   requests, like Go's `s3.Uploader`.
 #[derive(Debug)]
 pub struct S3ObjectStore {
     client: Arc<S3Client>,
@@ -928,16 +1138,43 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn open(&self, key: &str) -> Result<ObjectReader> {
-        // S3 bodies are streamed by the HTTP client, but the blocking
-        // `ObjectStore` abstraction has no way to hand that stream across the
-        // runtime boundary. Buffering here keeps the API contract (seekable
-        // reader) at the cost of O(size) memory for S3-served files; the local
-        // backend, which is the default, never does this.
-        let object = self.read(key)?;
-        Ok(ObjectReader {
-            body: ObjectBody::Buffered(Cursor::new(object.data)),
-            attributes: object.attributes,
-        })
+        self.open_range(key, 0)
+    }
+
+    fn open_range(&self, key: &str, offset: u64) -> Result<ObjectReader> {
+        name::validate_key(key)?;
+        let client = Arc::clone(&self.client);
+        let request_key = key.to_owned();
+        let (sender, receiver) = tokio::sync::mpsc::channel(REMOTE_STREAM_BUFFER);
+        let outcome =
+            Self::run(async move { client.stream_object(&request_key, offset, &sender).await });
+        match outcome {
+            Ok(Some(head)) => {
+                let size = u64::try_from(head.size.max(0)).unwrap_or(0);
+                Ok(ObjectReader {
+                    attributes: ObjectAttributes {
+                        content_type: effective_content_type(&head.content_type),
+                        key: key.to_owned(),
+                        size: head.size,
+                        modified: head.modified,
+                        metadata: head.metadata,
+                    },
+                    body: ObjectBody::Remote(RemoteObject::new(
+                        Arc::clone(&self.client),
+                        key.to_owned(),
+                        size,
+                        offset,
+                        receiver,
+                    )),
+                })
+            }
+            Ok(None) => Err(StorageError::NotFound(key.to_owned())),
+            Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
+            // A `416` (the offset is past the end) is reported as a backend
+            // error: the caller resolves the size with `attributes` first, so
+            // it can still answer Go's `416` envelope.
+            Err(error) => Err(backend_error(error)),
+        }
     }
 
     fn write(&self, key: &str, data: &[u8], options: &WriteOptions) -> Result<()> {

@@ -228,13 +228,18 @@ pub(crate) async fn serve(
     if let Some(size) = &thumb_size
         && let Some(original) = &original
         && mime::is_image_content_type(&original.content_type)
+        // The original's attributes were just fetched above: hand their
+        // content type over so the thumbnail path does not issue a second
+        // metadata request for the same object (Go's `Thumb` receives it from
+        // `FileField`).
         && let Ok(Some(info)) = storage
-            .ensure_thumb(
+            .ensure_thumb_with_source(
                 files_collection_id.clone(),
                 files_record_id.clone(),
                 filename.clone(),
                 *size,
                 Default::default(),
+                Some(original.content_type.clone()),
             )
             .await
     {
@@ -244,17 +249,22 @@ pub(crate) async fn serve(
     // Resolve the representation metadata before negotiating the response.
     //
     // Opening a *local* file is free (a handle, no read) and yields the
-    // metadata at the same time, so local requests open first. A remote body
-    // (S3) is buffered by `open`, so it is only opened when the request can
-    // never be answered without bytes: a plain unconditional `GET` keeps Go's
-    // single-`GET` wire behavior, while `HEAD`/conditionals/`Range` resolve a
-    // metadata-only lookup first (no body read for `HEAD`/`304`/`412`).
+    // metadata at the same time, so local requests open first. A remote (S3)
+    // body streams: opening it starts a `GET Object` and the response headers
+    // carry the metadata, which is exactly Go's single-`GET` shape for a
+    // download. A `Range` request whose start is known up front takes the same
+    // path (the response's `Content-Range` supplies the total size), so no
+    // extra `HEAD` is issued before the ranged GET. `HEAD` and range shapes
+    // that need the size first (suffix ranges, malformed headers) still
+    // resolve metadata with a `HEAD` and open a body only when bytes are going
+    // to be sent.
     let force_download = download_requested(&request);
-    let open_first = !storage.is_remote() || outright_plain_get(&request);
+    let remote = storage.is_remote();
+    let stream_offset = remote_stream_offset(&request);
     let mut preopened = None;
     let mut served = if let Some(info) = thumb_file {
         ServedMeta::from_thumb(info)
-    } else if open_first {
+    } else if !remote {
         match storage
             .open(
                 files_collection_id.clone(),
@@ -269,6 +279,39 @@ pub(crate) async fn serve(
                 meta
             }
             Err(_) => return ApiError::not_found().into_response(),
+        }
+    } else if let Some(offset) = stream_offset {
+        match storage
+            .open_range(
+                files_collection_id.clone(),
+                files_record_id.clone(),
+                filename.clone(),
+                offset,
+            )
+            .await
+        {
+            Ok(reader) => {
+                let meta = ServedMeta::from_reader(&reader);
+                preopened = Some(reader);
+                meta
+            }
+            Err(error) if error.is_not_found() => {
+                return ApiError::not_found().into_response();
+            }
+            // A `416` (the range start is past the end) or a transient
+            // backend failure: resolve the size with a metadata lookup so the
+            // plan still answers with Go's `416`/`500` shape.
+            Err(_) => match storage
+                .attributes(
+                    files_collection_id.clone(),
+                    files_record_id.clone(),
+                    filename.clone(),
+                )
+                .await
+            {
+                Ok(attributes) => ServedMeta::from_attributes(attributes),
+                Err(_) => return ApiError::not_found().into_response(),
+            },
         }
     } else {
         match storage
@@ -287,23 +330,40 @@ pub(crate) async fn serve(
     let mut plan = plan_content(&request, served.content(force_download));
 
     // `http.ServeContent` only touches the content after the conditional and
-    // range checks passed, so only now is the body opened. A pre-opened local
-    // handle is reused as-is: a full GET streams it and a `Range` seeks
-    // straight to the slice. `HEAD`/`304`/`412`/`416` never get here.
+    // range checks passed, so only now is the body opened. A pre-opened body
+    // is reused as-is: a full GET streams it and a `Range` is already
+    // positioned at the negotiated start. `HEAD`/`304`/`412`/`416` never get
+    // here.
     let source = if plan.needs_body() {
         if let Some(reader) = preopened.take() {
             Some(ServedBody::from(reader.body))
         } else {
+            // Open exactly at the negotiated range start: for S3 that is a
+            // single `Range: bytes=<start>-` GET instead of a full download.
+            let mut offset = plan.stream_start().unwrap_or(0);
             let thumb_reader = if served.thumb {
-                storage
-                    .open_thumb(
-                        files_collection_id.clone(),
-                        files_record_id.clone(),
-                        filename.clone(),
-                        thumb_size.expect("a thumb representation implies a thumb size"),
-                    )
-                    .await
-                    .ok()
+                if remote {
+                    storage
+                        .open_thumb_range(
+                            files_collection_id.clone(),
+                            files_record_id.clone(),
+                            filename.clone(),
+                            thumb_size.expect("a thumb representation implies a thumb size"),
+                            offset,
+                        )
+                        .await
+                        .ok()
+                } else {
+                    storage
+                        .open_thumb(
+                            files_collection_id.clone(),
+                            files_record_id.clone(),
+                            filename.clone(),
+                            thumb_size.expect("a thumb representation implies a thumb size"),
+                        )
+                        .await
+                        .ok()
+                }
             } else {
                 None
             };
@@ -329,15 +389,27 @@ pub(crate) async fn serve(
                         };
                         served = ServedMeta::from_attributes(attributes);
                         plan = plan_content(&request, served.content(force_download));
+                        offset = plan.stream_start().unwrap_or(0);
                     }
-                    match storage
-                        .open(
-                            files_collection_id.clone(),
-                            files_record_id.clone(),
-                            filename.clone(),
-                        )
-                        .await
-                    {
+                    let opened = if remote {
+                        storage
+                            .open_range(
+                                files_collection_id.clone(),
+                                files_record_id.clone(),
+                                filename.clone(),
+                                offset,
+                            )
+                            .await
+                    } else {
+                        storage
+                            .open(
+                                files_collection_id.clone(),
+                                files_record_id.clone(),
+                                filename.clone(),
+                            )
+                            .await
+                    };
+                    match opened {
                         Ok(reader) => reader,
                         Err(_) => return ApiError::not_found().into_response(),
                     }
@@ -360,20 +432,45 @@ pub(crate) async fn serve(
     response
 }
 
-/// Whether a request is an unconditional `GET` without `Range` headers: the
-/// only shape that can never be answered from metadata alone.
-fn outright_plain_get(request: &Request) -> bool {
-    request.method() == Method::GET
-        && ![
-            header::RANGE,
-            header::IF_RANGE,
-            header::IF_MATCH,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-            header::IF_UNMODIFIED_SINCE,
-        ]
-        .iter()
-        .any(|name| request.headers().contains_key(name))
+/// The offset a remote `GET` can start streaming from without a metadata
+/// lookup first.
+///
+/// `None` means the response cannot be fetched before its size is known: a
+/// `HEAD` request, a suffix range (`bytes=-500`) or a malformed `Range` header
+/// (which still has to produce Go's `416`). Every other `GET` — including
+/// multi-range requests, opened at the first range's start — can be answered
+/// by one `GET Object` whose response headers carry the metadata.
+pub(crate) fn remote_stream_offset(request: &Request) -> Option<u64> {
+    if request.method() != Method::GET {
+        return None;
+    }
+    let Some(value) = header_str(request.headers(), header::RANGE) else {
+        return Some(0);
+    };
+    if value.is_empty() {
+        return Some(0);
+    }
+    let ranges = value.strip_prefix("bytes=")?;
+    let mut first_start: Option<u64> = None;
+    for part in ranges.split(',') {
+        let part = trim_ows(part);
+        if part.is_empty() {
+            continue;
+        }
+        let (start, end) = part.split_once('-')?;
+        let start = trim_ows(start);
+        let end = trim_ows(end);
+        if start.is_empty() {
+            // `<suffix-length>`: the start depends on the object size.
+            return None;
+        }
+        let start: u64 = start.parse().ok()?;
+        if !end.is_empty() && end.parse::<u64>().is_err() {
+            return None;
+        }
+        first_start = Some(first_start.map_or(start, |current: u64| current.min(start)));
+    }
+    first_start.or(Some(0))
 }
 
 /// The representation chosen for a download (original file or thumbnail).
@@ -449,13 +546,16 @@ pub(crate) struct ServedContent {
 
 /// The body of a served representation.
 ///
-/// `File` is the streaming path used by local storage: the response body is
-/// pumped from disk in bounded chunks, so a 50 MiB download never allocates
-/// 50 MiB. `Bytes` is the fallback for in-memory sources (the S3 object store
-/// and the static/backup handlers that already have bytes).
+/// `File` and `Remote` are the streaming paths: the response body is pumped in
+/// bounded chunks (from disk, or from a ranged S3 `GET`), so a 50 MiB download
+/// never allocates 50 MiB. `Bytes` is the fallback for in-memory sources (the
+/// static/backup handlers that already have bytes, and buffered object
+/// stores).
 pub(crate) enum ServedBody {
     /// A seekable local file streamed in 64 KiB chunks.
     File(std::fs::File),
+    /// A seekable streamed remote object (S3).
+    Remote(ferrobase_files::ObjectBody),
     /// An in-memory body.
     Bytes(Bytes),
 }
@@ -464,6 +564,7 @@ impl From<ferrobase_files::ObjectBody> for ServedBody {
     fn from(body: ferrobase_files::ObjectBody) -> Self {
         match body {
             ferrobase_files::ObjectBody::File(file) => ServedBody::File(file),
+            remote @ ferrobase_files::ObjectBody::Remote(_) => ServedBody::Remote(remote),
             ferrobase_files::ObjectBody::Buffered(cursor) => {
                 ServedBody::Bytes(Bytes::from(cursor.into_inner()))
             }
@@ -484,17 +585,20 @@ enum FileSegment {
 /// Size of the chunk the streaming reader copies out of the file per read.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Streams `segments` from `file` as an axum body.
+/// Streams `segments` from `source` as an axum body.
 ///
 /// The reads happen on a dedicated blocking task, so the async runtime is never
 /// blocked and the handler's future stays small. At most
 /// [`STREAM_CHUNK_BYTES`] plus the channel capacity is resident per response,
 /// independent of the file size. Dropping the response (client disconnect)
 /// closes the channel, which makes the blocking task exit at its next send.
-fn file_segments_body(file: std::fs::File, segments: Vec<FileSegment>) -> Body {
+fn segments_body<S>(source: S, segments: Vec<FileSegment>) -> Body
+where
+    S: std::io::Read + std::io::Seek + Send + 'static,
+{
     let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
     tokio::task::spawn_blocking(move || {
-        let mut file = file;
+        let mut file = source;
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
         for segment in segments {
             match segment {
@@ -545,9 +649,8 @@ fn file_segments_body(file: std::fs::File, segments: Vec<FileSegment>) -> Body {
     Body::from_stream(stream)
 }
 
-fn seek_to(file: &mut std::fs::File, offset: u64) -> std::io::Result<()> {
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(offset)).map(|_| ())
+fn seek_to<S: std::io::Seek>(source: &mut S, offset: u64) -> std::io::Result<()> {
+    source.seek(std::io::SeekFrom::Start(offset)).map(|_| ())
 }
 
 /// How the (already negotiated) response body must be produced.
@@ -583,6 +686,19 @@ impl ContentPlan {
     /// `416`).
     pub(crate) fn needs_body(&self) -> bool {
         self.body.is_some()
+    }
+
+    /// The object offset the negotiated body starts at, when it needs bytes.
+    ///
+    /// Used to open a remote body with a single ranged `GET` positioned at the
+    /// first byte that will be sent (`0` for a full response, the first
+    /// range's start for a `206`).
+    pub(crate) fn stream_start(&self) -> Option<u64> {
+        match self.body.as_ref()? {
+            BodySpec::Full { .. } => Some(0),
+            BodySpec::Range(range) => Some(range.start),
+            BodySpec::Multipart { ranges, .. } => ranges.iter().map(|range| range.start).min(),
+        }
     }
 
     /// Attaches the negotiated body. `source` must be `None` exactly when
@@ -642,29 +758,64 @@ impl ContentPlan {
                     size,
                     content_type,
                 },
-            ) => {
-                let mut segments = Vec::with_capacity(ranges.len() * 2 + 1);
-                for (index, range) in ranges.iter().enumerate() {
-                    segments.push(FileSegment::Bytes(Bytes::from(multipart_part_framing(
-                        &boundary,
-                        index,
-                        *range,
-                        size,
-                        &content_type,
-                    ))));
-                    segments.push(FileSegment::File {
-                        start: range.start,
-                        length: range.length,
-                    });
-                }
-                segments.push(FileSegment::Bytes(Bytes::from(multipart_trailer(
-                    &boundary,
-                ))));
-                file_body(file, segments)
-            }
+            ) => file_body(
+                file,
+                multipart_segments(&boundary, &ranges, size, &content_type),
+            ),
+            (ServedBody::Remote(body), BodySpec::Full { size }) => segments_body(
+                body,
+                vec![FileSegment::File {
+                    start: 0,
+                    length: size,
+                }],
+            ),
+            (ServedBody::Remote(body), BodySpec::Range(range)) => segments_body(
+                body,
+                vec![FileSegment::File {
+                    start: range.start,
+                    length: range.length,
+                }],
+            ),
+            (
+                ServedBody::Remote(body),
+                BodySpec::Multipart {
+                    boundary,
+                    ranges,
+                    size,
+                    content_type,
+                },
+            ) => segments_body(
+                body,
+                multipart_segments(&boundary, &ranges, size, &content_type),
+            ),
         };
         response
     }
+}
+
+/// The body segments of a `multipart/byteranges` response.
+fn multipart_segments(
+    boundary: &str,
+    ranges: &[ByteRange],
+    size: u64,
+    content_type: &str,
+) -> Vec<FileSegment> {
+    let mut segments = Vec::with_capacity(ranges.len() * 2 + 1);
+    for (index, range) in ranges.iter().enumerate() {
+        segments.push(FileSegment::Bytes(Bytes::from(multipart_part_framing(
+            boundary,
+            index,
+            *range,
+            size,
+            content_type,
+        ))));
+        segments.push(FileSegment::File {
+            start: range.start,
+            length: range.length,
+        });
+    }
+    segments.push(FileSegment::Bytes(Bytes::from(multipart_trailer(boundary))));
+    segments
 }
 
 /// Body size above which a file response is streamed from a blocking task.
@@ -681,7 +832,7 @@ fn file_body(mut file: std::fs::File, segments: Vec<FileSegment>) -> Body {
     if let Some(bytes) = inline_file_body(&mut file, &segments) {
         return Body::from(bytes);
     }
-    file_segments_body(file, segments)
+    segments_body(file, segments)
 }
 
 /// Reads all `segments` into memory when their combined size is at most

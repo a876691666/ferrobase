@@ -99,9 +99,9 @@ impl AsyncStorage {
     /// Async [`Storage::open`].
     ///
     /// Opens a seekable body without buffering it. Local storage opens are
-    /// free (a file handle plus `stat`), so an unconditional request may open
-    /// first; for the buffering remote (S3) backend, metadata-only requests
-    /// (`HEAD`/`304`/`412`) must use [`AsyncStorage::attributes`] instead.
+    /// free (a file handle plus `stat`); the S3 backend starts a streamed
+    /// `GET Object`, so metadata-only requests (`HEAD`/`304`/`412`) should use
+    /// [`AsyncStorage::attributes`] instead.
     pub async fn open(
         &self,
         collection_id: String,
@@ -109,6 +109,18 @@ impl AsyncStorage {
         filename: String,
     ) -> Result<StoredFileReader> {
         self.run(move |storage| storage.open(&collection_id, &record_id, &filename))
+            .await
+    }
+
+    /// Async [`Storage::open_range`].
+    pub async fn open_range(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+        offset: u64,
+    ) -> Result<StoredFileReader> {
+        self.run(move |storage| storage.open_range(&collection_id, &record_id, &filename, offset))
             .await
     }
 
@@ -202,6 +214,29 @@ impl AsyncStorage {
         .await
     }
 
+    /// Async [`Storage::ensure_thumb_with_source`].
+    pub async fn ensure_thumb_with_source(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+        size: ThumbSize,
+        options: ThumbOptions,
+        original_content_type: Option<String>,
+    ) -> Result<Option<ThumbFileInfo>> {
+        self.run(move |storage| {
+            storage.ensure_thumb_with_source(
+                &collection_id,
+                &record_id,
+                &filename,
+                &size,
+                &options,
+                original_content_type.as_deref(),
+            )
+        })
+        .await
+    }
+
     /// Async [`Storage::read_thumb`].
     pub async fn read_thumb(
         &self,
@@ -224,6 +259,21 @@ impl AsyncStorage {
     ) -> Result<StoredFileReader> {
         self.run(move |storage| storage.open_thumb(&collection_id, &record_id, &filename, &size))
             .await
+    }
+
+    /// Async [`Storage::open_thumb_range`].
+    pub async fn open_thumb_range(
+        &self,
+        collection_id: String,
+        record_id: String,
+        filename: String,
+        size: ThumbSize,
+        offset: u64,
+    ) -> Result<StoredFileReader> {
+        self.run(move |storage| {
+            storage.open_thumb_range(&collection_id, &record_id, &filename, &size, offset)
+        })
+        .await
     }
 
     /// Async [`Storage::copy`].
