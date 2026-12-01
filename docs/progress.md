@@ -2,6 +2,49 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — API-level `RoutePlugin` route/OnServe extension trait
+
+- **Landed on master `2221f4d`:** `ferrobase_api::server::RoutePlugin`
+  (`Send + Sync + 'static`) with `name() -> &str`,
+  `routes() -> Vec<RouteSpec>` (default empty) and
+  `on_serve(&self, &mut ServeEvent<'_>) -> Result<(), ApiError>` (default
+  `Ok`).
+- **Builder wiring:** `ServerBuilder::route_plugin(plugin)` installs `routes()`
+  immediately through the existing `route_specs` path and appends `on_serve` to
+  the same startup pipeline (after bind, before freeze, registration order);
+  the plugin is moved into the hook. Routes and `on_serve` use the same
+  validation, global middleware and manifest as host registrations.
+- **Test:** `route_plugin_installs_routes_and_runs_on_serve` in
+  `crates/ferrobase-api/tests/route_plugin.rs` — the pre-bind `/plugin/ping`
+  route returns `pong`; `OnServe` asserts a bound local address, registers
+  `/plugin/on-serve`, and both return `200`. Re-run directly in this worktree:
+  `cargo test -p ferrobase-api --test route_plugin` → **1 passed, 0 failed**
+  (0 ignored).
+- **Scope — API-level and compile-time:** this is not Go's dynamic plugin ABI
+  and not JavaScript. `ferrobase_core::Plugin` remains registration-only
+  (`name`/`register`); a plugin may implement both (core state with `Plugin`,
+  HTTP surface with `RoutePlugin`). Do not claim dynamic plugin loading or core
+  `Plugin::routes`. The axum-free `ferrobase-plugin-api` `RouteSpec` design was
+  not adopted; the trait uses the host `RouteSpec` in `ferrobase-api`.
+- **Evidence:** workspace **2,056 passed / 0 failed / 9 ignored** at `2221f4d`;
+  curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
+  `efa77ed`'s 2,055 is the one above.
+- **P0.2 archives:** the `r5g` four-target set is **4/4 PASS at `efa77ed`**;
+  current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
+  `x86_64-unknown-linux-gnu` in a Linux x64 container, both `/api/health` and
+  `/_/` `200`). A rebuild after `2221f4d` is **pending**; no newer build is
+  claimed.
+- **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002/RFC 0004 (plus
+  RFC 0003's evidence line), `release-archives` and the website `rust-routing`,
+  `use-as-framework` and `rust-overview` pages now describe the API-level trait,
+  its boundary and the current remaining list.
+- **Remaining (current list):** **full** `html/template` contextual analysis
+  (CSS contexts, nuanced URL normalization), a generic write pipeline beyond
+  `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a
+  transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor
+  certification, P0.4 72-hour soak and the manual P0.2 upload.
+
 ## 2026-12-02 — HTML attribute and script context escaping landed
 
 - **Landed on master `efa77ed`:** `TemplateKind::Html` now tracks a minimal HTML
@@ -44,13 +87,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `release-archives` and the website `rust-templates`,
   `rust-sending-emails` and `rust-overview` pages now describe the precise
   text/attribute/event/script/style/URL semantics and the remaining limits.
-- **Remaining (current list):** plugin `Plugin::routes`/`Plugin::on_serve` trait
-  ABI (host `RouteSpec` landed), **full** `html/template` contextual analysis
-  (CSS contexts, nuanced URL normalization), a generic write pipeline beyond
-  `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch
-  handle, caller-supplied TLS configuration, P0.3 real vendor certification,
-  P0.4 72-hour soak and the manual P0.2 upload. Do not claim full contextual
-  parity.
+- **Remaining (then-current list, superseded by the entry above):** plugin
+  `Plugin::routes`/`Plugin::on_serve` trait ABI (host `RouteSpec` landed),
+  **full** `html/template` contextual analysis (CSS contexts, nuanced URL
+  normalization), a generic write pipeline beyond `_logs`, plugin-ABI
+  `Record`/`RecordService` re-export plus a transaction/batch handle,
+  caller-supplied TLS configuration, P0.3 real vendor certification, P0.4
+  72-hour soak and the manual P0.2 upload. Do not claim full contextual parity.
 
 ## 2026-12-02 — declarative host `RouteSpec` for embedders
 

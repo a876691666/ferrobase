@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs13` (from `master` `efa77ed`)
+**HEAD at this pass:** `feat/docs14` (from `master` `2221f4d`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are 4/4 PASS at `dd2b313` (P0.2) and a
-rebuild after `efa77ed` is pending, the
+work is mostly done: release archives are 4/4 PASS at `efa77ed` (P0.2) and a
+rebuild after `2221f4d` is pending, the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -14,7 +14,9 @@ JS-migration path is **decided, not open**: no runner, new projects only
 
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
 lifecycle (plain HTTP and HTTPS), the expanded route/request API, the
-declarative host `RouteSpec`, the public
+declarative host `RouteSpec`, the API-level compile-time `RoutePlugin` trait
+(`routes()` + `on_serve()`, installed with `ServerBuilder::route_plugin`; core
+`Plugin` stays registration-only), the public
 record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
@@ -22,12 +24,11 @@ mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, basic HTML contextual escaping, startup migrations, delete/truncate
 semantics and the record-pipeline model hooks (`OnModel*`, covering records,
 collection writes and `_logs` request-activity rows). It is
-**not finished**: the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI
-(host `RouteSpec` landed), **full** `html/template` contextual analysis (CSS
+**not finished**: **full** `html/template` contextual analysis (CSS
 contexts, nuanced URL normalization), a generic write pipeline beyond `_logs`,
 the plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch
 handle, caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2
-upload remain. Event-hook
+upload remain. OnServe callbacks run in registration order. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -56,16 +57,17 @@ the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
 commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
 commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
 `122f1f8` passed **2,052 / 0 / 9**, the declarative host `RouteSpec` commit
-`dd2b313` passed **2,053 / 0 / 9**, and the HTML attribute/script context
-commit `efa77ed` passes **2,055 / 0 / 9** with the oracle at **537/537
+`dd2b313` passed **2,053 / 0 / 9**, the HTML attribute/script context commit
+`efa77ed` passed **2,055 / 0 / 9**, and the API-level `RoutePlugin` commit
+`2221f4d` passes **2,056 / 0 / 9** with the oracle at **537/537
 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `efa77ed` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `2221f4d` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,055 passing / 0 failed / 9 ignored** at `efa77ed`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053 |
+| Workspace tests | **2,056 passing / 0 failed / 9 ignored** at `2221f4d` (adds `route_plugin_installs_routes_and_runs_on_serve`); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -95,10 +97,11 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **4/4 PASS at `dd2b313`** — four targets packaged, checksummed and
-verified after the declarative host `RouteSpec`. That set predates `efa77ed`;
-a rebuild after the HTML attribute/script context commit is **pending**, and no
-newer build is claimed. GitHub release upload remains the only manual sub-item
+**Status:** **4/4 PASS at `efa77ed`** — four targets packaged, checksummed and
+verified after the HTML attribute/script context escaping (`r5g`). That set
+predates `2221f4d`; a rebuild after the API-level `RoutePlugin` commit is
+**pending**, and no newer build is claimed. GitHub release upload remains the
+only manual sub-item
 
 **Owner:** release
 
@@ -275,10 +278,14 @@ is tracked work, not a product boundary:
   `RouteSpec` (`get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)` with
   `with_auth`/`named`/`body_limit`, installed by `route_spec`/`route_specs`
   into the same table, validation, layers and manifest; test
-  `route_spec_installs_handler_auth_and_manifest_name`). Remaining: the plugin
-  `Plugin::routes`/`Plugin::on_serve` **trait** ABI (OnServe callbacks still
-  run in registration order) and a caller-supplied TLS configuration (mTLS,
-  custom certificate sources).
+  `route_spec_installs_handler_auth_and_manifest_name`), and the **API-level**
+  `RoutePlugin` trait (`ferrobase_api::server::RoutePlugin` with
+  `name`/`routes`/`on_serve`; `ServerBuilder::route_plugin` installs routes
+  through `route_specs` and appends `on_serve` after bind, before freeze; test
+  `route_plugin_installs_routes_and_runs_on_serve`). Core
+  `ferrobase_core::Plugin` stays registration-only by design; a plugin may
+  implement both. Remaining: a caller-supplied TLS configuration (mTLS,
+  custom certificate sources). OnServe callbacks run in registration order.
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
@@ -296,10 +303,8 @@ is tracked work, not a product boundary:
 - **Not landed anywhere:** a generic write pipeline for arbitrary tables
   beyond `_logs` (the `OnModel*` slots cover records, collection writes and
   `_logs` request-activity rows), the plugin-ABI `Record`/`RecordService`
-  re-export plus a transaction/batch handle, and the plugin
-  `Plugin::routes`/`Plugin::on_serve` trait ABI (the host `RouteSpec` landed).
-  Caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2 upload also
-  remain.
+  re-export plus a transaction/batch handle. Caller-supplied TLS
+  configuration, P0.3, P0.4 and the manual P0.2 upload also remain.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
@@ -309,8 +314,9 @@ staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
 the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
 the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
-ignored**; the HTML attribute/script context commit `efa77ed` passes **2,055 /
-0 / 9 ignored**, with the curated oracle at **537/537 exact**.
+ignored**; the HTML attribute/script context commit `efa77ed` passed **2,055 /
+0 / 9 ignored**, and the API-level `RoutePlugin` commit `2221f4d` passes
+**2,056 / 0 / 9 ignored**, with the curated oracle at **537/537 exact**.
 
 ---
 

@@ -2,7 +2,8 @@
 
 > **2026-12-02 update:** the four-target set is **4/4 PASS at `efa77ed`** in
 > `/tmp/fb-release-r5g`, built after the HTML attribute/script context
-> escaping. The matrix below documents
+> escaping. A rebuild after `2221f4d` (the API-level `RoutePlugin` commit) is
+> **pending**; no newer build is claimed. The matrix below documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.
 

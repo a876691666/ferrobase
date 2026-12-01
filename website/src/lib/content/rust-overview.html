@@ -46,6 +46,25 @@ later use. Capture
 the handles you need while registering (<code>app.db().clone()</code>,
 <code>app.settings()</code>, an <code>Arc&lt;Vec&lt;Collection&gt;&gt;</code>
 snapshot) and move those into closures instead.</p>
+<h2 id="route-plugin">HTTP extension: RoutePlugin</h2>
+<p>Core <code>Plugin</code> is registration-only. HTTP routes and an
+<code>OnServe</code> hook come from the API-level
+<code>ferrobase_api::server::RoutePlugin</code> trait, installed with
+<code>ServerBuilder::route_plugin</code>:</p>
+<pre><code>pub trait RoutePlugin: Send + Sync + 'static {
+    fn name(&amp;self) -&gt; &amp;str;
+    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; { Vec::new() }
+    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt; { Ok(()) }
+}</code></pre>
+<p><code>routes()</code> is installed through the same <code>route_specs</code>
+path as host routes (same validation, global middleware and manifest);
+<code>on_serve()</code> is appended to the startup pipeline after bind and
+before freeze, in registration order, and the plugin is moved into the hook. A
+plugin may implement both traits: core state with <code>Plugin</code>, HTTP
+surface with <code>RoutePlugin</code>. This is compile-time Rust — not Go's
+dynamic plugin ABI and not JavaScript. See
+<a href="/ferrobase/docs/rust-routing/">Routing</a> for the lifecycle and test
+evidence.</p>
 <h2 id="lifecycle">Lifecycle and bootstrap order</h2>
 <p><code>App::bootstrap</code> is the only place plugins run, in a fixed order:</p>
 <ol>
@@ -123,7 +142,7 @@ Ferrobase equivalent.</p>
 <tr><td>Logging</td><td><code>tracing</code> plus the logs database, see <a href="/ferrobase/docs/rust-logging/">Logging</a></td></tr>
 <tr><td>Testing</td><td>Tests against a bootstrapped <code>App</code>, see <a href="/ferrobase/docs/rust-testing/">Testing</a></td></tr>
 <tr><td>Miscellaneous</td><td>Settings, expiring store, backups, see <a href="/ferrobase/docs/rust-miscellaneous/">Miscellaneous</a></td></tr>
-<tr><td>Routing / middleware</td><td>Host API implemented: <code>ServerBuilder</code> lifecycle (bind → OnServe → freeze → accept → terminate), <code>ServeEvent</code>, <code>RouteTable</code>, the declarative host <code>RouteSpec</code> (<code>route_spec</code>/<code>route_specs</code> into the same table, validation, layers and manifest), <code>RouteContext</code>, <code>Response</code>; the HTTPS CLI path adopts <code>prepare_with_listener</code> so OnServe runs there (TLS/ACME termination stays in the CLI); the plugin <code>Plugin::routes</code>/<code>Plugin::on_serve</code> trait ABI and a caller-supplied TLS configuration remain (RFC 0002); see <a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
+<tr><td>Routing / middleware</td><td>Host API implemented: <code>ServerBuilder</code> lifecycle (bind → OnServe → freeze → accept → terminate), <code>ServeEvent</code>, <code>RouteTable</code>, the declarative host <code>RouteSpec</code> (<code>route_spec</code>/<code>route_specs</code> into the same table, validation, layers and manifest), <code>RouteContext</code>, <code>Response</code>; the HTTPS CLI path adopts <code>prepare_with_listener</code> so OnServe runs there (TLS/ACME termination stays in the CLI); the API-level compile-time <code>RoutePlugin</code> trait contributes <code>routes()</code> through the same path and <code>on_serve()</code> to the startup pipeline, while core <code>Plugin</code> stays registration-only; a caller-supplied TLS configuration remains (RFC 0002); see <a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
 <tr><td>Rendering templates</td><td>Implemented for mail: a Rust <code>text/template</code> subset renders the fixed layout with byte-identical fixtures; <code>TemplateKind::Html</code> adds basic HTML contextual escaping (text/attribute values HTML-escaped, <code>on*</code>/<code>&lt;script&gt;</code> JS-escaped, <code>&lt;style&gt;</code> HTML-escaped, URL attributes reject <code>javascript:</code>/<code>vbscript:</code>); <strong>full</strong> contextual analysis (CSS contexts, nuanced URL normalization) is not implemented; per-collection bodies stay placeholder substitution and there is no general <code>App::render</code> (RFC 0004); see <a href="/ferrobase/docs/rust-templates/">Templates</a></td></tr>
 <tr><td>Console commands</td><td>N/A — not a PocketBase contract: v0.42.3 exposes no <code>OnConsole</code>/CLI-command extension point; the fixed clap CLI covers the supported commands and no dynamic registry exists; see <a href="/ferrobase/docs/rust-console/">Console commands</a></td></tr>
 <tr><td>Record operations / Record proxy</td><td>Implemented for embedders: <code>ferrobase_record::Record</code>, <code>RecordProxy</code>/<code>ProxyRecord</code> and the derive macro, public <code>RecordService</code> find/save/delete, staged file uploads in <code>save</code> (create/update through the shared multipart pipeline; metadata-only files <code>400</code>) and record hooks fired for HTTP + the service (ABI v3), plus the five request-level <code>OnRecord*Request</code> hooks on the HTTP path; the plugin-ABI re-export and a transaction handle remain (RFC 0003). See <a href="/ferrobase/docs/rust-record-operations/">Record operations</a> and <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
@@ -138,7 +157,7 @@ example: the service, model and hooks exist for embedders, but the frozen plugin
 ABI exposes the hook kinds and dbx only, and the record types/service are not
 re-exported.</p>
 <h2 id="why">Why not Go plugins or JavaScript?</h2>
-<div class="table-wrap"><table><thead><tr><th>Model</th><th>Ferrobase</th></tr></thead><tbody><tr><td>goja / <code>pb_hooks/*.js</code></td><td>Not embedded; no scripting runtime</td></tr><tr><td>Go plugin ABI</td><td>Not supported</td></tr><tr><td>Dynamic native loading</td><td>Not supported; link the plugin at build time</td></tr><tr><td>Rust code in the binary</td><td>Supported first-class extension model</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Model</th><th>Ferrobase</th></tr></thead><tbody><tr><td>goja / <code>pb_hooks/*.js</code></td><td>Not embedded; no scripting runtime</td></tr><tr><td>Go plugin ABI</td><td>Not supported; <code>Plugin</code> and <code>RoutePlugin</code> are compile-time traits</td></tr><tr><td>Dynamic native loading</td><td>Not supported; link the plugin at build time</td></tr><tr><td>Rust code in the binary</td><td>Supported first-class extension model</td></tr></tbody></table></div>
 <h2 id="app">App at a glance</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td>Configuration, listeners, data/public dirs</td></tr><tr><td><code>app.db()</code> / <code>try_db()</code></td><td>SQLite read pool, write connection, transactions</td></tr><tr><td><code>app.collections()</code> / <code>collection()</code></td><td>Cached schema snapshot and lookup by name or id</td></tr><tr><td><code>app.settings()</code></td><td>Lock-free settings snapshot</td></tr><tr><td><code>app.storage()</code> / <code>async_storage()</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td>SMTP or sendmail transport</td></tr><tr><td><code>app.cron()</code></td><td>Cron scheduler</td></tr><tr><td><code>app.realtime_broker()</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td>Backup manager</td></tr><tr><td><code>app.store()</code></td><td>Process-wide expiring key store</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td>Typed hook registry</td></tr></tbody></table></div>
 <h2 id="errors">Errors and failure modes</h2>

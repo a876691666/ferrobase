@@ -1,14 +1,15 @@
 <h1>Rust Routing</h1>
 <p class="lede">PocketBase lets a Go extension add HTTP routes through
-<code>OnServe</code>. Ferrobase now implements the host-side equivalent:
+<code>OnServe</code>. Ferrobase now implements the API-level equivalent:
 <code>ServerBuilder</code> owns bind → <code>OnServe</code> → freeze → accept →
 terminate on plain HTTP and HTTPS, and an embedder can register routes directly,
-through declarative <code>RouteSpec</code> values, or from an
-<code>OnServe</code> hook. The plugin-facing route trait ABI is still missing.</p>
+through declarative <code>RouteSpec</code> values, from an
+<code>OnServe</code> hook, or through the <code>RoutePlugin</code> extension
+trait. This is compile-time Rust, not Go's dynamic plugin ABI.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented on plain HTTP and HTTPS, including the declarative host <code>RouteSpec</code>; the plugin <code>Plugin::routes</code>/<code>Plugin::on_serve</code> trait ABI is still missing (RFC 0002).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented on plain HTTP and HTTPS, including the declarative host <code>RouteSpec</code> and the API-level <code>RoutePlugin</code> extension trait (RFC 0002).</strong>
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteSpec</code>,
-<code>ServeEvent</code>,
+<code>RoutePlugin</code>, <code>ServeEvent</code>,
 <code>ServeTls</code>, <code>ServeError</code>, <code>on_serve</code>, the
 listener factory, <code>bind_addr</code> and
 <code>prepare_with_listener</code> exist and are tested. The plain HTTP CLI path
@@ -18,11 +19,12 @@ global layers, typed errors release the port). The HTTPS path binds its TLS
 listener, calls <code>prepare_with_listener</code> (OnServe runs there with
 <code>ServeTls</code> metadata), then hands the prepared router and listener to
 <code>serve_tls</code>; TLS/ACME termination still stays in the CLI. A compiled
-<code>Plugin</code> still cannot register a route: the host
-<code>RouteSpec</code> type landed, but the axum-free plugin
-<code>RouteSpec</code>/<code>on_serve</code> trait ABI has not, and a
-caller-supplied TLS configuration (mTLS, custom certificate sources) cannot be
-adopted yet. Custom routes are an embedder API today, not a plugin API.</p></div></div>
+extension registers routes through <code>RoutePlugin</code>
+(<code>route_plugin</code>): <code>routes()</code> use the same route table,
+validation, layers and manifest as host routes, and <code>on_serve()</code>
+runs after bind and before freeze. Core <code>ferrobase_core::Plugin</code>
+stays registration-only; a plugin may implement both. A caller-supplied TLS
+configuration (mTLS, custom certificate sources) is still not adoptable.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>In a Go extension, <code>OnServe</code> receives a
@@ -153,6 +155,61 @@ builder.on_serve(|event: &amp;mut ServeEvent&lt;'_&gt;| {
 builder.bind_addr(&quot;127.0.0.1:0&quot;.parse().expect(&quot;addr&quot;));
 builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
 
+<h3 id="route-plugin">The RoutePlugin extension trait</h3>
+<p>A compiled extension can own both its core state and its HTTP surface:
+implement <code>ferrobase_core::Plugin</code> for registration/state and
+<code>ferrobase_api::server::RoutePlugin</code> for routes and
+<code>OnServe</code>. <code>RoutePlugin</code> requires
+<code>Send + Sync + 'static</code> and has three methods:</p>
+<ul>
+  <li><code>name() -&gt; &amp;str</code> — the name used by logs and
+  diagnostics.</li>
+  <li><code>routes() -&gt; Vec&lt;RouteSpec&gt;</code> — installed immediately
+  by <code>ServerBuilder::route_plugin</code> through the same
+  <code>route_specs</code> path; the default is empty.</li>
+  <li><code>on_serve(&amp;self, &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt;</code>
+  — appended to the same startup pipeline, after bind and before freeze, in
+  registration order; the default returns <code>Ok(())</code>.</li>
+</ul>
+<pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
+
+struct PingPlugin;
+
+impl RoutePlugin for PingPlugin {
+    fn name(&amp;self) -&gt; &amp;str { &quot;ping&quot; }
+
+    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; {
+        vec![RouteSpec::get(&quot;/plugin/ping&quot;, ping).named(&quot;plugin.ping&quot;)]
+    }
+
+    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ferrobase_api::error::ApiError&gt; {
+        // The listener is already bound, so this is a real address.
+        event.routes.get(&quot;/plugin/on-serve&quot;, on_serve_ping).named(&quot;plugin.on-serve&quot;);
+        Ok(())
+    }
+}
+
+async fn ping() -&gt; &amp;'static str { &quot;pong&quot; }
+async fn on_serve_ping() -&gt; &amp;'static str { &quot;on-serve&quot; }
+
+builder.route_plugin(PingPlugin);</code></pre>
+<p>The plugin is moved into the hook. Its routes go through the same
+validation, global middleware (CORS, body limit, auth loaders, request logging)
+and manifest as direct <code>route_spec</code> registrations, so a plugin route
+is not a second routing path. The test
+<code>route_plugin_installs_routes_and_runs_on_serve</code>
+(<code>crates/ferrobase-api/tests/route_plugin.rs</code>) serves the pre-bind
+<code>/plugin/ping</code> route as <code>pong</code>, then registers
+<code>/plugin/on-serve</code> from <code>OnServe</code> after asserting a bound
+local address; both return <code>200</code>.</p>
+<p><strong>Boundary:</strong> this is an API-level, compile-time trait in
+<code>ferrobase-api</code>, not Go's dynamic plugin ABI and not a JavaScript
+runtime. Core <code>ferrobase_core::Plugin</code> stays registration-only
+(<code>name</code>/<code>register</code>); a plugin may implement both traits.
+The axum-free <code>ferrobase-plugin-api</code> route type from the RFC design
+was not adopted: a route-contributing plugin depends on
+<code>ferrobase-api</code> and the host <code>RouteSpec</code>.</p>
+
 <h3 id="https">OnServe on HTTPS</h3>
 <p>The lifecycle is transport-agnostic. The CLI adopts it by binding the HTTPS
 listener itself and calling <code>prepare_with_listener</code>; the returned
@@ -166,37 +223,33 @@ ownership of the non-blocking listener.</p>
 
 <h2 id="not-yet">What is not available yet</h2>
 <ul>
-  <li><strong>Plugin route registration.</strong> The <code>Plugin</code> trait
-  is still <code>name()</code> + <code>register(&amp;mut App)</code>; it has no
-  access to the <code>Router</code> or the route table. A plugin cannot add a
-  route, middleware or route group.</li>
-  <li><strong>Axum-free plugin <code>RouteSpec</code>.</strong> The declarative
-  <em>host</em> <code>RouteSpec</code> landed in <code>ferrobase-api</code>, but
-  the plugin-side descriptor and its <code>PluginRouteHandler</code> do not
-  exist yet. A plugin crate therefore cannot declare a route without depending
-  on <code>ferrobase-api</code> and axum handler types. This is the main
-  remaining RFC 0002 item; do not read the host type as a plugin ABI.</li>
-  <li><strong>Plugin <code>on_serve</code> ABI.</strong> Hooks exist on
-  <code>ServerBuilder</code> for host embedders; the plugin ABI does not expose
-  them. PocketBase's <code>e.Next()</code> middleware chain has no equivalent.</li>
+  <li><strong>Dynamic plugin loading.</strong> Plugins are linked into the
+  binary; there is no dylib, WASM or out-of-process loading and no Go plugin
+  ABI. <code>RoutePlugin</code> is a compile-time trait, not a runtime ABI.</li>
+  <li><strong>Core <code>Plugin</code> route access.</strong>
+  <code>ferrobase_core::Plugin</code> remains registration-only
+  (<code>name</code>/<code>register</code>); routes come from
+  <code>RoutePlugin</code> or <code>ServerBuilder</code>. There is no
+  <code>Plugin::routes</code>, by design.</li>
   <li><strong>Caller-supplied TLS configuration.</strong> <code>ServeTls</code>
   is metadata and <code>prepare_with_listener</code> returns the raw listener;
   mTLS terminators and custom certificate sources cannot be adopted through the
   host lifecycle yet. The CLI still owns TLS/ACME termination on its HTTPS
   path.</li>
   <li><strong>Hook priorities and runtime registration.</strong> <code>OnServe</code>
-  hooks run in registration order; PocketBase's default/cron/UI priorities
-  (<code>0</code>/<code>999</code>/<code>9999</code>) are not modelled. The table
-  is consumed at build/serve time: no hot reload, no second freeze and no
-  route-level hook surface.</li>
+  hooks (host and plugin) run in registration order; PocketBase's default/cron/UI
+  priorities (<code>0</code>/<code>999</code>/<code>9999</code>) are not modelled.
+  The table is consumed at build/serve time: no hot reload, no second freeze and
+  no route-level hook surface.</li>
 </ul>
 
 <h2 id="alternatives">Using custom routes today</h2>
 <ul>
-  <li><strong>Build your own binary with <code>ServerBuilder</code>.</strong>
+  <li><strong>Build your own binary with <code>ServerBuilder</code> or
+  <code>RoutePlugin</code>.</strong>
   This is the implemented path: register routes against the full built-in
-  middleware stack, optionally from <code>on_serve</code>, and ship the binary.
-  You own the upgrade and merge burden.</li>
+  middleware stack, declaratively or from <code>on_serve</code>, and ship the
+  binary. You own the upgrade and merge burden.</li>
   <li><strong>Separate Rust service:</strong> run a small axum service next to
   Ferrobase and put both behind a reverse proxy. It can share the SQLite file
   only if it respects Ferrobase's writer and migrations; usually it should call
@@ -211,13 +264,11 @@ ownership of the non-blocking listener.</p>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0002 tracks the remaining work: the plugin
-<code>Plugin::routes</code>/<code>Plugin::on_serve</code> trait ABI (the host
-<code>RouteSpec</code> landed) with its axum-free adapter/auth guards, the
-plugin-visible <code>on_serve</code> hook, the
-priority-ordered hooks, a caller-supplied TLS configuration (mTLS/custom
-certificate sources) and tests that a plugin route gets the same auth, CORS,
-body-limit and request-log treatment as a built-in route. See
+<p>RFC 0002 tracks the remaining routing work: a caller-supplied TLS
+configuration (mTLS/custom certificate sources). <code>OnServe</code> hooks
+(host and plugin) run in registration order rather than PocketBase's
+default/cron/UI priority tiers, and the route table is consumed at build/serve
+time — there is no hot reload or second freeze. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
 and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported
 surface.</p>

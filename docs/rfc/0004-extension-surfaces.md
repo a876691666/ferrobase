@@ -4,9 +4,10 @@
   contextual escaping (text/attribute/event/`<script>`/`<style>`/URL selection),
   startup migrations and data semantics implemented; **full** `html/template`
   contextual analysis (CSS contexts, nuanced URL normalization) not implemented;
-  the CLI-command registry is N/A / not a PocketBase contract (updated
-  2026-12-02).
-- **Baseline:** Ferrobase `feat/docs13` (from `master` `efa77ed`); PocketBase
+  the CLI-command registry is N/A / not a PocketBase contract; the separate
+  API-level `RoutePlugin` HTTP extension point is recorded in
+  [RFC 0002](0002-core-server-lifecycle.md) (updated 2026-12-02).
+- **Baseline:** Ferrobase `feat/docs14` (from `master` `2221f4d`); PocketBase
   v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -90,8 +91,9 @@
   ignored**, the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 /
   0 / 9 ignored** and the declarative host `RouteSpec` commit `dd2b313` passed
   **2,053 / 0 / 9 ignored**; the HTML attribute/script context commit `efa77ed`
-  passes **2,055 / 0 / 9 ignored**, all with the curated oracle **537/537
-  exact**. There is **no
+  passed **2,055 / 0 / 9 ignored**, and the API-level `RoutePlugin` commit
+  `2221f4d` passes **2,056 / 0 / 9 ignored**, all with the curated oracle
+  **537/537 exact**. There is **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
 
@@ -524,11 +526,12 @@ work and must not be re-opened as unexplained failures:
   re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the HTML
   text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**,
   `122f1f8` passed **2,052 / 0 / 9 ignored**, `dd2b313` passed **2,053 / 0 / 9
-  ignored**, and the HTML attribute/script context commit `efa77ed` passes
-  **2,055 / 0 / 9 ignored**.
+  ignored**, the HTML attribute/script context commit `efa77ed` passed
+  **2,055 / 0 / 9 ignored**, and the API-level `RoutePlugin` commit `2221f4d`
+  passes **2,056 / 0 / 9 ignored**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
-  `efa77ed`; also reported at `a121979`, `122f1f8`, `dd2b313` and the
-  request-hooks commit.
+  `2221f4d` and `efa77ed`; also reported at `a121979`, `122f1f8`, `dd2b313`
+  and the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
@@ -543,9 +546,10 @@ work and must not be re-opened as unexplained failures:
   ordering has no dedicated test**.
 - Still open: **full** `html/template` contextual analysis (CSS contexts,
   nuanced URL normalization; deliberately out of scope), a plugin template API,
-  the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI, a generic write
-  pipeline beyond `_logs`, the plugin-ABI record re-export plus a
-  transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4 and
-  the manual P0.2 upload. The CLI-command registry is **N/A / not a PocketBase
-  contract**, so it is not on the remaining list.
+  a generic write pipeline beyond `_logs`, the plugin-ABI record re-export plus
+  a transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4 and
+  the manual P0.2 upload. The API-level `RoutePlugin` HTTP extension point is
+  recorded in [RFC 0002](0002-core-server-lifecycle.md), and the CLI-command
+  registry is **N/A / not a PocketBase contract**, so it is not on the remaining
+  list.
 - `git diff --check` clean; docs and site content only in this pass.

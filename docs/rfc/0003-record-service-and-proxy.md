@@ -91,7 +91,7 @@
   `crates/ferrobase-api/tests/record_service.rs` (13 tests, including
   create-with-bytes and update/replace-with-bytes),
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. Current
-  evidence at `efa77ed`: `cargo test --workspace` **2,055 passed / 0 failed /
+  evidence at `2221f4d`: `cargo test --workspace` **2,056 passed / 0 failed /
   9 ignored** and the curated oracle **537/537 exact**. Earlier figures remain
   historical: the integration branch reported **2,016 / 0 / 8 ignored**, the
   docs5 worktree re-run passed **2,026 / 0 / 8 ignored**, and the staged-upload
