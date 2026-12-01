@@ -10,7 +10,9 @@
 //! literal-only stream, highly compressible data (Huffman blocks), incompressible
 //! random data (stored blocks, 65535-byte block boundaries) and mixtures.
 
-use ferrobase_files::deflate::{Deflater, zlib_compress};
+use ferrobase_files::deflate::{
+    Deflater, Level, RawDeflateWriter, deflate_compress, zlib_compress,
+};
 
 const CASES: &[&str] = &[
     "empty",
@@ -98,4 +100,55 @@ fn incompressible_input_uses_go_stored_block_boundaries() {
         "expected one segment per stored block, got {}",
         stream.segments.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Level 1 (flate.BestSpeed): the compressor PocketBase registers for backups
+// ---------------------------------------------------------------------------
+
+fn raw_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/raw-level1/{name}.raw",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|err| panic!("cannot read {path}: {err}"))
+}
+
+#[test]
+fn raw_deflate_level1_is_byte_identical_to_go() {
+    for name in CASES {
+        let input = fixture(name, "bin");
+        let expected = raw_fixture(name);
+        let actual = deflate_compress(Level::BestSpeed, &input);
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{name}: compressed length (first difference at {:?})",
+            actual.iter().zip(&expected).position(|(a, b)| a != b)
+        );
+        assert_eq!(actual, expected, "{name}: level 1 compressed bytes");
+    }
+}
+
+#[test]
+fn streaming_level1_output_matches_the_one_shot_buffer() {
+    // The backup writer feeds 32 KiB chunks and drains after each `write`;
+    // chunking must not change the bytes (Go's 65535-byte window decides the
+    // block boundaries).
+    for name in CASES {
+        let input = fixture(name, "bin");
+        let expected = raw_fixture(name);
+        for chunk_size in [1usize, 7, 32 * 1024, 65535, 100_000] {
+            let mut out = Vec::new();
+            let mut writer = RawDeflateWriter::new(Level::BestSpeed);
+            for chunk in input.chunks(chunk_size) {
+                writer.write(chunk, &mut out);
+            }
+            writer.finish(&mut out);
+            assert_eq!(
+                out, expected,
+                "{name}: level 1 stream differs at chunk size {chunk_size}"
+            );
+        }
+    }
 }

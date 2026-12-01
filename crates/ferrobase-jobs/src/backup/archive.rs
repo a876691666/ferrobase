@@ -13,8 +13,11 @@
 //! Timestamps follow Go's `archive/zip` writer: the legacy DOS fields store the
 //! **UTC** wall clock and an Info-ZIP extended-timestamp (`0x5455`) extra field
 //! carries the same Unix time, so `unzip`/`zipinfo` render identical dates for
-//! Go- and Ferrobase-created archives. Deflate runs at level 2, the closest
-//! match for Go 1.27's `flate.BestSpeed` output size (see [`DEFLATE_LEVEL`]).
+//! Go- and Ferrobase-created archives. The regular backup path uses the
+//! byte-exact Go deflate port in `backup::gozip`; this module's `zip`-crate
+//! helpers cover the zip64 fallback and standalone `archive.Create` calls,
+//! where the level only has to match Go's `flate.BestSpeed` (= 1, see
+//! [`DEFLATE_LEVEL`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -253,14 +256,11 @@ pub(crate) const EXTENDED_TIMESTAMP_EXTRA_ID: u16 = 0x5455;
 /// Deflate level matching Go's `flate.BestSpeed`.
 ///
 /// Go's backup writer registers `flate.NewWriter(out, flate.BestSpeed)` for
-/// every entry (`core/backup_create.go`), i.e. level 1. We now build flate2
-/// against the system zlib backend, whose level-1 output is within ~0.8 % of
-/// Go 1.27's redesigned BestSpeed encoder; miniz's level 1 was much larger,
-/// which is why this used to be 2. The deflate streams are
-/// implementation-specific, so byte-identical output is not a goal — only the
-/// archive size and restore compatibility are. The streaming Go-layout writer
-/// used by backup creation lives in `backup::gozip`; this constant covers the
-/// `zip`-crate fallback (zip64 archives) and standalone archive helpers.
+/// every entry (`core/backup_create.go`), i.e. level 1. The regular backup path
+/// does not use this constant: it streams through the byte-exact Go port in
+/// `backup::gozip`. This level only covers the `zip`-crate fallback used for
+/// zip64 archives and the standalone archive helpers, where flate2/zlib
+/// output is close to (but not identical with) Go's encoder.
 const DEFLATE_LEVEL: i64 = 1;
 
 /// Builds the zip options used for every entry (deflate, file mode, mtime).

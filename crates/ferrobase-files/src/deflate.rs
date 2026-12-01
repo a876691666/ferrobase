@@ -1,14 +1,21 @@
-//! Byte-exact port of Go 1.27's `compress/flate` level 6 encoder.
+//! Byte-exact port of Go 1.27's `compress/flate` encoders (levels 1 and 6).
 //!
-//! PocketBase encodes PNG thumbnails through Go's `image/png`, which compresses
-//! the filtered scanlines with `compress/zlib` at `zlib.DefaultCompression`
-//! (= flate level 6). Deflate output is implementation-defined, so matching the
-//! Go oracle byte for byte means reproducing Go's encoder, not merely producing
-//! a valid stream:
+//! Two Go code paths need matching:
 //!
-//! * the level 1-6 "fast" match finder (`fastEncL6`: two hash tables, 4- and
-//!   7-byte hashes, repeat-offset check, backwards extension and the
-//!   end-of-match "skip beginning" retry),
+//! * PocketBase encodes PNG thumbnails through Go's `image/png`, which
+//!   compresses the filtered scanlines with `compress/zlib` at
+//!   `zlib.DefaultCompression` (= flate level 6).
+//! * PocketBase creates backups with `archive/zip` and registers
+//!   `flate.NewWriter(out, flate.BestSpeed)` as the deflate compressor
+//!   (`core/backup_create.go`), i.e. flate level 1 (`fastEncL1`: a single
+//!   5-byte hash table with sparse indexing).
+//!
+//! Deflate output is implementation-defined, so matching the Go oracle byte for
+//! byte means reproducing Go's encoders, not merely producing a valid stream:
+//!
+//! * the level 1-6 "fast" match finders (`fastEncL1` and `fastEncL6`: two hash
+//!   tables, 4- and 7-byte hashes, repeat-offset check, backwards extension and
+//!   the end-of-match "skip beginning" retry),
 //! * the token/histogram bookkeeping,
 //! * the block writer's choice between stored, fixed and dynamic Huffman
 //!   blocks (including the table-reuse heuristic),
@@ -747,6 +754,196 @@ impl FastEncL6 {
     }
 
     fn emit_remainder(&self, dst: &mut Tokens, src: &[u8], next_emit: i32) {
+        if (next_emit as usize) < src.len() {
+            // If nothing was added, don't encode literals.
+            if dst.n == 0 {
+                return;
+            }
+            for i in next_emit as usize..src.len() {
+                let v = src[i];
+                dst.tokens[dst.n] = u32::from(v);
+                dst.lit_hist[usize::from(v)] += 1;
+                dst.n += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Level 1 fast encoder
+// ---------------------------------------------------------------------------
+
+/// Go's `fastEncL1`: a single small table with 5-byte hashes and sparse
+/// indexing. This is `flate.BestSpeed`, the compressor PocketBase registers for
+/// backup zip entries.
+struct FastEncL1 {
+    fast_gen: FastGen,
+    table: Vec<TableEntry>,
+}
+
+impl FastEncL1 {
+    fn new() -> Self {
+        FastEncL1 {
+            fast_gen: FastGen::new(),
+            table: vec![TableEntry::default(); TABLE_SIZE],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fast_gen.reset();
+    }
+
+    /// Go's `fastEncL1.encode`.
+    fn encode(&mut self, dst: &mut Tokens, block: &[u8]) {
+        const INPUT_MARGIN: usize = 12 - 1;
+        const MIN_NON_LITERAL_BLOCK_SIZE: usize = 1 + 1 + INPUT_MARGIN;
+        const HASH_BYTES: u32 = 5;
+
+        // Protect against e.cur wraparound.
+        while i64::from(self.fast_gen.cur) >= BUFFER_RESET {
+            if self.fast_gen.hist.is_empty() {
+                self.table = vec![TableEntry::default(); TABLE_SIZE];
+                self.fast_gen.cur = MAX_MATCH_OFFSET;
+                break;
+            }
+            // Shift down everything in the table that isn't already too far away.
+            let min_off = self.fast_gen.cur + self.fast_gen.hist.len() as i32 - MAX_MATCH_OFFSET;
+            for entry in self.table.iter_mut() {
+                let v = entry.offset;
+                entry.offset = if v <= min_off {
+                    0
+                } else {
+                    v - self.fast_gen.cur + MAX_MATCH_OFFSET
+                };
+            }
+            self.fast_gen.cur = MAX_MATCH_OFFSET;
+        }
+
+        let s0 = self.fast_gen.add_block(block);
+        if block.len() < MIN_NON_LITERAL_BLOCK_SIZE {
+            // We do not fill the token table.
+            // This will be picked up by caller.
+            dst.n = block.len();
+            return;
+        }
+
+        let cur = self.fast_gen.cur;
+        let mut s = s0;
+        // nextEmit is where in src the next emitLiterals should start from.
+        let mut next_emit = s0;
+        let src: &[u8] = &self.fast_gen.hist;
+        // sLimit is when to stop looking for offset/length copies.
+        let s_limit = src.len() as i32 - INPUT_MARGIN as i32;
+        let mut cv = load_le64(src, s as usize);
+
+        'outer: loop {
+            const SKIP_LOG: u32 = 5;
+            const DO_EVERY: i32 = 2;
+
+            let mut next_s: i32;
+            let mut candidate: TableEntry;
+            let mut t: i32;
+            loop {
+                let next_hash = hash_len(cv, TABLE_BITS, HASH_BYTES) as usize;
+                candidate = self.table[next_hash];
+                next_s = s + DO_EVERY + ((s - next_emit) >> SKIP_LOG);
+                if next_s > s_limit {
+                    break 'outer;
+                }
+
+                let mut now = load_le64(src, next_s as usize);
+                self.table[next_hash] = TableEntry { offset: s + cur };
+                let next_hash = hash_len(now, TABLE_BITS, HASH_BYTES) as usize;
+                t = candidate.offset - cur;
+                if s - t < MAX_MATCH_OFFSET && (cv as u32) == load_le32(src, t as usize) {
+                    self.table[next_hash] = TableEntry {
+                        offset: next_s + cur,
+                    };
+                    break;
+                }
+
+                // Do one right away...
+                cv = now;
+                s = next_s;
+                next_s += 1;
+                candidate = self.table[next_hash];
+                now >>= 8;
+                self.table[next_hash] = TableEntry { offset: s + cur };
+
+                t = candidate.offset - cur;
+                if s - t < MAX_MATCH_OFFSET && (cv as u32) == load_le32(src, t as usize) {
+                    self.table[next_hash] = TableEntry {
+                        offset: next_s + cur,
+                    };
+                    break;
+                }
+                cv = now;
+                s = next_s;
+            }
+
+            // A 4-byte match has been found. We'll later see if more than 4
+            // bytes match. But, prior to the match, src[nextEmit:s] are
+            // unmatched. Emit them as literal bytes.
+            loop {
+                // Invariant: we have a 4-byte match at s, and no need to emit
+                // any literal bytes prior to s.
+                // Extend the 4-byte match as long as possible.
+                let mut l = match_len_long(src, s as usize + 4, t as usize + 4) + 4;
+
+                // Extend backwards.
+                while t > 0 && s > next_emit && src[(t - 1) as usize] == src[(s - 1) as usize] {
+                    s -= 1;
+                    t -= 1;
+                    l += 1;
+                }
+                if next_emit < s {
+                    for i in next_emit as usize..s as usize {
+                        let v = src[i];
+                        dst.tokens[dst.n] = u32::from(v);
+                        dst.lit_hist[usize::from(v)] += 1;
+                        dst.n += 1;
+                    }
+                }
+
+                // Save the match found. Same as
+                // `dst.AddMatchLong(l, uint32(s-t-baseMatchOffset))`.
+                dst.add_match_long(l, (s - t - BASE_MATCH_OFFSET) as u32);
+                s += l;
+                next_emit = s;
+                if next_s >= s {
+                    s = next_s + 1;
+                }
+                if s >= s_limit {
+                    // Index first pair after match end.
+                    if s + l + 8 < src.len() as i32 {
+                        let cv = load_le64(src, s as usize);
+                        self.table[hash_len(cv, TABLE_BITS, HASH_BYTES) as usize] =
+                            TableEntry { offset: s + cur };
+                    }
+                    break 'outer;
+                }
+
+                // We could immediately start working at s now, but to improve
+                // compression we first update the hash table at s-2 and at s.
+                let x = load_le64(src, (s - 2) as usize);
+                let o = cur + s - 2;
+                let prev_hash = hash_len(x, TABLE_BITS, HASH_BYTES) as usize;
+                self.table[prev_hash] = TableEntry { offset: o };
+                let x = x >> 16;
+                let curr_hash = hash_len(x, TABLE_BITS, HASH_BYTES) as usize;
+                candidate = self.table[curr_hash];
+                self.table[curr_hash] = TableEntry { offset: o + 2 };
+
+                t = candidate.offset - cur;
+                if s - t > MAX_MATCH_OFFSET || (x as u32) != load_le32(src, t as usize) {
+                    cv = x >> 8;
+                    s += 1;
+                    break;
+                }
+            }
+        }
+
+        // emitRemainder
         if (next_emit as usize) < src.len() {
             // If nothing was added, don't encode literals.
             if dst.n == 0 {
@@ -1889,13 +2086,55 @@ fn histogram(b: &[u8], h: &mut [u16]) {
 }
 
 // ---------------------------------------------------------------------------
-// Compressor (level 6)
+// Compressor (levels 1-6)
 // ---------------------------------------------------------------------------
+
+/// The Go `compress/flate` levels this module reproduces byte for byte.
+///
+/// Go's levels 1-6 share the `huffmanBitWriter` and the block-selection
+/// heuristics; they differ only in the match finder (`fastEncL1` versus
+/// `fastEncL6`), so only the two levels exercised by the Go oracle are ported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Go's `flate.BestSpeed` (level 1), used by PocketBase backups.
+    BestSpeed,
+    /// Go's `flate.DefaultCompression` (level 6), used by `image/png`.
+    Default,
+}
+
+/// Go's `newFastEnc`: dispatches to the encoder for the requested level.
+enum FastEncoder {
+    L1(FastEncL1),
+    L6(FastEncL6),
+}
+
+impl FastEncoder {
+    fn new(level: Level) -> Self {
+        match level {
+            Level::BestSpeed => FastEncoder::L1(FastEncL1::new()),
+            Level::Default => FastEncoder::L6(FastEncL6::new()),
+        }
+    }
+
+    fn encode(&mut self, dst: &mut Tokens, block: &[u8]) {
+        match self {
+            FastEncoder::L1(encoder) => encoder.encode(dst, block),
+            FastEncoder::L6(encoder) => encoder.encode(dst, block),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            FastEncoder::L1(encoder) => encoder.reset(),
+            FastEncoder::L6(encoder) => encoder.reset(),
+        }
+    }
+}
 
 /// Port of Go's `compressor` for levels 1-6.
 pub struct Deflater {
     w: HuffmanBitWriter,
-    fast: FastEncL6,
+    fast: FastEncoder,
     tokens: Tokens,
     window: Vec<u8>,
     window_end: usize,
@@ -1905,11 +2144,11 @@ pub struct Deflater {
 }
 
 impl Deflater {
-    fn new() -> Self {
+    fn new(level: Level) -> Self {
         Deflater {
             // Go sets `logNewTablePenalty = 7` for levels 1-6.
             w: HuffmanBitWriter::new(7),
-            fast: FastEncL6::new(),
+            fast: FastEncoder::new(level),
             tokens: Tokens::new(),
             window: vec![0; MAX_STORE_BLOCK_SIZE],
             window_end: 0,
@@ -2001,9 +2240,28 @@ impl Deflater {
         )
     }
 
+    /// Appends the bytes produced since the last drain to `out`.
+    ///
+    /// The raw-deflate (`RawDeflateWriter`) path does not need the PNG segment
+    /// boundaries, so they are dropped as well; that keeps streaming memory
+    /// bounded to one block's worth of output.
+    fn drain_output(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.w.out);
+        self.w.segments.clear();
+    }
+
     /// Compresses `data` into a zlib stream and reports the byte ranges of each
     /// underlying `Write` call so a caller can reproduce Go's buffering.
     pub fn compress_zlib_segments(data: &[u8]) -> ZlibStream {
+        Self::compress_zlib_segments_at(Level::Default, data)
+    }
+
+    /// Like [`Deflater::compress_zlib_segments`] but for an explicit level.
+    ///
+    /// The zlib wrapper is the same for every level (`compress/zlib` always
+    /// writes the FLEVEL for default compression), only the deflate payload
+    /// depends on the level.
+    pub fn compress_zlib_segments_at(level: Level, data: &[u8]) -> ZlibStream {
         let mut data_out = Vec::with_capacity(data.len() / 2 + 32);
         let mut segments = Vec::new();
         // zlib header: CMF 0x78 (deflate, 32K window), FLG 0x9c (FLEVEL=2,
@@ -2011,7 +2269,7 @@ impl Deflater {
         segments.push((0, 2));
         data_out.extend_from_slice(&[0x78, 0x9c]);
 
-        let mut d = Deflater::new();
+        let mut d = Deflater::new(level);
         d.write(data);
         d.close();
         let (flate, flate_segments) = d.into_output();
@@ -2064,6 +2322,64 @@ fn adler32(data: &[u8]) -> u32 {
 /// `compress/zlib.NewWriter` (default compression) output.
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
     Deflater::compress_zlib_segments(data).data
+}
+
+// ---------------------------------------------------------------------------
+// Raw DEFLATE container (RFC 1951)
+// ---------------------------------------------------------------------------
+
+/// Streaming raw DEFLATE compressor (no zlib wrapper), mirroring Go's
+/// `compress/flate.Writer` at the requested level.
+///
+/// Bytes are appended to a caller-provided sink on every call so a writer of a
+/// multi-gigabyte entry never has to keep the whole compressed stream (or the
+/// whole input) in memory:
+///
+/// ```
+/// use ferrobase_files::deflate::{Level, RawDeflateWriter};
+///
+/// let mut out = Vec::new();
+/// let mut writer = RawDeflateWriter::new(Level::BestSpeed);
+/// writer.write(b"hello hello hello", &mut out);
+/// writer.finish(&mut out);
+/// assert!(!out.is_empty());
+/// ```
+pub struct RawDeflateWriter {
+    deflater: Deflater,
+}
+
+impl RawDeflateWriter {
+    /// Creates a compressor for `level`.
+    pub fn new(level: Level) -> Self {
+        RawDeflateWriter {
+            deflater: Deflater::new(level),
+        }
+    }
+
+    /// Compresses `data`, appending the produced bytes to `out`.
+    ///
+    /// Any return value of the underlying writes is ignored: the caller's sink
+    /// is a `Vec<u8>`, which always accepts the whole slice.
+    pub fn write(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        self.deflater.write(data);
+        self.deflater.drain_output(out);
+    }
+
+    /// Finishes the deflate stream, appending the trailing block and bytes.
+    pub fn finish(mut self, out: &mut Vec<u8>) {
+        self.deflater.close();
+        self.deflater.drain_output(out);
+    }
+}
+
+/// Compresses `data` into a raw DEFLATE stream identical to Go's
+/// `compress/flate.NewWriter(w, level)` output.
+pub fn deflate_compress(level: Level, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2 + 32);
+    let mut writer = RawDeflateWriter::new(level);
+    writer.write(data, &mut out);
+    writer.finish(&mut out);
+    out
 }
 
 #[cfg(test)]
