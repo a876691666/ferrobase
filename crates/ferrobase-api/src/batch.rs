@@ -32,7 +32,9 @@
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -41,6 +43,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_db::{LOCK_RETRY_MAX_ATTEMPTS, lock_retry_delay};
 use ferrobase_files::Upload;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -65,6 +68,15 @@ const BATCH_FAILED_MESSAGE: &str = "Batch transaction failed.";
 const BATCH_ITEM_FAILED_CODE: &str = "batch_request_failed";
 const BATCH_ITEM_FAILED_MESSAGE: &str = "Batch request failed.";
 const GENERIC_ERROR_MESSAGE: &str = "Something went wrong while processing your request.";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only countdown: when it reaches zero the current item reports
+    /// SQLite lock contention, so a test can prove that the batch owner rolls
+    /// the whole transaction back and retries it instead of applying the
+    /// already executed items twice.
+    static INJECT_LOCK_BEFORE_ITEM: Arc<AtomicUsize>;
+}
 
 /// Dispatches `POST /api/batch` and PocketBase's 404 for other verbs.
 pub(crate) async fn dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -291,56 +303,112 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         .cloned();
     let base_headers = parts.headers.clone();
 
-    let transaction = match app.db().begin_transaction_scope().await {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            tracing::warn!(%error, "failed to start batch transaction");
-            return ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response();
-        }
-    };
-
-    let processed = transaction.run(process(
-        &app,
-        auth,
-        &base_headers,
-        &requests,
-        rate_limit.as_ref(),
-        &client_ip,
-    ));
-    // PocketBase defers the `OnModelAfter*Success` hooks (realtime broadcasts
-    // and client-auth updates) to transaction completion, so a rolled-back
-    // batch emits no events and does not detach live clients.
-    let effects = records::RealtimeEffectQueue::new();
-    let processed = effects.scope(processed);
-    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), processed).await;
-
-    match outcome {
-        Ok(Ok(results)) => match transaction.commit() {
-            Ok(()) => {
-                effects.flush(&app).await;
-                Json(Value::Array(results)).into_response()
-            }
+    // PocketBase retries SQLite busy/locked failures with a bounded schedule
+    // (`execLockRetry`: 12 retries, 100 ms -> 1 s). The batch is a single
+    // multi-statement unit, so the batch owner — not the individual item
+    // handlers — owns the retry: a lock failure rolls the whole transaction
+    // back and the complete request (open scope -> every item -> commit) is
+    // replayed. A fresh realtime effect queue per attempt guarantees that a
+    // discarded attempt cannot emit an after-success event twice.
+    let mut attempt = 0u32;
+    loop {
+        let transaction = match app.db().begin_transaction_scope().await {
+            Ok(transaction) => transaction,
             Err(error) => {
+                if error.is_lock_error() && retry_locked_batch(&mut attempt).await {
+                    continue;
+                }
+                tracing::warn!(%error, "failed to start batch transaction");
+                return ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response();
+            }
+        };
+
+        // PocketBase defers the `OnModelAfter*Success` hooks (realtime broadcasts
+        // and client-auth updates) to transaction completion, so a rolled-back
+        // batch emits no events and does not detach live clients.
+        let effects = records::RealtimeEffectQueue::new();
+        let lock_contention = Arc::new(AtomicBool::new(false));
+        let processed = records::track_lock_contention(
+            Arc::clone(&lock_contention),
+            transaction.run(process(
+                &app,
+                auth.clone(),
+                &base_headers,
+                &requests,
+                rate_limit.as_ref(),
+                &client_ip,
+            )),
+        );
+        let processed = effects.scope(processed);
+        let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), processed).await;
+
+        match outcome {
+            Ok(Ok(results)) => match transaction.commit() {
+                Ok(()) => {
+                    effects.flush(&app).await;
+                    return Json(Value::Array(results)).into_response();
+                }
+                Err(error) => {
+                    effects.discard();
+                    if error.is_lock_error() && retry_locked_batch(&mut attempt).await {
+                        continue;
+                    }
+                    tracing::warn!(%error, "failed to commit batch transaction");
+                    return ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response();
+                }
+            },
+            Ok(Err(failure)) => {
                 effects.discard();
-                tracing::warn!(%error, "failed to commit batch transaction");
-                ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response()
+                if let Err(error) = transaction.rollback() {
+                    tracing::warn!(%error, "failed to roll back batch transaction");
+                }
+                // An item handler that hit busy/locked reports an ordinary Go
+                // envelope; the flag tells the batch owner to replay the whole
+                // transaction instead of returning that partial failure.
+                if lock_contention.load(Ordering::SeqCst) && retry_locked_batch(&mut attempt).await
+                {
+                    continue;
+                }
+                return failure.into_response();
             }
-        },
-        Ok(Err(failure)) => {
-            effects.discard();
-            if let Err(error) = transaction.rollback() {
-                tracing::warn!(%error, "failed to roll back batch transaction");
+            Err(_elapsed) => {
+                effects.discard();
+                if let Err(error) = transaction.rollback() {
+                    tracing::warn!(%error, "failed to roll back timed out batch transaction");
+                }
+                return ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response();
             }
-            failure.into_response()
-        }
-        Err(_elapsed) => {
-            effects.discard();
-            if let Err(error) = transaction.rollback() {
-                tracing::warn!(%error, "failed to roll back timed out batch transaction");
-            }
-            ApiError::bad_request(BATCH_FAILED_MESSAGE).into_response()
         }
     }
+}
+
+/// Waits for the next PocketBase busy/locked retry slot.
+///
+/// Returns `false` once [`LOCK_RETRY_MAX_ATTEMPTS`] retries have been used, so
+/// the batch executes at most `1 + LOCK_RETRY_MAX_ATTEMPTS` times. `attempt` is
+/// the 1-based retry counter used for the shared backoff (`100 ms -> 1 s`).
+async fn retry_locked_batch(attempt: &mut u32) -> bool {
+    if *attempt >= LOCK_RETRY_MAX_ATTEMPTS {
+        return false;
+    }
+    *attempt += 1;
+    tokio::time::sleep(lock_retry_delay(*attempt)).await;
+    true
+}
+
+/// Test-only: consumes one countdown step and reports whether the current item
+/// must simulate a SQLite busy/locked failure.
+#[cfg(test)]
+fn take_injected_lock() -> bool {
+    INJECT_LOCK_BEFORE_ITEM
+        .try_with(|countdown| {
+            countdown
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    (remaining > 0).then(|| remaining - 1)
+                })
+                .is_ok_and(|previous| previous == 1)
+        })
+        .unwrap_or(false)
 }
 
 fn entity_too_large() -> Response {
@@ -783,6 +851,19 @@ async fn process(
     let has_auth = auth.is_some() && !skip_rate_limit;
 
     for (index, item) in requests.iter().enumerate() {
+        #[cfg(test)]
+        if take_injected_lock() {
+            // Emulate a record handler that observed SQLite lock contention:
+            // it reports the ordinary PB envelope (as the real handlers do)
+            // while flagging the batch owner to retry the whole transaction.
+            records::note_lock_contention();
+            return Err(Failure::from_response(
+                index,
+                StatusCode::BAD_REQUEST,
+                json!({"status": 400, "message": "Database is locked.", "data": {}}),
+            ));
+        }
+
         let target = match resolve_target(app, item).await {
             Ok(target) => target,
             Err(ResolveFailure::UnknownAction) => return Err(Failure::unknown_action(index)),
@@ -1108,12 +1189,18 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use rusqlite::Connection;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[derive(Clone)]
     struct TestServer {
         app: Arc<App>,
         router: axum::Router,
+        /// The `data.db` file backing `app`, for external-writer contention.
+        db_path: std::path::PathBuf,
     }
 
     fn next_id() -> u64 {
@@ -1221,8 +1308,22 @@ mod tests {
     }
 
     async fn test_server() -> TestServer {
+        build_test_server(None).await
+    }
+
+    /// A test server whose SQLite connections use a short lock wait, so an
+    /// external `BEGIN IMMEDIATE` reaches the application-level retry loop
+    /// instead of being absorbed by SQLite's own `busy_timeout`.
+    async fn test_server_with_busy_timeout(busy_timeout: Duration) -> TestServer {
+        build_test_server(Some(busy_timeout)).await
+    }
+
+    async fn build_test_server(busy_timeout: Option<Duration>) -> TestServer {
         let dir = temp_dir("server");
-        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        if let Some(busy_timeout) = busy_timeout {
+            config = config.with_db_busy_timeout(busy_timeout);
+        }
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
 
@@ -1241,7 +1342,11 @@ mod tests {
 
         let app = Arc::new(app);
         let router = crate::router::router(Arc::clone(&app));
-        TestServer { app, router }
+        TestServer {
+            app,
+            router,
+            db_path: dir.join("data.db"),
+        }
     }
 
     async fn set_batch_settings(
@@ -2696,6 +2801,166 @@ mod tests {
         assert_eq!(events[0].1["record"]["title"], "committed-create");
         assert_eq!(events[1].1["action"], "update");
         assert_eq!(events[1].1["record"]["title"], "committed-update");
+    }
+
+    /// W1: a transient external writer makes the batch owner replay the whole
+    /// unit instead of failing the request.
+    ///
+    /// The app connections use a 20 ms `busy_timeout`, so SQLite does not hide
+    /// the contention: `begin_transaction_scope` returns `SQLITE_BUSY` while
+    /// the external `BEGIN IMMEDIATE` is held. The wrapper then uses
+    /// PocketBase's 12-retry schedule (100 ms -> 1 s) and starts the complete
+    /// batch again once the writer commits. Both creates must be applied and
+    /// broadcast exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_external_lock_retries_the_whole_batch_once() {
+        let server = test_server_with_busy_timeout(Duration::from_millis(20)).await;
+        let (_client, mut receiver) = register_realtime_client(&server.app, &["batch_public/*"]);
+
+        let holder = Connection::open(&server.db_path).expect("external connection");
+        holder
+            .busy_timeout(Duration::from_millis(0))
+            .expect("external busy timeout");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("external writer takes the lock");
+
+        let server_for_request = server.clone();
+        let request = tokio::spawn(async move {
+            post_batch(
+                &server_for_request,
+                json!({"requests": [
+                    create_request("batch_public", "first"),
+                    create_request("batch_public", "second"),
+                ]}),
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        holder
+            .execute_batch("COMMIT")
+            .expect("external writer releases the lock");
+
+        let (status, body) = tokio::time::timeout(Duration::from_secs(30), request)
+            .await
+            .expect("the batch finishes within the retry budget")
+            .expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(2), "{body}");
+
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("first")).await,
+            1,
+            "a replayed batch must insert the first item exactly once"
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("second")).await,
+            1,
+            "a replayed batch must insert the second item exactly once"
+        );
+        let events = drain_events(&mut receiver);
+        assert_eq!(
+            events.len(),
+            2,
+            "a replayed batch must broadcast each after-success event once: {events:?}"
+        );
+        assert_eq!(events[0].1["record"]["title"], "first");
+        assert_eq!(events[1].1["record"]["title"], "second");
+    }
+
+    /// W1: a persistent external writer exhausts the retry budget and returns
+    /// PocketBase's generic batch envelope without leaving a row or an event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_external_lock_returns_pb_envelope_and_rolls_back() {
+        let server = test_server_with_busy_timeout(Duration::from_millis(20)).await;
+        let (_client, mut receiver) = register_realtime_client(&server.app, &["batch_public/*"]);
+
+        let holder = Connection::open(&server.db_path).expect("external connection");
+        holder
+            .busy_timeout(Duration::from_millis(0))
+            .expect("external busy timeout");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("external writer takes the lock");
+
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(30),
+            post_batch(
+                &server,
+                json!({"requests": [create_request("batch_public", "blocked")]}),
+                None,
+            ),
+        )
+        .await
+        .expect("the request exhausts the retry budget");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body,
+            json!({"status": 400, "message": "Batch transaction failed.", "data": {}})
+        );
+
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("external writer releases the lock");
+        assert_eq!(
+            count_records(&server.app, "batch_public", None).await,
+            0,
+            "an exhausted retry must not leave a partial batch"
+        );
+        assert!(
+            drain_events(&mut receiver).is_empty(),
+            "an exhausted retry must not broadcast a partial batch"
+        );
+    }
+
+    /// W1: a lock observed by an item handler mid-batch rolls the executed
+    /// items back and replays the whole transaction. The injection is
+    /// deterministic (no SQLite timing): the first attempt applies item 0 and
+    /// then reports busy before item 1, exactly like a handler that maps
+    /// `SQLITE_BUSY` to its normal error envelope.
+    #[tokio::test]
+    async fn item_lock_retries_whole_batch_without_partial_apply() {
+        let server = test_server().await;
+        let (_client, mut receiver) = register_realtime_client(&server.app, &["batch_public/*"]);
+
+        // Two item checks before the injected failure: item 0 runs on the
+        // first attempt, item 1 reports the lock, so the retry must roll back
+        // item 0's insert and broadcast nothing from the failed attempt.
+        let countdown = Arc::new(AtomicUsize::new(2));
+        let (status, body) = INJECT_LOCK_BEFORE_ITEM
+            .scope(countdown, async {
+                post_batch(
+                    &server,
+                    json!({"requests": [
+                        create_request("batch_public", "first"),
+                        create_request("batch_public", "second"),
+                    ]}),
+                    None,
+                )
+                .await
+            })
+            .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(2), "{body}");
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("first")).await,
+            1,
+            "the first attempt's item must be rolled back, not duplicated"
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_public", Some("second")).await,
+            1
+        );
+        let events = drain_events(&mut receiver);
+        assert_eq!(
+            events.len(),
+            2,
+            "only the committed attempt may broadcast events: {events:?}"
+        );
+        assert_eq!(events[0].1["record"]["title"], "first");
+        assert_eq!(events[1].1["record"]["title"], "second");
     }
 
     /// `DELETE` batch items run the relation cascade in the batch transaction:

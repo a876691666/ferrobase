@@ -1,6 +1,7 @@
 //! `/api/collections/{collection}/records` CRUD with PocketBase rules.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::body::to_bytes;
@@ -74,6 +75,29 @@ pub(crate) struct RequestContextOverride(pub(crate) String);
 /// never exposed, including for hidden/non-filterable fields).
 const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your request.";
 
+tokio::task_local! {
+    /// Set when a record handler observes terminal SQLite lock contention.
+    ///
+    /// `POST /api/batch` installs this around its transaction. An item handler
+    /// must not retry a locked write inside the batch scope (a busy statement
+    /// dooms the surrounding transaction), so it only flags the contention and
+    /// the batch owner rolls the whole transaction back and replays it.
+    static LOCK_CONTENTION: Arc<AtomicBool>;
+}
+
+/// Runs `future` with lock-contention observations routed to `flag`.
+pub(crate) async fn track_lock_contention<F>(flag: Arc<AtomicBool>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    LOCK_CONTENTION.scope(flag, future).await
+}
+
+/// Flags SQLite busy/locked contention for the enclosing batch transaction.
+pub(crate) fn note_lock_contention() {
+    let _ = LOCK_CONTENTION.try_with(|flag| flag.store(true, Ordering::SeqCst));
+}
+
 /// Go's `recordFetchError`: a failed single-record fetch is reported as a 404.
 ///
 /// `recordView`/`recordUpdate`/`recordDelete` run their fetch inside
@@ -84,6 +108,11 @@ const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your re
 /// observable in the API: a `--queryTimeout` cancellation and a phantom-cache
 /// collection whose physical table is missing (SQLite's `no such table`).
 fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
+    if error.is_lock_error() {
+        // The fetch already exhausted the per-read retry budget; the batch
+        // owner is the only layer that can retry the enclosing transaction.
+        note_lock_contention();
+    }
     if error.is_query_timeout() || error.is_missing_table() {
         ApiError::not_found().with_raw_data(json!(error.to_string()))
     } else {
@@ -832,6 +861,9 @@ async fn create(
             .into_response(),
         Err(error) => {
             tracing::warn!(%error, "create record failed");
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
             let unique_errors = normalize_unique_constraint_error(&error, &collection);
             if unique_errors.is_empty() {
@@ -1125,6 +1157,9 @@ async fn update(
         Ok(None) => ApiError::not_found().into_response(),
         Err(error) => {
             tracing::warn!(%error, "update record failed");
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
             cleanup_uploads(&app, &collection, &id, &saved_files).await;
             let unique_errors = normalize_unique_constraint_error(&error, &collection);
             if unique_errors.is_empty() {
@@ -1743,6 +1778,9 @@ async fn delete(
         Ok(effects) => effects,
         Err(error) => {
             // Go maps every delete/cascade error to the same 400 envelope.
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
             tracing::warn!(%error, "delete record failed");
             return ApiError::bad_request(DELETE_FAILED_MESSAGE).into_response();
         }
