@@ -54,6 +54,18 @@ pub enum RouteAuth {
     /// Public route.
     #[default]
     None,
+    /// Loads an optional auth record; the handler decides what to do with it.
+    ///
+    /// This is the design's `Optional` route policy: the global auth
+    /// middleware has already loaded a token when present, but the route does
+    /// not require one.
+    Optional,
+    /// Rejects any request carrying a valid auth record.
+    ///
+    /// PocketBase's `RequireGuestOnly`: a guest may proceed, an authenticated
+    /// request is rejected with `400 The request can be accessed only by
+    /// guests.`.
+    Guest,
     /// Requires a valid auth record from any auth collection.
     Record,
     /// Requires a valid `_superusers` record.
@@ -1147,7 +1159,11 @@ fn authorize(required: RouteAuth, auth: Option<&AuthContext>) -> Result<(), ApiE
     let is_superuser = auth.is_some_and(|auth| auth.record.is_superuser());
 
     match required {
-        RouteAuth::None => Ok(()),
+        RouteAuth::None | RouteAuth::Optional => Ok(()),
+        RouteAuth::Guest if auth.is_some() => Err(ApiError::bad_request(
+            "The request can be accessed only by guests.",
+        )),
+        RouteAuth::Guest => Ok(()),
         RouteAuth::Record if auth.is_some() => Ok(()),
         RouteAuth::Record => Err(ApiError::unauthorized(
             "The request requires valid record authorization token.",
@@ -1330,6 +1346,8 @@ mod tests {
     #[test]
     fn auth_policies_match_pocketbase_statuses() {
         assert!(authorize(RouteAuth::None, None).is_ok());
+        assert!(authorize(RouteAuth::Guest, None).is_ok());
+        assert!(authorize(RouteAuth::Optional, None).is_ok());
 
         let user = auth_context("users");
         let superuser = auth_context("_superusers");
@@ -1338,6 +1356,16 @@ mod tests {
         assert_eq!(
             authorize(RouteAuth::Record, None).unwrap_err().status,
             StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            authorize(RouteAuth::Guest, Some(&user)).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            authorize(RouteAuth::Guest, Some(&superuser))
+                .unwrap_err()
+                .message,
+            "The request can be accessed only by guests."
         );
 
         assert!(authorize(RouteAuth::Superuser, Some(&superuser)).is_ok());

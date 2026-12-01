@@ -30,7 +30,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Still not landed (unchanged):** collection model hooks, plugin
   `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
   ordering, `html/template` autoescaping, staged uploads in `RecordService`
-  and the four-way `RouteAuth` split.
+  (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
 - **Suite evidence on master after merge:** `cargo test --workspace` **2,043
   passed / 0 failed / 9 ignored**; curated oracle **537/537 exact**; clippy and
   fmt clean; `npm run site:build` checks 40 HTML pages. A local offline Docker
@@ -54,7 +54,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Still not landed (unchanged):** PocketBase model hooks, plugin
   `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
   ordering, W23 derive macro, `html/template` autoescaping, staged uploads in
-  `RecordService` and the four-way `RouteAuth` split.
+  `RecordService` (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
 - **Suite evidence:** `cargo test --workspace` re-run in this worktree:
   **2,026 passed / 0 failed / 8 ignored** (88 test targets), including the nine
   request-hook tests. The earlier integration report was **2,016 / 0 / 8
@@ -106,7 +106,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   hooks (landed afterwards, see the docs5 entry), model hooks, plugin
   `RouteSpec`/`on_serve` ABI, CLI registry, TLS
   `OnServe`, W23 derive macro, `html/template` autoescaping, staged uploads in
-  `RecordService` and the four-way `RouteAuth` split.
+  `RecordService` (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
 - **Suite evidence (reported, not re-run here):** after the hook merges the
   integration branch reported **2,016 workspace tests passed / 0 failed / 8
   ignored**; the curated oracle was **537/537 exact** before the final

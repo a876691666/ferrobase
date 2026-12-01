@@ -55,10 +55,9 @@
   `0/999/9999` are not reproduced), adopting a caller-supplied TLS listener on
   the HTTPS path (the CLI keeps its own), and an explicit frozen-table marker
   (the table is consumed at build time, so post-build mutation is impossible by
-  ownership rather than by a `freeze()` flag). The implemented `RouteAuth` also
-  has three variants — `None`, `Record`, `Superuser` — rather than the design's
-  four-way `Public`/`Optional`/`Auth`/`Superuser` split; there is no
-  `Optional`-token route policy yet.
+  ownership rather than by a `freeze()` flag). The implemented `RouteAuth` covers the design's
+  `Public`/`Optional`/`Auth`/`Superuser` split with `None`, `Optional`, `Record`
+  and `Superuser`, plus `Guest` for `RequireGuestOnly`.
 
 PocketBase file references are `path:line` in the v0.42.3 tree used for the
 audit (`CHANGELOG.md` starts at `## v0.42.3`). Ferrobase references are the
@@ -203,6 +202,7 @@ part of the route declaration:
 | `Optional` | load a token if present; handler decides | file token routes |
 | `Auth` | a valid record **or** superuser token is required | record/list/realtime routes |
 | `Superuser` | a valid superuser token is required | settings, collections, SQL, backups |
+| `Guest` | a valid auth record is rejected; guests only | login/register/request routes |
 
 `RouteAuth` is metadata consumed at freeze, so a plugin cannot accidentally
 register a protected operation as public: the field is mandatory and
@@ -210,10 +210,12 @@ register a protected operation as public: the field is mandatory and
 global `loadAuthToken`/`rejectUnknownToken` pair; the W15 priority ordering
 remains the source of truth for invalid-token envelopes.
 
-Implemented deviation: the enum has three variants, `None`, `Record` and
-`Superuser` (`RouteAuth::default()` is `None`). There is no separate
-`Optional`-token route policy, so the `Public`/`Optional`/`Auth`/`Superuser`
-split above remains the design target for the plugin `RouteSpec`.
+Implemented: the enum has five variants — `None`, `Optional`, `Guest`,
+`Record` and `Superuser` (`RouteAuth::default()` is `None`). `Optional` maps to
+the design's optional-token policy, `Record` to `Auth`, and `Guest` covers
+PocketBase's `RequireGuestOnly` (`400 The request can be accessed only by
+guests.`). The design's `Public`/`Optional`/`Auth`/`Superuser` split is
+therefore covered; the plugin `RouteSpec` adapter is the remaining piece.
 
 ### 4. Frozen lifecycle and ordering
 

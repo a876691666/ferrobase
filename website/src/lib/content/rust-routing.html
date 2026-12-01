@@ -31,7 +31,7 @@ server's TLS, CORS, body-limit, rate-limit and request-log stack.</p>
 <h2 id="ferrobase">What Ferrobase implements today</h2>
 <p><code>crates/ferrobase-api/src/server/</code> exposes
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteGroup</code>,
-<code>MethodSet</code>, <code>RouteAuth</code>, <code>RouteContext</code>,
+<code>MethodSet</code>, <code>RouteAuth</code> (none/optional/guest/record/superuser), <code>RouteContext</code>,
 <code>Response</code>, <code>ServeEvent</code>, <code>ServeTls</code>,
 <code>RouteManifest</code> and typed <code>BuildError</code>/<code>ServeError</code>
 values.</p>
@@ -163,9 +163,7 @@ builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
 <h2 id="planned">What remains</h2>
 <p>RFC 0002 tracks the remaining work: the axum-free plugin <code>RouteSpec</code>
 and its adapter/auth guards, the plugin-visible <code>on_serve</code> hook, the
-four-way <code>RouteAuth</code> split (the implemented enum is
-<code>None</code>/<code>Record</code>/<code>Superuser</code>; there is no
-<code>Optional</code>-token policy yet), priority-ordered hooks, TLS adoption on
+priority-ordered hooks, TLS adoption on
 the HTTPS path and tests that a plugin route gets the same auth, CORS,
 body-limit and request-log treatment as a built-in route. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>

@@ -240,8 +240,8 @@ is tracked work, not a product boundary:
   terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
   `bind_addr`, the plain-HTTP CLI adoption, and the expanded
   `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering, the four-way `RouteAuth`
-  split and TLS adoption on the HTTPS path (the HTTPS CLI path does not run
+  `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS adoption on the
+  HTTPS path (the HTTPS CLI path does not run
   `OnServe`).
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
