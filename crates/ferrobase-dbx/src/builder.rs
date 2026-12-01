@@ -10,6 +10,7 @@
 //! changing this API.
 
 use crate::expression::{Expression, generate_placeholder, quote_identifier};
+use crate::model::{Model, ModelQuery};
 use crate::params::Params;
 use crate::query::{Query, SelectQuery};
 
@@ -90,6 +91,19 @@ pub trait Builder: Send + Sync {
     /// Create a SELECT over `columns`. Go name: `Select`.
     fn select(&self, columns: &[&str]) -> SelectQuery {
         self.query_builder().select(columns)
+    }
+
+    /// Create a typed SELECT over `model`'s table. Go name: `Model`.
+    ///
+    /// The returned [`ModelQuery`] scans rows through [`Model::db_load`]. The
+    /// method is `Sized`-bound only so [`Builder`] stays object safe as
+    /// `&dyn Builder`; create model queries through a concrete builder
+    /// ([`SqliteBuilder`]) or a generic `B: Builder` parameter.
+    fn model<M: Model>(&self, model: &M) -> ModelQuery<M>
+    where
+        Self: Sized,
+    {
+        ModelQuery::new(model)
     }
 
     /// Build an INSERT. Go name: `Insert`.

@@ -1249,10 +1249,22 @@ name = "ferrobase-dbx"
 version = "0.1.0"
 dependencies = [
  "ferrobase-db",
+ "ferrobase-dbx-derive",
+ "ferrobase-schema",
  "rusqlite",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "ferrobase-dbx-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

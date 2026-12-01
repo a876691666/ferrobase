@@ -6,11 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 description = "dbx-style query builder for Ferrobase"
 
+[features]
+default = ["derive"]
+# Re-export `#[derive(Model)]` from `ferrobase-dbx-derive`. The macro expands at
+# compile time only; disable it with `default-features = false` when a build
+# must not pull in `syn`/`quote`.
+derive = ["dep:ferrobase-dbx-derive"]
+
 [dependencies]
 ferrobase-db.workspace = true
+ferrobase-dbx-derive = { workspace = true, optional = true }
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ferrobase-schema.workspace = true
 tokio.workspace = true

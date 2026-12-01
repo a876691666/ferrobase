@@ -705,7 +705,8 @@ impl FromRow for Row {
 ///
 /// This is the typed-read counterpart of `rusqlite::FromSql` that works on
 /// [`Row`]'s JSON-shaped values. Implementations exist for [`Value`],
-/// `String`, `bool`, `i64`, `u64`, `f64` and `Option<T>`.
+/// `String`, `bool`, `i64`, `u64`, `f64` and `Option<T>`. See [`ToValue`] for
+/// the reverse (write) direction.
 pub trait FromValue: Sized {
     /// Convert one value.
     fn from_value(value: &Value) -> Result<Self>;
@@ -769,6 +770,120 @@ impl<T: FromValue> FromValue for Option<T> {
             return Ok(None);
         }
         T::from_value(value).map(Some)
+    }
+}
+
+/// Convert a Rust value into the JSON-shaped [`Value`] bound in [`Params`].
+///
+/// This is the typed-write counterpart of [`FromValue`]: [`crate::Model`]
+/// implementations use it to render [`crate::Model::db_export`], and the
+/// `#[derive(Model)]` macro calls it for every non-skipped field. Implement it
+/// for custom field types to control how they are stored.
+///
+/// Conversion is fallible so a value that cannot be represented (for example a
+/// JSON map with non-string keys) is reported instead of silently dropped.
+pub trait ToValue {
+    /// Convert `self`.
+    fn to_value(&self) -> Result<Value>;
+}
+
+impl ToValue for Value {
+    fn to_value(&self) -> Result<Value> {
+        Ok(self.clone())
+    }
+}
+
+impl ToValue for String {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::String(self.clone()))
+    }
+}
+
+impl ToValue for &str {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::String((*self).to_owned()))
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::Bool(*self))
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::from(*self))
+    }
+}
+
+impl ToValue for u64 {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::from(*self))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Number::from_f64(*self).map_or(Value::Null, Value::Number))
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(&self) -> Result<Value> {
+        match self {
+            Some(value) => value.to_value(),
+            None => Ok(Value::Null),
+        }
+    }
+}
+
+/// A model field stored as a JSON document.
+///
+/// [`Row`] exposes SQLite's storage shape, so a JSON column arrives as `TEXT`.
+/// Plain [`Value`] fields therefore load JSON as a string. `Json<T>` closes that
+/// gap: it serializes `T` to JSON text on export and parses it on load, so
+/// object, array and scalar documents round-trip through a model.
+///
+/// This is the explicit opt-in for `json` collection fields. Use
+/// `Option<Json<T>>` to map a nullable JSON column.
+///
+/// ```
+/// use ferrobase_dbx::{FromValue, Json, ToValue, Value};
+/// use serde_json::json;
+///
+/// let field = Json(json!({"tags": ["rust"]}));
+/// assert_eq!(
+///     field.to_value().unwrap(),
+///     Value::String(r#"{"tags":["rust"]}"#.to_owned())
+/// );
+/// assert_eq!(
+///     Json::<Value>::from_value(&Value::String(r#"{"tags":["rust"]}"#.to_owned())).unwrap(),
+///     field
+/// );
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Json<T>(pub T);
+
+impl<T: serde::Serialize> ToValue for Json<T> {
+    fn to_value(&self) -> Result<Value> {
+        // Store JSON documents as text (including quoted top-level strings),
+        // which is what the `json` collection field persists.
+        serde_json::to_string(&self.0)
+            .map(Value::String)
+            .map_err(|error| DbxError::InvalidJson(error.to_string()))
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FromValue for Json<T> {
+    fn from_value(value: &Value) -> Result<Self> {
+        let parsed = match value {
+            Value::String(text) => serde_json::from_str(text),
+            other => serde_json::from_value(other.clone()),
+        };
+        parsed
+            .map(Json)
+            .map_err(|error| DbxError::InvalidJson(error.to_string()))
     }
 }
 

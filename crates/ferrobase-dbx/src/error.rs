@@ -75,6 +75,13 @@ pub enum DbxError {
         /// Number of values supplied.
         params: usize,
     },
+    /// A JSON field value could not be serialized or parsed.
+    ///
+    /// Produced by [`crate::Json`] when `serde_json` rejects a value (for
+    /// example a map with non-string keys on export, or malformed JSON text on
+    /// load).
+    #[error("invalid JSON field value: {0}")]
+    InvalidJson(String),
 }
 
 impl From<ferrobase_db::Error> for DbxError {

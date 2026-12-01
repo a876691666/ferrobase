@@ -34,12 +34,19 @@
 //! `ferrobase-filter` → `SqlExpr` → dbx boundary stays sequential.
 //!
 //! Go dbx names are documented next to the Rust items:
-//! `Builder`, `Select`, `Insert`, `Upsert`, `Update`, `Delete`, `NewQuery`,
-//! `Where` → [`SelectQuery::where_`], `From` → [`SelectQuery::from_table`].
+//! `Builder`, `Select`, `Model`, `Insert`, `Upsert`, `Update`, `Delete`,
+//! `NewQuery`, `Where` → [`SelectQuery::where_`], `From` →
+//! [`SelectQuery::from_table`].
+//!
+//! Typed models use the [`Model`] trait (or the re-exported `#[derive(Model)]`
+//! macro) with [`ModelQuery`]. The derive is available through the default
+//! `derive` feature; expand it with `features = ["derive"]` when the
+//! dependency disables default features.
 
 mod builder;
 mod error;
 mod expression;
+mod model;
 mod params;
 mod query;
 mod raw;
@@ -52,8 +59,9 @@ pub use expression::{
     between, exists, generate_placeholder, is_in, like, not, not_between, not_exists, not_in,
     not_like, quote_identifier, quote_simple_column_name, quote_simple_table_name,
 };
+pub use model::{Model, ModelQuery};
 pub use params::{Params, params};
-pub use query::{FromRow, FromValue, Query, Row, SelectQuery};
+pub use query::{FromRow, FromValue, Json, Query, Row, SelectQuery, ToValue};
 pub use raw::RawExpr;
 pub use schema::{
     ColumnAlteration, ColumnDef, CreateTable, Ddl, ForeignKeyAction, ForeignKeyDef, add_column,
@@ -62,3 +70,10 @@ pub use schema::{
     rename_column, rename_table, truncate_table,
 };
 pub use serde_json::Value;
+
+/// `#[derive(Model)]`: generates [`Model`] and [`FromRow`] for a struct.
+///
+/// The macro shares its name with the [`Model`] trait (it lives in the macro
+/// namespace), so `use ferrobase_dbx::Model;` imports both.
+#[cfg(feature = "derive")]
+pub use ferrobase_dbx_derive::Model;

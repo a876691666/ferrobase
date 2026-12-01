@@ -5,6 +5,7 @@ members = [
     "crates/ferrobase-core",
     "crates/ferrobase-db",
     "crates/ferrobase-dbx",
+    "crates/ferrobase-dbx-derive",
     "crates/ferrobase-files",
     "crates/ferrobase-filter",
     "crates/ferrobase-jobs",
@@ -31,6 +32,7 @@ ferrobase-auth = { path = "crates/ferrobase-auth" }
 ferrobase-core = { path = "crates/ferrobase-core" }
 ferrobase-db = { path = "crates/ferrobase-db" }
 ferrobase-dbx = { path = "crates/ferrobase-dbx" }
+ferrobase-dbx-derive = { path = "crates/ferrobase-dbx-derive" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }
 ferrobase-files = { path = "crates/ferrobase-files" }
 ferrobase-jobs = { path = "crates/ferrobase-jobs" }
@@ -65,6 +67,9 @@ lettre = { version = "0.11", default-features = false, features = [
     "rustls-native-certs",
 ] }
 notify = "8"
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots", "axum", "tokio"] }
