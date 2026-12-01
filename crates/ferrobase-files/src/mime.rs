@@ -7,9 +7,10 @@
 //! behavior without performing any HTTP work:
 //!
 //! - [`detect_content_type`] replays the `mimetype v1.4.16` signature tree:
-//!   hand-ported container/XML/JSON/text signatures plus `infer`'s binary
-//!   signatures, gated to the MIME types `mimetype` itself supports, then
-//!   falls back to `application/octet-stream`;
+//!   every binary, container, XML, JSON and text signature is hand-ported from
+//!   the Go source, so a magic prefix that only one library accepts can no
+//!   longer make the stored type diverge, then falls back to
+//!   `application/octet-stream`;
 //! - [`detect_content_type_with_name`] is the content-only alias PocketBase's
 //!   `mimetype.Detect` implies (the upload filename never changes the stored
 //!   type);
@@ -128,17 +129,15 @@ const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 /// function reproduces that content-only behaviour for the formats PocketBase
 /// recognizes:
 ///
-/// - containers whose `mimetype` tree differs from `infer` are matched with
-///   direct ports of `mimetype v1.4.16`: the ZIP container and its
-///   Office/ODF/EPUB/APK/JAR/KMZ/Visio children, Ogg audio/video, animated
-///   PNG, the EOT/TTC font headers and all OLE2 compound-file subtypes
-///   (installer, Outlook message, Publisher, Word, Excel, PowerPoint);
-/// - every other *binary* format is matched with `infer`, normalized to the
-///   exact string `mimetype` reports, and **gated** to the MIME types
-///   `mimetype` v1.4.16 actually supports. When `infer` recognizes a format
-///   that `mimetype` does not (CR2 is the one case where the broader `mimetype`
-///   signature wins, so it maps to `image/tiff`), PocketBase falls back to
-///   `application/octet-stream` and so does this function;
+/// - every binary signature is a direct port of `mimetype v1.4.16`'s
+///   `internal/magic` detectors, evaluated in the exact order of `tree.go`'s
+///   root node (and of each container's children), so both *which* formats are
+///   recognized and *which* type wins for ambiguous prefixes match Go;
+/// - the ZIP container and its Office/ODF/EPUB/APK/JAR/KMZ/Visio children,
+///   Ogg audio/video, animated PNG, the ELF/shapefile/font children, the
+///   MP4/FTYP family, Matroska, AR/Debian and the OLE2 compound-file subtypes
+///   (installer, Outlook message, Publisher, Word, Excel, PowerPoint) keep
+///   their parent/child structure;
 /// - payloads without a binary signature go through the ported `mimetype`
 ///   text subtree, so `text/html`, `text/xml` and its XML sub-types
 ///   (RSS/Atom/KML/GPX/XLIFF/COLLADA/...), `application/json` and its
@@ -149,31 +148,14 @@ const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 ///
 /// # Known deviations
 ///
-/// The remaining gaps are deliberately explicit so a future ticket can close
-/// an entry:
-///
-/// - OLE2 detection ports `mimetype`'s directory/CLSID, stream-name and
-///   `SummaryInformation` checks, including the `NameOfApplication` fallback
-///   for installer/Office files whose only identification is a property
-///   stream (`SummaryInformation` / `DocumentSummaryInformation`, VT_LPSTR and
-///   VT_LPWSTR values).
-/// - `infer` is still the matcher for the binary formats `mimetype` supports
-///   (images, audio, video, archives, executables, ...). The gate guarantees
-///   the *set* of reachable types matches `mimetype`, but an individual magic
-///   signature that only one of the two libraries accepts can still differ.
-/// - `detect_extension` still uses `infer`'s extension labels, so an
+/// - [`detect_extension`] still uses `infer`'s extension labels, so an
 ///   extensionless upload of a PocketBase-only container (`.jar`, `.apk`,
-///   `.ott`, animated PNG) can keep a generic `.zip`/`.png` extension.
+///   `.ott`, animated PNG) can keep a generic `.zip`/`.png` extension. The
+///   *stored content type* no longer depends on `infer`.
 pub fn detect_content_type(bytes: &[u8]) -> String {
     let prefix = sniff(bytes);
     if let Some(mime) = pocketbase_binary_content_type(prefix) {
-        return mime;
-    }
-    if let Some(kind) = infer::get(prefix)
-        && !is_textual_infer_mime(kind.mime_type())
-        && let Some(mime) = infer_fallback_content_type(&kind)
-    {
-        return mime;
+        return mime.to_string();
     }
     detect_text_content_type(bytes).unwrap_or_else(|| OCTET_STREAM.to_string())
 }
@@ -188,332 +170,1169 @@ pub fn detect_content_type_with_name(bytes: &[u8], _filename: &str) -> String {
     detect_content_type(bytes)
 }
 
-/// Matches the containers whose `mimetype` tree differs from `infer`.
+/// Ported `mimetype` root detectors, in `tree.go` order.
 ///
-/// The ordering mirrors `mimetype`'s root detectors: ZIP (including every
-/// ZIP-backed document type) first, then Ogg, PNG/APNG, gzip, the OLE2
-/// compound-file family and the EOT/TTC font headers.
-fn pocketbase_binary_content_type(bytes: &[u8]) -> Option<String> {
+/// The order matters: Go returns the first root child whose detector matches
+/// and then descends into its children, so an earlier, broader signature wins
+/// over a later, more specific one. Every detector below is a direct port of
+/// `internal/magic/*.go` at v1.4.16.
+fn pocketbase_binary_content_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.is_empty() {
         return None;
     }
+    if bytes.starts_with(b"/* XPM */") {
+        return Some("image/x-xpixmap");
+    }
+    if bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some("application/x-7z-compressed");
+    }
     if is_zip_archive(bytes) {
-        return Some(zip_content_type(bytes).to_string());
+        return Some(zip_content_type(bytes));
+    }
+    if is_pdf(bytes) {
+        return Some("application/pdf");
+    }
+    if bytes.starts_with(b"%FDF") {
+        return Some("application/vnd.fdf");
+    }
+    if is_ole(bytes) {
+        return Some(ole_content_type(bytes));
+    }
+    if bytes.starts_with(b"%!PS-Adobe-") {
+        return Some("application/postscript");
+    }
+    if bytes.starts_with(b"8BPS") {
+        return Some("image/vnd.adobe.photoshop");
+    }
+    if is_p7s(bytes) {
+        return Some("application/pkcs7-signature");
     }
     if bytes.starts_with(b"OggS\x00") {
-        return Some(ogg_content_type(bytes).to_string());
+        return Some(ogg_content_type(bytes));
     }
     if bytes.starts_with(PNG_SIGNATURE) {
-        let mime = if is_apng(bytes) {
+        return Some(if is_apng(bytes) {
             "image/apng"
         } else {
             "image/png"
-        };
-        return Some(mime.to_string());
+        });
     }
-    // Go checks `gzip` before its PE/EOT checks and only needs the two magic
-    // bytes (its detector does not require compression method 8).
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if is_jxl(bytes) {
+        return Some("image/jxl");
+    }
+    if is_jpeg2k(bytes, b"jp2 ") {
+        return Some("image/jp2");
+    }
+    if is_jpeg2k(bytes, b"jpx ") {
+        return Some("image/jpx");
+    }
+    if is_jpeg2k(bytes, b"jpm ") {
+        return Some("image/jpm");
+    }
+    if bytes.starts_with(&[
+        0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x53, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+    ]) {
+        return Some("image/jxs");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if is_iff(bytes, b"RIFF", b"WEBP") {
+        return Some("image/webp");
+    }
+    if bytes.len() > 1 && bytes[0] == 0x4D && bytes[1] == 0x5A {
+        return Some("application/vnd.microsoft.portable-executable");
+    }
+    if bytes.starts_with(&[0x7F, 0x45, 0x4C, 0x46]) {
+        return Some(elf_content_type(bytes));
+    }
+    if bytes.starts_with(b"!<arch>") {
+        return Some(if starts_at(bytes, 8, b"debian-binary") {
+            "application/vnd.debian.binary-package"
+        } else {
+            "application/x-archive"
+        });
+    }
+    if is_tar(bytes) {
+        return Some("application/x-tar");
+    }
+    if bytes.starts_with(b"xar!") {
+        return Some("application/x-xar");
+    }
+    if bytes.starts_with(&[0x42, 0x5A, 0x68]) {
+        return Some("application/x-bzip2");
+    }
+    if bytes.starts_with(&[
+        0x53, 0x49, 0x4D, 0x50, 0x4C, 0x45, 0x20, 0x20, 0x3D, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x54,
+    ]) {
+        return Some("application/fits");
+    }
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        return Some("image/tiff");
+    }
+    if is_bmp(bytes) {
+        return Some("image/bmp");
+    }
+    if is_lotus(bytes) {
+        return Some("application/vnd.lotus-1-2-3");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])
+    {
+        return Some("image/x-icon");
+    }
+    if bytes.starts_with(&[0x66, 0x4C, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22]) {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(b"MThd") {
+        return Some("audio/midi");
+    }
+    if bytes.starts_with(&[
+        0x4D, 0x41, 0x43, 0x20, 0x96, 0x0F, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00,
+        0x00, 0x90, 0xE3,
+    ]) {
+        return Some("audio/ape");
+    }
+    if bytes.starts_with(b"MPCK") {
+        return Some("audio/musepack");
+    }
+    if bytes.starts_with(b"#!AMR") {
+        return Some("audio/amr");
+    }
+    if is_iff(bytes, b"RIFF", b"WAVE") {
+        return Some("audio/wav");
+    }
+    if is_iff(bytes, b"FORM", b"AIFF") {
+        return Some("audio/aiff");
+    }
+    if bytes.starts_with(&[0x2E, 0x73, 0x6E, 0x64]) {
+        return Some("audio/basic");
+    }
+    if bytes.len() > 3
+        && bytes.starts_with(&[0x00, 0x00, 0x01])
+        && (0xB0..=0xBF).contains(&bytes[3])
+    {
+        return Some("video/mpeg");
+    }
+    if is_quicktime(bytes) {
+        return Some("video/quicktime");
+    }
+    if is_mp4(bytes) {
+        return Some(mp4_content_type(bytes));
+    }
+    if is_matroska(bytes, b"webm") {
+        return Some("video/webm");
+    }
+    if bytes.len() > 16
+        && bytes.starts_with(b"RIFF")
+        && bytes.get(8..16) == Some(b"AVI LIST".as_slice())
+    {
+        return Some("video/x-msvideo");
+    }
+    if bytes.starts_with(&[0x46, 0x4C, 0x56, 0x01]) {
+        return Some("video/x-flv");
+    }
+    if is_matroska(bytes, b"matroska") {
+        return Some("video/matroska");
+    }
+    if bytes.starts_with(&[
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ]) {
+        return Some("video/x-ms-asf");
+    }
+    if bytes.len() > 1 && bytes[0] == 0xFF && matches!(bytes[1], 0xF1 | 0xF9) {
+        return Some("audio/aac");
+    }
+    if bytes.starts_with(b"Creative Voice File") {
+        return Some("audio/x-unknown");
+    }
+    if bytes.starts_with(b"#EXTM3U\n") || bytes.starts_with(b"#EXTM3U\r\n") {
+        return Some("application/vnd.apple.mpegurl");
+    }
+    if bytes.starts_with(&[0x2E, 0x52, 0x4D, 0x46]) {
+        return Some("application/vnd.rn-realmedia-vbr");
+    }
     if bytes.starts_with(&[0x1F, 0x8B]) {
-        return Some("application/gzip".to_string());
+        return Some("application/gzip");
     }
-    if is_ole(bytes) {
-        return Some(ole_content_type(bytes).to_string());
+    if is_java_class(bytes) {
+        return Some("application/x-java-applet");
     }
-    if is_eot(bytes) {
-        return Some("application/vnd.ms-fontobject".to_string());
+    if bytes.starts_with(b"CWS") || bytes.starts_with(b"FWS") || bytes.starts_with(b"ZWS") {
+        return Some("application/x-shockwave-flash");
+    }
+    if is_crx(bytes) {
+        return Some("application/x-chrome-extension");
+    }
+    if is_ttf(bytes) {
+        return Some("font/ttf");
+    }
+    if bytes.starts_with(b"wOFF") {
+        return Some("font/woff");
+    }
+    if bytes.starts_with(b"wOF2") {
+        return Some("font/woff2");
+    }
+    if is_otf(bytes) {
+        return Some("font/otf");
     }
     if is_ttc(bytes) {
-        return Some("font/collection".to_string());
+        return Some("font/collection");
+    }
+    if is_eot(bytes) {
+        return Some("application/vnd.ms-fontobject");
+    }
+    if bytes.starts_with(&[0x00, 0x61, 0x73, 0x6D]) {
+        return Some("application/wasm");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x27, 0x0A]) {
+        return Some(if is_shp(bytes) {
+            "application/vnd.shp"
+        } else {
+            "application/vnd.shx"
+        });
+    }
+    if is_dbf(bytes) {
+        return Some("application/x-dbf");
+    }
+    if bytes.len() > 131 && starts_at(bytes, 128, b"DICM") {
+        return Some("application/dicom");
+    }
+    if bytes.starts_with(b"Rar!\x1A\x07\x00") || bytes.starts_with(b"Rar!\x1A\x07\x01\x00") {
+        return Some("application/vnd.rar");
+    }
+    if is_djvu(bytes) {
+        return Some("image/vnd.djvu");
+    }
+    if starts_at(bytes, 60, b"BOOKMOBI") {
+        return Some("application/x-mobipocket-ebook");
+    }
+    if bytes.starts_with(b"ITOLITLS") {
+        return Some("application/x-ms-reader");
+    }
+    if bytes.starts_with(&[0x42, 0x50, 0x47, 0xFB]) {
+        return Some("image/bpg");
+    }
+    if bytes.starts_with(&[0xD9, 0xD9, 0xF7]) {
+        return Some("application/cbor");
+    }
+    if bytes.starts_with(&[
+        0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33,
+        0x00,
+    ]) {
+        return Some("application/vnd.sqlite3");
+    }
+    if is_dwg(bytes) {
+        return Some("image/vnd.dwg");
+    }
+    if bytes.starts_with(&[0x4E, 0x45, 0x53, 0x1A]) {
+        return Some("application/vnd.nintendo.snes.rom");
+    }
+    if bytes.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00]) {
+        return Some("application/x-ms-shortcut");
+    }
+    if is_macho(bytes) {
+        return Some("application/x-mach-binary");
+    }
+    if is_iff(bytes, b"RIFF", b"QLCM") {
+        return Some("audio/qcelp");
+    }
+    if bytes.starts_with(b"icns") {
+        return Some("image/x-icns");
+    }
+    if bytes.starts_with(b"#?RADIANCE\n") {
+        return Some("image/vnd.radiance");
+    }
+    if is_marc(bytes) {
+        return Some("application/marc");
+    }
+    if starts_at(bytes, 4, b"Standard Jet DB") || starts_at(bytes, 4, b"Standard ACE DB") {
+        return Some("application/x-msaccess");
+    }
+    if is_zstd(bytes) {
+        return Some("application/zstd");
+    }
+    if bytes.starts_with(b"MSCF\x00\x00\x00\x00") {
+        return Some("application/vnd.ms-cab-compressed");
+    }
+    if bytes.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) || bytes.starts_with(b"drpm") {
+        return Some("application/x-rpm");
+    }
+    if bytes.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+        return Some("application/x-xz");
+    }
+    if bytes.starts_with(b"LZIP") {
+        return Some("application/lzip");
+    }
+    if bytes.starts_with(b"d8:announce") {
+        return Some("application/x-bittorrent");
+    }
+    if is_cpio(bytes) {
+        return Some("application/x-cpio");
+    }
+    if is_tzif(bytes) {
+        return Some("application/tzif");
+    }
+    if bytes.starts_with(b"gimp xcf") {
+        return Some("image/x-xcf");
+    }
+    if starts_at(bytes, 20, b"GPAT") {
+        return Some("image/x-gimp-pat");
+    }
+    if starts_at(bytes, 20, b"GIMP") {
+        return Some("image/x-gimp-gbr");
+    }
+    if bytes.starts_with(b"glTF\x02\x00\x00\x00") || bytes.starts_with(b"glTF\x01\x00\x00\x00") {
+        return Some("model/gltf-binary");
+    }
+    if is_installshield_cab(bytes) {
+        return Some("application/x-installshield");
+    }
+    if bytes.starts_with(&[0x49, 0x49, 0xBC, 0x01]) {
+        return Some("image/jxr");
+    }
+    if bytes.starts_with(b"PAR1") {
+        return Some("application/vnd.apache.parquet");
+    }
+    if bytes.starts_with(&[
+        0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD8, 0xA7, 0x4D, 0xAE, 0xB1, 0x53, 0x78, 0xD0, 0x29, 0x96,
+        0xD3,
+    ]) {
+        return Some("application/onenote");
+    }
+    if bytes.starts_with(b"ITSF\x03\x00\x00\x00\x60\x00\x00\x00") {
+        return Some("application/vnd.ms-htmlhelp");
+    }
+    if is_wpd(bytes) {
+        return Some("application/vnd.wordperfect");
+    }
+    if is_dxf(bytes) {
+        return Some("image/vnd.dxf");
+    }
+    if is_grib(bytes) {
+        return Some("application/grib");
+    }
+    if is_zlib(bytes) {
+        return Some("application/zlib");
+    }
+    if bytes.starts_with(b"HSP\x01\x9b\x00") {
+        return Some("application/x-os2-inf");
+    }
+    if bytes.starts_with(b"HSP\x10\x9b\x00") {
+        return Some("application/x-os2-hlp");
+    }
+    if is_framemaker(bytes) {
+        return Some("application/vnd.framemaker");
+    }
+    if is_bufr(bytes) {
+        return Some("application/bufr");
+    }
+    if is_pyc(bytes) {
+        return Some("application/x-bytecode.python");
+    }
+    if is_pcap(bytes) {
+        return Some("application/vnd.tcpdump.pcap");
+    }
+    if is_mp3(bytes) {
+        return Some("audio/mpeg");
     }
     None
 }
 
-/// `true` when `infer` reports a textual type that the ported `mimetype` text
-/// subtree handles more precisely (type and charset).
-fn is_textual_infer_mime(mime: &str) -> bool {
-    mime.starts_with("text/") || mime == "application/json"
+/// Ported `magic.PDF`: the header may be preceded by arbitrary bytes, but Go
+/// only searches the first 1024 bytes for `%PDF-`.
+fn is_pdf(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(1024)];
+    find_subslice(window, b"%PDF-").is_some()
 }
 
-/// Maps `infer`'s MIME string to the exact string `mimetype` would report.
-///
-/// Only the formats where the two signature databases disagree are listed;
-/// everything else keeps `infer`'s (already matching) string. The font entries
-/// need `infer`'s extension label because both `ttf`/`otf` and
-/// `woff`/`woff2` share one MIME string in `infer`'s table.
-fn normalize_infer_content_type(kind: &infer::Type) -> String {
-    let mime = match kind.mime_type() {
-        // Java class files: `mimetype` uses the historical applet type.
-        "application/java" => "application/x-java-applet",
-        "application/x-nintendo-nes-rom" => "application/vnd.nintendo.snes.rom",
-        "application/x-google-chrome-extension" => "application/x-chrome-extension",
-        "application/x-lzip" => "application/lzip",
-        // Unix archives: `infer` uses a descriptive alias, `mimetype` the
-        // canonical `application/x-archive`.
-        "application/x-unix-archive" => "application/x-archive",
-        // Icons.
-        "image/vnd.microsoft.icon" => "image/x-icon",
-        "image/vnd.ms-photo" => "image/jxr",
-        // Video aliases: `mimetype` reports the canonical Matroska name and
-        // folds ASF/WMV into the `x-ms-asf` container.
-        "video/x-matroska" => "video/matroska",
-        "video/x-ms-wmv" => "video/x-ms-asf",
-        // Audio aliases.
-        "audio/m4a" => "audio/x-m4a",
-        "audio/x-flac" => "audio/flac",
-        "audio/x-wav" => "audio/wav",
-        "audio/x-aiff" => "audio/aiff",
-        "audio/x-ape" => "audio/ape",
-        // Rich text lives inside `mimetype`'s text/plain subtree.
-        "application/rtf" => "text/rtf",
-        // Web fonts: `infer` shares one MIME per pair, `mimetype` splits by
-        // signature.
-        "application/font-woff" => {
-            if kind.extension() == "woff2" {
-                "font/woff2"
-            } else {
-                "font/woff"
-            }
-        }
-        "application/font-sfnt" => {
-            if kind.extension() == "otf" {
-                "font/otf"
-            } else {
-                "font/ttf"
-            }
-        }
-        other => other,
-    };
-    mime.to_string()
-}
-
-/// Every MIME string `mimetype` v1.4.16 can return, generated from the
-/// library's `supported_mimes.md` (201 entries, sorted).
-///
-/// This is the trust gate for `infer`: a format `mimetype` cannot identify
-/// makes PocketBase store `application/octet-stream`, so Ferrobase must not
-/// return `infer`'s more specific answer for it. See [`detect_content_type`].
-const POCKETBASE_MIME_TYPES: [&str; 201] = [
-    "application/atom+xml",
-    "application/bufr",
-    "application/cbor",
-    "application/dicom",
-    "application/epub+zip",
-    "application/fits",
-    "application/geo+json",
-    "application/gml+xml",
-    "application/gpx+xml",
-    "application/grib",
-    "application/gzip",
-    "application/java-archive",
-    "application/json",
-    "application/lzip",
-    "application/marc",
-    "application/msword",
-    "application/octet-stream",
-    "application/ogg",
-    "application/onenote",
-    "application/owl+xml",
-    "application/pdf",
-    "application/pkcs7-signature",
-    "application/postscript",
-    "application/rss+xml",
-    "application/tzif",
-    "application/vnd.adobe.xfdf",
-    "application/vnd.android.package-archive",
-    "application/vnd.apache.parquet",
-    "application/vnd.apple.mpegurl",
-    "application/vnd.cyclonedx+json",
-    "application/vnd.cyclonedx+xml",
-    "application/vnd.debian.binary-package",
-    "application/vnd.fdf",
-    "application/vnd.framemaker",
-    "application/vnd.garmin.tcx+xml",
-    "application/vnd.google-earth.kml+xml",
-    "application/vnd.google-earth.kmz",
-    "application/vnd.lotus-1-2-3",
-    "application/vnd.microsoft.portable-executable",
-    "application/vnd.ms-cab-compressed",
-    "application/vnd.ms-excel",
-    "application/vnd.ms-fontobject",
-    "application/vnd.ms-htmlhelp",
-    "application/vnd.ms-outlook",
-    "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.ms-publisher",
-    "application/vnd.ms-visio.drawing.main+xml",
-    "application/vnd.nintendo.snes.rom",
-    "application/vnd.oasis.opendocument.chart",
-    "application/vnd.oasis.opendocument.formula",
-    "application/vnd.oasis.opendocument.graphics",
-    "application/vnd.oasis.opendocument.graphics-template",
-    "application/vnd.oasis.opendocument.presentation",
-    "application/vnd.oasis.opendocument.presentation-template",
-    "application/vnd.oasis.opendocument.spreadsheet",
-    "application/vnd.oasis.opendocument.spreadsheet-template",
-    "application/vnd.oasis.opendocument.text",
-    "application/vnd.oasis.opendocument.text-template",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.rar",
-    "application/vnd.rn-realmedia-vbr",
-    "application/vnd.shp",
-    "application/vnd.shx",
-    "application/vnd.sqlite3",
-    "application/vnd.sun.xml.calc",
-    "application/vnd.tcpdump.pcap",
-    "application/vnd.wordperfect",
-    "application/warc",
-    "application/wasm",
-    "application/x-7z-compressed",
-    "application/x-amf",
-    "application/x-archive",
-    "application/x-bittorrent",
-    "application/x-bytecode.python",
-    "application/x-bzip2",
-    "application/x-chrome-extension",
-    "application/x-coredump",
-    "application/x-cpio",
-    "application/x-dbf",
-    "application/x-elf",
-    "application/x-executable",
-    "application/x-installshield",
-    "application/x-java-applet",
-    "application/x-mach-binary",
-    "application/x-mobipocket-ebook",
-    "application/x-ms-installer",
-    "application/x-ms-reader",
-    "application/x-ms-shortcut",
-    "application/x-msaccess",
-    "application/x-ndjson",
-    "application/x-object",
-    "application/x-ole-storage",
-    "application/x-os2-hlp",
-    "application/x-os2-inf",
-    "application/x-rpm",
-    "application/x-sharedlib",
-    "application/x-shockwave-flash",
-    "application/x-subrip",
-    "application/x-tar",
-    "application/x-xar",
-    "application/x-xliff+xml",
-    "application/x-xz",
-    "application/xhtml+xml",
-    "application/zip",
-    "application/zlib",
-    "application/zstd",
-    "audio/aac",
-    "audio/aiff",
-    "audio/amr",
-    "audio/ape",
-    "audio/basic",
-    "audio/flac",
-    "audio/midi",
-    "audio/mp4",
-    "audio/mpeg",
-    "audio/musepack",
-    "audio/ogg",
-    "audio/qcelp",
-    "audio/wav",
-    "audio/x-m4a",
-    "audio/x-unknown",
-    "font/collection",
-    "font/otf",
-    "font/ttf",
-    "font/woff",
-    "font/woff2",
-    "image/apng",
-    "image/avif",
-    "image/bmp",
-    "image/bpg",
-    "image/gif",
-    "image/heic",
-    "image/heic-sequence",
-    "image/heif",
-    "image/heif-sequence",
-    "image/jp2",
-    "image/jpeg",
-    "image/jpm",
-    "image/jpx",
-    "image/jxl",
-    "image/jxr",
-    "image/jxs",
-    "image/png",
-    "image/svg+xml",
-    "image/tiff",
-    "image/vnd.adobe.photoshop",
-    "image/vnd.djvu",
-    "image/vnd.dwg",
-    "image/vnd.dxf",
-    "image/vnd.radiance",
-    "image/webp",
-    "image/x-gimp-gbr",
-    "image/x-gimp-pat",
-    "image/x-icns",
-    "image/x-icon",
-    "image/x-portable-arbitrarymap",
-    "image/x-portable-bitmap",
-    "image/x-portable-graymap",
-    "image/x-portable-pixmap",
-    "image/x-xcf",
-    "image/x-xpixmap",
-    "message/rfc822",
-    "model/gltf+json",
-    "model/gltf-binary",
-    "model/vnd.collada+xml",
-    "model/x3d+xml",
-    "text/calendar",
-    "text/csv",
-    "text/html",
-    "text/javascript",
-    "text/plain",
-    "text/rtf",
-    "text/tab-separated-values",
-    "text/vcard",
-    "text/vnd.familysearch.gedcom",
-    "text/vtt",
-    "text/x-lua",
-    "text/x-perl",
-    "text/x-php",
-    "text/x-python",
-    "text/x-ruby",
-    "text/x-shellscript",
-    "text/x-tcl",
-    "text/xml",
-    "video/3gpp",
-    "video/3gpp2",
-    "video/matroska",
-    "video/mj2",
-    "video/mp4",
-    "video/mpeg",
-    "video/ogg",
-    "video/quicktime",
-    "video/vnd.dvb.file",
-    "video/webm",
-    "video/x-flv",
-    "video/x-m4v",
-    "video/x-ms-asf",
-    "video/x-msvideo",
-];
-
-/// `true` when `mimetype` v1.4.16 can return `mime`.
-fn is_pocketbase_mime(mime: &str) -> bool {
-    POCKETBASE_MIME_TYPES.binary_search(&mime).is_ok()
-}
-
-/// Maps an `infer` detection to the stored content type, or `None` when
-/// PocketBase's `mimetype` has no detector for it.
-///
-/// Returning `None` makes [`detect_content_type`] behave like PocketBase's
-/// fallback (`application/octet-stream`, or the text subtree when the payload
-/// is text). The CR2 exception exists because `mimetype` matches CR2 with its
-/// earlier, broader TIFF signature, which reports `image/tiff`.
-fn infer_fallback_content_type(kind: &infer::Type) -> Option<String> {
-    let mime = normalize_infer_content_type(kind);
-    if mime == "image/x-canon-cr2" {
-        return Some("image/tiff".to_string());
+/// Ported `magic.P7s` (PEM or the DER SignedData object identifier).
+fn is_p7s(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"-----BEGIN PKCS7") {
+        return true;
     }
-    is_pocketbase_mime(&mime).then_some(mime)
+    if bytes.len() < 20 {
+        return false;
+    }
+    const SIGNED_DATA: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07];
+    for index in 0..5 {
+        let header = [0x30, 0x80 + index as u8];
+        if bytes.starts_with(&header) && bytes[index + 2..].starts_with(SIGNED_DATA) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ported `magic.Jxl`.
+fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[
+            0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+        ])
+}
+
+/// Ported `magic.jpeg2k` (shared by JP2/JPX/JPM).
+fn is_jpeg2k(bytes: &[u8], signature: &[u8]) -> bool {
+    bytes.len() >= 24
+        && (bytes.get(4..8) == Some(b"jP  ".as_slice())
+            || bytes.get(4..8) == Some(b"jP2 ".as_slice()))
+        && bytes.get(20..24) == Some(signature)
+}
+
+/// Ported `magic.iff`.
+fn is_iff(bytes: &[u8], container: &[u8], format: &[u8]) -> bool {
+    bytes.len() > 12 && bytes.starts_with(container) && bytes.get(8..12) == Some(format)
+}
+
+/// Ported `magic.elfType` children of the ELF node.
+fn elf_content_type(bytes: &[u8]) -> &'static str {
+    if elf_type(bytes, 0x01) {
+        "application/x-object"
+    } else if elf_type(bytes, 0x02) {
+        "application/x-executable"
+    } else if elf_type(bytes, 0x03) {
+        "application/x-sharedlib"
+    } else if elf_type(bytes, 0x04) {
+        "application/x-coredump"
+    } else {
+        "application/x-elf"
+    }
+}
+
+fn elf_type(bytes: &[u8], wanted: u8) -> bool {
+    bytes.len() > 17
+        && ((bytes[16] == wanted && bytes[17] == 0x00)
+            || (bytes[16] == 0x00 && bytes[17] == wanted))
+}
+
+/// Ported `magic.Tar` (octal size field plus both checksum variants).
+fn is_tar(bytes: &[u8]) -> bool {
+    if bytes.len() < 512 {
+        return false;
+    }
+    let header = &bytes[..512];
+    if find_subslice(&header[..100], b"/gpkg-1\x00").is_some() {
+        return false;
+    }
+    let recorded = tar_parse_octal(&header[148..156]);
+    if recorded == -1 {
+        return false;
+    }
+    let (unsigned, signed) = tar_checksum(header);
+    recorded == unsigned || recorded == signed
+}
+
+fn tar_parse_octal(value: &[u8]) -> i64 {
+    let mut start = 0;
+    while start < value.len() && matches!(value[start], b' ' | 0) {
+        start += 1;
+    }
+    let mut end = value.len();
+    while end > start && matches!(value[end - 1], b' ' | 0) {
+        end -= 1;
+    }
+    let trimmed = &value[start..end];
+    if trimmed.is_empty() {
+        return -1;
+    }
+    let mut total = 0i64;
+    for byte in trimmed {
+        if *byte == 0 {
+            break;
+        }
+        if !(b'0'..=b'7').contains(byte) {
+            return -1;
+        }
+        total = (total << 3) | i64::from(byte - b'0');
+    }
+    total
+}
+
+fn tar_checksum(header: &[u8]) -> (i64, i64) {
+    let mut unsigned = 0i64;
+    let mut signed = 0i64;
+    for (index, byte) in header.iter().enumerate() {
+        let byte = if (148..156).contains(&index) {
+            b' '
+        } else {
+            *byte
+        };
+        unsigned += i64::from(byte);
+        signed += i64::from(byte as i8);
+    }
+    (unsigned, signed)
+}
+
+/// Ported `magic.Bmp`.
+fn is_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 || !bytes.starts_with(b"BM") {
+        return false;
+    }
+    let format = read_u32_le(bytes, 14).unwrap_or_default();
+    [48, 24, 16, 64, 52, 56, 40, 124, 108].contains(&format)
+}
+
+/// Ported `magic.Lotus123`.
+fn is_lotus(bytes: &[u8]) -> bool {
+    if bytes.len() <= 20 {
+        return false;
+    }
+    let version = read_u32_be(bytes, 0).unwrap_or_default();
+    if version == 0x0000_0200 {
+        return bytes[6] != 0 && bytes[7] == 0;
+    }
+    version == 0x0000_1A00 && bytes[20] > 0 && bytes[20] < 32
+}
+
+/// Ported `magic.QuickTime` (atom layout plus `ftypqt  `/`ftypmoov`).
+fn is_quicktime(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if bytes.get(4..12) == Some(b"ftypqt  ".as_slice())
+        || bytes.get(4..12) == Some(b"ftypmoov".as_slice())
+    {
+        return bytes[0] == 0x00;
+    }
+    for atom in [
+        b"moov\x00",
+        b"mdat\x00",
+        b"free\x00",
+        b"skip\x00",
+        b"pnot\x00",
+    ] {
+        if bytes.get(4..9) == Some(atom.as_slice()) {
+            return true;
+        }
+    }
+    bytes.get(..8) == Some(b"\x00\x00\x00\x08wide".as_slice())
+}
+
+/// Ported `magic.Mp4`: the `ftyp` box size's high byte must be zero.
+fn is_mp4(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes[0] == 0 && bytes.get(4..8) == Some(b"ftyp".as_slice())
+}
+
+/// Ported MP4 child order (`ftyp` code points).
+fn mp4_content_type(bytes: &[u8]) -> &'static str {
+    const AVIF: &[&[u8]] = &[b"avif", b"avis"];
+    const THREE_GP: &[&[u8]] = &[
+        b"3gp1", b"3gp2", b"3gp3", b"3gp4", b"3gp5", b"3gp6", b"3gp7", b"3gs7", b"3ge6", b"3ge7",
+        b"3gg6",
+    ];
+    const THREE_G2: &[&[u8]] = &[
+        b"3g24", b"3g25", b"3g26", b"3g2a", b"3g2b", b"3g2c", b"KDDI",
+    ];
+    const A_MP4: &[&[u8]] = &[b"F4A ", b"F4B ", b"M4B ", b"M4P ", b"MSNV", b"NDAS"];
+    const HEIC: &[&[u8]] = &[b"heic", b"heix"];
+    const HEIC_SEQUENCE: &[&[u8]] = &[b"hevc", b"hevx"];
+    const HEIF: &[&[u8]] = &[b"mif1", b"heim", b"heis", b"avic"];
+    const HEIF_SEQUENCE: &[&[u8]] = &[b"msf1", b"hevm", b"hevs", b"avcs"];
+    const MJ2: &[&[u8]] = &[b"mj2s", b"mjp2", b"MFSM", b"MGSV"];
+    const DVB: &[&[u8]] = &[
+        b"dby1", b"dsms", b"dts1", b"dts2", b"dts3", b"dxo ", b"dmb1", b"dmpf", b"drc1", b"dv1a",
+        b"dv1b", b"dv2a", b"dv2b", b"dv3a", b"dv3b", b"dvr1", b"dvt1", b"emsg",
+    ];
+
+    let brand = bytes.get(8..12).unwrap_or_default();
+    if AVIF.contains(&brand) {
+        return "image/avif";
+    }
+    if THREE_GP.contains(&brand) {
+        return "video/3gpp";
+    }
+    if THREE_G2.contains(&brand) {
+        return "video/3gpp2";
+    }
+    if A_MP4.contains(&brand) {
+        return "audio/mp4";
+    }
+    if brand == b"mqt " {
+        return "video/quicktime";
+    }
+    if brand == b"M4A " {
+        return "audio/x-m4a";
+    }
+    if [b"M4V ".as_slice(), b"M4VH", b"M4VP"].contains(&brand) {
+        return "video/x-m4v";
+    }
+    if HEIC.contains(&brand) {
+        return "image/heic";
+    }
+    if HEIC_SEQUENCE.contains(&brand) {
+        return "image/heic-sequence";
+    }
+    if HEIF.contains(&brand) {
+        return "image/heif";
+    }
+    if HEIF_SEQUENCE.contains(&brand) {
+        return "image/heif-sequence";
+    }
+    if MJ2.contains(&brand) {
+        return "video/mj2";
+    }
+    if DVB.contains(&brand) {
+        return "video/vnd.dvb.file";
+    }
+    "video/mp4"
+}
+
+/// Ported `magic.isMatroskaFileTypeMatched`.
+fn is_matroska(bytes: &[u8], file_type: &[u8]) -> bool {
+    if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return false;
+    }
+    let max_index = bytes.len().min(4096);
+    let Some(index) = find_subslice(&bytes[..max_index], &[0x42, 0x82]) else {
+        return false;
+    };
+    if index == 0 || bytes.len() <= index + 2 {
+        return false;
+    }
+    let index = index + 2;
+    let width = vint_width(bytes[index]);
+    if bytes.len() > index + width {
+        return bytes[index + width..].starts_with(file_type);
+    }
+    false
+}
+
+fn vint_width(value: u8) -> usize {
+    let mut mask = 128u8;
+    let mut count = 1;
+    while count < 8 && value & mask == 0 {
+        mask >>= 1;
+        count += 1;
+    }
+    count
+}
+
+/// Ported `magic.Class` / `magic.classOrMachOFat`.
+fn is_java_class(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && read_u32_be(bytes, 0) == Some(0xCAFE_BABE) && bytes[7] > 30
+}
+
+/// Ported `magic.MachO` (fat binaries plus both 32-bit and 64-bit magics).
+fn is_macho(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && read_u32_be(bytes, 0) == Some(0xCAFE_BABE) && bytes[7] < 0x14 {
+        return true;
+    }
+    if bytes.len() < 4 {
+        return false;
+    }
+    let be = read_u32_be(bytes, 0);
+    let le = read_u32_le(bytes, 0);
+    [Some(0xFEED_FACE), Some(0xFEED_FACF)]
+        .iter()
+        .any(|magic| be == *magic || le == *magic)
+}
+
+/// Ported `magic.CRX`: a ZIP archive behind the Chrome package header.
+fn is_crx(bytes: &[u8]) -> bool {
+    const MIN_HEADER_LEN: usize = 16;
+    if bytes.len() < MIN_HEADER_LEN || !bytes.starts_with(b"Cr24") {
+        return false;
+    }
+    let public_key_len = read_u32_le(bytes, 8).unwrap_or_default() as u64;
+    let signature_len = read_u32_le(bytes, 12).unwrap_or_default() as u64;
+    let zip_offset = MIN_HEADER_LEN as u64 + public_key_len + signature_len;
+    if zip_offset > bytes.len() as u64 {
+        return false;
+    }
+    is_zip_archive(&bytes[zip_offset as usize..])
+}
+
+/// Ported `magic.Ttf` / `hasSFNTTable`.
+fn is_ttf(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || bytes.len() < 16 {
+        return false;
+    }
+    const POSSIBLE_TABLES: [u32; 70] = [
+        0x61636E74, 0x616E6B72, 0x61766172, 0x62646174, 0x62686564, 0x626C6F63, 0x62736C6E,
+        0x636D6170, 0x63766172, 0x63767420, 0x45425343, 0x66647363, 0x66656174, 0x666D7478,
+        0x666F6E64, 0x6670676D, 0x66766172, 0x67617370, 0x67636964, 0x676C7966, 0x67766172,
+        0x68646D78, 0x68656164, 0x68686561, 0x686D7478, 0x6876676C, 0x6876706D, 0x6A757374,
+        0x6B65726E, 0x6B657278, 0x6C636172, 0x6C6F6361, 0x6C746167, 0x6D617870, 0x6D657461,
+        0x6D6F7274, 0x6D6F7278, 0x6E616D65, 0x6F706264, 0x4F532F32, 0x47535542, 0x47504F53,
+        0x42415345, 0x4A535446, 0x47444546, 0x4D415448, 0x43424454, 0x43424C43, 0x43464620,
+        0x43464632, 0x434F4C52, 0x4350414C, 0x44534947, 0x45424454, 0x45424C43, 0x48564152,
+        0x4C545348, 0x4D455247, 0x4D564152, 0x50434C54, 0x706F7374, 0x70726570, 0x73626978,
+        0x53544154, 0x53564720, 0x56444D58, 0x76686561, 0x766D7478, 0x564F5247, 0x56564152,
+    ];
+    let Some(table) = read_u32_be(bytes, 12) else {
+        return false;
+    };
+    POSSIBLE_TABLES.contains(&table)
+}
+
+/// Ported `magic.Otf`.
+fn is_otf(bytes: &[u8]) -> bool {
+    bytes.len() > 48
+        && bytes.starts_with(b"OTTO\x00")
+        && find_subslice(&bytes[12..48], b"CFF ").is_some()
+}
+
+/// Ported `magic.Shx` child `magic.Shp`.
+fn is_shp(bytes: &[u8]) -> bool {
+    if bytes.len() < 112 {
+        return false;
+    }
+    if read_u32_be(bytes, 0) != Some(9994)
+        || read_u32_be(bytes, 4) != Some(0)
+        || read_u32_be(bytes, 8) != Some(0)
+        || read_u32_be(bytes, 12) != Some(0)
+        || read_u32_be(bytes, 16) != Some(0)
+        || read_u32_be(bytes, 20) != Some(0)
+        || read_u32_le(bytes, 28) != Some(1000)
+    {
+        return false;
+    }
+    const SHAPE_TYPES: [u32; 14] = [0, 1, 3, 5, 8, 11, 13, 15, 18, 21, 23, 25, 28, 31];
+    read_u32_le(bytes, 108).is_some_and(|kind| SHAPE_TYPES.contains(&kind))
+}
+
+/// Ported `magic.Dbf`.
+fn is_dbf(bytes: &[u8]) -> bool {
+    if bytes.len() < 68 {
+        return false;
+    }
+    if bytes[2] == 0 || bytes[2] > 12 || bytes[3] == 0 || bytes[3] > 31 {
+        return false;
+    }
+    if bytes[12] != 0 || bytes[13] != 0 || bytes[30] != 0 || bytes[31] != 0 {
+        return false;
+    }
+    if bytes[28] > 0x01 {
+        return false;
+    }
+    const DBF_TYPES: [u8; 22] = [
+        0x02, 0x03, 0x04, 0x05, 0x30, 0x31, 0x32, 0x42, 0x62, 0x7B, 0x82, 0x83, 0x87, 0x8A, 0x8B,
+        0x8E, 0xB3, 0xCB, 0xE5, 0xF5, 0xF4, 0xFB,
+    ];
+    DBF_TYPES.contains(&bytes[0])
+}
+
+/// Ported `magic.DjVu`.
+fn is_djvu(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && bytes.starts_with(&[0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D])
+        && [b"DJVM".as_slice(), b"DJVU", b"DJVI", b"THUM"]
+            .iter()
+            .any(|kind| bytes[12..].starts_with(kind))
+}
+
+/// Ported `magic.Dwg`.
+fn is_dwg(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 || !bytes.starts_with(b"AC") {
+        return false;
+    }
+    const VERSIONS: [&[u8; 4]; 15] = [
+        b"1.40", b"1.50", b"2.10", b"1002", b"1003", b"1004", b"1006", b"1009", b"1012", b"1014",
+        b"1015", b"1018", b"1021", b"1024", b"1032",
+    ];
+    VERSIONS
+        .iter()
+        .any(|version| bytes.get(2..6) == Some(version.as_slice()))
+}
+
+/// Ported `magic.Marc`.
+fn is_marc(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || bytes.get(20..24) != Some(b"4500".as_slice()) {
+        return false;
+    }
+    if !bytes[..5].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    find_subslice(&bytes[..bytes.len().min(2048)], &[0x1E]).is_some()
+}
+
+/// Ported `magic.Zstd`.
+fn is_zstd(bytes: &[u8]) -> bool {
+    let Some(signature) = read_u32_le(bytes, 0) else {
+        return false;
+    };
+    (0xFD2F_B522..=0xFD2F_B528).contains(&signature)
+        || (0x184D_2A50..=0x184D_2A5F).contains(&signature)
+}
+
+/// Ported `magic.Cpio`.
+fn is_cpio(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    read_u16_le(bytes, 0) == Some(0o70707)
+        || bytes.starts_with(b"070707")
+        || bytes.starts_with(b"070701")
+        || bytes.starts_with(b"070702")
+}
+
+/// Ported `magic.TzIf`.
+fn is_tzif(bytes: &[u8]) -> bool {
+    bytes.len() >= 44
+        && bytes.starts_with(b"TZif")
+        && read_u32_be(bytes, 36) != Some(0)
+        && matches!(bytes[4], 0x00 | 0x32 | 0x33)
+}
+
+/// Ported `magic.InstallShieldCab`.
+fn is_installshield_cab(bytes: &[u8]) -> bool {
+    bytes.len() > 7 && bytes.starts_with(b"ISc(") && bytes[6] == 0 && matches!(bytes[7], 1 | 2 | 4)
+}
+
+/// Ported `magic.WPD`.
+fn is_wpd(bytes: &[u8]) -> bool {
+    bytes.len() >= 10 && bytes.starts_with(b"\xFFWPC") && bytes[8] == 1 && bytes[9] == 10
+}
+
+/// Ported `magic.DXF` (ASCII variants only, like Go).
+fn is_dxf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"  0\x0ASECTION\x0A")
+        || bytes.starts_with(b"  0\x0D\x0ASECTION\x0D\x0A")
+        || bytes.starts_with(b"0\x0ASECTION\x0A")
+        || bytes.starts_with(b"0\x0D\x0ASECTION\x0D\x0A")
+}
+
+/// Ported `magic.GRIB`.
+fn is_grib(bytes: &[u8]) -> bool {
+    bytes.len() > 7 && bytes.starts_with(b"GRIB") && matches!(bytes[7], 1 | 2)
+}
+
+/// Ported `magic.Pyc` (CPython's historic magic numbers plus PyPy's).
+fn is_pyc(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    const PYC_MAGIC: [u32; 89] = [
+        0x0209_9900,
+        0x0309_9900,
+        0x892E_0D0A,
+        0x0417_0D0A,
+        0x994E_0D0A,
+        0xFCC4_0D0A,
+        0xFDC4_0D0A,
+        0x87C6_0D0A,
+        0x88C6_0D0A,
+        0x2AEB_0D0A,
+        0x2BEB_0D0A,
+        0x2DED_0D0A,
+        0x2EED_0D0A,
+        0x3BF2_0D0A,
+        0x3CF2_0D0A,
+        0x45F2_0D0A,
+        0x59F2_0D0A,
+        0x63F2_0D0A,
+        0x6DF2_0D0A,
+        0x6EF2_0D0A,
+        0x77F2_0D0A,
+        0x81F2_0D0A,
+        0x8BF2_0D0A,
+        0x8CF2_0D0A,
+        0x95F2_0D0A,
+        0x9FF2_0D0A,
+        0xA9F2_0D0A,
+        0xB3F2_0D0A,
+        0xB4F2_0D0A,
+        0xC7F2_0D0A,
+        0xD1F2_0D0A,
+        0xD2F2_0D0A,
+        0xDBF2_0D0A,
+        0xE5F2_0D0A,
+        0xEFF2_0D0A,
+        0xF9F2_0D0A,
+        0x03F3_0D0A,
+        0x04F3_0D0A,
+        0x0AF3_0D0A,
+        0xB80B_0D0A,
+        0xC20B_0D0A,
+        0xCC0B_0D0A,
+        0xD60B_0D0A,
+        0xE00B_0D0A,
+        0xEA0B_0D0A,
+        0xF40B_0D0A,
+        0xF50B_0D0A,
+        0xFF0B_0D0A,
+        0x090C_0D0A,
+        0x130C_0D0A,
+        0x1D0C_0D0A,
+        0x1F0C_0D0A,
+        0x270C_0D0A,
+        0x3B0C_0D0A,
+        0x450C_0D0A,
+        0x4F0C_0D0A,
+        0x580C_0D0A,
+        0x620C_0D0A,
+        0x6C0C_0D0A,
+        0x760C_0D0A,
+        0x800C_0D0A,
+        0x8A0C_0D0A,
+        0x940C_0D0A,
+        0x9E0C_0D0A,
+        0xB20C_0D0A,
+        0xBC0C_0D0A,
+        0xC60C_0D0A,
+        0xD00C_0D0A,
+        0xDA0C_0D0A,
+        0xE40C_0D0A,
+        0xEE0C_0D0A,
+        0xF80C_0D0A,
+        0x020D_0D0A,
+        0x0C0D_0D0A,
+        0x160D_0D0A,
+        0x170D_0D0A,
+        0x200D_0D0A,
+        0x210D_0D0A,
+        0x2A0D_0D0A,
+        0x2B0D_0D0A,
+        0x2C0D_0D0A,
+        0x2D0D_0D0A,
+        0x2F0D_0D0A,
+        0x300D_0D0A,
+        0x310D_0D0A,
+        0x320D_0D0A,
+        0x330D_0D0A,
+        0x3E0D_0D0A,
+        0x3F0D_0D0A,
+    ];
+    if PYC_MAGIC.contains(&read_u32_be(bytes, 0).unwrap_or_default()) {
+        return true;
+    }
+    if bytes[2] == 0x0D && bytes[3] == 0x0A {
+        if read_u32_le(bytes, 4).unwrap_or_default() > 3 {
+            return false;
+        }
+        if bytes[1] == 0x0D || bytes[1] == 0x0E {
+            return true;
+        }
+        return matches!(read_u16_le(bytes, 0), Some(240 | 256 | 336 | 384 | 416));
+    }
+    false
+}
+
+/// Ported `magic.Pcap` (microsecond and nanosecond, both byte orders).
+fn is_pcap(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let be = read_u32_be(bytes, 0);
+    let le = read_u32_le(bytes, 0);
+    [Some(0xA1B2_C3D4), Some(0xA1B2_3C4D)]
+        .iter()
+        .any(|magic| be == *magic || le == *magic)
+}
+
+/// Ported `magic.FrameMaker`.
+fn is_framemaker(bytes: &[u8]) -> bool {
+    let header = bytes.starts_with(b"<MakerFile")
+        || bytes.starts_with(b"<MakerDictionary")
+        || ascii_prefix_ci(bytes, b"<BOOKFILE");
+    header && find_subslice(&bytes[..bytes.len().min(512)], &[0x00]).is_some()
+}
+
+/// Ported `magic.BUFR`.
+fn is_bufr(bytes: &[u8]) -> bool {
+    bytes.len() > 7 && bytes.starts_with(b"BUFR") && matches!(bytes[7], 0x03 | 0x04)
+}
+
+/// Ported `magic.Zlib`: `x` plus a valid big-endian header, excluding text.
+fn is_zlib(bytes: &[u8]) -> bool {
+    bytes.len() > 1
+        && bytes[0] == b'x'
+        && read_u16_be(bytes, 0).is_some_and(|header| header % 31 == 0)
+        && !mimetype_text(bytes)
+}
+
+/// Ported `magic.MP3` (ID3v2 tag or a validated Layer III frame).
+fn is_mp3(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return false;
+    }
+    if is_id3v2(bytes) {
+        return true;
+    }
+    let header = u16::from_be_bytes([bytes[0], bytes[1]]) & 0xFFFE;
+    if matches!(header, 0xFFFA | 0xFFF2 | 0xFFE2 | 0xFFFC | 0xFFF4 | 0xFFF5) {
+        return true;
+    }
+    if bytes.starts_with(b"MO3") {
+        return false;
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00]) {
+        return false;
+    }
+    extract_mp3_frame(bytes).1 > 0
+}
+
+/// Ported `magic.id3v2`.
+fn is_id3v2(bytes: &[u8]) -> bool {
+    if bytes.len() < 10 || !bytes.starts_with(b"ID3") {
+        return false;
+    }
+    if !(2..=4).contains(&bytes[3]) || bytes[4] != 0 {
+        return false;
+    }
+    if bytes[5] & 0x0F != 0 {
+        return false;
+    }
+    if bytes[6..10].iter().any(|byte| byte & 0x80 != 0) {
+        return false;
+    }
+    let size = (u32::from(bytes[6]) << 21)
+        | (u32::from(bytes[7]) << 14)
+        | (u32::from(bytes[8]) << 7)
+        | u32::from(bytes[9]);
+    size > 0
+}
+
+const MP3_HEADER_SIZE: usize = 4;
+
+/// Ported `mp3.header`.
+#[derive(Clone, Copy)]
+struct Mp3Header([u8; MP3_HEADER_SIZE]);
+
+impl Mp3Header {
+    fn is_free_format(self) -> bool {
+        self.0[2] & 0xF0 == 0
+    }
+    fn is_mpeg1(self) -> bool {
+        self.0[1] & 0x8 != 0
+    }
+    fn is_mpeg25(self) -> bool {
+        self.0[1] & 0x10 == 0
+    }
+    fn raw_layer(self) -> u8 {
+        self.0[1] >> 1 & 3
+    }
+    fn raw_bitrate(self) -> u8 {
+        self.0[2] >> 4
+    }
+    fn raw_sample_rate(self) -> u8 {
+        self.0[2] >> 2 & 3
+    }
+    fn raw_emphasis(self) -> u8 {
+        self.0[3] & 0b11
+    }
+    fn is_frame576(self) -> bool {
+        self.0[1] & 14 == 2
+    }
+    fn padding(self) -> usize {
+        if self.0[2] & 0x2 != 0 { 1 } else { 0 }
+    }
+
+    fn valid(self) -> bool {
+        self.0[0] == 0xFF
+            && ((self.0[1] & 0xF0) == 0xF0 || (self.0[1] & 0xFE) == 0xE2)
+            && self.raw_layer() == 1
+            && self.raw_bitrate() != 15
+            && self.raw_sample_rate() != 3
+            && self.raw_emphasis() != 2
+            && !self.is_free_format()
+    }
+
+    fn compatible_with(self, other: Self) -> bool {
+        other.valid()
+            && (self.0[1] ^ other.0[1]) & 0xFE == 0
+            && (self.0[2] ^ other.0[2]) & 0x0C == 0
+    }
+
+    fn bitrate_kbps(self) -> i32 {
+        const HALF_RATE: [[u8; 15]; 2] = [
+            [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80],
+            [0, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160],
+        ];
+        let mpeg1 = usize::from(self.is_mpeg1());
+        2 * i32::from(HALF_RATE[mpeg1][usize::from(self.raw_bitrate())])
+    }
+
+    fn sample_rate_hz(self) -> i32 {
+        let mut base = [44100, 48000, 32000][usize::from(self.raw_sample_rate())];
+        if !self.is_mpeg1() {
+            base >>= 1;
+        }
+        if self.is_mpeg25() {
+            base >>= 1;
+        }
+        base
+    }
+
+    fn frame_samples(self) -> i32 {
+        if self.is_frame576() { 576 } else { 1152 }
+    }
+
+    fn frame_bytes(self) -> usize {
+        let bitrate = self.bitrate_kbps();
+        let sample_rate = self.sample_rate_hz();
+        if bitrate == 0 || sample_rate == 0 {
+            return 0;
+        }
+        (self.frame_samples() * bitrate * 125 / sample_rate) as usize
+    }
+}
+
+/// Ported `mp3.ExtractFrame`.
+fn extract_mp3_frame(data: &[u8]) -> (usize, usize) {
+    let limit = data.len().min(2048 + MP3_HEADER_SIZE);
+    if limit <= MP3_HEADER_SIZE {
+        return (0, 0);
+    }
+    let search_end = limit - MP3_HEADER_SIZE;
+    let mut index = 0;
+    while index < search_end {
+        let Some(found) = data[index..search_end]
+            .iter()
+            .position(|byte| *byte == 0xFF)
+        else {
+            break;
+        };
+        index += found;
+        let header = Mp3Header([
+            data[index],
+            data[index + 1],
+            data[index + 2],
+            data[index + 3],
+        ]);
+        if !header.valid() {
+            index += 1;
+            continue;
+        }
+        let frame_bytes = header.frame_bytes();
+        let frame_and_padding = frame_bytes + header.padding();
+        let valid_here = frame_bytes > 0
+            && index + frame_and_padding <= data.len()
+            && match_mp3_frame(&data[index..]);
+        // A buffer that is exactly one frame cannot look ahead for a second
+        // header, so the validated header alone is trusted.
+        let exact = index == 0 && frame_and_padding == data.len();
+        if valid_here || exact {
+            return (index, frame_and_padding);
+        }
+        index += 1;
+    }
+    (0, 0)
+}
+
+/// Ported `mp3.matchFrame`.
+fn match_mp3_frame(buf: &[u8]) -> bool {
+    const MAX_FRAME_SYNC_MATCHES: usize = 10;
+    const MIN_TRUNCATED_SYNC_MATCHES: usize = 2;
+    let header = Mp3Header([buf[0], buf[1], buf[2], buf[3]]);
+    let mut index = header.frame_bytes() + header.padding();
+    for matched in 0..MAX_FRAME_SYNC_MATCHES {
+        if index + MP3_HEADER_SIZE > buf.len() {
+            return matched >= MIN_TRUNCATED_SYNC_MATCHES;
+        }
+        let candidate = Mp3Header([buf[index], buf[index + 1], buf[index + 2], buf[index + 3]]);
+        if !header.compatible_with(candidate) {
+            return false;
+        }
+        index += candidate.frame_bytes() + candidate.padding();
+    }
+    true
 }
 
 /// `true` for the ZIP signatures `mimetype` accepts (`PK\x03\x04`,
@@ -706,11 +1525,24 @@ fn is_zipflinger_virtual_entry(bytes: &[u8]) -> bool {
     }
     // fields[0..2] = compression method, 6..10 = CRC32,
     // 10..14 = compressed size, 14..18 = uncompressed size, 18..20 = name len.
-    read_u16_le(bytes, 8) == Some(0)
-        && read_u32_le(bytes, 14) == Some(0)
-        && read_u32_le(bytes, 18) == Some(0)
-        && read_u32_le(bytes, 22) == Some(0)
-        && read_u16_le(bytes, 26) == Some(0)
+    if read_u16_le(bytes, 8) != Some(0)
+        || read_u32_le(bytes, 14) != Some(0)
+        || read_u32_le(bytes, 18) != Some(0)
+        || read_u32_le(bytes, 22) != Some(0)
+        || read_u16_le(bytes, 26) != Some(0)
+    {
+        return false;
+    }
+    // Go also reads the extra-field length and advances past the extra field,
+    // so a truncated header (or one whose extra length runs off the end) is not
+    // treated as a Zipflinger virtual entry.
+    let Some(extra_length) = read_u16_le(bytes, 28) else {
+        return false;
+    };
+    let Some(end) = (30usize).checked_add(usize::from(extra_length)) else {
+        return false;
+    };
+    end <= bytes.len()
 }
 
 /// Ported `mimetype` OpenDocument/OpenOffice ZIP detectors.
@@ -1629,6 +2461,11 @@ fn ole_directory_entry(raw: &[u8]) -> OleDirectoryEntry {
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -3345,8 +4182,8 @@ mod tests {
 
     /// Fixture matrix captured from the Go oracle (`mimetype` v1.4.16, the
     /// library PocketBase v0.42.3 stores `Content-Type` from) for the formats
-    /// the ticket calls out plus the aliases where `infer` disagrees with
-    /// `mimetype`.
+    /// the ticket calls out plus the aliases where `mimetype` needs a
+    /// dedicated signature.
     #[test]
     fn detects_pocketbase_fixture_matrix() {
         let cases: Vec<(&str, Vec<u8>, &str)> = vec![
@@ -3580,7 +4417,7 @@ mod tests {
     }
 
     /// Media/archive aliases where `infer` and `mimetype` spell the same
-    /// format differently, plus the signature checks Ferrobase ports itself.
+    /// format differently, plus additional signature checks ported from Go.
     #[test]
     fn detects_pocketbase_media_and_archive_types() {
         let cases: Vec<(&str, Vec<u8>, &str)> = vec![
@@ -3605,7 +4442,18 @@ mod tests {
             ("ttf", ttf(), "font/ttf"),
             ("otf", otf(), "font/otf"),
             ("ttc", ttc(), "font/collection"),
-            ("bmp", padded(b"BM", 64), "image/bmp"),
+            (
+                "bmp",
+                {
+                    // `BM` plus a Windows 3.x DIB header size at offset 14.
+                    let mut bytes = b"BM".to_vec();
+                    bytes.resize(14, 0);
+                    bytes.extend_from_slice(&40u32.to_le_bytes());
+                    bytes.resize(64, 0);
+                    bytes
+                },
+                "image/bmp",
+            ),
             ("tiff", padded(&[0x49, 0x49, 0x2A, 0x00], 64), "image/tiff"),
             (
                 "sqlite",
@@ -3732,20 +4580,6 @@ mod tests {
         for (label, bytes, expected) in cases {
             assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
         }
-    }
-
-    /// The `infer` trust gate is a binary search; a hand-edited list that is
-    /// no longer sorted would silently reject every format.
-    #[test]
-    fn pocketbase_mime_gate_is_sorted_and_unique() {
-        assert!(
-            POCKETBASE_MIME_TYPES
-                .windows(2)
-                .all(|pair| pair[0] < pair[1]),
-            "POCKETBASE_MIME_TYPES must be sorted and duplicate-free"
-        );
-        assert!(is_pocketbase_mime("application/pdf"));
-        assert!(!is_pocketbase_mime("application/x-par2"));
     }
 
     #[test]
