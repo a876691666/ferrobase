@@ -1,8 +1,8 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs2` (from `integration/pb-core-alignment`,
-`4474902`)
+**HEAD at this pass:** `feat/docs4` (from `integration/pb-core-alignment`,
+`2a4b3ac`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are built and smoke-tested (P0.2), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
@@ -13,11 +13,13 @@ JS-migration path is **decided, not open**: no runner, new projects only
 ([ADR 0005](adr/0005-no-js-migrations.md)).
 
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
-lifecycle, the expanded route/request API, the public record service/model and
-record hooks (ABI v3), the template-rendered mail layout, startup migrations and
-delete/truncate semantics. It is **not finished**: HTTP record hooks, mailer/
-file/realtime hooks, the auto-backup hook, the CLI registry and the plugin route
-ABI remain. See the P2 section; do not read this page as a completion claim.
+lifecycle, the expanded route/request API, the public record service/model, the
+record hooks wired from the shared pipeline for HTTP and `RecordService`, the
+mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
+layout, startup migrations and delete/truncate semantics. It is **not
+finished**: request-level record hooks, model hooks, the CLI registry, the
+plugin route ABI and TLS OnServe remain. See the P2 section; do not read this
+page as a completion claim.
 
 Related evidence:
 
@@ -33,16 +35,18 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (historical merged-tree gates, kept as the baseline of
-record; the integration branch later reported 1,977 workspace tests passed and
-537/537 exact after the hooks landing — reported, not re-run here):
+Current verified headline (historical merged-tree gates are kept as the baseline
+of record; after the record/mailer/file/realtime/auto-backup hook merges the
+integration branch reported 2,011 workspace tests passed / 0 failed / 8 ignored
+and 537/537 exact — reported, not re-run here; the oracle run predates the final
+auto-backup commit):
 
 | Check | Result |
 |---|---:|
 | Curated differential (exact) | 537 / 537 (0 failed, 0 xfail) |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs); later integration report 1,977 |
+| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) historical; later integration report 2,011 passing / 0 failed / 8 ignored |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -219,33 +223,38 @@ is tracked work, not a product boundary:
 - **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
   `ferrobase-record` authoritative `Record`, Rust-native projection (no Go
   reflection), `ProxyRecord`, and through `RecordService`: find/save/delete,
-  record hooks (before/success/error, `ABI_VERSION = 3`), staged-file rejection
-  (`400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
-  Remaining: a derive macro, staged uploads, HTTP read-path migration.
+  record hooks (before/success/error, `ABI_VERSION = 3`, wired for HTTP and the
+  service via `record_hooks.rs`), staged-file rejection (`400`), custom data not
+  persisted and `find_by_id` bypassing `viewRule`. Remaining: a derive macro,
+  staged uploads, HTTP read-path migration.
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
-  public `RecordService` over the shared pipeline plus record hooks fired by the
-  service. Remaining: hook wiring in the HTTP handlers, the
-  `ferrobase-plugin-api` re-export of `Record`/`RecordProxy`/`RecordService`,
-  and a transaction/batch handle.
+  public `RecordService` over the shared pipeline plus record hooks fired from
+  that pipeline for both HTTP and the service, and the mailer/file/realtime/
+  auto-backup hooks. Remaining: request-level `OnRecord*Request` hooks, model
+  hooks, the `ferrobase-plugin-api` re-export of
+  `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
   `ServerBuilder` host lifecycle (bind → OnServe → freeze → accept →
   terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
   `bind_addr`, the plain-HTTP CLI adoption, and the expanded
   `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
-  `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS adoption on the
-  HTTPS path (the HTTPS CLI path does not run `OnServe`).
+  `RouteSpec`/`on_serve` ABI, hook priority ordering, the four-way `RouteAuth`
+  split and TLS adoption on the HTTPS path (the HTTPS CLI path does not run
+  `OnServe`).
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
   startup-applied compiled Rust migrations (per-migration
   `transaction_immediate`, JS still rejected), collection-delete reference
   pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
   plugin template API; `html/template` autoescaping is a deliberate limit.
-- **Not landed anywhere:** mailer/file/realtime hooks and the auto-backup hook
-  (the auto-backup cron does not fire `on_backup_create`).
+- **Not landed anywhere:** request-level `OnRecord*Request` hooks (in progress),
+  PocketBase model hooks, the plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe`,
+  the CLI command registry and the W23 derive macro.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record; the integration branch reported 1,977 / 537 after the hooks landing,
-but no suite was re-run for this docs-only change.
+of record; after the hook merges the integration branch reported 2,011 / 0
+failed / 8 ignored and 537/537 before the final auto-backup commit, but no suite
+was re-run for this docs-only change.
 
 ---
 

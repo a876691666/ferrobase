@@ -1,22 +1,27 @@
 <h1>Rust Event hooks</h1>
 <p class="lede">Hooks are typed and ordered: handlers run by ascending priority,
 the first error stops the chain, and nothing hides behind a JavaScript-style
-<code>e.Next()</code>. The lifecycle and bootstrap hooks are synchronous
-<code>Hook&lt;E&gt;</code> values; settings, backup, collection and record hooks
+<code>e.Next()</code>. Lifecycle hooks are synchronous <code>Hook&lt;E&gt;</code>
+values; settings, backup, collection, record, mailer, file and realtime hooks
 are asynchronous <code>AsyncHook&lt;E&gt;</code> values. The plugin ABI is
 version 3.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with lifecycle, settings/backup/collection and record hooks (RFC 0003).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 18 triggered hook kinds (RFC 0003).</strong>
 <code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> lists
-<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>,
-<code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>,
-<code>CollectionCreate</code>, <code>CollectionUpdate</code>,
-<code>CollectionDelete</code>, <code>RecordCreate</code>,
-<code>RecordUpdate</code> and <code>RecordDelete</code>. <strong>Record hooks
-fire only through the public <code>RecordService</code></strong>; the HTTP
-create/update/delete handlers still bypass them (wiring is in progress).
-Mailer, file, realtime-connect, cron and auto-backup hooks are not exposed, and
-there is no JavaScript <code>pb_hooks</code> interception.</p></div></div>
+exactly <code>Bootstrap</code>, <code>BootstrapClear</code>,
+<code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>,
+<code>BackupRestore</code>, <code>CollectionCreate</code>,
+<code>CollectionUpdate</code>, <code>CollectionDelete</code>,
+<code>RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code>,
+<code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code>,
+<code>RealtimeConnect</code>, <code>RealtimeSubscribe</code> and
+<code>RealtimeMessageSend</code>. Record hooks fire from the shared record
+pipeline for <strong>both HTTP create/update/delete and
+<code>RecordService</code></strong>; the mailer, file and realtime hooks and
+the automatic-backup <code>on_backup_create</code> bridge have landed. The
+request-level <code>OnRecord*Request</code> hooks are still in progress;
+PocketBase model hooks are not exposed at all, and there is no JavaScript
+<code>pb_hooks</code> interception.</p></div></div>
 
 <h2 id="bind">Bind</h2>
 <p>A synchronous <code>Hook&lt;E&gt;</code> owns a list of
@@ -79,7 +84,7 @@ app.hooks().on_collection_update.trigger_tagged(&quot;posts&quot;, &amp;mut even
 <p>Both take <code>&amp;self</code>, so triggering does not lock the registry
 and a handler cannot add another handler mid-chain. The event is mutated in
 place: a later handler observes every change an earlier one made.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Tags only filter where core triggers with a tag.</strong> Collection and record hooks are triggered with the collection name, so <code>bind_tagged("posts", ..)</code> matches those events only for <code>posts</code>. <code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code> and <code>BackupRestore</code> call plain <code>trigger</code>, which ignores tags: a <code>bind_tagged</code> handler on those hooks runs at every trigger.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Tags only filter where core triggers with a tag.</strong> Collection and record hooks are triggered with the collection name, so <code>bind_tagged("posts", ..)</code> matches those events only for <code>posts</code>. <code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>, <code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code> and the three <code>Realtime*</code> kinds call plain <code>trigger</code>, which ignores tags: a <code>bind_tagged</code> handler on those hooks runs at every trigger.</p></div></div>
 
 <h2 id="apphooks">AppHooks</h2>
 <pre><code>pub struct AppHooks {
@@ -103,17 +108,30 @@ place: a later handler observes every change an earlier one made.</p>
     pub on_record_delete: AsyncHook&lt;RecordEvent&gt;,
     pub on_record_delete_success: AsyncHook&lt;RecordEvent&gt;,
     pub on_record_delete_error: AsyncHook&lt;RecordErrorEvent&gt;,
+
+    pub on_mailer_send: AsyncHook&lt;MailerEvent&gt;,
+    pub on_file_download: AsyncHook&lt;FileEvent&gt;,
+    pub on_file_token: AsyncHook&lt;FileEvent&gt;,
+    pub on_realtime_connect: AsyncHook&lt;RealtimeConnectEvent&gt;,
+    pub on_realtime_subscribe: AsyncHook&lt;RealtimeSubscribeEvent&gt;,
+    pub on_realtime_message: AsyncHook&lt;RealtimeMessageEvent&gt;,
 }</code></pre>
 <div class="table-wrap"><table><thead><tr><th>Hook</th><th>Payload</th><th>Triggered by</th><th>When / what fires</th></tr></thead><tbody>
 <tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td><code>App::bootstrap</code></td><td>After schema, settings, cron jobs and plugin registration</td></tr>
 <tr><td><code>on_bootstrap_clear</code></td><td><code>BootstrapEvent</code></td><td><code>App::clear_bootstrap</code>, graceful shutdown, or re-bootstrap</td><td>When the current bootstrap state is released; not fired on an exit without a terminate sequence</td></tr>
 <tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td><code>App::shutdown</code> / <code>App::terminate</code></td><td>After the cron ticker stops, before the database handle is dropped</td></tr>
 <tr><td><code>on_settings_reload</code></td><td><code>SettingsEvent</code></td><td><code>App::reload_settings</code>, <code>App::save_settings</code>, initial bootstrap</td><td>After the new <code>Arc&lt;Settings&gt;</code> is published; <code>source</code> is <code>Bootstrap</code>, <code>Reload</code> or <code>Save</code></td></tr>
-<tr><td><code>on_backup_create</code></td><td><code>BackupEvent</code></td><td>The API create endpoint and <code>App::trigger_backup_create</code> callers</td><td>After the archive is stored, when the manager's active-operation slot is released. The automatic backup cron does <strong>not</strong> fire it yet</td></tr>
+<tr><td><code>on_backup_create</code></td><td><code>BackupEvent</code></td><td><code>POST /api/backups</code>, <code>App::trigger_backup_create</code> and the automatic-backup cron</td><td>After the archive is stored. The cron bridge fires it once per stored auto backup, before retention; the manual endpoint still fires it once</td></tr>
 <tr><td><code>on_backup_restore</code></td><td><code>BackupEvent</code></td><td>A live restore</td><td>After the archive is committed and before the process restarts; database pools are already closed, so inspect only data you hold. Failed restores do not fire it</td></tr>
 <tr><td><code>on_collection_create</code> / <code>_update</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> with <code>old</code> = <code>None</code> / <code>Some</code></td><td>After the collection is persisted and the cache reloaded; handler errors are logged because the write already committed</td></tr>
 <tr><td><code>on_collection_delete</code></td><td><code>CollectionEvent</code></td><td><code>App::delete_collection</code></td><td>After the table and <code>_collections</code> row are gone and the cache reloaded; the event carries the removed collection</td></tr>
-<tr><td><code>on_record_*</code></td><td><code>RecordEvent</code> / <code>RecordErrorEvent</code></td><td><code>RecordService::save</code> / <code>delete</code></td><td>Before the shared pipeline (rules/validation), after the write + realtime broadcast, or on failure — see below</td></tr>
+<tr><td><code>on_record_*</code></td><td><code>RecordEvent</code> / <code>RecordErrorEvent</code></td><td>The shared record pipeline: HTTP create/update/delete and <code>RecordService::save</code>/<code>delete</code></td><td>Before the shared pipeline (rules/validation), after the write + realtime broadcast, or on failure — see below</td></tr>
+<tr><td><code>on_mailer_send</code></td><td><code>MailerEvent</code></td><td><code>App::send_mail</code> (all production mail paths)</td><td>Once per outgoing message, after rendering and before the transport; a handler may replace the message and an error aborts the send</td></tr>
+<tr><td><code>on_file_download</code></td><td><code>FileEvent</code></td><td><code>GET</code>/<code>HEAD /api/files/{collection}/{record}/{filename}</code></td><td>After the record/file field, protected-file authorization and thumbnail fallback resolved, before bytes stream; an error maps to the generic 500</td></tr>
+<tr><td><code>on_file_token</code></td><td><code>FileEvent</code></td><td><code>POST /api/files/token</code></td><td>After the short-lived token is signed, before the <code>{"token": ...}</code> response; a handler may replace the token and an error maps to the generic 500</td></tr>
+<tr><td><code>on_realtime_connect</code></td><td><code>RealtimeConnectEvent</code></td><td><code>GET /api/realtime</code></td><td>After the client is created, before it is registered and <code>PB_CONNECT</code> is queued; a handler may add subscriptions and an error maps to the generic 400</td></tr>
+<tr><td><code>on_realtime_subscribe</code></td><td><code>RealtimeSubscribeEvent</code></td><td><code>POST /api/realtime</code></td><td>After form/auth validation, before the new list replaces all subscriptions; a handler may replace the list and an error leaves the current subscriptions untouched</td></tr>
+<tr><td><code>on_realtime_message</code></td><td><code>RealtimeMessageEvent</code></td><td>The SSE stream (including <code>PB_CONNECT</code>)</td><td>Before each frame is written; a handler may replace the event name or data, and an error closes the connection without writing that frame</td></tr>
 </tbody></table></div>
 
 <h2 id="payloads">Event payloads</h2>
@@ -158,6 +176,48 @@ pub struct RecordErrorEvent {
     pub action: RecordAction,
     pub error: String,             // matches the API envelope message
     pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct MailerEvent {
+    pub message: Message,          // handlers may replace it
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct FileRef {
+    pub collection_id: String,
+    pub collection_name: String,
+    pub record_id: String,
+    pub field: String,             // empty for a token event
+    pub filename: String,
+    pub served_name: String,       // thumbnail fallback, when applicable
+}
+
+pub struct FileEvent {
+    pub file: FileRef,
+    pub record: Option&lt;Record&gt;,
+    pub collection: Option&lt;Collection&gt;,
+    pub token: Option&lt;String&gt;,   // signed token, or the ?token= value
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct RealtimeConnectEvent {
+    pub client_id: String,
+    pub subscriptions: Vec&lt;String&gt;,
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct RealtimeSubscribeEvent {
+    pub client_id: String,
+    pub subscriptions: Vec&lt;String&gt;,
+    pub at: DateTime&lt;Utc&gt;,
+}
+
+pub struct RealtimeMessageEvent {
+    pub client_id: String,
+    pub subscriptions: Vec&lt;String&gt;,
+    pub name: String,              // SSE event name
+    pub message: String,           // SSE data payload
+    pub at: DateTime&lt;Utc&gt;,
 }</code></pre>
 <p>None of the payloads carries an <code>App</code>, a database handle or an
 HTTP request. Capture what you need while registering, where the app is
@@ -177,10 +237,10 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
     Ok(())
 }</code></pre>
 
-<h2 id="record-hooks">Record hooks and the service seam</h2>
+<h2 id="record-hooks">Record hooks and the shared pipeline</h2>
 <ul>
   <li><strong>Before</strong> (<code>on_record_create</code>/<code>_update</code>/<code>_delete</code>):
-  runs after <code>RecordService</code>'s own type/staged-file checks but
+  runs after the submitted data was prepared (and an id assigned) but
   <strong>before</strong> the pipeline's rules and validation (PocketBase's
   <code>OnRecordCreate</code>/<code>OnRecordUpdate</code> stage). Returning an
   <code>Err</code> aborts the save and fires the matching error hook.</li>
@@ -189,11 +249,15 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   committed.</li>
   <li><strong>Error</strong>: runs for every failure after the before hook,
   carrying the API envelope message.</li>
-  <li><strong>HTTP is not wired yet.</strong> The HTTP create/update/delete
-  handlers still call the shared internals directly and do not fire these
-  hooks; only code that goes through
-  <code>ferrobase_api::record_service::RecordService</code> does. Do not assume
-  <code>on_record_create</code> observes a <code>POST /api/records</code>.</li>
+  <li><strong>Both paths.</strong> <code>crates/ferrobase-api/src/record_hooks.rs</code>
+  triggers the slots from the shared pipeline, so the HTTP
+  create/update/delete handlers and
+  <code>ferrobase_api::record_service::RecordService</code> fire each slot
+  exactly once. A before-hook error becomes PocketBase's generic
+  <code>500 Something went wrong while processing your request.</code>;
+  success/error-hook errors are logged only. Eight tests in
+  <code>crates/ferrobase-api/tests/record_hooks.rs</code> cover ordering,
+  validation/rule failures, service parity, tags and the error semantics.</li>
   <li><strong>Tags:</strong> collection and record hooks are triggered with the
   collection name, so <code>bind_tagged("posts", ..)</code> observes only that
   collection and untagged handlers observe all of them.</li>
@@ -202,7 +266,35 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   <code>ferrobase-api</code>. A plugin that depends only on
   <code>ferrobase-plugin-api</code> can enumerate
   <code>HookKind::RecordCreate</code> etc. but cannot construct or consume the
-  payloads yet.</li>
+  payloads yet. Request-level <code>OnRecord*Request</code> hooks are still in
+  progress.</li>
+</ul>
+
+<h2 id="mailer-file-realtime">Mailer, file and realtime hooks</h2>
+<ul>
+  <li><strong>Mailer.</strong> <code>App::send_mail</code> is the single
+  production send path for verification, password-reset, email-change, OTP and
+  login-alert mails and for <code>/api/settings/test/email</code>. It fires
+  <code>on_mailer_send</code> once with the fully rendered message, then sends
+  whatever the last handler left in the event. An error aborts before transport
+  I/O, so a plugin can rewrite or veto a send without touching SMTP.</li>
+  <li><strong>Files.</strong> <code>on_file_download</code> fires after the
+  record/file field and protected-file authorization resolved, before any bytes
+  are read; the storage abstraction has no filesystem path to replace, so the
+  event is observe-and-veto rather than a path rewrite.
+  <code>on_file_token</code> fires after signing and may replace the token. Both
+  map a handler error to the generic <code>500</code> envelope.</li>
+  <li><strong>Realtime.</strong> <code>on_realtime_connect</code> can seed
+  subscriptions before the client is registered; <code>on_realtime_subscribe</code>
+  can replace the submitted list before it replaces all previous subscriptions;
+  <code>on_realtime_message</code> sees every outgoing frame, including
+  <code>PB_CONNECT</code>, and may rewrite its name/data or abort the frame.
+  A connect/subscribe error maps to the generic <code>400</code> envelope, a
+  message error closes the stream.</li>
+  <li><strong>Auto-backup.</strong> <code>__pbAutoBackup__</code> reports each
+  stored archive to <code>on_backup_create</code> through a
+  <code>Weak&lt;App&gt;</code> bridge, once per archive and before the
+  <code>cronMaxKeep</code> retention pass. The manual API still fires it once.</li>
 </ul>
 
 <h2 id="order">Order and lifecycle effects</h2>
@@ -211,7 +303,7 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   <li>All <code>on_bootstrap</code> handlers run once per bootstrap, after every plugin registered; all <code>on_terminate</code> handlers run once per graceful shutdown.</li>
   <li>An <code>Err</code> from <code>on_bootstrap</code> stops the remaining handlers and fails <code>bootstrap</code>, so the server does not start.</li>
   <li>An <code>Err</code> from <code>on_terminate</code> stops the remaining handlers; <code>shutdown</code> logs a warning and continues closing the app.</li>
-  <li>Record before hooks are the one async place where an error fails the operation (the save is aborted). Settings-reload errors are returned to the caller of <code>reload_settings</code>/<code>save_settings</code> (the settings write already happened); backup and collection hook errors are logged.</li>
+  <li>Record before hooks, mailer send, file download/token, realtime connect/subscribe/message and the collection/settings paths are the async places where an error changes the observable result; collection, backup, settings and record success/error hook errors are logged where the write already happened.</li>
   <li>There is no <code>e.Next()</code> and no default handler to skip: returning <code>Ok(())</code> continues, returning <code>Err</code> stops.</li>
 </ul>
 <p>Concretely, handlers registered at priority <code>10</code>, then
@@ -235,24 +327,24 @@ explicit <code>Err</code> values.</p>
 
 <h2 id="limits">Unsupported PocketBase hook surface</h2>
 <ul>
-  <li><strong>Mailer, file and realtime hooks:</strong> there is no
-  <code>OnMailerRecordPasswordResetSend</code>-style hook, no
-  <code>OnFileDownloadRequest</code> and no realtime-connect hook. Install a
-  <code>Mailer</code> override, an API middleware or a broker subscriber
-  instead.</li>
-  <li><strong>Auto-backup hook:</strong> <code>__pbAutoBackup__</code> creates
-  its archive through the cron path, which does not call
-  <code>on_backup_create</code> yet.</li>
-  <li><strong>HTTP record hooks:</strong> in progress; the HTTP record
-  endpoints do not trigger the <code>on_record_*</code> slots.</li>
-  <li><strong>Request hooks:</strong> no per-request handler and no middleware
-  hook. Embedders can add routes at construction time or from
-  <code>ServerBuilder::on_serve</code>, but that is a host startup hook, not a
-  per-event hook surface
+  <li><strong>Request-level record hooks:</strong> the pipeline-level
+  <code>on_record_*</code> slots are wired, but PocketBase's request-stage
+  <code>OnRecord*Request</code> hooks are in progress. There is also no generic
+  per-request handler or middleware hook; embedders can add routes at
+  construction time or from <code>ServerBuilder::on_serve</code>, but that is a
+  host startup hook, not a per-event hook surface
   (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>).</li>
-  <li><strong>Other PocketBase kinds:</strong> no cron, mailer, realtime or
-  request/response-query hook kinds are declared. <code>HookKind</code> only
-  lists kinds core actually triggers.</li>
+  <li><strong>Model hooks:</strong> no <code>OnModel*</code> interception for
+  arbitrary tables, including the logs table; the record hooks cover the record
+  pipeline only.</li>
+  <li><strong>Plugin-ABI payloads:</strong> <code>HookKind</code> and
+  <code>AppHooks</code> exist, but the record/mailer/file/realtime event types
+  and <code>RecordService</code> are not re-exported through
+  <code>ferrobase-plugin-api</code> yet. A plugin depending only on the frozen
+  ABI can enumerate the kinds but cannot construct the payloads.</li>
+  <li><strong>Other PocketBase kinds:</strong> no cron hook kind and no generic
+  request/response-query hook kinds are declared. <code>HookKind</code> lists
+  only kinds core actually triggers.</li>
   <li><strong>Registry operations:</strong> no unbind, no once-only binding, no
   named priority constants, no tag registry.</li>
 </ul>

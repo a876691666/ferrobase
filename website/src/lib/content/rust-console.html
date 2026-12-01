@@ -8,8 +8,8 @@ There is no <code>App::root_cmd</code>, no command registry and no
 <code>OnConsole</code> hook. The <code>ferrobase</code> binary parses a fixed
 clap tree: <code>serve</code>, <code>superuser</code>, <code>migrate</code> and
 an <code>update</code> stub that intentionally refuses to run. A plugin cannot
-add a subcommand today, and the ABI v3 hook set does not include a console
-hook.</p></div></div>
+add a subcommand today, and the 18-kind ABI v3 hook set (including the landed
+mailer/file/realtime hooks) still has no console hook.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>PocketBase v0.42.3 does not have a separate <code>OnConsole</code> hook in

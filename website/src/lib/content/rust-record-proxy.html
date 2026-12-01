@@ -11,10 +11,11 @@ The model and proxy are Rust-native, not a port of Go reflection.
 <code>Record</code>, <code>RecordProxy</code>, <code>ProxyRecord</code>,
 <code>TableName</code> and <code>RecordService::{find_by_id,
 find_by_id_with_expand, save, delete}</code> exist and are tested, and
-<code>RecordService</code> fires the record hooks (plugin ABI v3). Still
+<code>RecordService</code> fires the record hooks from the shared pipeline, as do the
+HTTP record handlers (plugin ABI v3). Still
 pending: a <code>RecordProxy</code> derive macro, staged file uploads in
-<code>save</code>, HTTP record-hook wiring and the record types'
-re-export through the frozen plugin ABI. See
+<code>save</code>, request-level <code>OnRecord*Request</code> hooks and the
+record types' re-export through the frozen plugin ABI. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>
 for the staged design.</p></div></div>
 
@@ -139,15 +140,16 @@ impl RecordProxy for PostRecord {
   <code>StagedFile</code> records metadata only; the multipart upload path needs
   <code>ferrobase_files::Upload</code> bytes. <code>save</code> rejects a record
   with staged files with <code>400</code> rather than silently dropping them.</li>
-  <li><strong>Record hooks are service-only.</strong> The <code>on_record_*</code>
-  slots exist and are in ABI v3, but they fire only through
-  <code>RecordService</code>; the HTTP record handlers still bypass them. The
-  hook payload types and the service are not exported from
+  <li><strong>Record hooks fire on both paths.</strong> The <code>on_record_*</code>
+  slots exist and are in ABI v3; <code>crates/ferrobase-api/src/record_hooks.rs</code>
+  triggers them from the shared pipeline, so HTTP create/update/delete and
+  <code>RecordService</code> each fire them exactly once. Request-level
+  <code>OnRecord*Request</code> hooks are still in progress. The hook payload
+  types and the service are not exported from
   <code>ferrobase-plugin-api</code>, so a plugin that depends only on the frozen
-  ABI cannot consume them yet. OnServe/mailer/file/realtime hooks are tracked
-  separately in
-  <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>;
-  the record hooks themselves are no longer pending.</li>
+  ABI cannot consume them yet. Mailer/file/realtime/auto-backup hooks have
+  landed and are documented in
+  <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</li>
   <li><strong>Record types are not in the frozen ABI yet.</strong> Plugins that
   depend only on <code>ferrobase-plugin-api</code> still use dbx queries or the
   HTTP record API. Re-exporting <code>Record</code>/<code>RecordProxy</code>/<code>RecordService</code>

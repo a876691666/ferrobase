@@ -123,8 +123,10 @@ expect them to execute; only the layout is a template program.</p>
 <p>RFC 0004 tracks the remaining decisions: whether any general
 <code>App::render</code> API is exposed, whether collection bodies ever become
 template programs, and how an escaping contract would work if
-<code>html/template</code>-style autoescaping were ever added. Both the CLI
-command registry and a plugin template API are separate, larger surfaces. See
+<code>html/template</code>-style autoescaping were ever added. None of those is
+landed today: the integrated surface is the fixed mail layout rendered by
+<code>ferrobase-template</code>, and there is no plugin template hook. Both the
+CLI command registry and a plugin template API are separate, larger surfaces. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>
 and <a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a> for the
 supported mailer path.</p>

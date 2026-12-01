@@ -1,9 +1,12 @@
 <h1>Rust Sending emails</h1>
 <p class="lede">Email delivery is a small trait with an SMTP implementation and a
-sendmail-compatible fallback that follow PocketBase's connection rules.</p>
+sendmail-compatible fallback that follow PocketBase's connection rules.
+<code>App::send_mail</code> is the single production send path: it fires the
+typed <code>on_mailer_send</code> hook once before the transport sees the
+message.</p>
 <h2 id="send">Send a message</h2>
 <pre><code>use ferrobase_core::Result;
-use ferrobase_jobs::mailer::{Mailer, Message};
+use ferrobase_jobs::mailer::Message;
 
 async fn send_export_mail(app: &amp;ferrobase_core::App) -&gt; Result&lt;()&gt; {
     let message = Message::new()
@@ -12,7 +15,7 @@ async fn send_export_mail(app: &amp;ferrobase_core::App) -&gt; Result&lt;()&gt; 
         .with_subject(&quot;Your export is ready&quot;)
         .with_html(&quot;&lt;p&gt;The export finished.&lt;/p&gt;&quot;);
 
-    app.mailer().send(&amp;message).await?;
+    app.send_mail(message).await?;
     Ok(())
 }</code></pre>
 <p><code>Message</code> mirrors PocketBase's <code>tools/mailer.Message</code> and
@@ -131,7 +134,7 @@ the caller. The superuser test endpoint previews a template and returns
 the template, then sends through the currently configured transport.</p>
 <h2 id="limits">Unsupported PocketBase mail surface</h2>
 <ul>
-  <li><strong>Mailer hooks:</strong> no <code>OnMailerRecordPasswordResetSend</code> or any other mailer hook, so a subject or body cannot be rewritten at send time; install a <code>Mailer</code> override instead.</li>
+  <li><strong>Mailer hook coverage:</strong> the generic <code>on_mailer_send</code> hook exists and may rewrite the message or abort the send, but PocketBase's per-template <code>OnMailerRecord*Send</code> variants do not; a handler sees every outgoing message rather than a template-specific callback.</li>
   <li><strong>Template engine:</strong> no arbitrary Go templates and no <code>html/template</code> contextual autoescaping. The fixed mail layout is rendered by the Rust <code>ferrobase-template</code> subset with byte-identical fixtures, but per-collection subjects/bodies are still literal <code>{PLACEHOLDER}</code> substitution — Go template actions inside them are not executed. See <a href="/ferrobase/docs/rust-templates/">Rendering templates</a>.</li>
   <li><strong>Queueing:</strong> <code>send</code> is one awaited call — no retry, backoff, spool, rate limit or delivery log; a failure is returned to the caller.</li>
   <li><strong>Per-message transport settings:</strong> no per-message TLS, credentials or sender; those live in <code>settings.smtp</code> or a <code>SmtpConfig</code>.</li>

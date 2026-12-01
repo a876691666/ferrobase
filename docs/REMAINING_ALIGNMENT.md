@@ -11,10 +11,12 @@
 > added the W6/W7/W8/W10/W11 differential cases; the **historical merged-tree
 > gate is 1,790 workspace tests and 537/537 differential cases** (recorded at
 > the bottom of this page). Those numbers are kept as the baseline of record.
-> The later `integration/pb-core-alignment` branch reported **1,977 workspace
-> tests passed** and the curated oracle still at **537/537 exact** after the
-> hooks work; neither suite was re-run for this docs-only pass, so treat 1,977
-> as the latest reported integration evidence, not as a new certification.
+> The later `integration/pb-core-alignment` branch, after the record, mailer,
+> file, realtime and auto-backup hook merges, reported **2,011 workspace tests
+> passed / 0 failed / 8 ignored** and the curated oracle still at **537/537
+> exact** (that oracle run predates the final auto-backup commit). Neither suite
+> was re-run for this docs-only pass, so 2,011 / 537 are the latest reported
+> integration evidence, not a new certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -24,18 +26,26 @@
 > [RFC 0003](rfc/0003-record-service-and-proxy.md) and
 > [RFC 0004](rfc/0004-extension-surfaces.md).
 >
-> **What has actually landed (2026-12-02, `integration/pb-core-alignment`).**
+> **What has actually landed (2026-12-02, `integration/pb-core-alignment`
+> `2a4b3ac`).**
 > Record model/proxy, public `RecordService` (find/save/delete), record hooks
-> with `ABI_VERSION = 3`, the host `ServerBuilder` lifecycle
+> wired from the shared pipeline for **both HTTP create/update/delete and
+> `RecordService`** (`crates/ferrobase-api/src/record_hooks.rs`, 8 tests), the
+> mailer (`on_mailer_send`, `App::send_mail` as the production send path), file
+> (`on_file_download`, `on_file_token`) and realtime
+> (`on_realtime_connect`/`_subscribe`/`_message`) hooks, automatic-backup
+> `on_backup_create` through the `Weak<App>` cron bridge, `ABI_VERSION = 3` with
+> 18 `HookKind` variants, the host `ServerBuilder` lifecycle
 > (bind → OnServe → freeze → accept → terminate) with `ServeEvent`/
 > `ServeTls`/`ServeError`, the expanded `RouteContext`/`Response`/`RouteTable`
 > API, the fixed mail layout rendered through `ferrobase-template`,
 > startup-applied compiled Rust migrations (one transaction per migration,
 > JavaScript still rejected), collection-delete reference pre-scan and
-> truncate-via-cascade. **Not landed:** HTTP record-hook wiring, mailer/file/
-> realtime hooks, the auto-backup hook, the two-phase CLI registry, the plugin
-> `RouteSpec`/`on_serve` ABI, TLS OnServe, `html/template` autoescaping and the
-> W23 derive macro. Do not describe the program as complete.
+> truncate-via-cascade. **Not landed:** request-level `OnRecord*Request` hooks
+> (in progress), model hooks, the two-phase CLI registry, the plugin
+> `RouteSpec`/`on_serve` ABI, TLS OnServe, hook priority ordering,
+> `html/template` autoescaping, the W23 derive macro and staged uploads in
+> `RecordService`. Do not describe the program as complete.
 
 ## Scope rule
 
@@ -43,9 +53,9 @@ Included: every observable, runtime, performance, verification or
 non-intentional architecture gap, plus the approved core-alignment work:
 
 - **W22/W23** — public Rust record pipeline (`RecordService`) and dynamic
-  Rust-native record proxy; model, proxy, service and record hooks landed;
-  derive macro, staged uploads, plugin-ABI re-export and HTTP hook wiring
-  remain (RFC 0003).
+  Rust-native record proxy; model, proxy, service and HTTP/service record hooks
+  landed; request-level hooks, derive macro, staged uploads and plugin-ABI
+  re-export remain (RFC 0003).
 - Router/lifecycle/plugin route bridge (RFC 0002): route table, host lifecycle
   and request/response API landed; the plugin `RouteSpec`/`OnServe` ABI and TLS
   OnServe remain. Templates/CLI/migrations/data semantics (RFC 0004): template
@@ -184,7 +194,7 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** 🚧 partially landed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) fire through the service and are in ABI v3. Still open: HTTP handler hook wiring, the plugin-ABI re-export of `Record`/`RecordProxy`/`RecordService`, staged uploads and a transaction handle. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
+| **W22** 🚧 partially landed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) now fire from the shared pipeline for **both HTTP create/update/delete and the service** (`record_hooks.rs`, 8 tests) and are in ABI v3. Still open: request-level `OnRecord*Request` hooks (in progress), the plugin-ABI re-export of `Record`/`RecordProxy`/`RecordService`, staged uploads and a transaction handle. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
 | **W23** 🚧 partially landed (RFC 0003) | `ferrobase-record` owns the authoritative `Record` (`RecordData`, typed accessors, original snapshot, expand, staged-file metadata) plus the Rust-native `RecordProxy` trait and `ProxyRecord` wrapper. There is no Go reflection and no `interface{}` dispatch. `RecordService` saves hydrate through the same pipeline; `find_by_id` bypasses `viewRule` like Go; `save` rejects staged files with `400` and does not persist custom data. Still open: derive macro, broader HTTP read-path migration to `Record`, staged uploads. **W23 is in scope** and overrides the prior non-goal. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and 1,790 tests; no reflection; HTTP byte-identical. | — |
 | **W24** ✅ closed | **Closed 2026-12-01 (`w24-sql-work`, `w20b-mime-work`).** Record/cascade skeletons render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. `view_query.rs` now renders the view sample through `Query::sample_subquery`, the single file-field probe through `SelectQuery`, and the multi-value `INNER JOIN json_each` probe through `ListQuery`/`Join::inner` with `json_each_source`; trusted identifiers stay quoted and filenames/limits are bound. **Residual:** intentional `RawExpr` wrappers for filter/resolver fragments and test/seed helpers, by design. | Every site represented by a dbx expression/helper; no value interpolation; focused tests pin rendered SQL/params and SQLite error text is unchanged. | — |
 
@@ -222,8 +232,10 @@ wrappers and test helpers.
 **W22/W23 are not closed and are no longer non-goals.** What landed:
 `ferrobase-record` owns the authoritative `Record` plus the Rust-native
 `RecordProxy`/`ProxyRecord`; the public `RecordService` find/save/delete facade
-runs over the shared HTTP pipeline; record hooks fire through that service and
-are in `ABI_VERSION = 3`; the host `ServerBuilder` lifecycle
+runs over the shared HTTP pipeline; record hooks are triggered from that
+pipeline for both HTTP and the service and are in `ABI_VERSION = 3`; the
+mailer/file/realtime hooks and the automatic-backup `on_backup_create` bridge
+are wired; the host `ServerBuilder` lifecycle
 (bind → OnServe → freeze → accept → terminate) and the expanded
 `RouteContext`/`Response`/`RouteTable` API are implemented; the fixed mail
 layout renders through `ferrobase-template`; `serve` applies compiled Rust
@@ -233,15 +245,17 @@ pre-scan and truncate-via-cascade are in place
 [RFC 0003](rfc/0003-record-service-and-proxy.md),
 [RFC 0004](rfc/0004-extension-surfaces.md)).
 
-Still open — do not overclaim: HTTP record-hook wiring (the HTTP handlers
-bypass the record hooks), mailer/file/realtime hooks, the auto-backup hook
-(the cron does not fire `on_backup_create`), the two-phase CLI registry, the
+Still open — do not overclaim: request-level `OnRecord*Request` hooks (in
+progress), model hooks, the plugin-ABI re-export of the record types/service,
+staged uploads and a transaction handle, the two-phase CLI registry, the
 plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe` (the HTTPS path does not run
-it), Go `html/template` autoescaping, and the W23 derive macro.
+it), hook priority ordering, Go `html/template` autoescaping, and the W23
+derive macro.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. The integration branch later reported **1,977 workspace
-tests passed** and **537/537** after the hooks landing. Neither suite was
+merged-tree gates. After the hook merges, the integration branch reported
+**2,011 workspace tests passed / 0 failed / 8 ignored**; the **537/537** oracle
+ran on that tree before the final auto-backup commit. Neither suite was
 re-run for this docs-only commit, so they are reported evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS
@@ -254,9 +268,10 @@ release certification. Clippy/fmt and the site build are separate gates; see
 W1–W21 and W24–W26 are closed. The following work is open (landed pieces noted;
 remaining stages are not complete):
 
-1. **W22** — wire the record hooks into the HTTP create/update/delete handlers,
-   re-export `Record`/`RecordProxy`/`RecordService` through the plugin ABI, and
-   add a transaction handle. The service, model and ABI v3 hook kinds exist.
+1. **W22** — add the request-level `OnRecord*Request` hooks, re-export
+   `Record`/`RecordProxy`/`RecordService` through the plugin ABI, and add a
+   transaction handle. The service, model, HTTP/service hooks and ABI v3 hook
+   kinds exist.
 2. **W23** — finish the derive macro and the HTTP read-path migration to
    `Record`; staged file uploads in `save`. Keep 537/537 and the workspace suite
    green at every stage.

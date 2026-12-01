@@ -3,8 +3,8 @@
 - **Status:** Accepted design (2026-12-02); template mail layout, startup
   migrations and data semantics implemented; CLI registry pending (updated
   2026-12-02).
-- **Baseline:** Ferrobase `feat/docs2` (from `integration/pb-core-alignment`,
-  `4474902`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase `feat/docs4` (from `integration/pb-core-alignment`,
+  `2a4b3ac`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -44,10 +44,11 @@
   `crates/ferrobase-api/tests/collection_semantics.rs` (delete pre-scan,
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
-  `explicit_js_migration_dir_names_the_flag_and_files`). The integration branch
-  reported 1,977 workspace tests passed; this docs-only change did not re-run
-  the suite. There is **no dedicated `serve`-startup migration test yet**, so
-  the startup ordering below is implementation evidence, not a pinned test.
+  `explicit_js_migration_dir_names_the_flag_and_files`). After the hook merges,
+  the integration branch reported **2,011 workspace tests passed / 0 failed /
+  8 ignored**; this docs-only change did not re-run the suite. There is **no
+  dedicated `serve`-startup migration test yet**, so the startup ordering below
+  is implementation evidence, not a pinned test.
 
 PocketBase references are `path:line` in the v0.42.3 tree. Ferrobase
 references are the current worktree.
@@ -432,10 +433,11 @@ work and must not be re-opened as unexplained failures:
 ## 7. Verification gates
 
 - `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
-  failed**; the integration branch for this alignment reported **1,977 passed**
-  after the hook work. This docs-only pass did not re-run the suite.
+  failed** (3 ignored); after the record/mailer/file/realtime/auto-backup hook
+  merges, the integration branch reported **2,011 passed / 0 failed / 8
+  ignored**. This docs-only pass did not re-run the suite.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail
-  (reported green after the hooks landing; not re-run here).
+  (last run before the final auto-backup hook commit; not re-run here).
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures

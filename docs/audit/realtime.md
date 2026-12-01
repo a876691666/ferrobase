@@ -355,8 +355,12 @@ B1/M1/M2/M3 were fixed the same probe set would score ≈ 92–94. Until B1 is f
   `crates/ferrobase-realtime/tests/slow_client_backpressure.rs` and the API test
   `stalled_realtime_consumer_does_not_block_record_mutations`; this socket-level harness was not
   re-run for the change.
-* Hooks/plugins are a removed feature in Ferrobase; the corresponding Go extension paths
-  (`OnRealtimeMessageSend` etc.) have no counterpart and were not compared.
+* Hooks/plugins were a removed feature when this harness ran. The realtime
+  lifecycle hooks (`on_realtime_connect`, `on_realtime_subscribe`,
+  `on_realtime_message`, `HookKind::Realtime*`) landed after it, so the
+  corresponding Go extension paths (`OnRealtimeConnectRequest`,
+  `OnRealtimeMessageSend`, etc.) were not re-compared here; their Rust unit
+  tests are in `crates/ferrobase-api/src/realtime.rs`.
 * Collection-level auth options other than `authToken.secret` (MFA/OAuth2/OTP) were not probed.
 * Fixture drift: scenarios mutate state (rule patches, password rotations) and were run
   sequentially; each row's JSON is self-consistent, and every auth-sensitive scenario mints fresh

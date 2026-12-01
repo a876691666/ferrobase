@@ -77,9 +77,11 @@ re-reads the settings snapshot, so <code>cronMaxKeep</code> and the app name app
 to the next run without re-registering; it writes
 <code>@auto_pb_backup_&lt;snake(appName)&gt;_&lt;UTC yyyymmddHHMMSS&gt;.zip</code>
 and keeps the newest <code>cronMaxKeep</code> archives (<code>0</code> =
-unlimited). Registration never starts the ticker: <code>serve</code> calls
-<code>app.start_cron()</code> explicitly, so tests and the CLI stay
-deterministic.</p>
+unlimited). A successful automatic backup fires <code>on_backup_create</code>
+once through the app's <code>Weak&lt;App&gt;</code> bridge, before retention, so
+a handler observes every stored auto archive. Registration never starts the
+ticker: <code>serve</code> calls <code>app.start_cron()</code> explicitly, so
+tests and the CLI stay deterministic.</p>
 <h2 id="api">HTTP surface</h2>
 <pre><code>curl -s http://127.0.0.1:8090/api/crons \
   -H &quot;Authorization: $SUPERUSER_TOKEN&quot;

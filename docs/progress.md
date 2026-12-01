@@ -2,7 +2,64 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — docs4: hook landing reflected in RFCs, status docs and site
+
+- **Landed on `integration/pb-core-alignment` after the docs3 pass** (baseline
+  `2a4b3ac`):
+  - `bb771cc` wires the record hooks from the **shared pipeline**
+    (`crates/ferrobase-api/src/record_hooks.rs`): HTTP create/update/delete and
+    `RecordService` now both fire the before/success/error slots exactly once.
+    Eight tests in `crates/ferrobase-api/tests/record_hooks.rs` cover ordering,
+    validation/rule failures, service parity, collection tags and hook-error
+    semantics.
+  - `c0b89ad` adds `on_mailer_send`, `on_file_download` and `on_file_token`.
+    `App::send_mail` is the single production send path (all auth/record mails
+    go through it) and a mailer-hook error aborts before transport I/O;
+    downloads/tokens fire after authorization/signing.
+  - `07cc173` adds `on_realtime_connect`, `on_realtime_subscribe` and
+    `on_realtime_message`; the SSE stream applies message rewrites and closes
+    the connection on a message-hook error.
+  - `2a4b3ac` makes `__pbAutoBackup__` fire `on_backup_create` through a
+    `Weak<App>` bridge before retention; the manual `POST /api/backups` path
+    still fires it once.
+  - `HookKind` now has exactly 18 variants: `Bootstrap`, `BootstrapClear`,
+    `Terminate`, `SettingsReload`, `BackupCreate`, `BackupRestore`,
+    `CollectionCreate`/`Update`/`Delete`, `RecordCreate`/`Update`/`Delete`,
+    `MailerSend`, `FileDownload`, `FileToken`, `RealtimeConnect`,
+    `RealtimeSubscribe`, `RealtimeMessageSend`. `ABI_VERSION` stays **3**
+    (additive kinds).
+- **Docs corrected:** the earlier docs2/docs3 wording that said HTTP record
+  hooks, mailer/file/realtime hooks and the auto-backup hook were not landed is
+  removed from RFC 0002/0003/0004, `REMAINING_ALIGNMENT`, `PARITY_STATUS`,
+  `DOCS_PARITY`, `todo`, `release-readiness`, `architecture`, the README and the
+  website pages. Still open: request-level `OnRecord*Request` hooks (in
+  progress), model hooks, plugin `RouteSpec`/`on_serve` ABI, CLI registry, TLS
+  `OnServe`, W23 derive macro, `html/template` autoescaping, staged uploads in
+  `RecordService` and the four-way `RouteAuth` split.
+- **Suite evidence (reported, not re-run here):** after the hook merges the
+  integration branch reported **2,011 workspace tests passed / 0 failed / 8
+  ignored**; the curated oracle was **537/537 exact** on that tree before the
+  final auto-backup commit. Historical merged-tree gates remain **1,790 / 0**
+  (3 ignored) and **537/537**. No release certification is claimed.
+- **Site verification:** `npm run site:build` writes 40 HTML pages (37 content
+  pages + landing/404) and the link/anchor check passes; the committed
+  `website/static/assets/search-index.js` is regenerated.
+- Files touched: `docs/rfc/0002`, `0003`, `0004`,
+  [`REMAINING_ALIGNMENT.md`](REMAINING_ALIGNMENT.md),
+  [`PARITY_STATUS.md`](PARITY_STATUS.md), [`DOCS_PARITY.md`](DOCS_PARITY.md),
+  [`progress.md`](progress.md), [`todo.md`](todo.md),
+  [`release-readiness.md`](release-readiness.md),
+  [`architecture.md`](architecture.md), [`audit/low-level-alignment.md`](audit/low-level-alignment.md),
+  [`audit/realtime.md`](audit/realtime.md), `README.md` and the website pages
+  (`rust-event-hooks`, `rust-routing`, `rust-templates`, `rust-console`,
+  `rust-record-proxy`, `rust-record-operations`, `rust-overview`,
+  `use-as-framework`, `rust-sending-emails`, `rust-realtime`,
+  `rust-filesystem`, `rust-miscellaneous`).
+
 ## 2026-12-02 — status refresh for the landed core-alignment work
+
+> Superseded for hook status by the docs4 entry above: HTTP record hooks,
+> mailer/file/realtime hooks and the auto-backup hook have since landed.
 
 - **Landed on `integration/pb-core-alignment` and now reflected in the RFCs and
   status docs.** `feat/core-serve`: `ServerBuilder` owns
@@ -30,11 +87,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `OnServe`, Go `html/template` autoescaping and the W23 derive macro. Product
   boundaries (JS runtime, Go plugin ABI, self-update, Windows, hosted demo) are
   unchanged and are not work items.
-- **Suite evidence:** the integration branch reported **1,977 workspace tests
-  passed** and the curated oracle **537/537 exact** after the hooks landing.
-  Those are reported results, not re-run for this docs-only pass; the historical
-  merged-tree gates remain **1,790** and **537/537**. No release certification
-  is claimed.
+- **Suite evidence (at that time, before the later hook merges):** the
+  integration branch reported **1,977 workspace tests passed** and the curated
+  oracle **537/537 exact**. Those are reported results, not re-run for this
+  docs-only pass; the historical merged-tree gates remain **1,790** and
+  **537/537**. No release certification is claimed. The current figures are in
+  the docs4 entry above (**2,011 / 0 / 8 ignored**, 537/537 before the final
+  auto-backup commit).
 - **Site verification:** `npm run site:build` passes on the final content —
   40 HTML pages checked for links, anchors and required files, and
   `website/static/assets/search-index.js` regenerated (37 indexed pages,

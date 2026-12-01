@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** `feat/docs2` (from `integration/pb-core-alignment`, `4474902`)
+**Base:** `feat/docs4` (from `integration/pb-core-alignment`, `2a4b3ac`)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
 ## Verdict
@@ -17,11 +17,12 @@ production-ready until P0.3 and P0.4 close. Do not describe the archives as
 run.
 
 The gate rows below are the **recorded RC baseline** (1,790 workspace tests,
-537/537 differential). The later `integration/pb-core-alignment` branch
-reported **1,977 workspace tests passed** and **537/537 exact** after the hooks
-landing; that report is evidence about the branch, not a re-certification of the
-release artifacts, which were built from the earlier tree. This docs-only change
-did not re-run either suite.
+537/537 differential). After the record/mailer/file/realtime/auto-backup hook
+merges, the `integration/pb-core-alignment` branch reported **2,011 workspace
+tests passed / 0 failed / 8 ignored** and **537/537 exact** (that oracle run
+predates the final auto-backup commit). That report is evidence about the
+branch, not a re-certification of the release artifacts, which were built from
+the earlier tree. This docs-only change did not re-run either suite.
 
 ## Pass / fail checklist
 
@@ -104,16 +105,16 @@ did not re-run either suite.
     `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS OnServe remain;
     the HTTPS CLI path keeps its own listener and does not run `OnServe`.
   - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord`, public `RecordService`
-    find/save/delete and record hooks (ABI v3) are implemented. HTTP record-hook
-    wiring, the plugin-ABI re-export, staged uploads, a transaction handle and
-    the derive macro remain.
+    find/save/delete, the record hooks wired from the shared pipeline for HTTP
+    and the service (8 tests in `record_hooks.rs`), and the mailer/file/realtime
+    hooks plus automatic-backup `on_backup_create` (ABI v3) are implemented.
+    Request-level `OnRecord*Request` hooks, the plugin-ABI re-export, staged
+    uploads, a transaction handle and the derive macro remain.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), startup-applied compiled Rust migrations,
     collection-delete reference pre-scan and truncate-via-cascade are
     implemented. The two-phase CLI registry and a plugin template API remain;
     `html/template` autoescaping is a deliberate limit.
-  - Not landed: mailer/file/realtime hooks and the auto-backup hook (the
-    auto-backup cron does not fire `on_backup_create`).
 
   These do not change the RC verdict for the shipped surface, and no new
   release certification is claimed.

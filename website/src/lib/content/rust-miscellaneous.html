@@ -169,7 +169,7 @@ anything is touched; the non-Unix default restart exits instead of re-execing.</
 <h2 id="version">Version constants</h2>
 <pre><code>ferrobase_core::VERSION                    // CARGO_PKG_VERSION, e.g. &quot;0.1.0&quot;
 ferrobase_core::COMPAT_POCKETBASE_VERSION  // &quot;0.42.3&quot;
-ferrobase_plugin_api::ABI_VERSION          // 1</code></pre>
+ferrobase_plugin_api::ABI_VERSION          // 3</code></pre>
 <p><code>VERSION</code> is the Ferrobase release; <code>COMPAT_POCKETBASE_VERSION</code>
 is the PocketBase contract Ferrobase targets, which is not a claim to run
 PocketBase itself. Both appear in the bootstrap log line, and
@@ -233,7 +233,7 @@ would need a PocketBase feature Ferrobase does not implement: it returns
 <ul>
   <li><strong>No generic value store:</strong> <code>app.Store()</code>'s <code>Get</code>, <code>Set</code>, <code>GetOrSet</code>, <code>RemoveAll</code> and <code>Reset</code> do not exist, nor does <code>store.New[K, T]</code>. <code>ExpiringStore</code> holds keys and TTLs only; it cannot store values and there is no atomic get-or-insert.</li>
   <li><strong>No App logger / log query:</strong> <code>app.Logger()</code>, its <code>slog</code> methods, <code>With</code>/<code>WithGroup</code> and <code>app.LogQuery()</code> are absent; use <code>tracing</code>, <code>LogStore</code> and <code>/api/logs</code>.</li>
-  <li><strong>No settings-reload hook:</strong> there is no <code>OnSettingsReload</code> and no hook fired by <code>save_settings</code>; observe changes by re-reading <code>app.settings()</code> at the point of use.</li>
+  <li><strong>Settings-reload hook:</strong> <code>on_settings_reload</code> exists (ABI v3) and fires on bootstrap, <code>App::reload_settings</code> and <code>App::save_settings</code>; a handler sees both <code>Arc&lt;Settings&gt;</code> snapshots and the <code>Bootstrap</code>/<code>Reload</code>/<code>Save</code> source. There is no per-field callback.</li>
   <li><strong>No log-write interception:</strong> <code>OnModelCreate(core.LogsTableName)</code> and the other model hooks have no equivalent, so persisted logs cannot be mutated or forwarded from Rust.</li>
   <li><strong>No public <code>App::restart()</code>:</strong> the restart step exists only as <code>restart_after_restore</code> plus the pluggable handler. There is no API or CLI command that restarts a running server on demand.</li>
   <li><strong>No cross-process store or watch:</strong> <code>ExpiringStore</code> is per process; the <code>.notify</code> directory exists for PocketBase compatibility but Ferrobase does not watch it, so a change made by another process is not pushed to this one.</li>
