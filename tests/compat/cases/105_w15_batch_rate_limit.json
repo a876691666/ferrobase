@@ -1,0 +1,231 @@
+{
+  "schema": 1,
+  "description": "W15 batch inline CRUD rate limits. Go's batch actions call recordCreate/recordUpdate/recordDelete directly and those handlers run the inline checkCollectionRateLimit (collection tag + wildcard tag + the synthetic METHOD path labels). A maxRequests=1 rule therefore lets the first item through and fails the second with a nested 429 before the transaction rolls back; superusers skip the check like skipRateLimit. Rust previously skipped these checks entirely.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_batch_collection",
+      "method": "DELETE",
+      "path": "/api/collections/w15_batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_batch_collection",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "w15_batch",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          }
+        ],
+        "listRule": "",
+        "viewRule": "",
+        "createRule": "",
+        "updateRule": "",
+        "deleteRule": ""
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "enable_batch",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "batch": {
+          "enabled": true,
+          "maxRequests": 50,
+          "timeout": 3,
+          "maxBodySize": 0
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "batch_rate_limit.set_collection_rule",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "rateLimits": {
+          "enabled": true,
+          "rules": [
+            {
+              "label": "w15_batch:create",
+              "audience": "",
+              "duration": 60,
+              "maxRequests": 1
+            }
+          ],
+          "excludedIPs": []
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "batch_rate_limit.collection_tag_second_item_429",
+      "description": "The first create consumes the single `w15_batch:create` token; the second item is rejected by the inline check (nested 429) and the whole batch rolls back.",
+      "method": "POST",
+      "path": "/api/batch",
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "one"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "two"
+            }
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "batch_rate_limit.superuser_skips_check",
+      "description": "skipRateLimit short-circuits for superusers, so both items succeed.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "su-one"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "su-two"
+            }
+          }
+        ]
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "batch_rate_limit.set_generic_path_rule",
+      "description": "A rule on the synthetic internal path must apply too: checkCollectionRateLimit appends defaultRateLimitLabels(e).",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "rateLimits": {
+          "enabled": true,
+          "rules": [
+            {
+              "label": "POST /api/collections/w15_batch/records",
+              "audience": "",
+              "duration": 60,
+              "maxRequests": 1
+            }
+          ],
+          "excludedIPs": []
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "batch_rate_limit.generic_path_second_item_429",
+      "method": "POST",
+      "path": "/api/batch",
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "path-one"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/w15_batch/records",
+            "body": {
+              "title": "path-two"
+            }
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "batch_rate_limit.restore_defaults",
+      "description": "Restores the default rate-limit and batch settings.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "rateLimits": {
+          "enabled": false,
+          "rules": [],
+          "excludedIPs": []
+        },
+        "batch": {
+          "enabled": false,
+          "maxRequests": 50,
+          "timeout": 3,
+          "maxBodySize": 0
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    }
+  ]
+}

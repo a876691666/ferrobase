@@ -54,8 +54,9 @@ use crate::auth::AuthContext;
 use crate::error::ApiError;
 
 /// Cron job id PocketBase registers from `initRateLimitersStore`
-/// (`apis/middlewares_rate_limit.go`).
-pub const RATE_LIMITERS_CLEANUP_JOB: &str = "__pbRateLimitersCleanup__";
+/// (`apis/middlewares_rate_limit.go`). Shared with core so a settings save can
+/// remove the job eagerly, exactly like Go's `OnSettingsReload`.
+pub use ferrobase_core::cron::RATE_LIMITERS_CLEANUP_JOB;
 
 /// Cron expression of [`RATE_LIMITERS_CLEANUP_JOB`].
 ///
@@ -100,9 +101,18 @@ impl RateLimitState {
     /// no rule matching) the job is absent from `/api/crons`, exactly like a
     /// fresh PocketBase instance.
     fn ensure_cleanup_job(&self) {
-        if self.cron_registered.swap(true, Ordering::SeqCst) {
+        // Go re-adds the job from the (re-created) store after
+        // `OnSettingsReload` removed it, so the in-memory flag alone is not
+        // enough: a settings save drops the scheduler entry without touching
+        // this state.
+        if self.cron_registered.load(Ordering::SeqCst)
+            && self.app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_some()
+        {
             return;
         }
+        // `Job::add` replaces an existing entry, so a concurrent duplicate
+        // registration is harmless.
+        self.cron_registered.store(true, Ordering::SeqCst);
 
         let state = self.clone();
         let result = self.app.cron().add(
@@ -1446,6 +1456,12 @@ mod tests {
         let mut settings = app.settings().as_ref().clone();
         settings.meta.app_name = "Reloaded".to_owned();
         app.save_settings(settings).await.unwrap();
+        assert!(
+            app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_none(),
+            "a settings save must unbind the cleanup cron like OnSettingsReload"
+        );
+
+        // The next rate-limited request re-creates the store and the job.
         let second = app.settings();
         assert!(state.is_allowed(&second, "limiter".into(), &limit_rule, "203.0.113.9", 101));
         assert!(app.cron().get(RATE_LIMITERS_CLEANUP_JOB).is_some());

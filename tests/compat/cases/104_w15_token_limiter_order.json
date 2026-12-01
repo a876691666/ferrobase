@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "description": "W15 token/limiter ordering. PocketBase loads an invalid/expired token as `e.Auth = nil` (loadAuthToken -1020) and lets the rate limiter run; only `rejectUnknownToken` (9999, after the route middlewares) emits the 401. The invalid-token request therefore consumes a guest bucket and the anonymous follow-up is 429 (the batch handler, which would answer 403 while disabled, never runs). Routes with a priority-0 auth middleware keep their route-specific 401 instead (settings PATCH).",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "enable_guest_batch_rule",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "rateLimits": {
+          "enabled": true,
+          "rules": [
+            {
+              "label": "POST /api/batch",
+              "audience": "@guest",
+              "duration": 60,
+              "maxRequests": 1
+            }
+          ],
+          "excludedIPs": []
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "token_order.invalid_token_is_401",
+      "description": "An invalid token is still rejected with rejectUnknownToken's generic 401 envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer not-a-valid-token",
+        "Content-Type": "application/json"
+      },
+      "body": {},
+      "expected_status": 401
+    },
+    {
+      "name": "token_order.guest_bucket_consumed",
+      "description": "The invalid-token request consumed the only guest token, so the anonymous follow-up is 429 before the batch handler (which would return 403 while batch requests are disabled).",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {},
+      "expected_status": 429
+    },
+    {
+      "name": "token_order.route_specific_401_wins",
+      "description": "`/api/settings` binds RequireSuperuserAuth (priority 0), which runs before rejectUnknownToken in Go: PATCH keeps the route-specific 401 message.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer not-a-valid-token",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "meta": {
+          "appName": "x"
+        }
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "token_order.disable_rate_limits",
+      "description": "Restores the default rate-limit settings for the remaining cases.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "rateLimits": {
+          "enabled": false,
+          "rules": [],
+          "excludedIPs": []
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    }
+  ]
+}

@@ -13,13 +13,14 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **339 cases / 337 exact matches / 2 tracked `xfail`
+Current coverage: **final merged case count / 2 tracked `xfail`
 differences**. The two tracked differences are malformed-provider OAuth2 payloads
 (a non-string OIDC `sub` and a missing provider id); every conforming provider
 payload in the matrix matches exactly. The newest files add the OAuth2 redirect
 and provider matrix (`109_*.json`, `110_*.json`, backed by
 [`fake-oauth2-provider.mjs`](fake-oauth2-provider.mjs)) and the MFA two-step
 flow (`111_*.json`).
+
 
 The stateful cases (auth, relation expansion/joins, multipart upload, batch,
 file serving, backups, hidden fields, request macros, logs) seed their own

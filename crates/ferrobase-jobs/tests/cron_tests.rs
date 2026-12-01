@@ -190,3 +190,67 @@ async fn ticker_runs_due_jobs_on_the_minute_boundary() {
     }
     assert_eq!(counter.load(Ordering::SeqCst), after_stop);
 }
+
+/// Go's `tools/cron.New()` starts with `timezone: time.UTC` and PocketBase
+/// never calls `Cron.SetTimezone` (v0.42.3), so a fresh scheduler must evaluate
+/// expressions in UTC even when the host's local zone differs. The oracle
+/// repository's own `tools/cron` tests assert the same default.
+#[test]
+fn default_scheduler_timezone_is_utc_like_pocketbase() {
+    let scheduler = Scheduler::new();
+    assert_eq!(scheduler.timezone(), chrono_tz::UTC);
+
+    // A UTC midnight schedule is due at 00:00Z only.
+    scheduler.add("midnight", "0 0 * * *", || async {}).unwrap();
+    assert_eq!(
+        scheduler.due_jobs(utc(2026, 1, 1, 0, 0)).len(),
+        1,
+        "00:00Z fires in the default (UTC) wall clock"
+    );
+    assert!(
+        scheduler.due_jobs(utc(2026, 1, 1, 23, 0)).is_empty(),
+        "the default wall clock is not the host local time"
+    );
+}
+
+/// Go's `runDue` compares the tick instant rendered in the cron timezone with
+/// every segment. During the spring-forward gap no tick renders as `02:30`
+/// local, so the job does not fire that day (it fires again the next day).
+#[test]
+fn spring_forward_gap_never_fires() {
+    let new_york: Tz = "America/New_York".parse().unwrap();
+    let schedule = Schedule::parse("30 2 * * *").unwrap();
+
+    // 2026-03-08: 02:00 EST (07:00Z) jumps to 03:00 EDT.
+    let start = utc(2026, 3, 8, 5, 0);
+    for minute in 0..(4 * 60) {
+        let at = start + chrono::Duration::minutes(minute);
+        assert!(
+            !schedule.is_due_at(at, new_york),
+            "02:30 local does not exist on the spring-forward day: {at}"
+        );
+    }
+
+    // The next day's 02:30 EDT is a real instant (06:30Z).
+    assert!(schedule.is_due_at(utc(2026, 3, 9, 6, 30), new_york));
+}
+
+/// During the fall-back overlap the same wall time occurs twice, and Go's tick
+/// loop renders both instants as 01:30 local, so the job fires twice.
+#[test]
+fn fall_back_overlap_fires_twice_like_go_run_due() {
+    let new_york: Tz = "America/New_York".parse().unwrap();
+    let schedule = Schedule::parse("30 1 * * *").unwrap();
+
+    // 2026-11-01: 01:30 EDT = 05:30Z and 01:30 EST = 06:30Z.
+    assert!(schedule.is_due_at(utc(2026, 11, 1, 5, 30), new_york));
+    assert!(schedule.is_due_at(utc(2026, 11, 1, 6, 30), new_york));
+    assert!(!schedule.is_due_at(utc(2026, 11, 1, 5, 29), new_york));
+    assert!(!schedule.is_due_at(utc(2026, 11, 1, 6, 31), new_york));
+
+    // Explicitly switching the scheduler wall clock uses the same rule.
+    let scheduler = Scheduler::new().with_timezone(new_york);
+    scheduler.add("overlap", "30 1 * * *", || async {}).unwrap();
+    assert_eq!(scheduler.due_jobs(utc(2026, 11, 1, 5, 30)).len(), 1);
+    assert_eq!(scheduler.due_jobs(utc(2026, 11, 1, 6, 30)).len(), 1);
+}

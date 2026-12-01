@@ -651,6 +651,9 @@ impl App {
         self.settings.store(Arc::clone(&settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
+        // Go's `OnSettingsReload` destroys the rate limiters store and removes
+        // its cleanup cron; the next rate-limited request re-creates both.
+        self.cron.remove(crate::cron::RATE_LIMITERS_CLEANUP_JOB);
         Ok(settings)
     }
 
@@ -684,6 +687,9 @@ impl App {
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
+        // Go's `OnSettingsReload` destroys the rate limiters store and removes
+        // its cleanup cron; the next rate-limited request re-creates both.
+        self.cron.remove(crate::cron::RATE_LIMITERS_CLEANUP_JOB);
         self.notify_other_processes(SETTINGS_MARKER_PREFIX).await;
         Ok(())
     }

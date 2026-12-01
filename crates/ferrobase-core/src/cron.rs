@@ -63,6 +63,15 @@ pub const LOGS_CLEANUP_JOB: &str = "__pbLogsCleanup__";
 /// Cron expression of [`LOGS_CLEANUP_JOB`].
 pub const LOGS_CLEANUP_EXPRESSION: &str = "0 */6 * * *";
 
+/// Job id of the lazily registered rate-limiter cleanup job (`2 * * * *`).
+///
+/// PocketBase's `apis/middlewares_rate_limit.go` adds it from
+/// `initRateLimitersStore` the first time a request matches a rule and
+/// `OnSettingsReload` removes it again (the next rate-limited request
+/// re-creates the store and the job). The API layer owns the job body; core
+/// only needs the id so a settings save can drop it eagerly like Go.
+pub const RATE_LIMITERS_CLEANUP_JOB: &str = "__pbRateLimitersCleanup__";
+
 /// Job id of the conditional automatic backup job (`settings.backups.cron`).
 ///
 /// PocketBase's `core/backup.go` uses this exact id; the job only exists while

@@ -100,14 +100,15 @@ Both servers were started on separate data dirs and compared with `curl` and
 | View collection create/query/delete | materialized fields + SQLite view | 25/25 cases (`zz_121_view_collections.json`): create materializes fields, GET round-trips, list/filter/sort/`fields`/single record read the physical view, query PATCH regenerates fields, nested views resolve, delete drops collection + record surface, wildcard/missing-id/missing-table rejected | ✅ |
 | Superuser impersonate | static non-refreshable token | works | ✅ |
 | Superuser rule bypass | list/view/create/update/delete ignore rules | works | ✅ |
-| Invalid token writes | rejected before handler | no side effects | ✅ |
+| Invalid token writes | rejected before handler | no side effects; still consumes the guest rate-limit bucket first (Go ordering) | ✅ |
 | `PUT /api/collections/import` | upsert + deleteMissing | 32/32 cases (`zz_124_collections_import.json`): id/name upsert + merge, view fields regenerated from `viewQuery`, `deleteMissing` deletes every non-system collection (incl. `users`), exact `validation_collections_import_failure` messages, JSON/form/empty/null binding | ✅ |
 | OAuth2 redirect + auth | state/PKCE, links, token envelope | works; local-provider matrix (oidc/google/github/notion/twitch/microsoft) plus redirect, token and user-info envelopes | ✅ |
 | MFA password flow | `401 {mfaId}` + second factor | works; full 401 → second factor (OTP) → token flow, expired/unknown/mismatched sessions, wrong code, query-string `mfaId`, binding error | ✅ |
 
+
 | Admin UI E2E | login/collections/records/settings/backups/logs/auth | 15/15 at M0; **23/23** on the branded build | ✅ |
 | Logs filters + auth identity | level/message/created/data.auth | works | ✅ |
-| Auth email endpoints | verification/password reset/email change/OTP | works (send + templates + 2 min resend limiter) | ✅ |
+| Auth email endpoints | verification/password reset/email change/OTP | works (send + templates; 2 min resend limiter only for verification/password reset, OTP has none in v0.42.3) | ✅ |
 | `POST /api/batch` | record actions, tx, limits, multipart uploads | works; JSON + multipart, batch context | ✅ |
 | `POST /api/sql` | superuser SQL result shape | 32/32 cases (`zz_120_sql_api.json`): SELECT/INSERT/UPDATE/DELETE, statement lists, affectedRows/columns/rows/`execTime`, 1000-row cap, write-transaction rollback, read/write classification, error/validation/auth/method/content-type envelopes | ✅ |
 | SMTP/settings tests | test email/S3, Apple secret | 25/25 response cases (`zz_123_settings_tests.json`) + 9/9 side-effect checks (`tools/compat/settings-tests.mjs`): test email delivered over a recorded ESMTP conversation, S3 probe = signed PUT + ListObjectsV2 + DELETE against a recording fake, Apple ES256 secret generated; validation/raw-error envelopes and method/auth fallbacks | ✅ |
@@ -128,12 +129,28 @@ Known deviations (none block normal BaaS/dashboard use):
   store stays keyed `__pb_superusers__/<mount>`, so existing dashboard sessions
   keep working. This is presentation-layer divergence, not a compatibility
   defect; see [branding.md](branding.md).
-- **Rate limiting** and the **cron scheduler** are implemented (fixed-window
-  `settings.rateLimits` rules, 429 envelope without `Retry-After` like Go;
-  four default `__pb*` jobs run when `serve` starts, `POST /api/crons/{id}`
-  fires a job). Remaining deviations: expired tokens are rejected before the
-  limiter, batch sub-requests skip inline CRUD checks, Go's internal OTP
-  limiter is absent, and the scheduler evaluates cron expressions in UTC.
+- **Rate limiting** matches Go's fixed-window `settings.rateLimits` rules and
+  429 envelope (no `Retry-After`), including the middleware ordering: an
+  invalid/expired token is loaded as a guest and consumes a guest bucket before
+  `rejectUnknownToken` answers 401, while routes with a priority-0 auth
+  middleware keep their route-specific 401. Batch sub-requests run the same
+  inline collection-scoped checks as the CRUD handlers they invoke (collection
+  tag, wildcard tag and the synthetic `METHOD path` label; superusers and
+  excluded IPs skip), and a settings save unbinds `__pbRateLimitersCleanup__`
+  like `OnSettingsReload` (re-created by the next rate-limited request).
+  Evidence: `tests/compat/cases/104_w15_token_limiter_order.json` and
+  `105_w15_batch_rate_limit.json`.
+- **OTP** has no resend window in v0.42.3 (`request-otp` only limits *creations*
+  per record to 10 recent codes and reuses the newest beyond that, gated on
+  non-dev mode); the inline 5 attempts / 180 s per record+IP lockout is
+  byte-identical, including its 429 envelope. Evidence:
+  `101_auth_otp_limits.json`, `106_w16_otp_reuse.json`.
+- **Cron** is UTC by design: `tools/cron.New()` defaults to `time.UTC` and
+  PocketBase never calls `SetTimezone`, so expressions are evaluated in UTC
+  (DST transitions follow from the zone conversion, not from the server's
+  local zone). Four default `__pb*` jobs run when `serve` starts and
+  `POST /api/crons/{id}` fires a job; `107_w17_cron.json` locks expression
+  normalization, ordering and the auto-backup lifecycle.
 - **SMTP delivery** covers `settings/test/email` and the auth request/OTP
   emails (verification, reset, email-change, OTP) through the configured SMTP
   or sendmail fallback. `tools/compat/settings-tests.mjs` points both servers

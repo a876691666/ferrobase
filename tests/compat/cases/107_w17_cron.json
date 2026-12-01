@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "description": "W17 cron registration/schedule parity. PocketBase's `tools/cron.New()` defaults to `time.UTC` and the app never calls `SetTimezone`, so expressions are evaluated in UTC. The HTTP surface exposes the normalized expression and the registration order only; the DST evaluation itself is covered by focused Rust tests (`ferrobase-jobs/tests/cron_tests.rs`) and the oracle's own `tools/cron` suite. This file locks the expression normalization, the `__pb*` ordering and the auto-backup job lifecycle.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "clear_backup_cron",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "backups": {
+          "cron": ""
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "cron.default_jobs",
+      "description": "A fresh instance exposes the four internal jobs in registration order.",
+      "method": "GET",
+      "path": "/api/crons",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "cron.set_dst_sensitive_expression",
+      "description": "A `0 2 * * *` auto-backup job is appended after the internal jobs (server local time never enters the expression).",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "backups": {
+          "cron": "0 2 * * *"
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "cron.autobackup_registered",
+      "method": "GET",
+      "path": "/api/crons",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "cron.normalize_macro",
+      "description": "`@daily` is stored expanded (`0 0 * * *`) like Go's `Schedule.Expression()`.",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "backups": {
+          "cron": "@daily"
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "cron.macro_expanded",
+      "method": "GET",
+      "path": "/api/crons",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "cron.remove_autobackup",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "backups": {
+          "cron": ""
+        }
+      },
+      "expected_status": 200,
+      "compare_body": "none",
+      "compare_content_length": false
+    },
+    {
+      "name": "cron.autobackup_removed",
+      "method": "GET",
+      "path": "/api/crons",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200
+    }
+  ]
+}

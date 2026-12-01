@@ -1,0 +1,188 @@
+{
+  "schema": 1,
+  "description": "W16 OTP limits. v0.42.3's request-otp has no resend window (only request-verification/request-password-reset use `@limit...Email_` store keys), but it does reuse the newest OTP once a record has more than 9 non-expired ones, and auth-with-otp enforces the inline 5 attempts / 180s per record+IP limiter shared by every OTP of that record. The reuse path returns the newest seeded row without emailing a new code; the sixth attempt returns 429 even for another OTP id of the same record.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "users_collection_id",
+      "method": "GET",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "users_id": "id"
+      }
+    },
+    {
+      "name": "create_otp_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "email": "otp_reuse@example.com",
+        "password": "password123",
+        "passwordConfirm": "password123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "otp_user_id": "id"
+      }
+    },
+    {
+      "name": "enable_otp",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "otp": {
+          "enabled": true
+        }
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "seed_ten_recent_otps",
+      "description": "Ten non-expired OTPs with distinct `created` values; `otp_reuse_10` is the newest.",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "query": "INSERT INTO _otps (id, collectionRef, recordRef, created, updated, password, sentTo) VALUES ('otp_reuse_01', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-9 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-9 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_02', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-8 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-8 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_03', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-7 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-7 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_04', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-6 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-6 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_05', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-5 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-5 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_06', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-4 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-4 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_07', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-3 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-3 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_08', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-2 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-2 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_09', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now','-1 seconds'), strftime('%Y-%m-%d %H:%M:%fZ','now','-1 seconds'), '$2a$10$abcdefghijklmnopqrstuv', ''), ('otp_reuse_10', '${users_id}', '${otp_user_id}', strftime('%Y-%m-%d %H:%M:%fZ','now'), strftime('%Y-%m-%d %H:%M:%fZ','now'), '$2a$10$abcdefghijklmnopqrstuv', '')"
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "otp_reuse.eleven_recent_returns_newest_without_creating",
+      "description": "More than 9 non-expired OTPs: Go reuses `otps[0]` (newest by created DESC) and skips the email.",
+      "method": "POST",
+      "path": "/api/collections/users/request-otp",
+      "body": {
+        "email": "otp_reuse@example.com"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "otp_reuse.attempt_1",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_01",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.attempt_2",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_01",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.attempt_3_other_otp_same_record",
+      "description": "Every OTP of the same record shares the `@pb_otp_<recordId>` counter.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_02",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.attempt_4",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_02",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.attempt_5",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_02",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.attempt_6_is_429",
+      "description": "The 6th attempt is rejected before the code comparison, even though the OTP id is valid.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_01",
+        "password": "00000000"
+      },
+      "expected_status": 429
+    },
+    {
+      "name": "otp_reuse.attempt_7_other_otp_is_also_429",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_reuse_02",
+        "password": "00000000"
+      },
+      "expected_status": 429
+    },
+    {
+      "name": "otp_reuse.unknown_otp_is_not_limited",
+      "description": "An unknown OTP id fails before the record (and therefore before the per-record limiter).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-otp",
+      "body": {
+        "otpId": "otp_unknown_xyz",
+        "password": "00000000"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "otp_reuse.disable",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "otp": {
+          "enabled": false
+        }
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    }
+  ]
+}

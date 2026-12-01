@@ -2,6 +2,46 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — W15/W16/W17 rate limiter, OTP and cron parity
+
+- **W15 (ordering):** split Go's `loadAuthToken` from `rejectUnknownToken`.
+  `auth::load_auth` now marks invalid/expired tokens and continues as a guest;
+  the new `auth::reject_unknown_token` layer sits after the rate limiter and
+  body limit but before the handlers, so the guest bucket is consumed before
+  the 401 (Go priorities -1020/-1000/-990/9999). Route-auth-middleware paths
+  delegate to their handler, preserving `RequireSuperuserAuth` /
+  `RequireSameCollectionContextAuth` 401/403/404 messages (this also fixes
+  `PATCH /api/settings`, which previously returned the generic 401). Invalid
+  tokens are still rejected before any public write; a test proves zero rows
+  are inserted.
+- **W15 (batch):** batch actions now run Go’s inline
+  `checkCollectionRateLimit` inside the transaction via
+  `RateLimitState::check_batch_item`: `collection:action` + `*:action` + the
+  synthetic `METHOD path`/`path` labels, superuser/excluded-IP skip, limiter id
+  `collectionId+action+audience`. A maxRequests=1 bucket fails the second item
+  with the nested `data.requests.N.response` 429 and rolls the batch back;
+  concurrent batches share the same bucket (exactly one wins). A settings save
+  now unbinds `__pbRateLimitersCleanup__` eagerly (`OnSettingsReload` parity),
+  and the next rate-limited request re-creates it.
+- **W16 (OTP):** oracle source + live probe confirmed v0.42.3 has **no OTP
+  resend window** (only verification/password-reset use `@limit…Email_` keys);
+  the inline 5 attempts/180 s `@pb_otp_<recordId>` lockout was already ported
+  and is now covered differentially across multiple OTP ids of one record.
+  Fixed the dev-mode delta: Go gates the “>9 recent OTPs → reuse newest”
+  creation limit on `!IsDev()`; Rust now does too.
+- **W17 (cron):** `tools/cron.New()` defaults to `time.UTC` and PocketBase never
+  calls `SetTimezone`, so UTC is Go’s schedule semantics — the backlog’s
+  “not PocketBase’s semantics” premise was wrong. Kept the UTC default and
+  added focused tests for the UTC wall clock, the spring-forward gap (never
+  fires) and the fall-back overlap (fires twice), plus a `/api/crons`
+  expression/ordering/lifecycle differential case.
+- **Evidence:** `cargo test -p ferrobase-api --lib` (600), `-p
+  ferrobase-core --lib` (98), `-p ferrobase-jobs --test cron_tests` (9),
+  `npm run compat:oracle` **310/310 exact** (27 new cases: 104/105/106/107),
+  `cargo clippy -p ferrobase-api -p ferrobase-core --all-targets` clean,
+  `cargo fmt --all`. Live Go-oracle probes for token ordering, batch nested
+  429 and OTP ids/messages matched exactly.
+
 ## 2026-12-01 — security review, DR drill, soak harness, license bundle and SDK name
 
 - **Security review** ([audit/security-review.md](audit/security-review.md)):
