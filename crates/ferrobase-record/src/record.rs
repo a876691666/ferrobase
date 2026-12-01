@@ -16,10 +16,12 @@ use crate::value::{
 
 /// A pending file upload attached to a record.
 ///
-/// This is a placeholder for the future save pipeline: it records the field,
-/// original file name, byte size and optional content type, but it does not
-/// read, write or validate file contents. The `ferrobase-files` crate owns
-/// storage, and the record crate intentionally has no dependency on it.
+/// The record model owns the field/name/size/content-type metadata and may
+/// carry the raw bytes ([`StagedFile::with_bytes`]); it never interprets them.
+/// `RecordService::save` forwards staged files to the shared
+/// `ferrobase-files` storage pipeline, which owns validation, MIME detection
+/// and storage. The record crate intentionally has no dependency on
+/// `ferrobase-files`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedFile {
     /// `file` field the upload belongs to.
@@ -30,6 +32,14 @@ pub struct StagedFile {
     pub size: u64,
     /// Optional MIME type.
     pub content_type: Option<String>,
+    /// Raw upload bytes.
+    ///
+    /// `RecordService::save` forwards these to the shared storage pipeline; the
+    /// record crate itself never interprets them. Kept out of the serialized
+    /// metadata form because [`Record::json`] is the record payload, not a
+    /// transport for file bodies.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 
 impl StagedFile {
@@ -51,6 +61,15 @@ impl StagedFile {
     /// Sets the MIME type.
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Attaches the raw upload bytes and keeps `size` consistent.
+    #[must_use]
+    pub fn with_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        let bytes = bytes.into();
+        self.size = bytes.len() as u64;
+        self.bytes = bytes;
         self
     }
 }

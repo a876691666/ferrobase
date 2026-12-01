@@ -462,7 +462,7 @@ async fn custom_data_is_not_persisted() {
 }
 
 #[tokio::test]
-async fn staged_files_are_rejected_instead_of_dropped() {
+async fn staged_files_require_bytes() {
     use ferrobase_record::StagedFile;
 
     let app = test_app().await;
@@ -474,14 +474,75 @@ async fn staged_files_are_rejected_instead_of_dropped() {
         .record_service()
         .save(&mut record, None)
         .await
-        .expect_err("staged files are unsupported");
+        .expect_err("metadata-only staged files must be rejected");
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        error.message,
-        "RecordService does not support staged file uploads yet."
-    );
-    assert_eq!(record.staged_files().len(), 1, "staged file must be kept");
+    assert_eq!(error.message, "Staged file uploads require bytes.");
     assert_eq!(count_rows(&app, "svc_files").await, 0);
+}
+
+#[tokio::test]
+async fn staged_files_with_bytes_are_stored_by_the_service() {
+    use ferrobase_record::StagedFile;
+
+    let app = test_app().await;
+    let collection = base_collection(&app, "svc_files_ok", vec![Field::file("doc", 1024)]).await;
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("title", "with file");
+    record.stage_file(StagedFile::new("doc", "cover.png").with_bytes(b"abc"));
+    let outcome = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect("staged file upload");
+    assert!(outcome.created);
+    let files = outcome.record.get_files("doc");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with(".png"), "stored name: {files:?}");
+
+    let stored = app
+        .record_service()
+        .find_by_id(&collection, outcome.record.id())
+        .await
+        .expect("find")
+        .expect("record exists");
+    assert_eq!(stored.get_files("doc"), files);
+}
+
+#[tokio::test]
+async fn staged_files_can_replace_a_file_on_update() {
+    use ferrobase_record::StagedFile;
+
+    let app = test_app().await;
+    let collection =
+        base_collection(&app, "svc_files_update", vec![Field::file("doc", 1024)]).await;
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.stage_file(StagedFile::new("doc", "first.png").with_bytes(b"one"));
+    let first = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect("create with file");
+    let first_names = first.record.get_files("doc");
+    assert_eq!(first_names.len(), 1);
+
+    let mut stored = app
+        .record_service()
+        .find_by_id(&collection, first.record.id())
+        .await
+        .expect("find")
+        .expect("record exists");
+    stored.stage_file(StagedFile::new("doc", "second.png").with_bytes(b"two"));
+    let updated = app
+        .record_service()
+        .save(&mut stored, None)
+        .await
+        .expect("update with file");
+    assert!(!updated.created);
+    let second_names = updated.record.get_files("doc");
+    assert_eq!(second_names.len(), 1);
+    assert_ne!(second_names, first_names);
 }
 
 #[tokio::test]

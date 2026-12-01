@@ -35,14 +35,13 @@
 //! excludes the custom (unknown field) map, so custom values are never
 //! persisted.
 //!
-//! Staged files are **not** supported by `save` yet. The exact gap is at the
-//! bytes: [`ferrobase_record::StagedFile`] only records `field`/`name`/`size`/
-//! `content_type`, while the existing upload path
-//! ([`crate::records::apply_uploads`]) needs `ferrobase_files::Upload` values
-//! produced by the multipart body reader. `save` therefore rejects a record
-//! with staged files (`400`) instead of silently dropping them; once the record
-//! model can carry upload bytes (or the upload path accepts an
-//! `Upload`-producing adapter) this is the single place to wire it in.
+//! Staged files are supported when the caller attaches bytes with
+//! [`ferrobase_record::StagedFile::with_bytes`]. `save` feeds them through the
+//! same [`crate::records::apply_uploads`] selection/validation/storage path as
+//! multipart HTTP requests: the record is persisted only after every selected
+//! upload is stored, and storage failures clean up the files already written.
+//! Metadata-only staged files (no bytes) are rejected with `400` rather than
+//! silently dropped.
 //!
 //! # Hooks
 //!
@@ -90,8 +89,9 @@ use serde_json::{Map, Value};
 use crate::auth::AuthContext;
 use crate::error::ApiError;
 use crate::records::{
-    create_record_internal, delete_record_with_rules, expand_record, query_one_by_id,
-    record_fetch_db_error, update_record_with_rules,
+    UploadPart, apply_uploads, cleanup_failed_create, cleanup_uploads, create_record_internal,
+    delete_record_with_rules, expand_record, generate_id, query_one_by_id, record_fetch_db_error,
+    update_record_with_rules, validation_errors,
 };
 
 /// The result of a successful [`RecordService::save`].
@@ -223,8 +223,9 @@ impl<'a> RecordService<'a> {
     /// Returns the same [`ApiError`] envelopes as the HTTP create/update
     /// endpoints (`403` for a `nil` rule, `400 Failed to create record.` /
     /// `Failed to update record.` validation envelopes, `404` for a denied
-    /// update rule or a missing row). A record with staged files is rejected
-    /// with `400` because the upload path is not wired to the record model yet.
+    /// update rule or a missing row). Staged files without bytes are rejected
+    /// with `400`; files staged with [`ferrobase_record::StagedFile::with_bytes`]
+    /// are stored through the shared upload pipeline before the row is written.
     pub async fn save(
         &self,
         record: &mut Record,
@@ -234,14 +235,59 @@ impl<'a> RecordService<'a> {
         if collection.is_view() {
             return Err(ApiError::bad_request("Unsupported collection type."));
         }
-        if !record.staged_files().is_empty() {
-            return Err(ApiError::bad_request(
-                "RecordService does not support staged file uploads yet.",
-            ));
-        }
-
-        let data = record.json().as_object().cloned().unwrap_or_else(Map::new);
         let creating = record.id().is_empty() || record.original_id().is_empty();
+        let mut data = record.json().as_object().cloned().unwrap_or_else(Map::new);
+        let staged = record.take_staged_files();
+        let mut saved_files = Vec::new();
+        let mut uploaded_record_id = String::new();
+        let mut uploads = Vec::new();
+        if !staged.is_empty() {
+            if staged.iter().any(|file| file.bytes.is_empty()) {
+                return Err(ApiError::bad_request("Staged file uploads require bytes."));
+            }
+            uploads = staged
+                .into_iter()
+                .map(|file| UploadPart {
+                    field: file.field,
+                    upload: ferrobase_files::Upload::new(file.bytes, file.name),
+                })
+                .collect::<Vec<_>>();
+            // The create path has no upload-aware internal helper yet, so the
+            // selected files are stored here and the generated names are
+            // persisted by `create_record_internal`. The update path hands
+            // the parts to the shared pipeline, which owns selection, storage
+            // and cleanup against the existing row.
+            if creating {
+                let record_id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| generate_id(&collection));
+                data.insert("id".to_owned(), Value::String(record_id.clone()));
+                uploaded_record_id = record_id.clone();
+                let outcome = apply_uploads(
+                    self.app,
+                    &collection,
+                    &record_id,
+                    &Map::new(),
+                    &mut data,
+                    uploads,
+                    &[],
+                    "Failed to create record.",
+                    true,
+                )
+                .await?;
+                if !outcome.errors.is_empty() {
+                    return Err(validation_errors(
+                        outcome.errors,
+                        "Failed to create record.",
+                    ));
+                }
+                saved_files = outcome.saved;
+                uploads = Vec::new();
+            }
+        }
 
         // The record hooks fire inside the shared pipeline
         // (`create_record_internal` / `update_record_with_rules`), so the HTTP
@@ -259,14 +305,34 @@ impl<'a> RecordService<'a> {
                 &collection,
                 &id,
                 data,
-                Vec::new(),
+                uploads,
                 actor,
                 None,
                 None,
                 false,
             )
             .await
-        }?;
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                if !saved_files.is_empty() {
+                    if creating {
+                        cleanup_failed_create(
+                            self.app,
+                            &collection,
+                            &uploaded_record_id,
+                            &saved_files,
+                        )
+                        .await;
+                    } else {
+                        cleanup_uploads(self.app, &collection, &uploaded_record_id, &saved_files)
+                            .await;
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         let saved = hydrate(record, saved)?;
 

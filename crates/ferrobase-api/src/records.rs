@@ -5888,8 +5888,8 @@ fn merge_expand_value(existing: &Value, incoming: &Value) -> Value {
 }
 
 pub(crate) struct UploadPart {
-    field: String,
-    upload: ferrobase_files::Upload,
+    pub(crate) field: String,
+    pub(crate) upload: ferrobase_files::Upload,
 }
 
 async fn read_record_body(
@@ -6685,12 +6685,12 @@ struct UploadCandidate {
 
 /// Result of [`apply_uploads`]: the files that were stored and the
 /// PocketBase-shaped validation errors that prevented storing.
-struct UploadOutcome {
+pub(crate) struct UploadOutcome {
     /// Stored `(field name, generated file name)` pairs.
-    saved: Vec<(String, String)>,
+    pub(crate) saved: Vec<(String, String)>,
     /// Field validation errors (`validation_invalid_file`,
     /// `validation_invalid_mime_type`, `validation_file_size_limit`).
-    errors: Vec<ferrobase_schema::ValidationError>,
+    pub(crate) errors: Vec<ferrobase_schema::ValidationError>,
 }
 
 /// Resolves the submitted file parts against the record value, validates them
@@ -6705,7 +6705,7 @@ struct UploadOutcome {
 /// parts, so there is nothing to clean up on the success path (and validation
 /// failures never write anything at all).
 #[allow(clippy::too_many_arguments)]
-async fn apply_uploads(
+pub(crate) async fn apply_uploads(
     app: &App,
     collection: &Collection,
     record_id: &str,
@@ -7088,7 +7088,7 @@ async fn cleanup_empty_record_dirs(app: &App, collection: &Collection, record_id
 
 /// Cleanup for a failed record create: removes the files the request managed
 /// to upload and then mirrors Go's per-file-field empty-directory cleanup.
-async fn cleanup_failed_create(
+pub(crate) async fn cleanup_failed_create(
     app: &App,
     collection: &Collection,
     record_id: &str,
@@ -7098,7 +7098,7 @@ async fn cleanup_failed_create(
     cleanup_empty_record_dirs(app, collection, record_id).await;
 }
 
-async fn cleanup_uploads(
+pub(crate) async fn cleanup_uploads(
     app: &App,
     collection: &Collection,
     record_id: &str,
