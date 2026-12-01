@@ -28,6 +28,25 @@ pub enum DbxError {
     /// A database operation failed; the message comes from `ferrobase-db`.
     #[error("database error: {0}")]
     Database(String),
+    /// A query was interrupted because its cancellation token fired.
+    ///
+    /// This is caller-initiated and is checked inside SQLite's progress
+    /// handler, so it also covers CPU-bound statements that never yield.
+    #[error("query cancelled")]
+    Cancelled,
+    /// SQLite reported `SQLITE_BUSY` or `SQLITE_LOCKED`.
+    ///
+    /// The lock-wait budget is [`ferrobase_db::Database::busy_timeout`]; this
+    /// variant tells callers they can retry instead of treating the failure as
+    /// a generic database error.
+    #[error("database is busy or locked")]
+    Busy,
+    /// A read exceeded PocketBase's `--queryTimeout` budget.
+    #[error("query exceeded the {timeout:?} deadline")]
+    QueryTimeout {
+        /// The configured per-query budget that expired.
+        timeout: std::time::Duration,
+    },
     /// A query was expected to return one row but the result set was empty.
     #[error("query returned no rows")]
     NoRows,
@@ -86,7 +105,22 @@ pub enum DbxError {
 
 impl From<ferrobase_db::Error> for DbxError {
     fn from(error: ferrobase_db::Error) -> Self {
-        Self::Database(error.to_string())
+        // Map the typed `ferrobase_db` variants before falling back to the
+        // display string: busy, timeout and cancellation must stay matchable
+        // without parsing messages.
+        match error {
+            ferrobase_db::Error::Cancelled => Self::Cancelled,
+            ferrobase_db::Error::QueryTimeout { timeout } => Self::QueryTimeout { timeout },
+            ferrobase_db::Error::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Self::Busy
+            }
+            other => Self::Database(other.to_string()),
+        }
     }
 }
 

@@ -16,6 +16,7 @@ use ferrobase_db::Database;
 use rusqlite::params_from_iter;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use serde_json::{Number, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{DbxError, Result};
 use crate::expression::{
@@ -34,6 +35,8 @@ pub struct Query {
     params: Vec<Value>,
     /// Deferred builder error (for example an UPDATE with no columns).
     build_error: Option<DbxError>,
+    /// Optional caller cancellation, enforced by SQLite's progress handler.
+    cancel: Option<CancellationToken>,
 }
 
 impl Query {
@@ -44,7 +47,31 @@ impl Query {
             sql: sql.into(),
             params: Vec::new(),
             build_error: None,
+            cancel: None,
         }
+    }
+
+    /// Attach a cancellation token to this query.
+    ///
+    /// Execution watches the token inside SQLite's progress handler and aborts
+    /// a running statement with [`DbxError::Cancelled`]; dropping the future
+    /// alone would not stop CPU-bound SQL. The database-wide
+    /// [`ferrobase_db::Database::query_timeout`] deadline still applies, and
+    /// whichever fires first wins. A token that is already cancelled fails
+    /// before any SQL runs.
+    ///
+    /// Builder-style: returns `self` so it can be chained after
+    /// [`crate::Builder::new_query`] or [`crate::Builder::insert`].
+    #[must_use]
+    pub fn with_context(mut self, cancellation: CancellationToken) -> Self {
+        self.cancel = Some(cancellation);
+        self
+    }
+
+    /// The cancellation token attached with [`Query::with_context`], if any.
+    #[must_use]
+    pub fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancel.as_ref()
     }
 
     /// Bind one positional value to the next `?N` placeholder.
@@ -90,14 +117,7 @@ impl Query {
     /// [`Query::all`] or [`Query::one`] for those.
     pub async fn execute(&self, db: &Database) -> Result<usize> {
         let expression = self.to_sql()?;
-        db.with_write(move |conn| {
-            conn.execute(
-                &expression.sql,
-                params_from_iter(expression.params.iter().map(to_sql_value)),
-            )
-        })
-        .await
-        .map_err(DbxError::from)
+        run_execute(db, expression, self.cancel.clone()).await
     }
 
     /// Run a SELECT and scan every row into `T`.
@@ -133,12 +153,11 @@ impl Query {
     /// SELECT/WITH statement.
     pub async fn count(&self, db: &Database) -> Result<usize> {
         let expression = self.to_sql()?;
-        count_rows(db, expression).await
+        count_rows(db, count_over(expression)?, self.cancel.clone()).await
     }
 
     async fn read_rows(&self, db: &Database) -> Result<Vec<Row>> {
-        let expression = self.to_sql()?;
-        fetch_rows(db, expression).await
+        fetch_rows(db, self.to_sql()?, self.cancel.clone()).await
     }
 
     async fn first_row(&self, db: &Database) -> Result<Row> {
@@ -154,6 +173,7 @@ impl Query {
             sql: expression.sql,
             params: expression.params,
             build_error: None,
+            cancel: None,
         }
     }
 
@@ -162,6 +182,7 @@ impl Query {
             sql: String::new(),
             params: Vec::new(),
             build_error: Some(error),
+            cancel: None,
         }
     }
 
@@ -293,6 +314,8 @@ pub struct SelectQuery {
     order_by: Vec<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Optional caller cancellation, enforced by SQLite's progress handler.
+    cancel: Option<CancellationToken>,
 }
 
 struct WhereTerm {
@@ -311,6 +334,7 @@ impl fmt::Debug for SelectQuery {
             .field("order_by", &self.order_by)
             .field("limit", &self.limit)
             .field("offset", &self.offset)
+            .field("cancelled", &self.cancel.is_some())
             .finish()
     }
 }
@@ -329,7 +353,27 @@ impl SelectQuery {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            cancel: None,
         }
+    }
+
+    /// Attach a cancellation token to this SELECT.
+    ///
+    /// Behaves like [`Query::with_context`]: the token is checked inside
+    /// SQLite's progress handler so a long statement is interrupted with
+    /// [`DbxError::Cancelled`], and an already-cancelled token fails before any
+    /// SQL runs. The database-wide query deadline still applies.
+    #[must_use]
+    pub fn with_context(mut self, cancellation: CancellationToken) -> Self {
+        self.cancel = Some(cancellation);
+        self
+    }
+
+    /// The cancellation token attached with [`SelectQuery::with_context`], if
+    /// any.
+    #[must_use]
+    pub fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancel.as_ref()
     }
 
     /// Set the table to select from.
@@ -455,7 +499,7 @@ impl SelectQuery {
     /// Run the SELECT and scan every row into `T`.
     pub async fn all<T: FromRow>(&self, db: &Database) -> Result<Vec<T>> {
         let expression = self.to_sql()?;
-        rows_to_models(fetch_rows(db, expression).await?)
+        rows_to_models(fetch_rows(db, expression, self.cancel.clone()).await?)
     }
 
     /// Run the SELECT and scan the first row into `T`.
@@ -469,7 +513,7 @@ impl SelectQuery {
     /// Run the SELECT and return the first row as an untyped [`Row`].
     pub async fn row(&self, db: &Database) -> Result<Row> {
         let expression = self.to_sql()?;
-        fetch_rows(db, expression)
+        fetch_rows(db, expression, self.cancel.clone())
             .await?
             .into_iter()
             .next()
@@ -479,7 +523,7 @@ impl SelectQuery {
     /// Run the SELECT and decode the first selected column of every row.
     pub async fn column<T: FromValue>(&self, db: &Database) -> Result<Vec<T>> {
         let expression = self.to_sql()?;
-        fetch_rows(db, expression)
+        fetch_rows(db, expression, self.cancel.clone())
             .await?
             .iter()
             .map(|row| row.get_as(0))
@@ -492,7 +536,7 @@ impl SelectQuery {
     pub async fn count(&self, db: &Database) -> Result<usize> {
         // `count_sql` is already `SELECT COUNT(*)`; execute it directly rather
         // than wrapping it again (which would count the single aggregate row).
-        let row = fetch_rows(db, self.count_sql()?)
+        let row = fetch_rows(db, self.count_sql()?, self.cancel.clone())
             .await?
             .into_iter()
             .next()
@@ -905,7 +949,7 @@ fn value_type(value: &Value) -> &'static str {
     }
 }
 
-fn rows_to_models<T: FromRow>(rows: Vec<Row>) -> Result<Vec<T>> {
+pub(crate) fn rows_to_models<T: FromRow>(rows: Vec<Row>) -> Result<Vec<T>> {
     rows.iter().map(T::from_row).collect()
 }
 
@@ -955,10 +999,48 @@ fn value_from_ref(value: ValueRef<'_>) -> Value {
     }
 }
 
+/// Wrap a statement as `SELECT COUNT(*) FROM (<sql>)`.
+///
+/// Trailing semicolons are removed because SQLite does not allow them inside a
+/// subquery. Bound values keep their order, so `?N` placeholders stay valid.
+pub(crate) fn count_over(expression: SqlExpr) -> Result<SqlExpr> {
+    let inner = expression
+        .sql
+        .trim()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_owned();
+    Ok(SqlExpr::new(
+        format!("SELECT COUNT(*) FROM ({inner})"),
+        expression.params,
+    ))
+}
+
+/// Execute a mutation on the serialized writer (or the active transaction
+/// scope), watching `cancellation`.
+pub(crate) async fn run_execute(
+    db: &Database,
+    expression: SqlExpr,
+    cancellation: Option<CancellationToken>,
+) -> Result<usize> {
+    db.with_write_until(cancellation, move |conn| {
+        conn.execute(
+            &expression.sql,
+            params_from_iter(expression.params.iter().map(to_sql_value)),
+        )
+    })
+    .await
+    .map_err(DbxError::from)
+}
+
 /// Run a SELECT on the read pool (or the active transaction scope) and collect
 /// every row.
-async fn fetch_rows(db: &Database, expression: SqlExpr) -> Result<Vec<Row>> {
-    db.with_conn(move |conn| {
+pub(crate) async fn fetch_rows(
+    db: &Database,
+    expression: SqlExpr,
+    cancellation: Option<CancellationToken>,
+) -> Result<Vec<Row>> {
+    db.with_conn_until(cancellation, move |conn| {
         let mut statement = conn.prepare(&expression.sql)?;
         let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows =
@@ -977,21 +1059,18 @@ async fn fetch_rows(db: &Database, expression: SqlExpr) -> Result<Vec<Row>> {
     .map_err(DbxError::from)
 }
 
-/// Run a `SELECT COUNT(*) FROM (<sql>)` on the read pool.
-async fn count_rows(db: &Database, expression: SqlExpr) -> Result<usize> {
-    let inner = expression
-        .sql
-        .trim()
-        .trim_end_matches(';')
-        .trim_end()
-        .to_owned();
-    let params = expression.params;
-    db.with_conn(move |conn| {
-        let mut statement = conn.prepare(&format!("SELECT COUNT(*) FROM ({inner})"))?;
-        let count: i64 = statement
-            .query_row(params_from_iter(params.iter().map(to_sql_value)), |row| {
-                row.get(0)
-            })?;
+/// Run a ready-made `SELECT COUNT(*) ...` statement on the read pool.
+pub(crate) async fn count_rows(
+    db: &Database,
+    expression: SqlExpr,
+    cancellation: Option<CancellationToken>,
+) -> Result<usize> {
+    db.with_conn_until(cancellation, move |conn| {
+        let mut statement = conn.prepare(&expression.sql)?;
+        let count: i64 = statement.query_row(
+            params_from_iter(expression.params.iter().map(to_sql_value)),
+            |row| row.get(0),
+        )?;
         Ok(count)
     })
     .await
@@ -1002,4 +1081,53 @@ async fn count_rows(db: &Database, expression: SqlExpr) -> Result<usize> {
             actual: "negative integer",
         })
     })
+}
+
+/// A statement that [`crate::DualBuilder`] can execute.
+///
+/// Implemented by [`Query`] (raw SQL and CRUD), [`SelectQuery`] (structured
+/// SELECT) and [`crate::Ddl`] (schema statements). Implementations never
+/// re-render SQL: they return the same [`SqlExpr`] the statement already
+/// produces, so routing adds no rendering path of its own.
+pub trait Executable {
+    /// Rendered SQL and bound values for the statement itself.
+    fn sql_expr(&self) -> Result<SqlExpr>;
+
+    /// Rendered SQL and bound values for a row count of the statement.
+    ///
+    /// The default wraps [`Executable::sql_expr`] as
+    /// `SELECT COUNT(*) FROM (<sql>)`; [`SelectQuery`] overrides it so the
+    /// count ignores paging, matching [`SelectQuery::count`].
+    fn count_sql_expr(&self) -> Result<SqlExpr> {
+        count_over(self.sql_expr()?)
+    }
+
+    /// Cancellation token attached by `with_context`, if any.
+    fn cancellation(&self) -> Option<&CancellationToken> {
+        None
+    }
+}
+
+impl Executable for Query {
+    fn sql_expr(&self) -> Result<SqlExpr> {
+        self.to_sql()
+    }
+
+    fn cancellation(&self) -> Option<&CancellationToken> {
+        Query::cancellation(self)
+    }
+}
+
+impl Executable for SelectQuery {
+    fn sql_expr(&self) -> Result<SqlExpr> {
+        self.to_sql()
+    }
+
+    fn count_sql_expr(&self) -> Result<SqlExpr> {
+        self.count_sql()
+    }
+
+    fn cancellation(&self) -> Option<&CancellationToken> {
+        SelectQuery::cancellation(self)
+    }
 }

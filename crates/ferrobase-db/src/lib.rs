@@ -18,6 +18,7 @@ use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, Transaction, params};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     /// Connection override installed by [`TransactionScope::run`].
@@ -159,6 +160,15 @@ pub enum Error {
         /// The configured per-query budget that expired.
         timeout: Duration,
     },
+    /// A statement was interrupted because its cancellation token fired.
+    ///
+    /// Unlike [`Error::QueryTimeout`], this is caller-initiated: the owner of
+    /// the token asked for the running statement to stop. The interruption goes
+    /// through SQLite's progress handler, so it stops CPU-bound statements
+    /// (recursive CTEs, cross joins, expensive sorts) rather than only dropping
+    /// the future that awaits them.
+    #[error("query cancelled")]
+    Cancelled,
 }
 
 impl Error {
@@ -181,6 +191,12 @@ impl Error {
         }
     }
 
+    /// Returns `true` for a query interrupted by a cancellation token.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
     /// Returns `true` when SQLite reports a missing table (`no such table`).
     ///
     /// This is the observable fingerprint of PocketBase's phantom-collection
@@ -199,19 +215,26 @@ impl Error {
     }
 
     /// Maps a rusqlite error, converting an interrupt produced by the expired
-    /// query deadline into [`Error::QueryTimeout`].
-    fn from_query_error(error: rusqlite::Error, timed_out: bool, timeout: Duration) -> Self {
-        if timed_out
-            && matches!(
-                &error,
-                rusqlite::Error::SqliteFailure(inner, _)
-                    if inner.code == ErrorCode::OperationInterrupted
-            )
-        {
-            Self::QueryTimeout { timeout }
-        } else {
-            Self::Sqlite(error)
+    /// query deadline or a cancellation token into the matching typed error.
+    fn from_query_error(
+        error: rusqlite::Error,
+        timed_out: bool,
+        cancelled: bool,
+        timeout: Duration,
+    ) -> Self {
+        if matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if inner.code == ErrorCode::OperationInterrupted
+        ) {
+            if cancelled {
+                return Self::Cancelled;
+            }
+            if timed_out {
+                return Self::QueryTimeout { timeout };
+            }
         }
+        Self::Sqlite(error)
     }
 }
 
@@ -373,28 +396,42 @@ pub async fn retry_on_lock<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
 /// measurable overhead for short statements.
 const QUERY_TIMEOUT_PROGRESS_OPS: i32 = 1000;
 
-/// Cancels the statement currently running on `conn` once `timeout` elapses.
+/// Cancels the statement currently running on `conn` once `timeout` elapses or
+/// `cancellation` fires.
 ///
 /// SQLite's progress handler is invoked every [`QUERY_TIMEOUT_PROGRESS_OPS`]
 /// VM instructions; returning `true` makes the statement fail with
 /// `SQLITE_INTERRUPT`. The handler is installed on the connection for the
 /// duration of one query only and cleared afterwards (also on panic), so a
-/// pooled connection can never inherit a stale deadline.
+/// pooled connection can never inherit a stale deadline or token.
 ///
 /// This is the Rust equivalent of Go's per-query
 /// `context.WithTimeout` wrapping in `execLockRetry`: it aborts CPU-bound
 /// statements (recursive CTEs, cross joins, expensive sorts), not just lock
-/// waits.
+/// waits. Cancellation is checked in the same handler, so a long statement is
+/// interrupted instead of being abandoned when only the waiting future is
+/// dropped.
 fn with_query_deadline<T>(
     conn: &mut Connection,
     timeout: Option<Duration>,
-    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    cancellation: Option<CancellationToken>,
+    f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T> {
+    if cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        // A token that is already cancelled must not run the statement at all;
+        // relying on the progress handler would let very short statements slip
+        // through before the first callback.
+        return Err(Error::Cancelled);
+    }
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
-    with_query_deadline_at(conn, timeout, deadline, f)
+    with_query_deadline_at(conn, timeout, deadline, cancellation, f)
 }
 
-/// Cancels the statement on `conn` once `deadline` elapses.
+/// Cancels the statement on `conn` once `deadline` elapses or `cancellation`
+/// fires.
 ///
 /// `deadline` is passed in so that a retried read keeps PocketBase's single
 /// per-query budget across attempts: Go wraps the whole `execLockRetry` loop
@@ -403,24 +440,31 @@ fn with_query_deadline_at<T>(
     conn: &mut Connection,
     timeout: Option<Duration>,
     deadline: Option<Instant>,
-    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    cancellation: Option<CancellationToken>,
+    f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T> {
-    let Some(timeout) = timeout else {
+    if timeout.is_none() && cancellation.is_none() {
         return f(conn).map_err(Error::Sqlite);
-    };
+    }
 
-    let deadline = deadline.unwrap_or_else(|| Instant::now() + timeout);
+    let deadline = deadline.or_else(|| timeout.map(|timeout| Instant::now() + timeout));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let expired = Arc::clone(&timed_out);
+    let interrupted = Arc::clone(&cancelled);
+    let token = cancellation.clone();
     conn.progress_handler(
         QUERY_TIMEOUT_PROGRESS_OPS,
         Some(move || {
-            if Instant::now() >= deadline {
-                expired.store(true, Ordering::SeqCst);
-                true
-            } else {
-                false
+            if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                interrupted.store(true, Ordering::SeqCst);
+                return true;
             }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                expired.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
         }),
     )?;
 
@@ -431,7 +475,12 @@ fn with_query_deadline_at<T>(
 
     match outcome {
         Ok(result) => result.map_err(|error| {
-            Error::from_query_error(error, timed_out.load(Ordering::SeqCst), timeout)
+            Error::from_query_error(
+                error,
+                timed_out.load(Ordering::SeqCst),
+                cancelled.load(Ordering::SeqCst),
+                timeout.unwrap_or_default(),
+            )
         }),
         Err(panic) => std::panic::resume_unwind(panic),
     }
@@ -788,7 +837,23 @@ impl Database {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        self.with_conn_deadline(self.query_timeout, f).await
+        self.with_conn_deadline(self.query_timeout, None, f).await
+    }
+
+    /// Runs a read bounded by both the query deadline and `cancellation`.
+    ///
+    /// `cancellation` is enforced inside SQLite's progress handler, so the
+    /// statement is interrupted even when the future waiting for it is not
+    /// dropped. A token that is already cancelled fails before the closure
+    /// runs. The [`Database::query_timeout`] deadline still applies; the first
+    /// of the two to fire wins.
+    pub async fn with_conn_until<T>(
+        &self,
+        cancellation: Option<CancellationToken>,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        self.with_conn_deadline(self.query_timeout, cancellation, f)
+            .await
     }
 
     /// Runs a read against a pooled connection **without** a query deadline.
@@ -801,26 +866,27 @@ impl Database {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        self.with_conn_deadline(None, f).await
+        self.with_conn_deadline(None, None, f).await
     }
 
     async fn with_conn_deadline<T>(
         &self,
         deadline: Option<Duration>,
+        cancellation: Option<CancellationToken>,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
         if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
-            return with_query_deadline(&mut conn, deadline, f);
+            return with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn));
         }
 
         let mut conn = self.read_pool.get().await.map_err(|err| match err {
             deadpool::managed::PoolError::Closed => Error::Closed,
             other => Error::Pool(other.to_string()),
         })?;
-        with_query_deadline(&mut conn, deadline, f)
+        with_query_deadline(&mut conn, deadline, cancellation, |conn| f(conn))
     }
 
     /// Runs a read with PocketBase's busy/locked retry loop.
@@ -871,14 +937,14 @@ impl Database {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
-            return with_query_deadline_at(&mut conn, timeout, deadline, f);
+            return with_query_deadline_at(&mut conn, timeout, deadline, None, |conn| f(conn));
         }
 
         let mut conn = self.read_pool.get().await.map_err(|err| match err {
             deadpool::managed::PoolError::Closed => Error::Closed,
             other => Error::Pool(other.to_string()),
         })?;
-        with_query_deadline_at(&mut conn, timeout, deadline, f)
+        with_query_deadline_at(&mut conn, timeout, deadline, None, |conn| f(conn))
     }
 
     /// Runs a closure against the single serialized write connection.
@@ -889,16 +955,37 @@ impl Database {
         &self,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
+        self.with_write_until(None, f).await
+    }
+
+    /// Runs a closure against the single serialized write connection,
+    /// interrupted when `cancellation` fires.
+    ///
+    /// Writes are not bounded by [`Database::query_timeout`] (PocketBase only
+    /// applies `--queryTimeout` to SELECTs), but a cancellation token still
+    /// stops a long statement through the same SQLite progress handler. An
+    /// already-cancelled token fails before the writer lock is acquired.
+    pub async fn with_write_until<T>(
+        &self,
+        cancellation: Option<CancellationToken>,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Error::Cancelled);
+        }
         if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
-            return f(&mut conn).map_err(Error::Sqlite);
+            return with_query_deadline(&mut conn, None, cancellation, f);
         }
 
         let mut guard = self.write.lock().await;
         let conn = guard.as_mut().ok_or(Error::Closed)?;
-        f(conn).map_err(Error::Sqlite)
+        with_query_deadline(conn, None, cancellation, f)
     }
 
     /// Runs a write with PocketBase's busy/locked retry loop.
@@ -1583,6 +1670,68 @@ mod tests {
             elapsed < timeout + Duration::from_secs(2),
             "query slept past the deadline: {elapsed:?}"
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_token_is_a_typed_cancellation() {
+        let (dir, db) = timeout_db("cancel-early", Duration::from_secs(30)).await;
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let error = db
+            .with_conn_until(Some(token), |_conn| Ok(()))
+            .await
+            .expect_err("pre-cancelled read must fail");
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        assert!(error.is_cancelled());
+        assert!(!error.is_query_timeout());
+
+        // Writes reject an already-cancelled token before taking the lock.
+        let token = CancellationToken::new();
+        token.cancel();
+        let error = db
+            .with_write_until(Some(token), |_conn| Ok(()))
+            .await
+            .expect_err("pre-cancelled write must fail");
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_token_interrupts_a_long_read() {
+        let (dir, db) = timeout_db("cancel-running", Duration::from_secs(30)).await;
+
+        let token = CancellationToken::new();
+        let observed = token.clone();
+        let reader = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.with_conn_until(Some(observed), |conn| {
+                    conn.query_row(LONG_QUERY, [], |row| row.get::<_, i64>(0))
+                })
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+
+        let error = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("cancellation must stop the query promptly")
+            .expect("join reader")
+            .expect_err("long query must be cancelled");
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+
+        // The interrupted connection returns to the pool usable.
+        let value: i64 = db
+            .with_conn(|conn| conn.query_row("SELECT 5", [], |row| row.get(0)))
+            .await
+            .expect("read after cancellation");
+        assert_eq!(value, 5);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

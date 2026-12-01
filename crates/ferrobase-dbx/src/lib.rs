@@ -27,7 +27,12 @@
 //!
 //! Values are never interpolated into SQL. Read helpers (`all`, `one`, `row`,
 //! `column`, `count`) run on the read pool; `execute` runs on the writer. Both
-//! honor an active `ferrobase_db` transaction scope.
+//! honor an active `ferrobase_db` transaction scope. [`DualBuilder`] bundles a
+//! [`ferrobase_db::Database`] with the same routing so callers do not pass the
+//! database around. Attach [`CancellationToken`] with
+//! [`Query::with_context`]/[`SelectQuery::with_context`] to interrupt a running
+//! statement through SQLite's progress handler; the database query deadline
+//! still applies and both map to typed [`DbxError`] variants.
 //!
 //! Filters and other pre-rendered SQL fragments enter through [`RawExpr`]:
 //! it rebases anonymous `?` placeholders into the enclosing statement so the
@@ -44,6 +49,7 @@
 //! dependency disables default features.
 
 mod builder;
+mod dual;
 mod error;
 mod expression;
 mod model;
@@ -53,6 +59,7 @@ mod raw;
 mod schema;
 
 pub use builder::{Builder, QueryBuilder, SqliteBuilder};
+pub use dual::DualBuilder;
 pub use error::{DbxError, Result};
 pub use expression::{
     And, Between, BuildContext, Exists, Expression, HashExp, In, Like, NewExp, Not, Or, SqlExpr,
@@ -61,7 +68,7 @@ pub use expression::{
 };
 pub use model::{Model, ModelQuery};
 pub use params::{Params, params};
-pub use query::{FromRow, FromValue, Json, Query, Row, SelectQuery, ToValue};
+pub use query::{Executable, FromRow, FromValue, Json, Query, Row, SelectQuery, ToValue};
 pub use raw::RawExpr;
 pub use schema::{
     ColumnAlteration, ColumnDef, CreateTable, Ddl, ForeignKeyAction, ForeignKeyDef, add_column,
@@ -77,3 +84,4 @@ pub use serde_json::Value;
 /// namespace), so `use ferrobase_dbx::Model;` imports both.
 #[cfg(feature = "derive")]
 pub use ferrobase_dbx_derive::Model;
+pub use tokio_util::sync::CancellationToken;
