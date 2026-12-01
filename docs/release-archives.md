@@ -1,9 +1,8 @@
 # Release archives (P0.2)
 
-> **2026-12-02 update:** the four-target set is **4/4 PASS at `dd2b313`** in
-> `/tmp/fb-release-r5f`, built after the declarative host `RouteSpec`. That set
-> predates the HTML attribute/script context commit `efa77ed`; a rebuild after
-> it is **pending**, and no newer build is claimed. The matrix below documents
+> **2026-12-02 update:** the four-target set is **4/4 PASS at `efa77ed`** in
+> `/tmp/fb-release-r5g`, built after the HTML attribute/script context
+> escaping. The matrix below documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.
 

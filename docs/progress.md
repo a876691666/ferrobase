@@ -34,9 +34,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Evidence:** workspace **2,055 passed / 0 failed / 9 ignored** at `efa77ed`;
   curated oracle **537/537 exact**; clippy/fmt clean. These are reported at
   `efa77ed`.
-- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5f` is
-  **4/4 PASS at `dd2b313`**, which predates this commit; the rebuild after
-  `efa77ed` is **pending** and no newer build is claimed.
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5g` is
+  **4/4 PASS at `efa77ed`** (checksum, members, payload, extracted
+  `--version`).
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002/RFC 0004,
   `release-archives` and the website `rust-templates`,
@@ -78,9 +78,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Evidence:** workspace **2,053 passed / 0 failed / 9 ignored**; curated
   oracle **537/537 exact**; clippy/fmt clean. These are reported at `dd2b313`
   (the full workspace suite was not re-run in this docs worktree).
-- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5f` was rebuilt
-  and verified **4/4 PASS at `dd2b313`** (checksum, members, payload,
-  extracted `--version`).
+- **P0.2 archives (historical):** the four-target set at `dd2b313` was
+  verified 4/4; the current post-HTML-context set is recorded above.
 - **Docs corrected:** README core-alignment row, `PARITY_STATUS` (RFC 0002
   records and gates), `DOCS_PARITY` (Routing row and rust-overview deviation),
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002 (status,

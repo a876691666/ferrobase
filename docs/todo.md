@@ -109,14 +109,14 @@ newer build is claimed. GitHub release upload remains the only manual sub-item
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current `r5f` set built at `dd2b313`):
+      (current `r5g` set built at `efa77ed`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,243,056 | `c48c4ae1bb2e0f0d8005964419dccd13b1c2af55ac9365e0ca067c76158a91bd` |
-| `aarch64-unknown-linux-gnu` | 10,755,662 | `c685f884248a56442c54e77a865f0ef4f862d44cea86cc2f9ca048bbfbd27b81` |
-| `aarch64-apple-darwin` | 10,034,190 | `f634322eae192f7dce3f16222719b5869b11e723323d1df166f9bebcb86eb54d` |
-| `x86_64-apple-darwin` | 10,713,370 | `e4b8aea2c1716e80a7edf9695c5e239fdf3cefb0761122356b9f380bff53d7a8` |
+| `x86_64-unknown-linux-gnu` | 11,246,044 | `48326046c5c23fb2d9db34c9b25bccbbea4c4eb0640ca253ee00ca34bc547807` |
+| `aarch64-unknown-linux-gnu` | 10,761,568 | `155e6c394d6ee10a33b7ca65b413f907b9c1341018414c99c383b649bc323f29` |
+| `aarch64-apple-darwin` | 10,035,770 | `92d1b4ba732a985892120756be2e16078195417051c3ed1c4f00f5fff692a9a0` |
+| `x86_64-apple-darwin` | 10,715,703 | `8a7d527eaf6f43b8f1b85e1e174b7c4bd6d673989c09a984adf2b6bbbaaa2dbf` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
@@ -124,12 +124,11 @@ newer build is claimed. GitHub release upload remains the only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The `r5f` set in `/tmp/fb-release-r5f` was built at `dd2b313`; rebuild it
-      after `efa77ed` before publishing. Archives live outside the repository
+      The `r5g` set in `/tmp/fb-release-r5g` was built at `efa77ed`. Archives live outside the repository
       and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met for `dd2b313`; the rebuild after `efa77ed` is pending.
+smoke test — met for `efa77ed`.
 Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations
