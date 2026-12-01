@@ -9,7 +9,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_dbx::{
-    And, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr, params as dbx_params,
+    And, BuildContext, Builder, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr,
+    SqliteBuilder, is_in, params as dbx_params, quote_identifier as dbx_quote_identifier,
 };
 use ferrobase_filter::{FilterError, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
@@ -783,8 +784,17 @@ async fn create(
         return error.into_response();
     }
 
-    let sql = insert_sql(&collection, &data);
-    let values = sql_values(&collection, &data);
+    let statement = match insert_statement(&collection, &data) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "create record query build failed");
+            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
     // as soon as a real superuser is created
     // (`core/record_model_superusers.go`).
@@ -1067,7 +1077,17 @@ async fn update(
             != raw.token_key
     });
 
-    let (sql, values) = update_sql(&collection, &merged, &id);
+    let statement = match update_statement(&collection, &merged, &id) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "update record query build failed");
+            cleanup_uploads(&app, &collection, &id, &saved_files).await;
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     let collection_for_query = Arc::clone(&collection);
     let id_for_query = id.clone();
     let otp_collection_id = collection.id.clone();
@@ -1226,8 +1246,12 @@ pub(crate) async fn create_record_internal(
         "Failed to create record.",
     )?;
 
-    let sql = insert_sql(collection, &data);
-    let values = sql_values(collection, &data);
+    let statement = insert_statement(collection, &data).map_err(|error| {
+        tracing::warn!(%error, "internal record create query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
     // as soon as a real superuser is created
     // (`core/record_model_superusers.go`). Doing it in the same write keeps
@@ -1287,17 +1311,34 @@ struct RawAuthColumns {
 }
 
 /// Reads the hidden auth columns of a record.
+///
+/// The column list and the id predicate are rendered by `SelectQuery`; the
+/// values stay bound and the existing rusqlite decoder keeps the column order
+/// (`password`, `tokenKey`, `email`).
+fn raw_auth_columns_statement(
+    collection: &Collection,
+    id: &str,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    SelectQuery::new(&["password", "tokenKey", "email"])
+        .from_table(collection.name.clone())
+        .where_(HashExp::new(dbx_params([("id", json!(id))])))
+        .to_sql()
+}
+
 async fn load_raw_auth_columns(
     app: &App,
     collection: &Collection,
     id: &str,
 ) -> Result<Option<RawAuthColumns>, ApiError> {
-    let table = quote_identifier(&collection.name);
-    let sql = format!("SELECT password, tokenKey, email FROM {table} WHERE id = ?1");
-    let id = id.to_owned();
+    let statement = raw_auth_columns_statement(collection, id).map_err(|error| {
+        tracing::warn!(%error, "internal record auth columns query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     app.db()
         .with_conn(move |conn| {
-            conn.query_row(&sql, [id], |row| {
+            conn.query_row(&sql, params_from_iter(values.iter()), |row| {
                 Ok(RawAuthColumns {
                     password: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                     token_key: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -1504,7 +1545,12 @@ pub(crate) async fn update_record_internal(
             != raw.token_key
     });
 
-    let (sql, values) = update_sql(collection, &merged, id);
+    let statement = update_statement(collection, &merged, id).map_err(|error| {
+        tracing::warn!(%error, "internal record update query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     let collection_for_query = Arc::new(collection.clone());
     let id_for_query = id.to_owned();
     let otp_collection_id = collection.id.clone();
@@ -1548,13 +1594,35 @@ pub(crate) async fn update_record_internal(
 ///
 /// Database errors are reported as "not found" because Go treats any lookup
 /// error as the create branch.
+///
+/// The `SELECT 1 ... LIMIT 1` existence shape is not expressible with
+/// `SelectQuery` (it would quote `1` as a column name), so it goes through
+/// `SELECT 1 ... LIMIT 1` existence probe.
+///
+/// `SelectQuery` cannot express it (the literal `1` would be quoted as a
+/// column), so the statement goes through `Query` with a trusted table
+/// identifier and the id bound as `?1`.
+fn record_exists_statement(
+    collection: &Collection,
+    id: &str,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    Query::new(format!(
+        "SELECT 1 FROM {} WHERE id = ?1 LIMIT 1",
+        dbx_quote_identifier(&collection.name)
+    ))
+    .bind(json!(id))
+    .to_sql()
+}
+
 pub(crate) async fn record_exists(app: &App, collection: &Collection, id: &str) -> bool {
-    let table = quote_identifier(&collection.name);
-    let sql = format!("SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1");
-    let id = id.to_owned();
+    let Ok(statement) = record_exists_statement(collection, id) else {
+        return false;
+    };
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     app.db()
         .with_conn(move |conn| {
-            conn.query_row(&sql, [id], |_| Ok(()))
+            conn.query_row(&sql, params_from_iter(values.iter()), |_| Ok(()))
                 .map(|_| true)
                 .or_else(|error| match error {
                     rusqlite::Error::QueryReturnedNoRows => Ok(false),
@@ -1759,10 +1827,13 @@ async fn ensure_create_rule(
             },
         )?;
 
-    let (row_sql, mut values) = create_rule_dummy_row(collection, data, submitted_id);
-    values.extend(rule_values);
-    let table_alias = quote_identifier(&collection.name);
-    let sql = format!("SELECT COUNT(*) FROM ({row_sql}) AS {table_alias} WHERE ({rule_sql})");
+    let statement = create_rule_dummy_row(collection, data, submitted_id, &rule_sql, &rule_values)
+        .map_err(|error| {
+            tracing::warn!(%error, "create rule query build failed");
+            ApiError::bad_request("Failed to create record.")
+        })?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     let matched = app
         .db()
         .with_conn(move |conn| {
@@ -1790,15 +1861,23 @@ async fn ensure_create_rule(
 /// were not submitted. Two values are forced like in `recordCreate`: a missing
 /// record id becomes `__temp_id__<random>` and the auth `verified` flag is
 /// unset so a create rule cannot be satisfied by manage-access flags.
+///
+/// The renderer keeps the exact bind order the raw statement had: every field
+/// value first (in collection field order), then the rule fragment through
+/// [`RawExpr`] so its anonymous `?` placeholders continue the same `?N`
+/// sequence. Only trusted identifiers are interpolated.
 fn create_rule_dummy_row(
     collection: &Collection,
     data: &Map<String, Value>,
     submitted_id: Option<&str>,
-) -> (String, Vec<SqlValue>) {
+    rule_sql: &str,
+    rule_values: &[SqlValue],
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
     let is_auth = collection.collection_type == ferrobase_schema::CollectionType::Auth;
-    let mut columns = Vec::with_capacity(collection.fields.len());
-    let mut values = Vec::with_capacity(collection.fields.len());
-    for field in &collection.fields {
+    let table_alias = dbx_quote_identifier(&collection.name);
+    let mut ctx = BuildContext::new();
+    ctx.push_sql("SELECT COUNT(*) FROM (SELECT ");
+    for (index, field) in collection.fields.iter().enumerate() {
         let value = if field.name == "id" {
             submitted_id.map_or_else(
                 || {
@@ -1814,10 +1893,24 @@ fn create_rule_dummy_row(
         } else {
             data.get(&field.name).cloned().unwrap_or(Value::Null)
         };
-        columns.push(format!("? AS {}", quote_identifier(&field.name)));
-        values.push(field_to_sql(field, value));
+        if index > 0 {
+            ctx.push_sql(", ");
+        }
+        let placeholder = ctx.bind(sql_value_to_json(&field_to_sql(field, value)));
+        ctx.push_sql(&placeholder);
+        ctx.push_sql(" AS ");
+        ctx.push_sql(&dbx_quote_identifier(&field.name));
     }
-    (format!("SELECT {}", columns.join(", ")), values)
+    ctx.push_sql(") AS ");
+    ctx.push_sql(&table_alias);
+    ctx.push_sql(" WHERE (");
+    RawExpr::new(
+        rule_sql.to_owned(),
+        rule_values.iter().map(sql_value_to_json).collect(),
+    )
+    .build(&mut ctx)?;
+    ctx.push_sql(")");
+    Ok(ctx.finish())
 }
 
 pub(crate) async fn record_satisfies_rule(
@@ -1832,6 +1925,32 @@ pub(crate) async fn record_satisfies_rule(
     let (rule_sql, values) =
         compile_expression(collection, collections.as_slice(), rule, auth, request)?;
     record_satisfies_expression(app, collection, id, &rule_sql, values).await
+}
+
+/// `SELECT id ... WHERE (<manageRule>) AND id IN (...)`.
+///
+/// The rule fragment is a `RawExpr` so its `?` placeholders start the bind
+/// sequence; `is_in` continues it with one bound id per requested record.
+fn managed_record_ids_statement(
+    collection: &Collection,
+    rule_sql: &str,
+    rule_values: &[SqlValue],
+    ids: &[String],
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let expression = And::new(vec![
+        Box::new(RawExpr::new(
+            format!("({rule_sql})"),
+            rule_values.iter().map(sql_value_to_json).collect(),
+        )),
+        Box::new(is_in(
+            "id",
+            ids.iter().cloned().map(Value::String).collect(),
+        )),
+    ]);
+    SelectQuery::new(&["id"])
+        .from_table(collection.name.clone())
+        .where_(expression)
+        .to_sql()
 }
 
 /// Evaluates the auth collection `manageRule` for a batch of record ids.
@@ -1861,12 +1980,12 @@ pub(crate) async fn managed_record_ids(
     }
 
     let collections = app.collections();
-    let (rule_sql, mut values) =
+    let (rule_sql, rule_values) =
         compile_expression(collection, collections.as_slice(), &rule, auth, request)?;
-    values.extend(ids.iter().cloned().map(SqlValue::Text));
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let table = quote_identifier(&collection.name);
-    let sql = format!("SELECT id FROM {table} WHERE ({rule_sql}) AND id IN ({placeholders})");
+    let statement = managed_record_ids_statement(collection, &rule_sql, &rule_values, ids)
+        .map_err(|error| error.to_string())?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
 
     app.db()
         .with_conn(move |conn| {
@@ -1940,6 +2059,35 @@ async fn record_satisfies_filter(
     record_satisfies_expression(app, collection, id, &filter_sql, values).await
 }
 
+/// `SELECT COUNT(*) ... WHERE id = ?1 AND (<rule or filter>)`.
+///
+/// `COUNT(*)` is not expressible through `SelectQuery`, so the aggregate
+/// skeleton wraps the dbx-rendered predicate. The predicate is the id
+/// `HashExp` followed by the rule/filter `RawExpr`, which keeps the original
+/// bind order (id first, then rule values).
+fn record_satisfies_statement(
+    collection: &Collection,
+    id: &str,
+    expression_sql: &str,
+    values: &[SqlValue],
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let expression = And::new(vec![
+        Box::new(HashExp::new(dbx_params([("id", json!(id))]))),
+        Box::new(RawExpr::new(
+            format!("({expression_sql})"),
+            values.iter().map(sql_value_to_json).collect(),
+        )),
+    ])
+    .to_sql()?;
+    Query::new(format!(
+        "SELECT COUNT(*) FROM {} WHERE {}",
+        dbx_quote_identifier(&collection.name),
+        expression.sql
+    ))
+    .bind_all(expression.params)
+    .to_sql()
+}
+
 async fn record_satisfies_expression(
     app: &App,
     collection: &Collection,
@@ -1947,13 +2095,13 @@ async fn record_satisfies_expression(
     expression_sql: &str,
     values: Vec<SqlValue>,
 ) -> Result<bool, String> {
-    let table = quote_identifier(&collection.name);
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE id = ?1 AND ({expression_sql})");
-    let mut all = vec![SqlValue::Text(id.to_owned())];
-    all.extend(values);
+    let statement = record_satisfies_statement(collection, id, expression_sql, &values)
+        .map_err(|error| error.to_string())?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     app.db()
         .with_conn(move |conn| {
-            conn.query_row(&sql, params_from_iter(all.iter()), |row| {
+            conn.query_row(&sql, params_from_iter(values.iter()), |row| {
                 row.get::<_, i64>(0)
             })
         })
@@ -2324,7 +2472,7 @@ fn record_by_id_select(
 /// Filters produce their parameters as JSON and are stored as [`SqlValue`];
 /// this reverses that step so the fragment can re-enter [`RawExpr`]/[`Query`]
 /// without losing numbers, strings or NULL.
-fn sql_value_to_json(value: &SqlValue) -> Value {
+pub(crate) fn sql_value_to_json(value: &SqlValue) -> Value {
     match value {
         SqlValue::Null => Value::Null,
         SqlValue::Integer(integer) => json!(integer),
@@ -2338,8 +2486,14 @@ fn sql_value_to_json(value: &SqlValue) -> Value {
 ///
 /// Mirrors dbx's own bind conversion (`to_sql_value`) so `true`/`false` become
 /// SQLite integers again and numbers keep their integer/real shape.
-fn dbx_bind_values(expression: &SqlExpr) -> Vec<SqlValue> {
+pub(crate) fn dbx_bind_values(expression: &SqlExpr) -> Vec<SqlValue> {
     expression.params.iter().cloned().map(json_to_sql).collect()
+}
+
+/// Adapt a dbx statement-build failure to the rusqlite error channel used by
+/// the helpers that execute inside a `with_conn` closure.
+fn dbx_to_rusqlite_error(error: ferrobase_dbx::DbxError) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 pub(crate) fn query_one_by_id(
@@ -2454,6 +2608,265 @@ mod t06a_query_tests {
 
         assert_eq!(dbx_bind_values(&expression), values);
     }
+
+    #[test]
+    fn auth_columns_select_binds_the_record_id() {
+        let collection = Collection::new_base("users");
+
+        let expression = raw_auth_columns_statement(&collection, "u1").expect("auth columns");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT "password", "tokenKey", "email" FROM "users" WHERE "id" = ?1"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![SqlValue::Text("u1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn record_exists_probe_binds_the_record_id() {
+        let collection = Collection::new_base("posts");
+
+        let expression = record_exists_statement(&collection, "rec1").expect("existence probe");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT 1 FROM "posts" WHERE id = ?1 LIMIT 1"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![SqlValue::Text("rec1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn insert_builder_binds_every_field_and_keeps_geo_storage_text() {
+        let mut collection = Collection::new_base("posts");
+        collection.fields = vec![
+            Field::text("id"),
+            Field::text("title"),
+            Field::geo_point("location"),
+        ];
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("rec1"));
+        data.insert("title".to_owned(), json!("Hello"));
+        data.insert("location".to_owned(), json!({"lon": 1.5, "lat": -2.0}));
+        let location = GeoPoint::from_input(&json!({"lon": 1.5, "lat": -2.0})).storage_text();
+
+        let expression = insert_statement(&collection, &data).expect("insert statement");
+
+        assert_eq!(
+            expression.sql,
+            r#"INSERT INTO "posts" ("id", "location", "title") VALUES (?1, ?2, ?3)"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("rec1".to_owned()),
+                SqlValue::Text(location),
+                SqlValue::Text("Hello".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_builder_binds_set_values_before_the_id() {
+        let mut collection = Collection::new_base("posts");
+        collection.fields = vec![Field::text("id"), Field::text("title")];
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("rec1"));
+        data.insert("title".to_owned(), json!("New title"));
+
+        let expression = update_statement(&collection, &data, "rec1").expect("update statement");
+
+        assert_eq!(
+            expression.sql,
+            r#"UPDATE "posts" SET "title" = ?1 WHERE "id" = ?2"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("New title".to_owned()),
+                SqlValue::Text("rec1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_without_changed_fields_keeps_the_noop_fallback() {
+        let mut collection = Collection::new_base("posts");
+        collection.fields = vec![Field::text("id"), Field::text("title")];
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("rec1"));
+
+        let expression = update_statement(&collection, &data, "rec1").expect("no-op update");
+
+        assert_eq!(
+            expression.sql,
+            r#"UPDATE "posts" SET id = id WHERE id = ?1"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![SqlValue::Text("rec1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn create_rule_dummy_row_continues_into_the_rule_bind_order() {
+        let mut collection = Collection::new_base("posts");
+        collection.fields = vec![Field::text("id"), Field::text("title")];
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("rec1"));
+        data.insert("title".to_owned(), json!("Hello"));
+
+        let expression = create_rule_dummy_row(
+            &collection,
+            &data,
+            Some("rec1"),
+            "owner = ?",
+            &[SqlValue::Text("u1".to_owned())],
+        )
+        .expect("create rule probe");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT COUNT(*) FROM (SELECT ?1 AS "id", ?2 AS "title") AS "posts" WHERE (owner = ?3)"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("rec1".to_owned()),
+                SqlValue::Text("Hello".to_owned()),
+                SqlValue::Text("u1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn managed_ids_and_rule_share_one_bind_sequence() {
+        let collection = Collection::new_base("users");
+
+        let expression = managed_record_ids_statement(
+            &collection,
+            "owner = ?",
+            &[SqlValue::Text("u1".to_owned())],
+            &["a".to_owned(), "b".to_owned()],
+        )
+        .expect("managed ids statement");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT "id" FROM "users" WHERE ((owner = ?1) AND "id" IN (?2, ?3))"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("u1".to_owned()),
+                SqlValue::Text("a".to_owned()),
+                SqlValue::Text("b".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn record_satisfies_count_binds_the_id_before_the_rule() {
+        let collection = Collection::new_base("users");
+
+        let expression = record_satisfies_statement(
+            &collection,
+            "rec1",
+            "owner = ?",
+            &[SqlValue::Text("u1".to_owned())],
+        )
+        .expect("rule probe");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT COUNT(*) FROM "users" WHERE ("id" = ?1 AND (owner = ?2))"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("rec1".to_owned()),
+                SqlValue::Text("u1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_probe_binds_the_value_and_the_excluded_id() {
+        let expression = unique_value_count_statement(
+            r#""users""#,
+            "email",
+            &SqlValue::Text("a@example.com".to_owned()),
+            Some("rec1"),
+        )
+        .expect("unique probe");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT COUNT(*) FROM "users" WHERE ("email" = ?1 AND id != ?2)"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("a@example.com".to_owned()),
+                SqlValue::Text("rec1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn back_relation_probe_uses_json_each_for_multi_fields() {
+        let collection = Collection::new_base("comments");
+        let single = Field::text("parent");
+        let multiple = Field::relation("refs", "targets", 2);
+
+        let single_sql = back_relation_statement(&collection, &single, "p1").expect("single");
+        let multi_sql = back_relation_statement(&collection, &multiple, "p1").expect("multi");
+
+        assert_eq!(
+            single_sql.sql,
+            r#"SELECT "id" FROM "comments" WHERE "parent" = ?1 LIMIT ?2"#
+        );
+        assert_eq!(
+            multi_sql.sql,
+            r#"SELECT "id" FROM "comments" WHERE EXISTS (SELECT 1 FROM json_each("comments"."refs") WHERE value = ?1) LIMIT ?2"#
+        );
+        assert_eq!(
+            dbx_bind_values(&single_sql),
+            vec![SqlValue::Text("p1".to_owned()), SqlValue::Integer(1000),]
+        );
+        assert_eq!(dbx_bind_values(&single_sql), dbx_bind_values(&multi_sql));
+    }
+
+    #[test]
+    fn expand_fetch_puts_the_view_rule_before_the_id_list() {
+        let collection = Collection::new_base("comments");
+        let rule = [SqlValue::Text("u1".to_owned())];
+
+        let expression = expand_records_statement(
+            &collection,
+            Some(("owner = ?", &rule)),
+            &["a".to_owned(), "b".to_owned()],
+        )
+        .expect("expand statement");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT * FROM "comments" WHERE ((owner = ?1) AND "id" IN (?2, ?3))"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("u1".to_owned()),
+                SqlValue::Text("a".to_owned()),
+                SqlValue::Text("b".to_owned()),
+            ]
+        );
+    }
 }
 
 pub(crate) fn row_to_record(
@@ -2560,68 +2973,68 @@ fn insert_fields<'a>(collection: &'a Collection, data: &Map<String, Value>) -> V
         .collect()
 }
 
-fn insert_sql(collection: &Collection, data: &Map<String, Value>) -> String {
-    let fields = insert_fields(collection, data);
-    let columns: Vec<String> = fields
-        .iter()
-        .map(|field| quote_identifier(&field.name))
-        .collect();
-    let placeholders: Vec<String> = (1..=columns.len())
-        .map(|index| format!("?{index}"))
-        .collect();
-    format!(
-        "INSERT INTO {} ({}) VALUES ({})",
-        quote_identifier(&collection.name),
-        columns.join(", "),
-        placeholders.join(", ")
-    )
+/// Builds the `INSERT` through `dbx.Builder`.
+///
+/// `Params` is a sorted map, so the column list (and the matching `?N` order)
+/// is deterministic. Values still pass through [`field_to_sql`] first, keeping
+/// the exact geoPoint storage text and numeric shape Go writes.
+fn insert_statement(
+    collection: &Collection,
+    data: &Map<String, Value>,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let mut fields = ferrobase_dbx::Params::new();
+    for field in insert_fields(collection, data) {
+        fields.insert(
+            field.name.clone(),
+            sql_value_to_json(&field_to_sql(
+                field,
+                data.get(&field.name).cloned().unwrap_or(Value::Null),
+            )),
+        );
+    }
+    SqliteBuilder::new()
+        .insert(&collection.name, fields)
+        .to_sql()
 }
 
-fn update_sql(
+/// Builds the `UPDATE` through `dbx.Builder`.
+///
+/// The no-op case (a partial update that only touches the primary key) cannot
+/// be expressed with `Builder::update`, which rejects empty params; it keeps a
+/// trusted structural skeleton with the id as a bound parameter.
+fn update_statement(
     collection: &Collection,
     data: &Map<String, Value>,
     id: &str,
-) -> (String, Vec<SqlValue>) {
-    let mut columns = Vec::new();
-    let mut values = Vec::new();
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let mut fields = ferrobase_dbx::Params::new();
     for field in &collection.fields {
         if field.name == "id" || !data.contains_key(&field.name) {
             continue;
         }
-        columns.push(format!(
-            "{} = ?{}",
-            quote_identifier(&field.name),
-            values.len() + 1
-        ));
-        values.push(field_to_sql(
-            field,
-            data.get(&field.name).cloned().unwrap_or(Value::Null),
-        ));
-    }
-    if columns.is_empty() {
-        return (
-            format!(
-                "UPDATE {} SET id = id WHERE id = ?1",
-                quote_identifier(&collection.name)
-            ),
-            vec![SqlValue::Text(id.to_owned())],
+        fields.insert(
+            field.name.clone(),
+            sql_value_to_json(&field_to_sql(
+                field,
+                data.get(&field.name).cloned().unwrap_or(Value::Null),
+            )),
         );
     }
-    values.push(SqlValue::Text(id.to_owned()));
-    let sql = format!(
-        "UPDATE {} SET {} WHERE id = ?{}",
-        quote_identifier(&collection.name),
-        columns.join(", "),
-        values.len()
-    );
-    (sql, values)
-}
-
-fn sql_values(collection: &Collection, data: &Map<String, Value>) -> Vec<SqlValue> {
-    insert_fields(collection, data)
-        .iter()
-        .map(|field| field_to_sql(field, data.get(&field.name).cloned().unwrap_or(Value::Null)))
-        .collect()
+    if fields.is_empty() {
+        return Query::new(format!(
+            "UPDATE {} SET id = id WHERE id = ?1",
+            dbx_quote_identifier(&collection.name)
+        ))
+        .bind(json!(id))
+        .to_sql();
+    }
+    SqliteBuilder::new()
+        .update(
+            &collection.name,
+            fields,
+            Some(Box::new(HashExp::new(dbx_params([("id", json!(id))])))),
+        )
+        .to_sql()
 }
 
 /// Converts a field value into the exact SQLite representation Go writes.
@@ -2653,6 +3066,32 @@ pub(crate) fn json_to_sql(value: Value) -> SqlValue {
         Value::String(value) => SqlValue::Text(value),
         Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
     }
+}
+
+/// `SELECT COUNT(*) ... WHERE <field> = ?[ AND id != ?]` unique probe.
+///
+/// The table identifier and `COUNT(*)` skeleton are trusted text; the probed
+/// value and the excluded id are dbx bindings.
+fn unique_value_count_statement(
+    table: &str,
+    field: &str,
+    value: &SqlValue,
+    exclude_id: Option<&str>,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let mut terms: Vec<Box<dyn Expression>> = vec![Box::new(HashExp::new(dbx_params([(
+        field,
+        sql_value_to_json(value),
+    )])))];
+    if let Some(id) = exclude_id {
+        terms.push(Box::new(RawExpr::new("id != ?", vec![json!(id)])));
+    }
+    let predicate = And::new(terms).to_sql()?;
+    Query::new(format!(
+        "SELECT COUNT(*) FROM {table} WHERE {}",
+        predicate.sql
+    ))
+    .bind_all(predicate.params)
+    .to_sql()
 }
 
 async fn validate_storage_constraints(
@@ -2699,21 +3138,26 @@ async fn validate_storage_constraints(
                 if value.is_null() || value.as_str() == Some("") {
                     continue;
                 }
-                let mut sql = format!(
-                    "SELECT COUNT(*) FROM {table} WHERE {} = ?1",
-                    quote_identifier(&field)
-                );
-                let mut values = vec![if geo_fields.contains(&field) {
+                let unique_value = if geo_fields.contains(&field) {
                     SqlValue::Text(GeoPoint::from_input(value).storage_text())
                 } else {
                     json_to_sql(value.clone())
-                }];
-                if let Some(id) = &exclude_id {
-                    sql.push_str(" AND id != ?2");
-                    values.push(SqlValue::Text(id.clone()));
-                }
-                let count: i64 =
-                    conn.query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
+                };
+                // `COUNT(*)` keeps its structural skeleton; the equality and
+                // optional `id !=` predicates are dbx expressions, so the
+                // probe value and the excluded id stay bound.
+                let statement = unique_value_count_statement(
+                    &table,
+                    &field,
+                    &unique_value,
+                    exclude_id.as_deref(),
+                )
+                .map_err(dbx_to_rusqlite_error)?;
+                let count: i64 = conn.query_row(
+                    &statement.sql,
+                    params_from_iter(dbx_bind_values(&statement).iter()),
+                    |row| row.get(0),
+                )?;
                 if count > 0 {
                     errors.push(
                         ferrobase_schema::ValidationError::new(
@@ -3648,9 +4092,19 @@ pub(crate) fn delete_otps_for_record_conn(
     collection_id: &str,
     record_id: &str,
 ) -> rusqlite::Result<usize> {
+    let statement = SqliteBuilder::new()
+        .delete(
+            "_otps",
+            Some(Box::new(HashExp::new(dbx_params([
+                ("collectionRef", json!(collection_id)),
+                ("recordRef", json!(record_id)),
+            ])))),
+        )
+        .to_sql()
+        .map_err(dbx_to_rusqlite_error)?;
     conn.execute(
-        "DELETE FROM `_otps` WHERE `collectionRef` = ?1 AND `recordRef` = ?2",
-        rusqlite::params![collection_id, record_id],
+        &statement.sql,
+        params_from_iter(dbx_bind_values(&statement).iter()),
     )
 }
 
@@ -4154,6 +4608,38 @@ fn relation_ids(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// `SELECT id ... WHERE <back field matches parent> LIMIT 1000`.
+///
+/// The back field can be a single text column or a JSON array depending on its
+/// `maxSelect`; Go uses `json_each` for multiple relations. The `json_each`
+/// subquery is not expressible in `SelectQuery`, so it enters through
+/// `RawExpr`; the parent id stays bound. Single-value relations use the
+/// equality `HashExp` so the column is quoted by the builder.
+fn back_relation_statement(
+    back_collection: &Collection,
+    back_field: &Field,
+    parent_id: &str,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let table = dbx_quote_identifier(&back_collection.name);
+    let column = dbx_quote_identifier(&back_field.name);
+    let predicate: Box<dyn Expression> = if is_multi_field(back_field) {
+        Box::new(RawExpr::new(
+            format!("EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?)"),
+            vec![json!(parent_id)],
+        ))
+    } else {
+        Box::new(HashExp::new(dbx_params([(
+            back_field.name.as_str(),
+            json!(parent_id),
+        )])))
+    };
+    SelectQuery::new(&["id"])
+        .from_table(back_collection.name.clone())
+        .where_(predicate)
+        .limit(1000)
+        .to_sql()
+}
+
 /// Back relation record ids for one parent record (Go's `expandRecords`
 /// indirect relation preparation query).
 async fn back_relation_ids(
@@ -4162,23 +4648,17 @@ async fn back_relation_ids(
     back_field: &Field,
     parent_id: &str,
 ) -> Result<Vec<String>, String> {
-    let table = quote_identifier(&back_collection.name);
-    let column = quote_identifier(&back_field.name);
-    // The back field can be a single text column or a JSON array depending on
-    // its `maxSelect`; Go uses `json_each` for multiple relations.
-    let sql = if is_multi_field(back_field) {
-        format!(
-            "SELECT id FROM {table} WHERE EXISTS (SELECT 1 FROM json_each({column}) WHERE value = ?1) LIMIT 1000"
-        )
-    } else {
-        format!("SELECT id FROM {table} WHERE {column} = ?1 LIMIT 1000")
-    };
-    let parent_id = parent_id.to_owned();
+    let statement = back_relation_statement(back_collection, back_field, parent_id)
+        .map_err(|error| error.to_string())?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     app.db()
         .with_conn(move |conn| {
             let mut statement = conn.prepare(&sql)?;
             let ids = statement
-                .query_map([SqlValue::Text(parent_id)], |row| row.get::<_, String>(0))?
+                .query_map(params_from_iter(values.iter()), |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok(ids)
         })
@@ -4268,6 +4748,33 @@ fn resolve_expand_target(
     })
 }
 
+/// `SELECT * FROM target WHERE [view rule AND] id IN (...)`.
+///
+/// The view rule enters as a `RawExpr` first, then `is_in` appends one bound
+/// placeholder per relation id; dbx rebases both into a single `?1..?N`
+/// sequence.
+fn expand_records_statement(
+    target: &Collection,
+    view_rule: Option<(&str, &[SqlValue])>,
+    ids: &[String],
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let mut terms: Vec<Box<dyn Expression>> = Vec::new();
+    if let Some((rule_sql, rule_params)) = view_rule {
+        terms.push(Box::new(RawExpr::new(
+            format!("({rule_sql})"),
+            rule_params.iter().map(sql_value_to_json).collect(),
+        )));
+    }
+    terms.push(Box::new(is_in(
+        "id",
+        ids.iter().cloned().map(Value::String).collect(),
+    )));
+    SelectQuery::new(&["*"])
+        .from_table(target.name.clone())
+        .where_(And::new(terms))
+        .to_sql()
+}
+
 /// Schema-walks an expand path once before any record is touched.
 ///
 /// Go's `ExpandRecords` resolves the whole path up-front, so a nested path on
@@ -4340,26 +4847,19 @@ async fn expand_path(
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     if !ids.is_empty() {
         let target_for_query = Arc::clone(&target);
-        let ids_for_query = ids.clone();
+        let statement = expand_records_statement(
+            &target_for_query,
+            view_rule
+                .as_ref()
+                .map(|(sql, params)| (sql.as_str(), params.as_slice())),
+            &ids,
+        )
+        .map_err(|error| error.to_string())?;
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
         rows = app
             .db()
             .with_conn(move |conn| -> rusqlite::Result<Vec<Map<String, Value>>> {
-                let (rule_sql, mut values) = match view_rule {
-                    Some((sql, params)) => (format!("({sql}) AND "), params),
-                    None => (String::new(), Vec::new()),
-                };
-                // The rule predicates use bare `?` placeholders, so start the
-                // explicit id placeholders after them.
-                let first = values.len() + 1;
-                let placeholders = (0..ids_for_query.len())
-                    .map(|index| format!("?{}", first + index))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                values.extend(ids_for_query.into_iter().map(SqlValue::Text));
-                let sql = format!(
-                    "SELECT * FROM {} WHERE {rule_sql}id IN ({placeholders})",
-                    quote_identifier(&target_for_query.name)
-                );
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
                     row_to_record(&target_for_query, row)
@@ -5846,8 +6346,9 @@ mod realtime_tests {
     /// `collectionId`/`collectionName` helpers the API adds before broadcasting.
     async fn insert_record(app: &App, collection: &Collection, data: Value) -> Map<String, Value> {
         let data = data.as_object().cloned().expect("object record");
-        let sql = insert_sql(collection, &data);
-        let values = sql_values(collection, &data);
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
         let collection_for_query = Arc::new(collection.clone());
         let collection_id = collection.id.clone();
         let collection_name = collection.name.clone();
@@ -10240,8 +10741,10 @@ mod realtime_tests {
                         "tags": linked,
                     });
                     let data = data.as_object().expect("bulk record object").clone();
-                    let sql = insert_sql(&bulk_tags, &data);
-                    let values = sql_values(&bulk_tags, &data);
+                    let statement =
+                        insert_statement(&bulk_tags, &data).expect("bulk insert statement");
+                    let values = dbx_bind_values(&statement);
+                    let sql = statement.sql;
                     conn.execute(&sql, params_from_iter(values.iter()))?;
                 }
                 Ok(())
@@ -13196,8 +13699,9 @@ mod cascade_tests {
             .and_then(Value::as_str)
             .expect("record id")
             .to_owned();
-        let sql = insert_sql(collection, &data);
-        let values = sql_values(collection, &data);
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
         app.db()
             .with_write(move |conn| {
                 conn.execute(&sql, params_from_iter(values.iter()))?;

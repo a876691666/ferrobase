@@ -43,14 +43,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use ferrobase_core::App;
+use ferrobase_dbx::{
+    And, Builder, Expression, HashExp, RawExpr, SelectQuery, SqliteBuilder, params as dbx_params,
+    quote_identifier as dbx_quote_identifier,
+};
 use ferrobase_realtime::RecordAction;
-use ferrobase_schema::{Collection, Field, FieldType, quote_identifier};
+use ferrobase_schema::{Collection, Field, FieldType};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
 
 use crate::records::{
-    DeferredRecord, RealtimeEffect, now_timestamp, prepare_record_broadcast, query_one_by_id,
+    DeferredRecord, RealtimeEffect, dbx_bind_values, now_timestamp, prepare_record_broadcast,
+    query_one_by_id, sql_value_to_json,
 };
 
 /// Go's `cascadeRecordDelete` batch size.
@@ -221,12 +226,18 @@ fn delete_tree<'a>(
         // row still exists, send it only after the transaction commits.
         let pending = prepare_record_broadcast(app, collection, record, RecordAction::Delete).await;
 
-        let table = quote_identifier(&collection.name);
-        let sql = format!("DELETE FROM {table} WHERE id = ?1");
-        let deleted_id = id.clone();
+        let statement = SqliteBuilder::new()
+            .delete(
+                &collection.name,
+                Some(Box::new(HashExp::new(dbx_params([("id", json!(id))])))),
+            )
+            .to_sql()
+            .map_err(|error| CascadeError::Database(error.to_string()))?;
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
         let deleted = app
             .db()
-            .with_write(move |conn| conn.execute(&sql, params![deleted_id]))
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
             .await?;
         if deleted == 0 {
             // The record disappeared while the cascade was running (Go's
@@ -406,29 +417,32 @@ async fn save_unset_reference(
     }
     record.insert(field.name.clone(), value);
 
-    let table = quote_identifier(&collection.name);
-    let columns: Vec<String> = assignments
-        .iter()
-        .enumerate()
-        .map(|(index, (name, _))| format!("{} = ?{}", quote_identifier(name), index + 1))
-        .collect();
-    let sql = format!(
-        "UPDATE {table} SET {} WHERE id = ?{}",
-        columns.join(", "),
-        assignments.len() + 1
-    );
-    let mut values: Vec<SqlValue> = assignments.into_iter().map(|(_, value)| value).collect();
-    values.push(SqlValue::Text(
-        record
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    ));
+    let mut fields = ferrobase_dbx::Params::new();
+    for (name, value) in assignments {
+        fields.insert(name, sql_value_to_json(&value));
+    }
+    let record_id = record
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let statement = SqliteBuilder::new()
+        .update(
+            &collection.name,
+            fields,
+            Some(Box::new(HashExp::new(dbx_params([(
+                "id",
+                json!(record_id),
+            )])))),
+        )
+        .to_sql()
+        .map_err(|error| CascadeError::Database(error.to_string()))?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
 
     app.db()
         .with_write(move |conn| {
-            conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+            conn.execute(&sql, params_from_iter(values.iter()))?;
             Ok(())
         })
         .await?;
@@ -462,27 +476,40 @@ async fn select_reference_ids(
     multiple: bool,
     same_collection: bool,
 ) -> Result<Vec<String>, CascadeError> {
-    let table = quote_identifier(&collection.name);
-    let column = quote_identifier(&field.name);
-    let mut sql = if multiple {
-        format!(
-            "SELECT id FROM {table} WHERE EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?1)"
-        )
+    let table = dbx_quote_identifier(&collection.name);
+    let column = dbx_quote_identifier(&field.name);
+    // `json_each` is outside the builder's modelled expressions; it enters as
+    // a `RawExpr` with the deleted id bound. A single-value relation uses the
+    // equality `HashExp` instead.
+    let mut terms: Vec<Box<dyn Expression>> = if multiple {
+        vec![Box::new(RawExpr::new(
+            format!("EXISTS (SELECT 1 FROM json_each({table}.{column}) WHERE value = ?)"),
+            vec![json!(deleted_id)],
+        ))]
     } else {
-        format!("SELECT id FROM {table} WHERE {column} = ?1")
+        vec![Box::new(HashExp::new(dbx_params([(
+            field.name.as_str(),
+            json!(deleted_id),
+        )])))]
     };
     if same_collection {
-        sql.push_str(" AND id <> ?1");
+        terms.push(Box::new(RawExpr::new("id <> ?", vec![json!(deleted_id)])));
     }
-    sql.push_str(" LIMIT ");
-    sql.push_str(&CASCADE_BATCH_SIZE.to_string());
-
-    let deleted_id = deleted_id.to_owned();
+    let statement = SelectQuery::new(&["id"])
+        .from_table(collection.name.clone())
+        .where_(And::new(terms))
+        .limit(CASCADE_BATCH_SIZE)
+        .to_sql()
+        .map_err(|error| CascadeError::Database(error.to_string()))?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
     Ok(app
         .db()
         .with_conn(move |conn| {
             let mut statement = conn.prepare(&sql)?;
-            let rows = statement.query_map(params![deleted_id], |row| row.get::<_, String>(0))?;
+            let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
             rows.collect()
         })
         .await?)
@@ -536,12 +563,19 @@ fn delete_auth_side_rows(
     collection_id: &str,
     record_id: &str,
 ) -> rusqlite::Result<()> {
+    let statement = SqliteBuilder::new()
+        .delete(
+            table,
+            Some(Box::new(HashExp::new(dbx_params([
+                ("collectionRef", json!(collection_id)),
+                ("recordRef", json!(record_id)),
+            ])))),
+        )
+        .to_sql()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     conn.execute(
-        &format!(
-            "DELETE FROM {} WHERE collectionRef = ?1 AND recordRef = ?2",
-            quote_identifier(table)
-        ),
-        params![collection_id, record_id],
+        &statement.sql,
+        params_from_iter(dbx_bind_values(&statement).iter()),
     )?;
     Ok(())
 }
