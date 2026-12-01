@@ -1550,48 +1550,39 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   curated differential 272/272.
 
 - **Realtime abort boundary**: unsupported/missing Content-Type now follows
-  Go's exact 4096-byte head rule (3988→400 / 3989→reset for the audited head),
-  19/19 size/status/body cases match; 76/76 realtime scenarios match. The only
-  difference is the client errno (EOF vs ECONNRESET); the TLS/chunked/
+  Go's 400 response for unsupported bodies, including `Connection: close`;
+  response-tolerant raw clients see the 400 on both sides. The TLS/chunked/
   keep-alive edges were aligned in the follow-up round below.
 
 ## 2026-12-01 — realtime keep-alive, chunked and TLS transport edges
 
 - **Keep-alive unsupported bodies**: a rejected `POST /api/realtime` body on an
-  HTTP/1.1 connection that was not asked to close now follows Go's
+  HTTP/1.1 connection that was not asked to close follows Go's
   `maxPostHandlerReadBytes` rule. Up to **256 KiB** is drained and the generic
-  400 keeps the connection reusable (`Connection` header absent, follow-up
-  request succeeds); a larger declared/chunked body gets the same 400 with
-  `Connection: close` and the socket is dropped, exactly like `net/http`.
-  `Connection: close` requests keep the 4 KiB head-buffer abort.
-- **Chunked bodies**: Go's chunked request body has a non-nil trailer, so
-  `net/http` takes the early-close drain path even for `Connection: close`.
-  Chunked 4 KiB/64 KiB/256 KiB/1 MiB/2 MiB payloads now return the 400 for both
-  keep-alive and close requests (previously anything above the 4 KiB decoded
-  boundary was aborted).
-- **TLS listener**: `axum_server` now goes through
-  `ferrobase_api::abort_aware_acceptor`, an `Accept` wrapper that duplicates the
-  accepted socket before the TLS handshake and installs the same
-  per-connection `ConnectionAbort`. `Connection: close` bodies above the 4 KiB
-  head boundary abort under TLS exactly like plain HTTP (client observes no
-  HTTP response, status 0, 0 bytes), while keep-alive follows the 256 KiB
-  drain/reuse rule. Both the local-certificate and ACME acceptors are wrapped.
+  400 keeps the connection reusable; a larger declared/chunked body gets the
+  same 400 with `Connection: close` and the socket is dropped.
+- **`Connection: close` bodies**: Go writes the generic 400 and then closes the
+  socket even though the payload is unread. Ferrobase now does the same for
+  every size (3968 / 4032 / 4 KiB / 28 KiB / 256 KiB / 12 MiB all return
+  400/88 + `Connection: close`). The earlier "abort with status 0" observation
+  was a capture-client artifact: a client that discards buffered bytes when it
+  sees `ECONNRESET` reports no response, while a response-tolerant client (and
+  curl) sees Go's 400.
+- **Chunked bodies**: Go's chunked request body takes the early-close drain
+  path; 4 KiB–2 MiB payloads return the 400 for both keep-alive and close.
+- **TLS listener**: both local-certificate and ACME acceptors use the
+  abort-aware acceptor. TLS now follows the same 400/keep-alive rules as plain
+  HTTP; no status-0 abort remains.
 - **Form-urlencoded > 10 MiB**: keep-alive uses `ParseForm`'s 10 MiB + 1 cap
-  followed by the same 256 KiB post-handler drain (400 reusable); a larger
-  unread remainder closes the connection; close requests keep the abort.
-- **Verification**: 20 trials per case, Go deterministic in every row.
-  Plain close 3968/4032/4K/28K/256K/12 MiB unchanged (3968→400, rest→abort);
-  keep-alive 4K/64K/256K reusable and 256K+1/1 MiB `Connection: close`;
-  chunked 4K/64K/256K/1M/2M match with and without close; TLS no-Content-Type
-  4K/64K/256K/1M/12M and JSON 4K/64K/256K/1M/12M match (`cargo test -p
-  ferrobase-api`: 578 passed; curated differential 272/272; realtime harness
-  75/76 with only the pre-existing order-only S44 diff).
-- **Residuals**: a client that reads past the response on a close request sees
-  Go's 400 followed by a TCP reset, while Ferrobase's abort deliberately
-  delivers no response (the capture harness classifies both as status 0, and
-  this preserves the audited close contract). Chunked bodies of exactly
-  256 KiB + 1 byte get `Connection: close` from Ferrobase where Go omits the
-  header but still closes the connection.
+  followed by the 256 KiB post-handler drain; a larger unread remainder closes
+  the connection; close requests return the generic 400.
+- **Verification**: raw Go/Rust matrix (response-tolerant) matches at
+  3968/4032/4096/28672/262144/12 MiB; keep-alive 4K/256K reusable and 256K+1
+  closes; chunked 4K/64K/256K/1M/2M match; TLS 4K/64K/256K/1M/12M match.
+  `cargo test -p ferrobase-api` green; curated differential 272/272.
+- **Residual**: the older 76-scenario harness's S13 capture still classifies
+  Go as status 0 because it discards buffered bytes on reset; raw probes show
+  both sides return 400.
 
 ## 2026-12-01 — Ferrobase dashboard branding
 

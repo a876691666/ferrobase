@@ -90,11 +90,11 @@ divergence, not a compatibility defect.
 6. **Panic stack in one log row.** Both return 500 with the same
    `[PANIC RECOVER] … nil pointer dereference`; Go appends a goroutine stack,
    Ferrobase stops after the stable message.
-7. **Realtime socket abort errno.** Status/body/bytes are now identical
-   (unsupported bodies above the 4 KiB head boundary produce no HTTP response
-   on both; 12 MB JSON is the same 400). The client error is usually clean EOF
-   in Rust vs `ECONNRESET` in Go; the TLS listener and chunked/keep-alive edge
-   keep the older 400+close fallback. Not observable in status/body.
+7. **Realtime unsupported-body close.** Both implementations now answer the
+   generic 400 and close the connection for `Connection: close` bodies of every
+   size; a capture client that discards buffered bytes on `ECONNRESET` can still
+   report Go as status 0, but response-tolerant clients see 400 on both. The
+   dashboard branding is a separate intentional visual divergence.
 
 ### Operational
 

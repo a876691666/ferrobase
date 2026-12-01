@@ -26,7 +26,8 @@ and the two settings that can lock you out (`--encryptionEnv` and
   backups screens and API calls; only the branding (title, logo, favicons and
   the indigo/cream theme) differs. See [branding.md](branding.md).
 - **Dashboard sessions:** the browser auth record is stored under
-  `localStorage["ferrobase_auth"]` (upstream used `pocketbase_auth`). A browser
+  the dashboard superuser store stays keyed `__pb_superusers__/<mount>`; the bundled
+SDK default is `ferrobase_auth`. A browser
   that was logged into a PocketBase dashboard logs out once after switching to
   Ferrobase; signing in again is the only migration step. API tokens and
   record/superuser data are unaffected.

@@ -19,7 +19,7 @@ The embedded tree is `crates/ferrobase-ui/assets/ui/`, served at `/_/` by
 | | |
 |---|---:|
 | Files | **97** |
-| Total size | **3,041,284 bytes** |
+| Total size | **3,041,425 bytes** |
 | `index.html` | **3,767 bytes** (upstream: 656 bytes) |
 | Title | `<title>Ferrobase</title>` |
 
@@ -103,15 +103,16 @@ source or design-spec file in this repository.
 | Dashboard title | `<title>Ferrobase</title>` |
 | Logo and favicons | iron-box “F” mark, light and white variants |
 | Theme | indigo/cream tokens for light and dark |
-| Browser auth record | `localStorage` key `pocketbase_auth` → `ferrobase_auth` |
+| Browser auth record | SDK default `localStorage` key `pocketbase_auth` → `ferrobase_auth`; the dashboard superuser store remains `__pb_superusers__/<mount>` (no brand substring, so existing sessions keep working) |
 | Wire/API contract | **unchanged**: routes, JSON envelopes, SSE, JWT, headers |
 | On-disk contract | **unchanged**: `pb_data`, `storage/`, backups, `_migrations` |
 | Upstream licence | **retained** in `crates/ferrobase-ui/NOTICE.md` |
 
 Exceptions worth calling out:
 
-- **`ferrobase_auth` is a persisted-state rename, not a migration.** Existing
-  PocketBase dashboard sessions are not imported and log out once. API tokens,
+- **`ferrobase_auth` only affects the SDK default store.** The dashboard's
+  superuser auth store is explicitly keyed `__pb_superusers__/<mount>`; it is
+  unchanged, so an existing browser session stays logged in. API tokens,
   superuser records and application data are untouched.
 - **Upstream asset filenames are kept.** Only file contents change, so the
   existing `/_/assets/index-*.js` names and route behavior stay valid; the
@@ -153,8 +154,8 @@ tests/playwright/run-local.sh
 ```
 
 Checks that should pass: `Assets::count() == 97`,
-`Assets::total_bytes() == 3_041_284`, `GET /_/` contains
-`<title>Ferrobase</title>`, the built JS reads `ferrobase_auth`, and Playwright
+`Assets::total_bytes() == 3_041_425`, `GET /_/` contains
+`<title>Ferrobase</title>`, the SDK default store is `ferrobase_auth` (the dashboard superuser store keeps `__pb_superusers__/`), and Playwright
 stays at **23/23**. The rewrite script is idempotent: a second run reports
 `rebranded 0 file(s)`.
 

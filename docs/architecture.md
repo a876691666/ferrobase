@@ -234,7 +234,8 @@ shipped bundle:
   rewrites `PocketBase` → `Ferrobase`, `pocketbase` → `ferrobase`,
   `https://pocketbase.io` and `https://ganigeorgiev.com/pocketbase` →
   `https://ferrobase.dev`, the SDK example imports (`ferrobase`) and the
-  browser auth key (`ferrobase_auth`). It only touches `.html`, `.js`, `.css`,
+  browser SDK default key (`ferrobase_auth`; dashboard superuser store keeps
+  `__pb_superusers__/`). It only touches `.html`, `.js`, `.css`,
   `.json` and `.svg` files.
 - **Visual overrides.** `index.html` carries an inline `#ferrobase-theme` CSS
   block with the indigo/cream tokens for the `light` and `dark` schemes;
