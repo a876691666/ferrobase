@@ -23,6 +23,7 @@ use ferrobase_core::{App, Config, parse_http_addr};
 mod logging;
 mod migrate;
 mod migrations;
+mod migrations_startup;
 mod tls;
 
 #[derive(Debug, Parser)]
@@ -504,6 +505,11 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
 
     let mut app = App::new(config);
     app.bootstrap().await?;
+    // PocketBase applies the pending app migrations at the top of
+    // `apis.Serve`, after bootstrap and before the router/listener. A failure
+    // exits before the port is bound, so a half-migrated schema is never
+    // served.
+    migrations_startup::apply_on_start(&app, &migrations::system_migrations()).await?;
     // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
     // registers the default jobs.
     app.start_cron()?;
