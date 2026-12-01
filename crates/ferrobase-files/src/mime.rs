@@ -6,11 +6,13 @@
 //! `Content-Disposition` values. The helpers in this module reproduce that
 //! behavior without performing any HTTP work:
 //!
-//! - [`detect_content_type`] uses magic bytes (`infer`), then a UTF-8 text
-//!   heuristic, then falls back to `application/octet-stream`;
-//! - [`detect_content_type_with_name`] additionally uses the filename
-//!   extension (`mime_guess`) to recover specific types that magic bytes
-//!   cannot distinguish (`.docx` vs `.zip`, `.svg`, ...);
+//! - [`detect_content_type`] replays the `mimetype v1.4.16` signature tree:
+//!   hand-ported container/XML/JSON/text signatures plus `infer`'s binary
+//!   signatures, gated to the MIME types `mimetype` itself supports, then
+//!   falls back to `application/octet-stream`;
+//! - [`detect_content_type_with_name`] is the content-only alias PocketBase's
+//!   `mimetype.Detect` implies (the upload filename never changes the stored
+//!   type);
 //! - [`mime_allowed`] implements the `mimeTypes` field validator;
 //! - [`serve_content_type`], [`content_disposition`] and the header constants
 //!   implement `tools/filesystem/filesystem.go:Serve`.
@@ -123,40 +125,41 @@ const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 /// `.attrs` sidecar (`user.content_type`) and later serves that string (with a
 /// handful of extension overrides). The upload filename and the
 /// client-declared `Content-Type` are *not* part of the decision; this
-/// function reproduces that content-only behaviour for the formats Ferrobase
+/// function reproduces that content-only behaviour for the formats PocketBase
 /// recognizes:
 ///
-/// - PocketBase-specific containers are matched with ports of the
-///   `mimetype v1.4.16` signatures that `infer` does not reproduce: the ZIP
-///   container and its Office/ODF/EPUB/APK/JAR/KMZ/Visio children, Ogg
-///   audio/video, animated PNG and the EOT font header;
-/// - every other binary format is matched with `infer` and its MIME string is
-///   normalized to the exact string `mimetype` reports where the two libraries
-///   disagree (`audio/x-wav` becomes `audio/wav`, `image/vnd.microsoft.icon`
-///   becomes `image/x-icon`, ...);
+/// - containers whose `mimetype` tree differs from `infer` are matched with
+///   direct ports of `mimetype v1.4.16`: the ZIP container and its
+///   Office/ODF/EPUB/APK/JAR/KMZ/Visio children, Ogg audio/video, animated
+///   PNG, the EOT/TTC font headers and all OLE2 compound-file subtypes
+///   (installer, Outlook message, Publisher, Word, Excel, PowerPoint);
+/// - every other *binary* format is matched with `infer`, normalized to the
+///   exact string `mimetype` reports, and **gated** to the MIME types
+///   `mimetype` v1.4.16 actually supports. When `infer` recognizes a format
+///   that `mimetype` does not (CR2 is the one case where the broader `mimetype`
+///   signature wins, so it maps to `image/tiff`), PocketBase falls back to
+///   `application/octet-stream` and so does this function;
 /// - payloads without a binary signature go through the ported `mimetype`
-///   text subtree, so `text/html`, `text/xml`, `application/json`, `text/csv`,
-///   `image/svg+xml`, shell scripts and friends keep `mimetype`'s type *and*
-///   its charset parameter;
+///   text subtree, so `text/html`, `text/xml` and its XML sub-types
+///   (RSS/Atom/KML/GPX/XLIFF/COLLADA/...), `application/json` and its
+///   sub-types (GeoJSON/glTF/CycloneDX), `text/csv`, `image/svg+xml`, Netpbm,
+///   RFC 822 mail, GEDCOM, shell scripts and friends keep `mimetype`'s type
+///   *and* its charset parameter;
 /// - unrecognized data is [`OCTET_STREAM`].
 ///
 /// # Known deviations
 ///
-/// These are formats outside the set PocketBase detects with `mimetype
-/// v1.4.16` in a way Ferrobase can reproduce without a full signature port. The
-/// list is deliberately explicit so a future ticket can close an entry:
+/// The remaining gaps are deliberately explicit so a future ticket can close
+/// an entry:
 ///
-/// - `infer`-only formats (CR2, LLVM bitcode, QEMU images, OpenRaster, X.509
-///   certificates, PAR2, bzip3, DSF, LZ4, Unix `ar`, `.Z`, Opus frames outside
-///   Ogg) keep `infer`'s MIME where PocketBase would store
-///   `application/octet-stream`.
-/// - OLE storage subtypes are only split where `infer` splits them
-///   (`doc`/`xls`/`ppt`); `msi`, `msg` and `pub` stay
-///   `application/x-ole-storage` instead of PocketBase's specific type.
-/// - The `mimetype` XML sub-tree (RSS, Atom, KML, GPX, XLIFF, COLLADA, ...),
-///   Netpbm, RFC 822, GEDCOM and the JSON sub-types (GeoJSON, HAR, glTF,
-///   CycloneDX, NDJSON-in-XML) are not ported; those payloads fall back to the
-///   parent type (`text/xml`/`text/plain`/`application/json`).
+/// - OLE2 detection ports the directory/CLSID and stream-name checks but not
+///   `mimetype`'s `SummaryInformation` `NameOfApplication` fallback, so an
+///   installer or Office document that only identifies itself through that
+///   property stream stays `application/x-ole-storage`.
+/// - `infer` is still the matcher for the binary formats `mimetype` supports
+///   (images, audio, video, archives, executables, ...). The gate guarantees
+///   the *set* of reachable types matches `mimetype`, but an individual magic
+///   signature that only one of the two libraries accepts can still differ.
 /// - `detect_extension` still uses `infer`'s extension labels, so an
 ///   extensionless upload of a PocketBase-only container (`.jar`, `.apk`,
 ///   `.ott`, animated PNG) can keep a generic `.zip`/`.png` extension.
@@ -167,8 +170,9 @@ pub fn detect_content_type(bytes: &[u8]) -> String {
     }
     if let Some(kind) = infer::get(prefix)
         && !is_textual_infer_mime(kind.mime_type())
+        && let Some(mime) = infer_fallback_content_type(&kind)
     {
-        return normalize_infer_content_type(&kind);
+        return mime;
     }
     detect_text_content_type(bytes).unwrap_or_else(|| OCTET_STREAM.to_string())
 }
@@ -186,7 +190,8 @@ pub fn detect_content_type_with_name(bytes: &[u8], _filename: &str) -> String {
 /// Matches the containers whose `mimetype` tree differs from `infer`.
 ///
 /// The ordering mirrors `mimetype`'s root detectors: ZIP (including every
-/// ZIP-backed document type) first, then Ogg, PNG/APNG and the EOT header.
+/// ZIP-backed document type) first, then Ogg, PNG/APNG, gzip, the OLE2
+/// compound-file family and the EOT/TTC font headers.
 fn pocketbase_binary_content_type(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -209,6 +214,9 @@ fn pocketbase_binary_content_type(bytes: &[u8]) -> Option<String> {
     // bytes (its detector does not require compression method 8).
     if bytes.starts_with(&[0x1F, 0x8B]) {
         return Some("application/gzip".to_string());
+    }
+    if is_ole(bytes) {
+        return Some(ole_content_type(bytes).to_string());
     }
     if is_eot(bytes) {
         return Some("application/vnd.ms-fontobject".to_string());
@@ -238,6 +246,9 @@ fn normalize_infer_content_type(kind: &infer::Type) -> String {
         "application/x-nintendo-nes-rom" => "application/vnd.nintendo.snes.rom",
         "application/x-google-chrome-extension" => "application/x-chrome-extension",
         "application/x-lzip" => "application/lzip",
+        // Unix archives: `infer` uses a descriptive alias, `mimetype` the
+        // canonical `application/x-archive`.
+        "application/x-unix-archive" => "application/x-archive",
         // Icons.
         "image/vnd.microsoft.icon" => "image/x-icon",
         "image/vnd.ms-photo" => "image/jxr",
@@ -272,6 +283,236 @@ fn normalize_infer_content_type(kind: &infer::Type) -> String {
         other => other,
     };
     mime.to_string()
+}
+
+/// Every MIME string `mimetype` v1.4.16 can return, generated from the
+/// library's `supported_mimes.md` (201 entries, sorted).
+///
+/// This is the trust gate for `infer`: a format `mimetype` cannot identify
+/// makes PocketBase store `application/octet-stream`, so Ferrobase must not
+/// return `infer`'s more specific answer for it. See [`detect_content_type`].
+const POCKETBASE_MIME_TYPES: [&str; 201] = [
+    "application/atom+xml",
+    "application/bufr",
+    "application/cbor",
+    "application/dicom",
+    "application/epub+zip",
+    "application/fits",
+    "application/geo+json",
+    "application/gml+xml",
+    "application/gpx+xml",
+    "application/grib",
+    "application/gzip",
+    "application/java-archive",
+    "application/json",
+    "application/lzip",
+    "application/marc",
+    "application/msword",
+    "application/octet-stream",
+    "application/ogg",
+    "application/onenote",
+    "application/owl+xml",
+    "application/pdf",
+    "application/pkcs7-signature",
+    "application/postscript",
+    "application/rss+xml",
+    "application/tzif",
+    "application/vnd.adobe.xfdf",
+    "application/vnd.android.package-archive",
+    "application/vnd.apache.parquet",
+    "application/vnd.apple.mpegurl",
+    "application/vnd.cyclonedx+json",
+    "application/vnd.cyclonedx+xml",
+    "application/vnd.debian.binary-package",
+    "application/vnd.fdf",
+    "application/vnd.framemaker",
+    "application/vnd.garmin.tcx+xml",
+    "application/vnd.google-earth.kml+xml",
+    "application/vnd.google-earth.kmz",
+    "application/vnd.lotus-1-2-3",
+    "application/vnd.microsoft.portable-executable",
+    "application/vnd.ms-cab-compressed",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-fontobject",
+    "application/vnd.ms-htmlhelp",
+    "application/vnd.ms-outlook",
+    "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.ms-publisher",
+    "application/vnd.ms-visio.drawing.main+xml",
+    "application/vnd.nintendo.snes.rom",
+    "application/vnd.oasis.opendocument.chart",
+    "application/vnd.oasis.opendocument.formula",
+    "application/vnd.oasis.opendocument.graphics",
+    "application/vnd.oasis.opendocument.graphics-template",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.presentation-template",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.spreadsheet-template",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.text-template",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.rar",
+    "application/vnd.rn-realmedia-vbr",
+    "application/vnd.shp",
+    "application/vnd.shx",
+    "application/vnd.sqlite3",
+    "application/vnd.sun.xml.calc",
+    "application/vnd.tcpdump.pcap",
+    "application/vnd.wordperfect",
+    "application/warc",
+    "application/wasm",
+    "application/x-7z-compressed",
+    "application/x-amf",
+    "application/x-archive",
+    "application/x-bittorrent",
+    "application/x-bytecode.python",
+    "application/x-bzip2",
+    "application/x-chrome-extension",
+    "application/x-coredump",
+    "application/x-cpio",
+    "application/x-dbf",
+    "application/x-elf",
+    "application/x-executable",
+    "application/x-installshield",
+    "application/x-java-applet",
+    "application/x-mach-binary",
+    "application/x-mobipocket-ebook",
+    "application/x-ms-installer",
+    "application/x-ms-reader",
+    "application/x-ms-shortcut",
+    "application/x-msaccess",
+    "application/x-ndjson",
+    "application/x-object",
+    "application/x-ole-storage",
+    "application/x-os2-hlp",
+    "application/x-os2-inf",
+    "application/x-rpm",
+    "application/x-sharedlib",
+    "application/x-shockwave-flash",
+    "application/x-subrip",
+    "application/x-tar",
+    "application/x-xar",
+    "application/x-xliff+xml",
+    "application/x-xz",
+    "application/xhtml+xml",
+    "application/zip",
+    "application/zlib",
+    "application/zstd",
+    "audio/aac",
+    "audio/aiff",
+    "audio/amr",
+    "audio/ape",
+    "audio/basic",
+    "audio/flac",
+    "audio/midi",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/musepack",
+    "audio/ogg",
+    "audio/qcelp",
+    "audio/wav",
+    "audio/x-m4a",
+    "audio/x-unknown",
+    "font/collection",
+    "font/otf",
+    "font/ttf",
+    "font/woff",
+    "font/woff2",
+    "image/apng",
+    "image/avif",
+    "image/bmp",
+    "image/bpg",
+    "image/gif",
+    "image/heic",
+    "image/heic-sequence",
+    "image/heif",
+    "image/heif-sequence",
+    "image/jp2",
+    "image/jpeg",
+    "image/jpm",
+    "image/jpx",
+    "image/jxl",
+    "image/jxr",
+    "image/jxs",
+    "image/png",
+    "image/svg+xml",
+    "image/tiff",
+    "image/vnd.adobe.photoshop",
+    "image/vnd.djvu",
+    "image/vnd.dwg",
+    "image/vnd.dxf",
+    "image/vnd.radiance",
+    "image/webp",
+    "image/x-gimp-gbr",
+    "image/x-gimp-pat",
+    "image/x-icns",
+    "image/x-icon",
+    "image/x-portable-arbitrarymap",
+    "image/x-portable-bitmap",
+    "image/x-portable-graymap",
+    "image/x-portable-pixmap",
+    "image/x-xcf",
+    "image/x-xpixmap",
+    "message/rfc822",
+    "model/gltf+json",
+    "model/gltf-binary",
+    "model/vnd.collada+xml",
+    "model/x3d+xml",
+    "text/calendar",
+    "text/csv",
+    "text/html",
+    "text/javascript",
+    "text/plain",
+    "text/rtf",
+    "text/tab-separated-values",
+    "text/vcard",
+    "text/vnd.familysearch.gedcom",
+    "text/vtt",
+    "text/x-lua",
+    "text/x-perl",
+    "text/x-php",
+    "text/x-python",
+    "text/x-ruby",
+    "text/x-shellscript",
+    "text/x-tcl",
+    "text/xml",
+    "video/3gpp",
+    "video/3gpp2",
+    "video/matroska",
+    "video/mj2",
+    "video/mp4",
+    "video/mpeg",
+    "video/ogg",
+    "video/quicktime",
+    "video/vnd.dvb.file",
+    "video/webm",
+    "video/x-flv",
+    "video/x-m4v",
+    "video/x-ms-asf",
+    "video/x-msvideo",
+];
+
+/// `true` when `mimetype` v1.4.16 can return `mime`.
+fn is_pocketbase_mime(mime: &str) -> bool {
+    POCKETBASE_MIME_TYPES.binary_search(&mime).is_ok()
+}
+
+/// Maps an `infer` detection to the stored content type, or `None` when
+/// PocketBase's `mimetype` has no detector for it.
+///
+/// Returning `None` makes [`detect_content_type`] behave like PocketBase's
+/// fallback (`application/octet-stream`, or the text subtree when the payload
+/// is text). The CR2 exception exists because `mimetype` matches CR2 with its
+/// earlier, broader TIFF signature, which reports `image/tiff`.
+fn infer_fallback_content_type(kind: &infer::Type) -> Option<String> {
+    let mime = normalize_infer_content_type(kind);
+    if mime == "image/x-canon-cr2" {
+        return Some("image/tiff".to_string());
+    }
+    is_pocketbase_mime(&mime).then_some(mime)
 }
 
 /// `true` for the ZIP signatures `mimetype` accepts (`PK\x03\x04`,
@@ -629,6 +870,437 @@ fn is_ttc(bytes: &[u8]) -> bool {
         && matches!(&bytes[4..8], b"\x00\x01\x00\x00" | b"\x00\x02\x00\x00")
 }
 
+// ---------------------------------------------------------------------------
+// OLE2 / Compound File Binary subtypes
+// ---------------------------------------------------------------------------
+
+/// OLE2 compound-file magic (`mimetype`'s `Ole` detector).
+const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// `mimetype`'s directory-entry size and storage types.
+const OLE_DIR_ENTRY_SIZE: usize = 128;
+const OLE_USER_STORAGE: u8 = 1;
+const OLE_USER_STREAM: u8 = 2;
+const OLE_ROOT_STORAGE: u8 = 5;
+
+/// Microsoft Installer root-storage CLSID, in on-disk byte order.
+const MSI_ROOT_CLSID: &[u8] = &[
+    0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// Microsoft Outlook message CLSID (`Word.Document`-style prefix bytes).
+const MSG_CLSID: &[u8] = &[
+    0x0B, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// Excel 97-2003 root-storage CLSIDs (`mimetype`'s `Xls` check).
+const XLS_CLSIDS: [&[u8]; 2] = [
+    &[0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
+
+/// Microsoft Publisher root-storage CLSID.
+const PUB_CLSID: &[u8] = &[
+    0x01, 0x12, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// PowerPoint 97-2003 root-storage CLSIDs.
+const PPT_CLSIDS: [&[u8]; 2] = [
+    &[
+        0x10, 0x8D, 0x81, 0x64, 0x9B, 0x4F, 0xCF, 0x11, 0x86, 0xEA, 0x00, 0xAA, 0x00, 0xB9, 0x29,
+        0xE8,
+    ],
+    &[
+        0x70, 0xAE, 0x7B, 0xEA, 0x3B, 0xFB, 0xCD, 0x11, 0xA9, 0x03, 0x00, 0xAA, 0x00, 0x51, 0x0E,
+        0xA3,
+    ],
+];
+
+/// Word 97-2003 root-storage CLSIDs (`Word.Document.8`, Word 6/7 and
+/// `Word.Picture.8`).
+const DOC_CLSIDS: [&[u8]; 3] = [
+    &[
+        0x06, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ],
+    &[
+        0x00, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ],
+    &[
+        0x07, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ],
+];
+
+/// Excel 97-2003 BIFF sub-headers probed at offset 512.
+const XLS_SUBHEADERS: [&[u8]; 7] = [
+    &[0x09, 0x08, 0x10, 0x00, 0x00, 0x06, 0x05, 0x00],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x10],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x1F],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x22],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x23],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x28],
+    &[0xFD, 0xFF, 0xFF, 0xFF, 0x29],
+];
+
+/// PowerPoint 97-2003 sub-headers probed at offset 512.
+const PPT_SUBHEADERS: [&[u8]; 3] = [
+    &[0xA0, 0x46, 0x1D, 0xF0],
+    &[0x00, 0x6E, 0x1E, 0xF0],
+    &[0x0F, 0x00, 0xE8, 0x03],
+];
+
+/// The UTF-16LE `WksSSWorkBook` marker `mimetype` searches from offset 1152.
+const XLS_WIDE_MARKER: &[u8] = b"W\x00k\x00s\x00S\x00S\x00W\x00o\x00r\x00k\x00B\x00o\x00o\x00k";
+
+/// The UTF-16LE `PowerPoint Document` marker searched from offset 1152.
+const PPT_WIDE_MARKER: &[u8] =
+    b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t";
+
+/// The type `mimetype`'s CDF parser narrows an OLE2 file down to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OleDocumentType {
+    Generic,
+    Installer,
+    Doc,
+    Ppt,
+    Xls,
+    Msg,
+}
+
+/// Root storage and direct children of an OLE2 directory.
+struct OleDirectory {
+    root_uuid: [u8; 16],
+    children: Vec<OleDirectoryEntry>,
+}
+
+struct OleDirectoryEntry {
+    name: Vec<u8>,
+    kind: u8,
+}
+
+impl OleDirectory {
+    /// Ported `mimetype/internal/cdf.(*cdf).detect`, minus the
+    /// `SummaryInformation` `NameOfApplication` fallback (documented as a
+    /// remaining deviation).
+    fn detect(&self) -> OleDocumentType {
+        if self.root_uuid == MSI_ROOT_CLSID {
+            return OleDocumentType::Installer;
+        }
+        for entry in &self.children {
+            let detected = match (entry.kind, entry.name.as_slice()) {
+                (OLE_USER_STREAM, b"Book" | b"Workbook") => OleDocumentType::Xls,
+                (OLE_USER_STREAM, b"WordDocument") => OleDocumentType::Doc,
+                (OLE_USER_STREAM, b"PowerPoint Document") => OleDocumentType::Ppt,
+                (OLE_USER_STREAM, b"__properties_version1.0") => OleDocumentType::Msg,
+                (OLE_USER_STORAGE, b"__recip_version1.0_#00000000") => OleDocumentType::Msg,
+                _ => continue,
+            };
+            return detected;
+        }
+        OleDocumentType::Generic
+    }
+}
+
+fn is_ole(bytes: &[u8]) -> bool {
+    bytes.starts_with(&OLE_MAGIC)
+}
+
+/// Detects the OLE2 subtype in `mimetype`'s child order: msi, msg, xls, pub,
+/// ppt, doc, then the generic `application/x-ole-storage`.
+fn ole_content_type(bytes: &[u8]) -> &'static str {
+    let detected = read_ole_directory(bytes)
+        .map(|directory| directory.detect())
+        .unwrap_or(OleDocumentType::Generic);
+    if detected == OleDocumentType::Installer {
+        return "application/x-ms-installer";
+    }
+    if ole_type_or_clsid(bytes, detected, OleDocumentType::Msg, &[MSG_CLSID]) {
+        return "application/vnd.ms-outlook";
+    }
+    if ole_type_or_clsid(bytes, detected, OleDocumentType::Xls, &XLS_CLSIDS)
+        || ole_has_subheader(bytes, &XLS_SUBHEADERS)
+        || ole_contains_wide_marker(bytes, XLS_WIDE_MARKER)
+    {
+        return "application/vnd.ms-excel";
+    }
+    if match_ole_clsid(bytes, PUB_CLSID) {
+        return "application/vnd.ms-publisher";
+    }
+    if ole_type_or_clsid(bytes, detected, OleDocumentType::Ppt, &PPT_CLSIDS)
+        || ole_has_subheader(bytes, &PPT_SUBHEADERS)
+        || ole_contains_wide_marker(bytes, PPT_WIDE_MARKER)
+    {
+        return "application/vnd.ms-powerpoint";
+    }
+    if ole_type_or_clsid(bytes, detected, OleDocumentType::Doc, &DOC_CLSIDS) {
+        return "application/msword";
+    }
+    "application/x-ole-storage"
+}
+
+/// Ported `mimetype` `cdfOrClsid`.
+fn ole_type_or_clsid(
+    bytes: &[u8],
+    detected: OleDocumentType,
+    expected: OleDocumentType,
+    clsids: &[&[u8]],
+) -> bool {
+    if detected == expected {
+        return true;
+    }
+    detected == OleDocumentType::Generic && clsids.iter().any(|clsid| match_ole_clsid(bytes, clsid))
+}
+
+/// Ported `mimetype` `matchOleClsid`: browse to the root storage's directory
+/// entry through the header's first-sector pointer and compare its CLSID.
+fn match_ole_clsid(bytes: &[u8], clsid: &[u8]) -> bool {
+    if bytes.len() < 512 {
+        return false;
+    }
+    let sector_length: i64 = if bytes[26] == 0x04 && bytes[27] == 0x00 {
+        4096
+    } else {
+        512
+    };
+    let Some(first_sector) = read_u32_le(bytes, 48) else {
+        return false;
+    };
+    let clsid_offset = sector_length * (1 + i64::from(first_sector)) + 80;
+    let Ok(offset) = usize::try_from(clsid_offset) else {
+        return false;
+    };
+    // Go requires at least 16 bytes after the CLSID offset regardless of how
+    // many bytes the specific CLSID compares.
+    let Some(end) = offset.checked_add(16) else {
+        return false;
+    };
+    if bytes.len() <= end {
+        return false;
+    }
+    bytes
+        .get(offset..offset + clsid.len())
+        .is_some_and(|candidate| candidate == clsid)
+}
+
+/// `true` when one of `headers` starts the data at offset 512.
+fn ole_has_subheader(bytes: &[u8], headers: &[&[u8]]) -> bool {
+    let Some(rest) = bytes.get(512..) else {
+        return false;
+    };
+    headers.iter().any(|header| rest.starts_with(header))
+}
+
+/// Ported `bytes.Contains(raw[1152:min(4096, len)], marker)`.
+fn ole_contains_wide_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    let end = bytes.len().min(DETECTION_SNIFF_LEN);
+    if end <= 1152 {
+        return false;
+    }
+    find_subslice(&bytes[1152..end], marker).is_some()
+}
+
+/// Minimal CDF directory reader (ported from `mimetype/internal/cdf`).
+fn read_ole_directory(bytes: &[u8]) -> Option<OleDirectory> {
+    if bytes.len() < 512 || !is_ole(bytes) {
+        return None;
+    }
+    let sector_shift = read_u16_le(bytes, 30)?;
+    let mini_sector_shift = read_u16_le(bytes, 32)?;
+    if sector_shift > 20 || mini_sector_shift > 20 {
+        return None;
+    }
+    let sector_size = 1usize << sector_shift;
+    if sector_size < OLE_DIR_ENTRY_SIZE {
+        return None;
+    }
+    let first_dir = read_u32_le(bytes, 48)? as i32;
+    let first_msat = read_u32_le(bytes, 68)? as i32;
+    let msat_sectors = read_u32_le(bytes, 72)?;
+    let fat_sectors = read_ole_difat(bytes, sector_size, first_msat, msat_sectors);
+    let fat = read_ole_fat(bytes, sector_size, &fat_sectors);
+    let dir_raw = read_ole_chain(bytes, sector_size, &fat, first_dir);
+    let count = dir_raw.len() / OLE_DIR_ENTRY_SIZE;
+    if count == 0 {
+        return None;
+    }
+    let mut root_uuid = [0u8; 16];
+    let mut root_child = None;
+    for index in 0..count {
+        let entry = &dir_raw[index * OLE_DIR_ENTRY_SIZE..][..OLE_DIR_ENTRY_SIZE];
+        if entry[66] != OLE_ROOT_STORAGE {
+            continue;
+        }
+        root_uuid.copy_from_slice(&entry[80..96]);
+        root_child = Some(read_u32_le(entry, 76)? as i32);
+        break;
+    }
+    let root_child = root_child?;
+    let children = read_ole_children(&dir_raw, count, root_child);
+    Some(OleDirectory {
+        root_uuid,
+        children,
+    })
+}
+
+/// Ported `mimetype` `buildSAT` DIFAT walk (header block plus any extension).
+fn read_ole_difat(
+    bytes: &[u8],
+    sector_size: usize,
+    first_msat: i32,
+    msat_sectors: u32,
+) -> Vec<i32> {
+    let mut ids = Vec::with_capacity(109);
+    for index in 0..109 {
+        let Some(value) = read_u32_le(bytes, 76 + 4 * index) else {
+            break;
+        };
+        ids.push(value as i32);
+    }
+    if first_msat < 0 || msat_sectors == 0 {
+        return ids;
+    }
+    let per_sector = sector_size / 4 - 1;
+    let mut next = first_msat;
+    for _ in 0..msat_sectors {
+        if next < 0 {
+            break;
+        }
+        let Some(sector) = ole_sector(bytes, sector_size, next) else {
+            break;
+        };
+        let entries = sector.len() / 4;
+        for index in 0..entries.min(per_sector) {
+            let start = index * 4;
+            let value = u32::from_le_bytes([
+                sector[start],
+                sector[start + 1],
+                sector[start + 2],
+                sector[start + 3],
+            ]);
+            ids.push(value as i32);
+        }
+        if entries <= per_sector {
+            break;
+        }
+        next = read_ole_sector_id(sector, per_sector);
+    }
+    ids
+}
+
+/// Materializes the FAT entries reachable through the DIFAT sector list.
+fn read_ole_fat(bytes: &[u8], sector_size: usize, fat_sectors: &[i32]) -> Vec<i32> {
+    let per_sector = sector_size / 4;
+    let mut fat = Vec::new();
+    for &sector_id in fat_sectors {
+        if sector_id < 0 {
+            break;
+        }
+        let Some(sector) = ole_sector(bytes, sector_size, sector_id) else {
+            break;
+        };
+        let entries = sector.len() / 4;
+        for index in 0..entries {
+            fat.push(read_ole_sector_id(sector, index));
+        }
+        if entries < per_sector {
+            break;
+        }
+    }
+    fat
+}
+
+fn read_ole_sector_id(sector: &[u8], index: usize) -> i32 {
+    let start = index * 4;
+    match sector.get(start..start + 4) {
+        Some(value) => i32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+        None => -1,
+    }
+}
+
+/// Reads an OLE2 sector chain, stopping on an invalid/negative sector id.
+fn read_ole_chain(bytes: &[u8], sector_size: usize, fat: &[i32], start: i32) -> Vec<u8> {
+    let max_sectors = bytes.len() / sector_size + 1;
+    let mut out = Vec::new();
+    let mut sector_id = start;
+    let mut visited = 0;
+    while sector_id >= 0 && visited <= max_sectors {
+        let Some(sector) = ole_sector(bytes, sector_size, sector_id) else {
+            break;
+        };
+        out.extend_from_slice(sector);
+        sector_id = fat.get(sector_id as usize).copied().unwrap_or(-1);
+        visited += 1;
+    }
+    out
+}
+
+fn ole_sector(bytes: &[u8], sector_size: usize, sector_id: i32) -> Option<&[u8]> {
+    let sector_id = usize::try_from(sector_id).ok()?;
+    let offset = sector_size.checked_mul(sector_id.checked_add(1)?)?;
+    if offset >= bytes.len() {
+        return None;
+    }
+    let end = (offset + sector_size).min(bytes.len());
+    if end - offset < 4 {
+        return None;
+    }
+    Some(&bytes[offset..end])
+}
+
+/// Walks the root storage's red-black sibling tree (flat fallback when the
+/// root entry has no usable child pointer), mirroring `rootChildIter`.
+fn read_ole_children(dir_raw: &[u8], count: usize, root_child: i32) -> Vec<OleDirectoryEntry> {
+    let mut children = Vec::new();
+    if root_child >= 0 && (root_child as usize) < count {
+        let mut stack = vec![root_child];
+        let mut visited = 0;
+        while let Some(id) = stack.pop() {
+            if id < 0 || id as usize >= count {
+                continue;
+            }
+            visited += 1;
+            if visited > count {
+                break;
+            }
+            let entry = &dir_raw[id as usize * OLE_DIR_ENTRY_SIZE..][..OLE_DIR_ENTRY_SIZE];
+            for sibling in [read_u32_le(entry, 68), read_u32_le(entry, 72)] {
+                if let Some(sibling) = sibling
+                    && (sibling as i32) >= 0
+                    && stack.len() < 64
+                {
+                    stack.push(sibling as i32);
+                }
+            }
+            children.push(ole_directory_entry(entry));
+        }
+    } else {
+        for index in 0..count {
+            let entry = &dir_raw[index * OLE_DIR_ENTRY_SIZE..][..OLE_DIR_ENTRY_SIZE];
+            children.push(ole_directory_entry(entry));
+        }
+    }
+    children
+}
+
+fn ole_directory_entry(raw: &[u8]) -> OleDirectoryEntry {
+    let name_len = usize::from(read_u16_le(raw, 64).unwrap_or(0)).min(64);
+    let mut name = Vec::new();
+    for index in 0..name_len / 2 {
+        let lo = raw[2 * index];
+        let hi = raw[2 * index + 1];
+        if lo == 0 && hi == 0 {
+            break;
+        }
+        name.push(lo);
+    }
+    OleDirectoryEntry {
+        name,
+        kind: raw[66],
+    }
+}
+
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
@@ -823,7 +1495,7 @@ fn detect_text_content_type(bytes: &[u8]) -> Option<String> {
     if !mimetype_text(bytes) {
         return None;
     }
-    let subtype = pocketbase_text_subtype(sniff(bytes));
+    let subtype = pocketbase_text_subtype(bytes);
     Some(match subtype {
         TEXT_PLAIN => with_charset(TEXT_PLAIN, plain_charset(bytes).map(str::to_string)),
         "text/html" => with_charset("text/html", html_charset(bytes)),
@@ -850,10 +1522,8 @@ fn mimetype_text(bytes: &[u8]) -> bool {
 }
 
 /// The `mimetype` text subtree, in the same order as `tree.go`.
-///
-/// XML/JSON sub-types, Netpbm, RFC 822 and GEDCOM are intentionally absent
-/// (see [`detect_content_type`]); their payloads fall back to the parent type.
-fn pocketbase_text_subtype(prefix: &[u8]) -> &'static str {
+fn pocketbase_text_subtype(bytes: &[u8]) -> &'static str {
+    let prefix = sniff(bytes);
     if is_svg(prefix) {
         return "image/svg+xml";
     }
@@ -861,6 +1531,9 @@ fn pocketbase_text_subtype(prefix: &[u8]) -> &'static str {
         return "text/html";
     }
     if is_xml(prefix) {
+        if let Some(subtype) = xml_subtype(prefix) {
+            return subtype;
+        }
         if is_xhtml(prefix) {
             return "application/xhtml+xml";
         }
@@ -873,6 +1546,9 @@ fn pocketbase_text_subtype(prefix: &[u8]) -> &'static str {
         return script;
     }
     if is_json(prefix) {
+        if let Some(subtype) = json_subtype(bytes) {
+            return subtype;
+        }
         return "application/json";
     }
     if is_ndjson(prefix) {
@@ -901,6 +1577,15 @@ fn pocketbase_text_subtype(prefix: &[u8]) -> &'static str {
     }
     if is_vtt(prefix) {
         return "text/vtt";
+    }
+    if let Some(netpbm) = netpbm_content_type(prefix) {
+        return netpbm;
+    }
+    if is_rfc822(prefix) {
+        return "message/rfc822";
+    }
+    if is_gedcom(prefix) {
+        return "text/vnd.familysearch.gedcom";
     }
     TEXT_PLAIN
 }
@@ -955,6 +1640,128 @@ fn is_xhtml(bytes: &[u8]) -> bool {
         || find_subslice(&collapsed, b"<html xmlns=").is_some()
 }
 
+/// The `mimetype` XML sub-tree, in `tree.go` order after the `text/xml` node.
+///
+/// Every check searches the first 512 bytes after the leading-whitespace trim
+/// (`xml()` + `xmlCheck` in `mimetype/internal/magic`), and the namespace
+/// variants must appear after the local name.
+fn xml_subtype(prefix: &[u8]) -> Option<&'static str> {
+    let raw = trim_start_ws(prefix);
+    let window = &raw[..raw.len().min(512)];
+    if xml_local(window, b"<rss") {
+        return Some("application/rss+xml");
+    }
+    if xml_local_before_namespace(window, b"<feed", b"xmlns=\"http://www.w3.org/2005/Atom\"") {
+        return Some("application/atom+xml");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<X3D",
+        b"xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\"",
+    ) {
+        return Some("model/x3d+xml");
+    }
+    const KML_NAMESPACES: [&[u8]; 4] = [
+        b"xmlns=\"http://www.opengis.net/kml/2.2\"",
+        b"xmlns=\"http://earth.google.com/kml/2.0\"",
+        b"xmlns=\"http://earth.google.com/kml/2.1\"",
+        b"xmlns=\"http://earth.google.com/kml/2.2\"",
+    ];
+    if KML_NAMESPACES
+        .iter()
+        .any(|xmlns| xml_local_before_namespace(window, b"<kml", xmlns))
+    {
+        return Some("application/vnd.google-earth.kml+xml");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<xliff",
+        b"xmlns=\"urn:oasis:names:tc:xliff:document:1.2\"",
+    ) {
+        return Some("application/x-xliff+xml");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<COLLADA",
+        b"xmlns=\"http://www.collada.org/2005/11/COLLADASchema\"",
+    ) {
+        return Some("model/vnd.collada+xml");
+    }
+    const GML_NAMESPACES: [&[u8]; 3] = [
+        b"xmlns:gml=\"http://www.opengis.net/gml\"",
+        b"xmlns:gml=\"http://www.opengis.net/gml/3.2\"",
+        b"xmlns:gml=\"http://www.opengis.net/gml/3.3/exr\"",
+    ];
+    if GML_NAMESPACES
+        .iter()
+        .any(|xmlns| xml_namespace(window, xmlns))
+    {
+        return Some("application/gml+xml");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<gpx",
+        b"xmlns=\"http://www.topografix.com/GPX/1/1\"",
+    ) {
+        return Some("application/gpx+xml");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<TrainingCenterDatabase",
+        b"xmlns=\"http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2\"",
+    ) {
+        return Some("application/vnd.garmin.tcx+xml");
+    }
+    if xml_local(window, b"<amf") {
+        return Some("application/x-amf");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<model",
+        b"xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"",
+    ) {
+        return Some("application/vnd.ms-package.3dmanufacturing-3dmodel+xml");
+    }
+    if xml_local_before_namespace(window, b"<xfdf", b"xmlns=\"http://ns.adobe.com/xfdf/\"") {
+        return Some("application/vnd.adobe.xfdf");
+    }
+    if xml_local_before_namespace(
+        window,
+        b"<Ontology",
+        b"xmlns=\"http://www.w3.org/2002/07/owl#\"",
+    ) {
+        return Some("application/owl+xml");
+    }
+    if xml_local_before_namespace(window, b"<bom", b"xmlns=\"http://cyclonedx.org/schema/bom/") {
+        return Some("application/vnd.cyclonedx+xml");
+    }
+    None
+}
+
+/// Ported `xmlSig` with a local name and no namespace: the element must not be
+/// the very first byte.
+fn xml_local(window: &[u8], local_name: &[u8]) -> bool {
+    find_subslice(window, local_name).is_some_and(|index| index > 0)
+}
+
+/// Ported `xmlSig` with only a namespace: the namespace must not be the very
+/// first bytes of the window.
+fn xml_namespace(window: &[u8], xmlns: &[u8]) -> bool {
+    find_subslice(window, xmlns).is_some_and(|index| index > 0)
+}
+
+/// Ported `xmlSig` with both a local name and a namespace: the local name must
+/// appear before the namespace.
+fn xml_local_before_namespace(window: &[u8], local_name: &[u8], xmlns: &[u8]) -> bool {
+    match (
+        find_subslice(window, local_name),
+        find_subslice(window, xmlns),
+    ) {
+        (Some(local), Some(namespace)) => local < namespace,
+        _ => false,
+    }
+}
+
 /// Ported `magic.Svg`: either a bare `<svg>` element with the SVG namespace or
 /// an XML declaration with a required `version` attribute followed by `<svg>`.
 fn is_svg(bytes: &[u8]) -> bool {
@@ -1005,10 +1812,166 @@ fn is_json(bytes: &[u8]) -> bool {
     if first != b'{' && first != b'[' {
         return false;
     }
-    match serde_json::from_slice::<serde_json::Value>(trimmed) {
-        Ok(_) => true,
-        Err(error) => bytes.len() >= DETECTION_SNIFF_LEN && error.is_eof(),
+    if serde_json::from_slice::<serde_json::Value>(trimmed).is_ok() {
+        return true;
     }
+    // Go's tolerant parser accepts a document that was cut by the 4096-byte
+    // window when it consumed the whole window; reparsing the window with the
+    // missing closers is the equivalent structural check.
+    bytes.len() >= DETECTION_SNIFF_LEN && json_repairable(trimmed)
+}
+
+/// The `mimetype` JSON sub-tree (`geoJSON`, `har`, `gltf`, `cdxJSON`).
+///
+/// A HAR file reports `application/json`, the same as its parent, so only the
+/// three distinct types are returned here. The queries follow
+/// `mimetype/internal/json`: GeoJSON needs a matching `type` string, glTF an
+/// `asset.version` of `"1.0"`/`"2.0"` and CycloneDX a `bomFormat` of
+/// `"CycloneDX"`.
+fn json_subtype(bytes: &[u8]) -> Option<&'static str> {
+    let value = parse_json_window(bytes)?;
+    let object = value.as_object()?;
+    if object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|geometry| {
+            matches!(
+                geometry,
+                "Feature"
+                    | "FeatureCollection"
+                    | "Point"
+                    | "LineString"
+                    | "Polygon"
+                    | "MultiPoint"
+                    | "MultiLineString"
+                    | "MultiPolygon"
+                    | "GeometryCollection"
+            )
+        })
+    {
+        return Some("application/geo+json");
+    }
+    if object
+        .get("asset")
+        .and_then(|asset| asset.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|version| version == "1.0" || version == "2.0")
+    {
+        return Some("model/gltf+json");
+    }
+    if object.get("bomFormat").and_then(serde_json::Value::as_str) == Some("CycloneDX") {
+        return Some("application/vnd.cyclonedx+json");
+    }
+    None
+}
+
+/// Parses the detection window as JSON, repairing the final 4096-byte cut the
+/// way `mimetype`'s tolerant parser does.
+///
+/// `mimetype` only reports a JSON sub-type for a truncated document when its
+/// parser consumed the whole 4096-byte window, so the closers are appended when
+/// the window was cut inside a string/array/object.
+fn parse_json_window(bytes: &[u8]) -> Option<serde_json::Value> {
+    let window = sniff(bytes);
+    if let Ok(value) = serde_json::from_slice(window) {
+        return Some(value);
+    }
+    if bytes.len() < DETECTION_SNIFF_LEN {
+        return None;
+    }
+    parse_json_tolerant(window)
+}
+
+/// `true` when the JSON document can be completed by appending the missing
+/// closers (Go accepts a document whose parser consumed the whole window).
+fn json_repairable(bytes: &[u8]) -> bool {
+    parse_json_tolerant(bytes).is_some()
+}
+
+/// Parses a possibly truncated JSON prefix the way `mimetype`'s tolerant
+/// parser accepts it.
+fn parse_json_tolerant(bytes: &[u8]) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return Some(value);
+    }
+    let repaired = close_truncated_json(bytes);
+    if let Ok(value) = serde_json::from_slice(&repaired) {
+        return Some(value);
+    }
+    // A number cut by the 4096-byte window can be too long for serde_json's
+    // numeric range; Go's parser only validates the digit syntax, so collapse
+    // the trailing number to a small literal before closing the document.
+    let end = bytes.len();
+    let start = bytes
+        .iter()
+        .rposition(|byte| !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+        .map_or(0, |index| index + 1);
+    if start >= end {
+        return None;
+    }
+    let mut collapsed = bytes[..start].to_vec();
+    collapsed.push(b'0');
+    serde_json::from_slice(&close_truncated_json(&collapsed)).ok()
+}
+
+/// Appends the closers missing from a 4096-byte-truncated JSON document.
+///
+/// A cut inside an object key is repaired as `"key":null`; a cut inside a
+/// value only needs its closing quote. This mirrors the tolerant parser of
+/// `mimetype/internal/json`, which counts every consumed byte (including a
+/// partially read string) before falling back to the parent type.
+fn close_truncated_json(window: &[u8]) -> Vec<u8> {
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string = false;
+    let mut string_is_key = false;
+    let mut escaped = false;
+    // Last structural byte seen outside a string: `{`/`,` mean the next string
+    // is an object key, `:` means it is a value.
+    let mut last_significant = None;
+    for &byte in window {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                string_is_key = matches!(last_significant, Some(b'{' | b','));
+            }
+            b'{' => {
+                stack.push(b'}');
+                last_significant = Some(byte);
+            }
+            b'[' => {
+                stack.push(b']');
+                last_significant = Some(byte);
+            }
+            b'}' | b']' => {
+                stack.pop();
+                last_significant = Some(byte);
+            }
+            b',' | b':' => last_significant = Some(byte),
+            byte if !is_ascii_ws(byte) => last_significant = Some(byte),
+            _ => {}
+        }
+    }
+    let mut repaired = window.to_vec();
+    if in_string {
+        repaired.push(b'"');
+        if string_is_key {
+            repaired.extend_from_slice(b":null");
+        }
+    }
+    while let Some(close) = stack.pop() {
+        repaired.push(close);
+    }
+    repaired
 }
 
 /// Ported `magic.NdJSON`: more than one line, every complete line a valid JSON
@@ -1037,7 +2000,7 @@ fn is_ndjson(bytes: &[u8]) -> bool {
             }
             Err(error) => {
                 // Only the final line may be cut by the detection window.
-                if is_last && truncated && error.is_eof() {
+                if is_last && truncated && (error.is_eof() || json_repairable(line.as_bytes())) {
                     continue;
                 }
                 return false;
@@ -1168,6 +2131,180 @@ fn is_vtt(bytes: &[u8]) -> bool {
     PREFIXES.iter().any(|prefix| bytes.starts_with(prefix))
         || bytes == b"WEBVTT"
         || bytes == b"\xEF\xBB\xBFWEBVTT"
+}
+
+/// Ported `mimetype` Netpbm detectors (`NetPBM`/`NetPGM`/`NetPPM`/`NetPAM`).
+fn netpbm_content_type(bytes: &[u8]) -> Option<&'static str> {
+    if netpbm_matrix(bytes, b"P1\n", b"P4\n") {
+        return Some("image/x-portable-bitmap");
+    }
+    if netpbm_matrix(bytes, b"P2\n", b"P5\n") {
+        return Some("image/x-portable-graymap");
+    }
+    if netpbm_matrix(bytes, b"P3\n", b"P6\n") {
+        return Some("image/x-portable-pixmap");
+    }
+    if is_netpam(bytes) {
+        return Some("image/x-portable-arbitrarymap");
+    }
+    None
+}
+
+/// Ported `mimetype` `netp`: skip comment/blank lines, then require positive
+/// integer width and height on the first data line.
+fn netpbm_matrix(bytes: &[u8], ascii: &[u8], binary: &[u8]) -> bool {
+    let Some(mut remaining) = bytes
+        .strip_prefix(ascii)
+        .or_else(|| bytes.strip_prefix(binary))
+    else {
+        return false;
+    };
+    for _ in 0..128 {
+        let (line, rest) = next_line(remaining);
+        remaining = rest;
+        if line.starts_with(b"#") {
+            continue;
+        }
+        let line = trim_start_ws(line);
+        if !line.is_empty() {
+            let mut fields = line.split(|byte| is_ascii_ws(*byte));
+            let width = fields.next().and_then(parse_positive_integer);
+            let height = fields.next().and_then(parse_positive_integer);
+            return matches!((width, height), (Some(width), Some(height)) if width > 0 && height > 0);
+        }
+        if remaining.is_empty() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Ported `mimetype` `NetPAM` header walk.
+fn is_netpam(bytes: &[u8]) -> bool {
+    let Some(mut remaining) = bytes.strip_prefix(b"P7\n") else {
+        return false;
+    };
+    let mut width = false;
+    let mut height = false;
+    let mut depth = false;
+    let mut maxval = false;
+    for _ in 0..128 {
+        let (line, rest) = next_line(remaining);
+        remaining = rest;
+        if line.is_empty() || line.starts_with(b"#") {
+            if remaining.is_empty() {
+                return false;
+            }
+            continue;
+        }
+        if line.starts_with(b"TUPLTYPE") {
+            continue;
+        }
+        if line.starts_with(b"WIDTH ") {
+            width = true;
+        } else if line.starts_with(b"HEIGHT ") {
+            height = true;
+        } else if line.starts_with(b"DEPTH ") {
+            depth = true;
+        } else if line.starts_with(b"MAXVAL ") {
+            maxval = true;
+        } else if line.starts_with(b"ENDHDR") {
+            return width && height && depth && maxval;
+        }
+    }
+    false
+}
+
+fn parse_positive_integer(value: &[u8]) -> Option<i64> {
+    std::str::from_utf8(value).ok()?.parse::<i64>().ok()
+}
+
+/// The first-line hints `mimetype`'s `RFC822` detector uses, with the flags
+/// that decide case sensitivity.
+const RFC822_HINTS: [(&[u8], bool); 16] = [
+    (b"Message-ID: ", true),
+    (b"From: ", false),
+    (b"To: ", false),
+    (b"CC: ", true),
+    (b"Date: ", false),
+    (b"Subject: ", false),
+    (b"Received: ", false),
+    (b"Relay-Version: ", false),
+    (b"#! rnews", false),
+    (b"N#! rnews", false),
+    (b"Forward to", false),
+    (b"Pipe to", false),
+    (b"DELIVERED-TO: ", true),
+    (b"RETURN-PATH: ", true),
+    (b"Content-Type: ", false),
+    (b"Content-Transfer-Encoding: ", false),
+];
+
+/// Ported `mimetype` `RFC822`: a hint on the first line and another one within
+/// the following 20 lines.
+fn is_rfc822(bytes: &[u8]) -> bool {
+    let (first, mut remaining) = next_line(bytes);
+    if !line_has_rfc822_hint(first) {
+        return false;
+    }
+    for _ in 0..20 {
+        let (line, rest) = next_line(remaining);
+        if line_has_rfc822_hint(line) {
+            return true;
+        }
+        remaining = rest;
+    }
+    false
+}
+
+fn line_has_rfc822_hint(line: &[u8]) -> bool {
+    RFC822_HINTS.iter().any(|(hint, ignore_case)| {
+        let prefix = line.get(..hint.len()).unwrap_or(line);
+        if *ignore_case {
+            prefix.eq_ignore_ascii_case(hint)
+        } else {
+            prefix == *hint
+        }
+    })
+}
+
+/// Ported `mimetype` `GEDCOM`: `0 HEAD` then `1 GEDC` within the first 4096
+/// bytes (after an optional BOM and leading whitespace).
+fn is_gedcom(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let raw = &bytes[..bytes.len().min(DETECTION_SNIFF_LEN)];
+    let raw = strip_utf8_bom(raw);
+    let raw = raw
+        .strip_prefix(&[0xFE, 0xFF])
+        .or_else(|| raw.strip_prefix(&[0xFF, 0xFE]))
+        .unwrap_or(raw);
+    let (first, mut remaining) = next_line(trim_start_ws(raw));
+    if first != b"0 HEAD" {
+        return false;
+    }
+    for _ in 0..10 {
+        let (line, rest) = next_line(remaining);
+        if line == b"1 GEDC" {
+            return true;
+        }
+        remaining = rest;
+    }
+    false
+}
+
+/// Mirrors `scan.Bytes.Line`: split at `\n`, strip a trailing `\r`, and return
+/// the remaining bytes.
+fn next_line(bytes: &[u8]) -> (&[u8], &[u8]) {
+    match find_subslice(bytes, b"\n") {
+        Some(index) => {
+            let line = &bytes[..index];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            (line, &bytes[index + 1..])
+        }
+        None => (bytes, &[]),
+    }
 }
 
 /// Ported `magic.VCard` (`ciPrefix`).
@@ -2182,6 +3319,108 @@ mod tests {
         for (label, bytes, expected) in cases {
             assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
         }
+    }
+
+    /// Edge cases the corpus cannot express as standalone payloads: BOM
+    /// handling, truncated JSON beyond the 4096-byte window, binary Netpbm
+    /// (rejected by `mimetype`'s text gate before its detector runs) and XML
+    /// sub-types dropping the parent's charset. Expected values captured from
+    /// the Go oracle (`mimetype` v1.4.16).
+    #[test]
+    fn detects_go_mimetype_subtype_edge_cases() {
+        let mut bom_rss = vec![0xEF, 0xBB, 0xBF];
+        bom_rss.extend_from_slice(b"<?xml version=\"1.0\"?><rss version=\"2.0\"></rss>");
+
+        let geo_prefix = b"{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[0,0]},\"properties\":{\"pad\":\"";
+        let mut truncated_geo = geo_prefix.to_vec();
+        truncated_geo.resize(DETECTION_SNIFF_LEN, b'a');
+
+        let gltf_prefix = b"{\"asset\":{\"version\":\"2.0\"},\"pad\":\"";
+        let mut truncated_gltf = gltf_prefix.to_vec();
+        truncated_gltf.resize(DETECTION_SNIFF_LEN, b'a');
+
+        let mut truncated_key = b"{\"foo".to_vec();
+        truncated_key.resize(DETECTION_SNIFF_LEN, b'a');
+        let mut truncated_number = b"{\"a\":".to_vec();
+        truncated_number.resize(DETECTION_SNIFF_LEN, b'1');
+        let mut truncated_geo_key = b"{\"type\":\"Feature\",\"pad".to_vec();
+        truncated_geo_key.resize(DETECTION_SNIFF_LEN, b'a');
+
+        let mut utf16_rss = vec![0xFF, 0xFE];
+        for unit in "<?xml version=\"1.0\"?><rss></rss>".encode_utf16() {
+            utf16_rss.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("bom-prefixed rss", bom_rss, "application/rss+xml"),
+            (
+                "rss keeps its type, dropping the xml charset",
+                br#"<?xml version="1.0" encoding="ISO-8859-1"?><rss version="2.0"></rss>"#.to_vec(),
+                "application/rss+xml",
+            ),
+            (
+                "rss without an xml declaration is plain text",
+                b"<rss version=\"2.0\"></rss>".to_vec(),
+                "text/plain; charset=utf-8",
+            ),
+            (
+                "utf-16 xml is plain text with a charset",
+                utf16_rss,
+                "text/plain; charset=utf-16le",
+            ),
+            (
+                "geojson cut inside a later string at the window",
+                truncated_geo,
+                "application/geo+json",
+            ),
+            (
+                "gltf cut inside a later string at the window",
+                truncated_gltf,
+                "model/gltf+json",
+            ),
+            (
+                "json cut inside an object key at the window",
+                truncated_key,
+                "application/json",
+            ),
+            (
+                "json cut inside a number at the window",
+                truncated_number,
+                "application/json",
+            ),
+            (
+                "geojson cut inside a later key at the window",
+                truncated_geo_key,
+                "application/geo+json",
+            ),
+            (
+                "binary pbm never reaches the netpbm detector",
+                b"P4\n2 2\n\xC0\x00".to_vec(),
+                "application/octet-stream",
+            ),
+            (
+                "binary pam never reaches the netpbm detector",
+                b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n\x00\x00\x00".to_vec(),
+                "application/octet-stream",
+            ),
+        ];
+        for (label, bytes, expected) in cases {
+            assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
+        }
+    }
+
+    /// The `infer` trust gate is a binary search; a hand-edited list that is
+    /// no longer sorted would silently reject every format.
+    #[test]
+    fn pocketbase_mime_gate_is_sorted_and_unique() {
+        assert!(
+            POCKETBASE_MIME_TYPES
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "POCKETBASE_MIME_TYPES must be sorted and duplicate-free"
+        );
+        assert!(is_pocketbase_mime("application/pdf"));
+        assert!(!is_pocketbase_mime("application/x-par2"));
     }
 
     #[test]

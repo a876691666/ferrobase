@@ -18,7 +18,7 @@
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ✅ local/S3, conditional responses, protected `viewRule`, view-collection file resolution (`FindRecordByViewFile`) |
 | Admin UI assets (embedded dashboard) | Same dashboard features, routes and API calls | ✅ Ferrobase-branded build: 97 files / 3,042,573 B, **not byte-identical by design**; 23/23 Playwright |
 | CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir` accepted (empty/non-JS), `.js`/`.ts` migrations rejected loudly |
-| TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
+| TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`, explicit Go `autocert.DirCache` import/re-issue decision (`GoCacheMigrationReport`) including per-host caches; see [tls.md](tls.md) |
 | JS hooks / `pb_hooks` / JS migrations | — | ❌ intentionally removed; no JS→Rust migration runner planned ([ADR 0005](adr/0005-no-js-migrations.md)) |
 | Go plugin ABI | — | ❌ replaced by Rust `Plugin` |
 
@@ -87,6 +87,7 @@ Both servers were started on separate data dirs and compared with `curl` and
 | Duplicate unique value | `400 validation_not_unique` | identical | ✅ |
 | Missing relation id | `400 validation_invalid_relation` | works | 🟡 |
 | Multipart record upload | file saved + field updated | works | ✅ |
+| Upload `Content-Type` detection | `mimetype` v1.4.16 signature tree, including OLE2/XML/JSON sub-types, Netpbm, RFC 822, GEDCOM | same stored `.attrs` `user.content_type`; differential fixture corpus (`crates/ferrobase-files/tests/fixtures/mime`) captured from the Go oracle | ✅ |
 | Urlencoded record/auth bodies | `Request.ParseForm` path (`title=x`, `field-=name`, auth login) | works (`@jsonPayload` included) | ✅ |
 | Zero-byte upload | 0-byte blob stored + served | works (`text/plain`, `Content-Length: 0`) | ✅ |
 | Dangling file name (JSON) | `400 validation_invalid_file` + `params.invalidFiles` | identical (create + update, existing names allowed) | ✅ |
@@ -307,11 +308,12 @@ so use the ratios and methodology, not absolute req/s, for comparison.
 | System migrations | `core/migrations_runner.go` | `ferrobase-db` | M1 ✅ (runner + Go v0.42.3 baseline history) |
 | Admin UI | `ui/` | `ferrobase-ui` | M1 🟡 (mounted; range/ETag pending) |
 | Records CRUD | `apis/record_crud.go` | `ferrobase-core`, `ferrobase-api` | M2 🟡 (basic CRUD; expand/relations pending) |
-| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, dotted relation/JSON client sorts done, joined `listRule` constraint pending) |
+| Filter / resolver | `core/record_field_resolver*.go`, fexpr | `ferrobase-filter`, `ferrobase-schema` | M2/M3 🟢 (relation joins, back relations, `@collection.*`, `@request.auth.*`; hidden-field and nil-`listRule` join gates done, dotted relation/JSON client sorts done, joined `listRule` constraint done) |
 | Expand / relations | `core/record_query.go` | `ferrobase-core` | M2 |
-| Batch | `apis/batch.go` | `ferrobase-api` | M2 🟡 (JSON + multipart `@jsonPayload`/uploads, shared transaction, `batch` rule context; hooks and urlencoded bodies pending) |
-| Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 |
+| Batch | `apis/batch.go` | `ferrobase-api` | M2 ✅ (JSON + multipart + urlencoded `@jsonPayload`/uploads, shared transaction, `batch` rule context; Go duplicate-unique and partial-index semantics verified) |
+| Files | `apis/file.go`, `tools/filesystem` | `ferrobase-files` | M2/M5 ✅ (upload/serve, PocketBase MIME parity corpus, thumbnails; S3/backup rows tracked separately) |
 | Auth (password/OTP/OAuth2/MFA) | `apis/record_auth*.go`, `core/record_model_auth.go` | `ferrobase-auth` | M3 ✅ (password/OTP/OAuth2/MFA endpoints; local-provider differential matrix; 2 tracked malformed-provider payload deltas) |
+
 | Realtime | `apis/realtime.go`, `tools/subscriptions` | `ferrobase-realtime` | M4 🟢 (connect/subscribe, record fan-out, view/list rules, filter/expand/fields options, token-key/secret revocation, auth lifecycle and commit-deferred batch broadcasts; `?filter=` uses Go's `allowHiddenFields=false` gate) |
 | Logs | `apis/logs.go`, `core/log_model.go` | `ferrobase-jobs` | M4 |
 | Cron | `apis/cron.go` | `ferrobase-jobs` | M4 |

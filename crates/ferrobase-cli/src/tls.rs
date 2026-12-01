@@ -509,6 +509,102 @@ enum GoAccountScan {
     },
 }
 
+/// Documented reason appended when a Go `autocert.DirCache` cannot be reused.
+///
+/// Go's `autocert` caches one certificate per SNI host (`<domain>` plus
+/// `www.<domain>`); Ferrobase/`rustls-acme` orders and caches one certificate
+/// covering every configured host. Two single-host entries with different
+/// private keys cannot be merged into one rustls `CertifiedKey`, so the only
+/// correct migration is one explicit re-issuance.
+pub const GO_PER_HOST_REISSUE_REASON: &str = "Go autocert stores one certificate per host and Ferrobase stores one for all configured hosts; per-host entries with separate keys cannot be merged, so one certificate will be re-issued";
+
+/// What startup does with an existing Go `autocert.DirCache` certificate.
+///
+/// The report is deliberately explicit (and testable): operators can see
+/// whether the startup imports PocketBase's material or orders a new
+/// certificate, instead of inferring it from log lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoCertAction {
+    /// No Go-format certificate exists for the configured hosts.
+    None,
+    /// One Go-format file covers every host and is imported without ACME.
+    Reuse(PathBuf),
+    /// A new certificate is ordered from the CA; `files` and `reason` explain
+    /// why the existing entries could not be reused.
+    Reissue {
+        /// Go-format files that were considered.
+        files: Vec<PathBuf>,
+        /// Human-readable reason, including [`GO_PER_HOST_REISSUE_REASON`].
+        reason: String,
+    },
+}
+
+/// What startup does with an existing Go `autocert.DirCache` account key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoAccountAction {
+    /// No Go-format account key exists.
+    None,
+    /// The Go account key is imported, so no second ACME account is created.
+    Reuse(PathBuf),
+    /// The files exist but are unusable; a new ACME account is registered.
+    RegisterNew {
+        /// Go-format files that were considered.
+        files: Vec<PathBuf>,
+        /// Human-readable reasons, one per rejected file.
+        reason: String,
+    },
+}
+
+/// Explicit migration decision for a PocketBase `autocert.DirCache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoCacheMigrationReport {
+    /// Certificate decision (reuse/import vs. re-issue).
+    pub cert: GoCertAction,
+    /// Account-key decision (reuse vs. register a new account).
+    pub account: GoAccountAction,
+}
+
+impl GoCacheMigrationReport {
+    /// `true` when startup will order a new certificate from the CA.
+    #[must_use]
+    pub fn reissues_certificate(&self) -> bool {
+        matches!(self.cert, GoCertAction::Reissue { .. })
+    }
+
+    /// `true` when the existing PocketBase cache can be reused as-is.
+    #[must_use]
+    pub fn reuses_existing_material(&self) -> bool {
+        matches!(self.cert, GoCertAction::Reuse(_))
+            && !matches!(self.account, GoAccountAction::RegisterNew { .. })
+    }
+}
+
+impl GoCertScan {
+    fn action(&self) -> GoCertAction {
+        match self {
+            Self::Absent => GoCertAction::None,
+            Self::Importable { path, .. } => GoCertAction::Reuse(path.clone()),
+            Self::Unusable { files, reason } => GoCertAction::Reissue {
+                files: files.clone(),
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+impl GoAccountScan {
+    fn action(&self) -> GoAccountAction {
+        match self {
+            Self::Absent => GoAccountAction::None,
+            Self::Importable { path, .. } => GoAccountAction::Reuse(path.clone()),
+            Self::Unusable { files, reason } => GoAccountAction::RegisterNew {
+                files: files.clone(),
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
 /// ACME cache that reads and writes both the native rustls-acme entries and
 /// Go `autocert.DirCache` entries in the shared `<dataDir>/.autocert_cache`.
 ///
@@ -538,38 +634,53 @@ impl GoCompatibleDirCache {
     pub fn new(dir: PathBuf, domains: &[String]) -> Self {
         let cert = scan_go_cert(&dir, domains);
         let account = scan_go_account(&dir);
-        match &cert {
-            GoCertScan::Importable { path, .. } => tracing::info!(
+        let report = GoCacheMigrationReport {
+            cert: cert.action(),
+            account: account.action(),
+        };
+        match &report.cert {
+            GoCertAction::Reuse(path) => tracing::info!(
                 path = %path.display(),
                 "found a Go autocert.DirCache certificate covering every host; importing it instead of re-issuing"
             ),
-            GoCertScan::Unusable { files, reason } => tracing::warn!(
+            GoCertAction::Reissue { files, reason } => tracing::warn!(
                 files = %display_paths(files),
                 domains = %domains.join(","),
                 reason = %reason,
-                "existing Go autocert.DirCache certificate is not reusable; a new certificate will be requested from the CA. \
-                 Go autocert stores one certificate per host while Ferrobase orders one certificate covering every configured host, \
-                 so per-host Go entries cannot be merged without re-issuance"
+                reissue = true,
+                "existing Go autocert.DirCache certificate is not reusable; a new certificate will be requested from the CA"
             ),
-            GoCertScan::Absent => {}
+            GoCertAction::None => {}
         }
-        match &account {
-            GoAccountScan::Importable { path, .. } => tracing::info!(
+        match &report.account {
+            GoAccountAction::Reuse(path) => tracing::info!(
                 path = %path.display(),
                 "found a Go autocert.DirCache account key; importing it"
             ),
-            GoAccountScan::Unusable { files, reason } => tracing::warn!(
+            GoAccountAction::RegisterNew { files, reason } => tracing::warn!(
                 files = %display_paths(files),
                 reason = %reason,
                 "existing Go autocert.DirCache account key is not usable; a new ACME account will be registered"
             ),
-            GoAccountScan::Absent => {}
+            GoAccountAction::None => {}
         }
         Self {
             native: DirCache::new(dir.clone()),
             dir,
             cert,
             account,
+        }
+    }
+
+    /// The explicit certificate/account migration decision for this cache.
+    ///
+    /// Tests and diagnostics use this instead of parsing log output; the
+    /// startup logs above are derived from the same decision.
+    #[must_use]
+    pub fn migration_report(&self) -> GoCacheMigrationReport {
+        GoCacheMigrationReport {
+            cert: self.cert.action(),
+            account: self.account.action(),
         }
     }
 
@@ -746,10 +857,12 @@ fn scan_go_cert(dir: &Path, domains: &[String]) -> GoCertScan {
     if files.is_empty() {
         GoCertScan::Absent
     } else {
-        GoCertScan::Unusable {
-            files,
-            reason: reasons.join("; "),
+        let mut reason = reasons.join("; ");
+        if !reason.is_empty() {
+            reason.push_str("; ");
         }
+        reason.push_str(GO_PER_HOST_REISSUE_REASON);
+        GoCertScan::Unusable { files, reason }
     }
 }
 
@@ -983,16 +1096,20 @@ pub fn acme_state(
     let cache_dir = data_dir.join(AUTOCERT_CACHE_DIR_NAME);
     create_private_dir(&cache_dir)?;
     let directory = acme_directory();
-    tracing::info!(
-        domains = %domains.join(","),
-        cache = %cache_dir.display(),
-        directory = %directory,
-        "ACME certificate management enabled"
-    );
 
     // The same directory holds native rustls-acme entries and, for
     // interoperability with PocketBase, Go `autocert.DirCache` entries.
+    let cache_display = cache_dir.display().to_string();
     let cache = GoCompatibleDirCache::new(cache_dir, domains);
+    let migration = cache.migration_report();
+    tracing::info!(
+        domains = %domains.join(","),
+        cache = %cache_display,
+        directory = %directory,
+        reuses_go_cache = migration.reuses_existing_material(),
+        reissues_certificate = migration.reissues_certificate(),
+        "ACME certificate management enabled"
+    );
     let state = AcmeConfig::new(domains)
         .directory(&directory)
         .cache(cache)
@@ -1519,6 +1636,10 @@ mod tests {
         let cache = GoCompatibleDirCache::new(dir.clone(), &domains);
         assert!(!cache.has_importable_certificate());
         assert!(!cache.has_importable_account());
+        let before = cache.migration_report();
+        assert_eq!(before.cert, GoCertAction::None);
+        assert_eq!(before.account, GoAccountAction::None);
+        assert!(!before.reissues_certificate());
         runtime
             .block_on(cache.store_cert(&domains, TEST_ACME_DIRECTORY, &material.native_pem))
             .unwrap();
@@ -1548,6 +1669,13 @@ mod tests {
         let imported = GoCompatibleDirCache::new(dir.clone(), &domains);
         assert!(imported.has_importable_certificate());
         assert!(imported.has_importable_account());
+        let report = imported.migration_report();
+        assert!(report.reuses_existing_material());
+        assert_eq!(report.cert, GoCertAction::Reuse(dir.join("example.test")));
+        assert_eq!(
+            report.account,
+            GoAccountAction::Reuse(dir.join(GO_ACCOUNT_KEY_FILE))
+        );
         let loaded = runtime
             .block_on(imported.load_cert(&domains, TEST_ACME_DIRECTORY))
             .unwrap()
@@ -1611,6 +1739,10 @@ mod tests {
                     reason.contains("does not cover"),
                     "unexpected reason: {reason}"
                 );
+                assert!(
+                    reason.contains(GO_PER_HOST_REISSUE_REASON),
+                    "the re-issuance reason must be explicit: {reason}"
+                );
             }
             other => panic!("expected an unusable Go cache, got {other:?}"),
         }
@@ -1622,6 +1754,80 @@ mod tests {
             "an incomplete Go cache must not be served for every host"
         );
         let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn per_host_go_cache_is_explicitly_reissued_and_becomes_compatible() {
+        // The normal PocketBase cache layout: autocert writes one file per SNI
+        // host, each containing that host's single-host certificate and key.
+        let dir = tmpdir("acme-go-per-host");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let domains = vec!["example.test".to_owned(), "www.example.test".to_owned()];
+        let bare = synthetic_material(&["example.test"]);
+        let www = synthetic_material(&["www.example.test"]);
+        fs::write(dir.join("example.test"), &bare.native_pem).unwrap();
+        fs::write(dir.join("www.example.test"), &www.native_pem).unwrap();
+        // PocketBase's account key is host-independent and still importable.
+        fs::write(
+            dir.join(GO_ACCOUNT_KEY_FILE),
+            encode_pem("PRIVATE KEY", &bare.key_pkcs8),
+        )
+        .unwrap();
+
+        let runtime = runtime();
+        let cache = GoCompatibleDirCache::new(dir.clone(), &domains);
+        let report = cache.migration_report();
+        assert!(
+            report.reissues_certificate(),
+            "per-host PocketBase certificates cannot be merged into one multi-host entry"
+        );
+        assert!(!report.reuses_existing_material());
+        match &report.cert {
+            GoCertAction::Reissue { files, reason } => {
+                assert_eq!(files.len(), 2, "both per-host files must be reported");
+                assert!(
+                    reason.contains("does not cover"),
+                    "each single-host certificate must be described: {reason}"
+                );
+                assert!(
+                    reason.contains(GO_PER_HOST_REISSUE_REASON),
+                    "the explicit re-issuance reason must be reported: {reason}"
+                );
+            }
+            other => panic!("expected an explicit re-issue decision, got {other:?}"),
+        }
+        assert_eq!(
+            report.account,
+            GoAccountAction::Reuse(dir.join(GO_ACCOUNT_KEY_FILE)),
+            "the host-independent account key must still be imported"
+        );
+        assert!(
+            runtime
+                .block_on(cache.load_cert(&domains, TEST_ACME_DIRECTORY))
+                .unwrap()
+                .is_none(),
+            "the per-host entries must not be served as the multi-host certificate"
+        );
+
+        // The explicit re-issuance closes the loop: after storing the new
+        // multi-host certificate the cache is readable in both formats again,
+        // and a restart decides to reuse it instead of re-issuing.
+        let issued = synthetic_material(&["example.test", "www.example.test"]);
+        runtime
+            .block_on(cache.store_cert(&domains, TEST_ACME_DIRECTORY, &issued.native_pem))
+            .unwrap();
+        remove_native_cache_entries(&dir);
+        let restarted = GoCompatibleDirCache::new(dir.clone(), &domains);
+        let report = restarted.migration_report();
+        assert!(report.reuses_existing_material());
+        assert!(!report.reissues_certificate());
+        assert_eq!(report.cert, GoCertAction::Reuse(dir.join("example.test")));
+        for domain in &domains {
+            // Every Go-format file now holds the same multi-host certificate.
+            assert_eq!(fs::read(dir.join(domain)).unwrap(), issued.native_pem);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

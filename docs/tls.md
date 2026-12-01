@@ -73,14 +73,23 @@ Ferrobase produced. On startup it also reads Go-format entries:
 Go's `autocert` obtains one certificate per SNI host, so a PocketBase cache
 normally contains separate `<domain>` and `www.<domain>` certificates. Two
 single-host certificates with different keys cannot be merged into the one
-multi-host certificate Ferrobase orders. In that case startup logs a warning
-naming the files and the reason, imports the account key, and requests one new
-certificate; it never silently ignores the existing cache. After that one
-issuance the cache is compatible in both directions, including Ferrobase →
-PocketBase → Ferrobase switches (the mirror is re-imported). If PocketBase
-renews afterwards it writes per-host files again, so the next Ferrobase start
-may request one new certificate; the running server keeps serving its native
-certificate until the renewal window.
+multi-host certificate Ferrobase orders (`rustls` has one `CertifiedKey` per
+entry, Go has one key per file), so merging is impossible by construction. The
+decision is made explicit rather than implicit:
+
+- `GoCompatibleDirCache::migration_report()` returns a
+  `GoCacheMigrationReport` with `GoCertAction` (`None`, `Reuse(path)` or
+  `Reissue { files, reason }`) and `GoAccountAction` (`None`, `Reuse(path)` or
+  `RegisterNew { files, reason }`). Startup logs are derived from the same
+  decision, and a re-issue is logged with `reissue = true`.
+- A per-host cache therefore imports the host-independent account key
+  (`acme_account+key`) and orders exactly one new multi-host certificate. The
+  reason includes `GO_PER_HOST_REISSUE_REASON`; nothing is silently ignored.
+  After that one issuance the cache is compatible in both directions,
+  including Ferrobase → PocketBase → Ferrobase switches (the mirror is
+  re-imported). If PocketBase renews afterwards it writes per-host files again,
+  so the next Ferrobase start may request one new certificate; the running
+  server keeps serving its native certificate until the renewal window.
 
 Go creates `.autocert_cache` lazily on the first successful put; Ferrobase
 creates it on startup, which is harmless. Temporary files are written as
@@ -140,8 +149,12 @@ and is reported in the final implementation summary.
   redirect target, self-signed generation/reuse/permissions, rustls config,
   and the Go `autocert.DirCache` round trip: write a cache, delete the native
   entries, reload from the Go-format files (PKCS#8 and SEC1 key material) and
-  assert the certificate/account load without re-issuance, plus the explicit
-  rejection of a single-host Go certificate for a multi-host plan.
+  assert the certificate/account load without re-issuance. The per-host
+  fixture-directory test asserts the explicit re-issue decision (both files,
+  account key reused, `GO_PER_HOST_REISSUE_REASON` present), that the entries
+  are not served as the multi-host certificate, and that after the new
+  issuance a restart reports `GoCertAction::Reuse`. (The crate has no lib
+  target; `--bin ferrobase` is the equivalent of the task's `--lib`.)
 * `cargo test -p ferrobase-cli --test tls_serve_cli` — real binary + real TCP:
   TLS handshake with the generated cert, API request, certificate reuse across
   restarts, 0600 key/0700 dir, HTTP redirect quirks, challenge 404/403,
