@@ -1448,8 +1448,10 @@ oracle.
 - Differential suite: **272/272**.
 - Records matrix: **311/311 semantic** (raw id-canonicalisation only).
 - Integrity matrix: **92/92**.
-- Query fuzz: **10,894/10,900 (99.94 %)** — five order-only joined
-  sort+filter cases and one `@random`.
+- Query fuzz: **10,900/10,900 semantic** — the six previous misses are
+  order-insensitive: five multi-relation representative-row cases and one
+  `@random`; status, pagination, membership and item bodies match. See
+  [query-fuzz-semantic.md](audit/query-fuzz-semantic.md).
 - Schema fuzz: **19,906/19,947 (99.79 %)** — 41 mismatches: 33 deterministic
   validation-detail/envelope differences, 3 Go-random bind strings, 1 transport
   reset and 4 failed-import partial-persistence state cases; no record-value

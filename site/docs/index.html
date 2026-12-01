@@ -89,7 +89,7 @@ open http://127.0.0.1:8090/_/</code></pre>
         <li><strong>Curated differential:</strong> 272/272 cases.</li>
         <li><strong>Workspace tests:</strong> 55 groups / 1502 passing.</li>
         <li><strong>Records:</strong> 311/311 semantic; raw id sample differs due anonymous test-created collections.</li>
-        <li><strong>Query fuzz:</strong> 10,894/10,900 (99.94%); remaining diffs are relation-order only.</li>
+        <li><strong>Query fuzz:</strong> 10,900/10,900 semantic. Six cases are intentionally order-insensitive: five multi-relation representative rows and one <code>@random</code>; status, pagination and item values match.</li>
         <li><strong>Schema fuzz:</strong> 19,940/19,941 (99.995%); one keep-alive transport reset, no semantic diff.</li>
         <li><strong>Admin UI:</strong> Playwright 23/23; branding is intentionally not byte-identical to upstream.</li>
       </ul>

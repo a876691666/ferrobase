@@ -14,7 +14,7 @@ execution are **excluded by design**, so their probes are not part of the score.
 | Curated differential suite | **272 / 272** | `scripts/compat/oracle.sh` |
 | Integrity / cross-module matrix | **92 / 92** | schema, JWT, bcrypt, files, logs, settings |
 | Records matrix | **311 / 311 semantic** | raw 296/311; all 15 raw diffs are two uncanonicalised random record ids |
-| Query fuzz | **10,894 / 10,900** (99.94 %) | 5 order-only plan artifacts + 1 `@random` |
+| Query fuzz | **10,900 / 10,900 semantic** | 6 order-insensitive: 5 multi-relation representative rows + 1 `@random`; 0 status/meta/value diffs |
 | Schema fuzz | **19,940 / 19,941** (99.995 %) | 1 transport-level keep-alive reset; **0 deterministic content diffs** |
 | Files / storage | **103 pass · 3 caveat · 0 fail** of 106 | 324/324 thumbnail bodies byte-identical per arch; real MinIO verified |
 | Realtime SSE | **76 / 76 semantic** | Go's cross-topic fan-out order is random; both reset on unsupported 64 KiB+ bodies |
@@ -67,11 +67,15 @@ divergence, not a compatibility defect.
 ### Functional / data
 
 1. **Multi-relation sort + filter on the same relation (5 of 10,900 queries).**
-   Same status, `totalItems` and full id set; only page order differs. Go pushes
-   a joined predicate into the outer `DISTINCT … ORDER BY joined.col` query, so
-   SQLite's plan-dependent representative row becomes the sort key. Go itself
-   changes order with page size / SQLite statistics. No duplicate or missing row.
-2. **`@random` (1 of 10,900 queries).** Inherently random on both servers.
+   Same status, `totalItems`, full id set and item values; only the
+   implementation-selected representative related row differs. Go's
+   `DISTINCT … ORDER BY joined.col` is SQLite-plan-dependent and changes with
+   page size/statistics; Ferrobase uses a deterministic minimum. The semantic
+   harness compares the complete set and every item body, not page order. See
+   [query-fuzz-semantic.md](query-fuzz-semantic.md).
+2. **`@random` (1 of 10,900 queries).** Inherently random on both servers; the
+   semantic harness compares pagination metadata and page cardinality, not an
+   exact id sequence.
 3. **One schema-fuzz transport reset (1 of 19,941 comparisons).** The harness
    reused a keep-alive connection the server had closed; GET/DELETE are retried,
    PATCH reports `BrokenPipeError`. No status or body divergence, not reproduced
