@@ -6,7 +6,7 @@
 
 > **Historical ticket — current gates are higher.** The tables below record the
 > T15 point-in-time results (1,652/1,663 tests, 283/283 differential cases).
-> After the later parity wave the final merged tree is **1,786 workspace tests /
+> After the later parity wave the final merged tree is **1,790 workspace tests /
 > 537/537 differential cases**; see [`docs/PARITY_STATUS.md`](../../PARITY_STATUS.md)
 > and [`docs/release-readiness.md`](../../release-readiness.md). The DELETE
 > benchmark in this ticket predates W5/W5b and is superseded by

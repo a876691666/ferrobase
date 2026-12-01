@@ -32,7 +32,7 @@ Current verified headline:
 | Curated differential (exact) | 537 / 537 (0 failed, 0 xfail) |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 1,786 passing / 0 failed (3 ignored slow runs) |
+| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) |
 | Playwright | 23 / 23 |
 | Static site build | 40 HTML pages, links/anchors OK |
 

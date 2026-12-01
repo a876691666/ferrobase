@@ -4,7 +4,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-01 — final docs reconciliation: P0.2, W11/W14/W20 and P1 outcomes
 
-- **Final gates re-confirmed:** `cargo test --workspace` **1,786 passed / 0
+- **Final gates re-confirmed:** `cargo test --workspace` **1,790 passed / 0
   failed**; curated differential **537/537 exact, 0 failed, 0 tracked xfail**;
   `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets --
   -D warnings` clean; `npm run site:build` writes 40 HTML pages and the
@@ -30,9 +30,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   signs with `crypto/rand`. Docs explicitly do not claim full-token byte
   equality.
 - **W20:** binary signatures are hand-ported from `mimetype` v1.4.16 with no
-  `infer` content detection; the 6,240-case corpus has 0 mismatches and the 57
-  fixture payloads pass. A separate stream is closing 245 text-subtree
-  truncation cases; text MIME is not claimed fully exact until it lands.
+  `infer` content detection; the 6,242-case corpus has 0 mismatches and the 57
+  fixture payloads pass. The text corpus adds 3,148/3,148 exact cases
+  (9,390/9,390 total), including the OLE2 mutated-CDF regressions.
 - **P1 outcomes:** P1.1 is a deterministic superset (base-`id` pagination
   tiebreaker; Go's order is SQLite-plan-dependent), not exact Go page parity;
   P1.2 phantom-cache statuses now match Go; P1.3 SMTP text and P1.4 panic-stack

@@ -15,7 +15,7 @@ verdict and checklist: [release-readiness.md](../release-readiness.md).
 | Surface | Result | Notes |
 |---|---:|---|
 | Curated differential suite | **537 / 537** | `npm run compat:oracle` |
-| Workspace test suite | **1,786 / 0 failed** | `cargo test --workspace` (3 ignored slow runs) |
+| Workspace test suite | **1,790 / 0 failed** | `cargo test --workspace` (3 ignored slow runs) |
 | Integrity / cross-module matrix | **92 / 92** | schema, JWT, bcrypt, files, logs, settings |
 | Records matrix | **311 / 311 semantic** | raw 296/311; all 15 raw diffs are two uncanonicalised random record ids |
 | Query fuzz | **10,900 / 10,900 semantic** | 6 order-insensitive: 5 Go plan-dependent multi-relation representative rows (Ferrobase deterministic, base-`id` tiebreaker) + 1 `@random`; 0 status/meta/value diffs |
@@ -60,7 +60,7 @@ divergence, not a compatibility defect.
   token signature still differs in the ECDSA nonce because Go signs with
   `crypto/rand`; two Go runs differ too, and both signatures verify.
 - **W20 MIME.** Binary signatures are hand-ported from `mimetype` v1.4.16
-  instead of delegated to `infer`; the 6,240-case replay corpus has 0
+  instead of delegated to `infer`; the 6,242-case replay corpus has 0
   mismatches and the 57 fixture payloads pass. Text-subtree truncation is the
   remaining verification stream (below).
 - **P1.5 ZIP64 backup layout.** The Go 1.27 `archive/zip` writer is ported
@@ -155,10 +155,10 @@ divergence, not a compatibility defect.
    oracle. Runtime sidecar presence still depends on SQLite journal state
    (accepted; no logical data difference), and backups never include
    `-wal`/`-shm`.
-10. **Text MIME truncation — verification in progress.** Binary MIME signatures
-    replay 6,240/6,240 cases with 0 mismatches and no `infer` content detection;
-    a separate stream is closing 245 text-subtree truncation cases. Until that
-    lands, text MIME is **not** claimed fully exact (binary MIME is).
+10. **MIME content detection — exact corpus.** Binary signatures replay
+    6,242/6,242 cases and text signatures 3,148/3,148 (9,390/9,390 total) with 0
+    mismatches and no `infer` content detection; OLE2 mutated-CDF regressions
+    are covered.
 
 ### Operational
 
@@ -195,7 +195,7 @@ divergence, not a compatibility defect.
   the 5 order-only queries whose Go order is SQLite-plan-dependent (Ferrobase
   is a deterministic superset with exact pagination), 1 `@random`, SMTP text,
   panic-stack details and the Apple signature nonce. ZIP64 and the phantom-cache
-  statuses are now exact; text MIME truncation is still being verified. The
+  statuses are now exact; text MIME truncation and OLE2 mutated-CDF regressions are now exact (9,390/9,390). The
   admin UI is intentionally branded, as noted above.
 - **Release readiness: RC possible; GA blocked.** The four release archives and
   the local Docker smoke pass, and the security/restore evidence is complete,

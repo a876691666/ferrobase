@@ -8,7 +8,7 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass (1,786 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass (1,790 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) and the GitHub release artifact upload are also still unverified/manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
@@ -20,7 +20,7 @@ run.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — 1,786 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
 | 2 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **PASS** — 537/537 exact, 0 failed, 0 tracked xfail |
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
@@ -85,9 +85,7 @@ run.
   difference, and it avoids Go's delete/recreate race.
 - **P1.8 WAL side files:** post-backup checkpoint fixed; runtime sidecar presence
   follows SQLite journal state, and backups never include `-wal`/`-shm`.
-- **W20 text MIME:** binary signatures replay 6,240/6,240 with no `infer`
-  detection and 57 fixtures pass, but a separate stream is still closing 245
-  text-subtree truncation cases. Text MIME is not claimed fully exact yet.
+- **W20 MIME:** binary signatures replay 6,242/6,242 and text 3,148/3,148 (9,390/9,390 total), with 57 fixtures and no content `infer`; OLE2 mutated-CDF regressions are covered.
 - **Intentional boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
   no Go plugin ABI, no dynamic record proxy (W22/W23), no browser auto-open in
   the installer, no Windows service integration, no hosted demo/clustering.
