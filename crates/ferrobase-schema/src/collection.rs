@@ -482,6 +482,25 @@ impl Collection {
             .collect()
     }
 
+    /// Returns `true` when a **full** (non-partial) single-column unique index
+    /// covers `column`.
+    ///
+    /// A partial unique index only applies to rows matching its `WHERE`
+    /// predicate, so PocketBase's effective uniqueness is decided by SQLite
+    /// rather than by a pre-insert probe. The record layer uses this helper to
+    /// keep its app-level uniqueness probe for full indexes and to defer
+    /// partial indexes to the database constraint (whose failure is then
+    /// normalized like Go's `NormalizeUniqueIndexError`).
+    pub fn has_full_unique_index_for(&self, column: &str) -> bool {
+        self.indexes.iter().any(|raw| {
+            let index = IndexExpr::parse(raw);
+            index.unique
+                && index.where_clause.is_empty()
+                && index.columns.len() == 1
+                && index.columns[0].name.eq_ignore_ascii_case(column)
+        })
+    }
+
     /// Applies PocketBase's default system fields for the collection type.
     ///
     /// - `base`: `id`
@@ -2007,6 +2026,34 @@ mod tests {
         assert!(collection.unique_index_for("email").is_some());
         assert!(collection.unique_index_for("tokenKey").is_some());
         collection.validate().unwrap();
+    }
+
+    #[test]
+    fn full_unique_index_detection_ignores_partial_predicates() {
+        // PocketBase's built-in email index is partial (`WHERE email != ''`),
+        // while the tokenKey one is a full unique index.
+        let auth = Collection::new_auth("clients");
+        assert!(auth.has_full_unique_index_for("tokenKey"));
+        assert!(!auth.has_full_unique_index_for("email"));
+        assert!(!auth.has_full_unique_index_for("missing"));
+
+        let mut base = Collection::new_base("posts");
+        base.add_field(Field::text("slug"));
+        base.add_field(Field::text("name"));
+        base.indexes.push(
+            "CREATE UNIQUE INDEX `idx_posts_slug` ON `posts` (`slug`) WHERE `slug` != ''"
+                .to_owned(),
+        );
+        assert!(!base.has_full_unique_index_for("slug"));
+
+        base.indexes.push(
+            "CREATE UNIQUE INDEX `idx_posts_name` ON `posts` (`name` COLLATE NOCASE)".to_owned(),
+        );
+        assert!(base.has_full_unique_index_for("name"));
+
+        // Expression/collated columns are not plain single-column names.
+        assert!(!base.has_full_unique_index_for("lower(name)"));
+        assert!(!base.has_full_unique_index_for("missing"));
     }
 
     #[test]

@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-12-01T11:58:02Z",
+  "case": "batch.duplicate_empty_unique_value",
+  "description": "The app-level unique probe skips empty values, so SQLite's full unique index decides; Go normalizes that constraint failure into data.slug.validation_not_unique and Ferrobase must return the same envelope.",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
+  "oracle_label": "PocketBase v0.42.3",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/api/batch"
+  },
+  "response": {
+    "body_text": "{\"data\":{\"requests\":{\"1\":{\"code\":\"batch_request_failed\",\"message\":\"Batch request failed.\",\"response\":{\"data\":{\"slug\":{\"code\":\"validation_not_unique\",\"message\":\"Value must be unique.\"}},\"message\":\"Failed to create record.\",\"status\":400}}}},\"message\":\"Batch transaction failed.\",\"status\":400}",
+    "headers": {
+      "content-length": [
+        "290"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 400
+  },
+  "schema": 1
+}

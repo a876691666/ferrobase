@@ -140,13 +140,22 @@ Known deviations (none block normal BaaS/dashboard use):
 - **OAuth2** user-info mapping is generic; avatars are downloaded into mapped
   `file` fields (validated redirects, image-only); provider-specific edge fields
   remain partial. MFA uses v0.42.3's second-auth-method flow (no TOTP endpoint).
-- **Batch** accepts JSON and multipart (`@jsonPayload` plus uploads). Rules run
-  under `@request.context = "batch"` with the internal item method/payload;
-  urlencoded batch forms remain pending. Realtime after-success broadcasts (and
-  client-auth updates) are deferred until commit like Go's `txInfo.OnComplete`,
-  so a rolled-back batch emits no create/update/delete event. Go permits
-  duplicate unique values inside one batch (uncommitted rows are invisible to
-  its app-level check); Rust rejects and rolls back.
+- **Batch** accepts JSON, multipart (`@jsonPayload` plus uploads) and
+  `application/x-www-form-urlencoded` bodies. Go's urlencoded binding only
+  fills the batch form from the serialized `@jsonPayload` value (its struct
+  binder cannot populate `requests.N.*` fields); `ParseForm` merges the URL
+  query after the body values, so a query-string payload wins there, while a
+  multipart body payload wins over the query. Rules run under
+  `@request.context = "batch"` with the internal item method/payload; realtime
+  after-success broadcasts (and client-auth updates) are deferred until commit
+  like Go's `txInfo.OnComplete`, so a rolled-back batch emits no
+  create/update/delete event. Duplicate unique values follow Go's SQLite
+  semantics: a value covered by a full unique index is rejected at its item
+  index with `data.<field>.validation_not_unique` (empty values included, via
+  Go's `NormalizeUniqueIndexError` normalization), and a partial unique index
+  only rejects rows matching its `WHERE` predicate. The differential cases in
+  `tests/compat/cases/104_batch_form_and_unique.json` verify all of these
+  against the Go oracle.
 - **Backup restore** does not expose a cap setting for S3 downloads (20 GiB
   library default).
 - **Import** is transactional; imported view fields are regenerated.

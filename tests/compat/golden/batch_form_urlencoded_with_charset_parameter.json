@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-12-01T11:58:02Z",
+  "case": "batch.form_urlencoded_with_charset_parameter",
+  "description": "The same urlencoded batch is accepted when the content type carries a charset parameter (Go parses it with mime.ParseMediaType).",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
+  "oracle_label": "PocketBase v0.42.3",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+    },
+    "method": "POST",
+    "path": "/api/batch"
+  },
+  "response": {
+    "body_text": "[{\"body\":{\"collectionId\":\"pbc_2845926469\",\"collectionName\":\"compat_batch_form\",\"id\":\"nx14bcakfs3rcin\",\"slug\":\"charset\",\"title\":\"charset\"},\"status\":200}]",
+    "headers": {
+      "content-length": [
+        "152"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

@@ -859,7 +859,12 @@ async fn create(
         Err(error) => {
             tracing::warn!(%error, "create record failed");
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            ApiError::bad_request("Failed to create record.").into_response()
+            let unique_errors = normalize_unique_constraint_error(&error, &collection);
+            if unique_errors.is_empty() {
+                ApiError::bad_request("Failed to create record.").into_response()
+            } else {
+                validation_errors(unique_errors, "Failed to create record.").into_response()
+            }
         }
     }
 }
@@ -1147,7 +1152,12 @@ async fn update(
         Err(error) => {
             tracing::warn!(%error, "update record failed");
             cleanup_uploads(&app, &collection, &id, &saved_files).await;
-            ApiError::bad_request("Failed to update record.").into_response()
+            let unique_errors = normalize_unique_constraint_error(&error, &collection);
+            if unique_errors.is_empty() {
+                ApiError::bad_request("Failed to update record.").into_response()
+            } else {
+                validation_errors(unique_errors, "Failed to update record.").into_response()
+            }
         }
     }
 }
@@ -1295,7 +1305,12 @@ pub(crate) async fn create_record_internal(
         )),
         Err(error) => {
             tracing::warn!(%error, "internal record create failed");
-            Err(ApiError::bad_request("Failed to create record."))
+            let unique_errors = normalize_unique_constraint_error(&error, collection);
+            if unique_errors.is_empty() {
+                Err(ApiError::bad_request("Failed to create record."))
+            } else {
+                Err(validation_errors(unique_errors, "Failed to create record."))
+            }
         }
     }
 }
@@ -1584,7 +1599,12 @@ pub(crate) async fn update_record_internal(
         Ok(None) => Err(ApiError::not_found()),
         Err(error) => {
             tracing::warn!(%error, "internal record update failed");
-            Err(ApiError::bad_request("Failed to update record."))
+            let unique_errors = normalize_unique_constraint_error(&error, collection);
+            if unique_errors.is_empty() {
+                Err(ApiError::bad_request("Failed to update record."))
+            } else {
+                Err(validation_errors(unique_errors, "Failed to update record."))
+            }
         }
     }
 }
@@ -3100,7 +3120,16 @@ async fn validate_storage_constraints(
     data: &Map<String, Value>,
     exclude_id: Option<&str>,
 ) -> Vec<ferrobase_schema::ValidationError> {
-    let unique_fields = collection.unique_field_names();
+    let unique_fields: Vec<String> = collection
+        .unique_field_names()
+        .into_iter()
+        // PocketBase's uniqueness for a partial unique index applies only to
+        // rows matching the index `WHERE` predicate, so the app-level equality
+        // probe cannot decide it. Let SQLite answer (and normalize the
+        // constraint error like Go's `NormalizeUniqueIndexError`) instead of
+        // rejecting rows the index does not cover.
+        .filter(|field| collection.has_full_unique_index_for(field))
+        .collect();
     let mut relations: Vec<(String, String)> = Vec::new();
     for field in &collection.fields {
         if field.field_type != FieldType::Relation {
@@ -3202,6 +3231,44 @@ async fn validate_storage_constraints(
         })
         .await
         .unwrap_or_default()
+}
+
+/// Converts a SQLite unique-constraint failure into PocketBase's per-field
+/// `validation_not_unique` errors, mirroring Go's `NormalizeUniqueIndexError`.
+///
+/// Go lets the database enforce uniqueness (there is no app-level pre-check for
+/// unique values) and then rewrites a `UNIQUE constraint failed: table.field`
+/// error into `{"<field>": {"code": "validation_not_unique", ...}}`. Ferrobase
+/// keeps its pre-check for full unique indexes, but the database is still the
+/// authority for the cases the probe skips (empty values and partial indexes),
+/// so those failures are normalized the same way here.
+fn normalize_unique_constraint_error(
+    error: &ferrobase_db::Error,
+    collection: &Collection,
+) -> Vec<ferrobase_schema::ValidationError> {
+    let message = error.to_string().to_ascii_lowercase();
+    if !message.contains("unique constraint failed") {
+        return Vec::new();
+    }
+
+    // Go replaces the separating commas with spaces and pads the message so
+    // that `" <table>.<field> "` cannot match a longer table/field name.
+    let normalized = format!("{} ", message.trim().replace(',', " "));
+    collection
+        .fields
+        .iter()
+        .filter(|field| {
+            normalized.contains(&format!(
+                " {}.{} ",
+                collection.name.to_ascii_lowercase(),
+                field.name.to_ascii_lowercase()
+            ))
+        })
+        .map(|field| {
+            ferrobase_schema::ValidationError::new("validation_not_unique", "Value must be unique.")
+                .at(&field.name)
+        })
+        .collect()
 }
 
 /// Returns the stored `(field name, file name)` pairs of a record.

@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-12-01T11:58:02Z",
+  "case": "batch.partial_unique_allows_rows_outside_predicate",
+  "description": "A partial unique index (WHERE title != 'skip') does not cover two rows titled skip, so Go permits the duplicate slug inside one batch; the app-level probe must not reject it.",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
+  "oracle_label": "PocketBase v0.42.3",
+  "request": {
+    "headers": {
+      "Authorization": "Bearer ${su_token}",
+      "Content-Type": "application/json"
+    },
+    "method": "POST",
+    "path": "/api/batch"
+  },
+  "response": {
+    "body_text": "[{\"body\":{\"collectionId\":\"pbc_1168243942\",\"collectionName\":\"compat_batch_partial\",\"id\":\"0o5ti4ay7zzgfug\",\"slug\":\"same\",\"title\":\"skip\"},\"status\":200},{\"body\":{\"collectionId\":\"pbc_1168243942\",\"collectionName\":\"compat_batch_partial\",\"id\":\"giazxblhmgh3b93\",\"slug\":\"same\",\"title\":\"skip\"},\"status\":200}]",
+    "headers": {
+      "content-length": [
+        "297"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "cross-origin-opener-policy": [
+        "same-origin"
+      ],
+      "vary": [
+        "Origin"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "x-frame-options": [
+        "SAMEORIGIN"
+      ],
+      "x-xss-protection": [
+        "1; mode=block"
+      ]
+    },
+    "status": 200
+  },
+  "schema": 1
+}

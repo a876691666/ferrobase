@@ -20,7 +20,14 @@
 //!   the `@jsonPayload` field and file uploads use the
 //!   `requests.N.field` / `requests[N].field` key patterns
 //!   (`extractPrefixedFiles`), then each item is re-encoded as an internal
-//!   multipart request like `multipartDataFromInternalRequest`.
+//!   multipart request like `multipartDataFromInternalRequest`;
+//! - `application/x-www-form-urlencoded` — like Go's `BindBody`, the form is
+//!   parsed by `Request.ParseForm` and bound by `UnmarshalRequestData`. Go's
+//!   struct binder cannot fill a slice of structs from `requests.N.*` keys,
+//!   so the batch data has to travel as the serialized json `@jsonPayload`
+//!   value; a query-string `@jsonPayload` is merged after the body values
+//!   (Go's `ParseForm` order) and therefore wins. Files are not possible in
+//!   this encoding.
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
@@ -197,7 +204,23 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         // then rejected by the `Required` validation below.
         BatchForm::default()
     } else if content_type.starts_with("multipart/form-data") {
-        match read_multipart_batch(&parts.headers, bytes).await {
+        match read_multipart_batch(&parts.headers, parts.uri.query(), bytes).await {
+            Ok(form) => form,
+            Err(error) => return error,
+        }
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        // `ParseForm` only reads the body when its media type is exactly
+        // `application/x-www-form-urlencoded`; parameters are allowed but a
+        // different media type (e.g. `...urlencodedfoo`) still parses the URL
+        // query into the form.
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let parse_body = media_type == "application/x-www-form-urlencoded";
+        match read_urlencoded_batch(parts.uri.query(), &bytes, parse_body) {
             Ok(form) => form,
             Err(error) => return error,
         }
@@ -207,10 +230,7 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
             Err(_) => return read_body_error(),
         }
     } else {
-        // `application/x-www-form-urlencoded` and XML are accepted by Go's
-        // `BindBody`, but only JSON and multipart are supported here; other
-        // encodings fail like an unsupported content type
-        // (`ErrUnsupportedContentType`).
+        // XML and unknown encodings fail like Go's `ErrUnsupportedContentType`.
         return read_body_error();
     };
     let requests = match validate_requests(form, max_requests) {
@@ -290,7 +310,15 @@ fn read_body_error() -> Response {
 ///    `.url`, `.headers` and `.body` values overlay the corresponding item
 ///    when the payload already declared it (the documented PocketBase format
 ///    is to put all regular fields in `@jsonPayload`).
-async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<BatchForm, Response> {
+///
+/// `Request.ParseMultipartForm` first parses the URL query into the form and
+/// then appends the multipart values, so a query-string `@jsonPayload` is
+/// applied before the body payloads and loses to them.
+async fn read_multipart_batch(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    bytes: Bytes,
+) -> Result<BatchForm, Response> {
     let mut request = Request::new(Body::from(bytes));
     if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
         request
@@ -303,6 +331,13 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
         .map_err(|_| read_body_error())?;
 
     let mut payload: Option<BatchForm> = None;
+    for (key, value) in
+        parse_urlencoded(query.unwrap_or_default()).map_err(|()| read_body_error())?
+    {
+        if key == JSON_PAYLOAD_KEY {
+            payload = Some(serde_json::from_str(&value).map_err(|_| read_body_error())?);
+        }
+    }
     let mut uploads: BTreeMap<usize, Vec<BatchUpload>> = BTreeMap::new();
     let mut scalars: Vec<(usize, String, String)> = Vec::new();
 
@@ -377,6 +412,105 @@ async fn read_multipart_batch(headers: &HeaderMap, bytes: Bytes) -> Result<Batch
     }
 
     Ok(form)
+}
+
+/// Binds an `application/x-www-form-urlencoded` batch body like Go's
+/// `router.BindBody`:
+///
+/// - `Request.ParseForm` reads the body values first and then appends the URL
+///   query values, so a query-string `@jsonPayload` is applied last and wins;
+/// - `UnmarshalRequestData` cannot populate the `[]*core.InternalRequest`
+///   slice from `requests.N.*` fields, so the only usable batch submission is
+///   the serialized json `@jsonPayload` value;
+/// - malformed percent escapes or a `;` separator fail `url.ParseQuery` and
+///   therefore the whole binding.
+fn read_urlencoded_batch(
+    query: Option<&str>,
+    bytes: &[u8],
+    parse_body: bool,
+) -> Result<BatchForm, Response> {
+    let mut form = BatchForm::default();
+
+    if parse_body {
+        let body = std::str::from_utf8(bytes).map_err(|_| read_body_error())?;
+        for (key, value) in parse_urlencoded(body).map_err(|()| read_body_error())? {
+            if key == JSON_PAYLOAD_KEY {
+                // Each payload value is unmarshaled into the whole Go form, so
+                // the last one wins for the fields it provides.
+                form = serde_json::from_str(&value).map_err(|_| read_body_error())?;
+            }
+        }
+    }
+
+    for (key, value) in
+        parse_urlencoded(query.unwrap_or_default()).map_err(|()| read_body_error())?
+    {
+        if key == JSON_PAYLOAD_KEY {
+            form = serde_json::from_str(&value).map_err(|_| read_body_error())?;
+        }
+    }
+
+    Ok(form)
+}
+
+/// `net/url.ParseQuery`: splits on `&`, rejects `;` separators and malformed
+/// percent escapes, and decodes `+` to a space in both keys and values.
+fn parse_urlencoded(raw: &str) -> Result<Vec<(String, String)>, ()> {
+    // Go 1.27 caps the number of parameters (`urlmaxqueryparams`).
+    if raw.split('&').count() > 10_000 {
+        return Err(());
+    }
+
+    let mut values = Vec::new();
+    for piece in raw.split('&') {
+        if piece.is_empty() {
+            continue;
+        }
+        if piece.contains(';') {
+            return Err(());
+        }
+        let (key, value) = piece.split_once('=').unwrap_or((piece, ""));
+        values.push((
+            decode_query_component(key).ok_or(())?,
+            decode_query_component(value).ok_or(())?,
+        ));
+    }
+    Ok(values)
+}
+
+/// `net/url.QueryUnescape`: percent-decodes the bytes and maps `+` to a space.
+fn decode_query_component(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let high = hex_value(*bytes.get(index + 1)?)?;
+                let low = hex_value(*bytes.get(index + 2)?)?;
+                decoded.push(high << 4 | low);
+                index += 3;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Splits Go's batch part prefixes: `requests.N.field` and `requests[N].field`.
@@ -931,6 +1065,27 @@ mod tests {
             .expect("save file collection");
     }
 
+    /// A collection with a Go-style single-column unique index.
+    ///
+    /// `partial` adds a `WHERE title != 'skip'` predicate to exercise SQLite's
+    /// predicate-scoped uniqueness instead of a full-table constraint.
+    async fn create_unique_collection(app: &App, name: &str, partial: bool) {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title").with_required(true));
+        collection.add_field(Field::text("slug"));
+        let index = if partial {
+            format!(
+                "CREATE UNIQUE INDEX `idx_{name}_slug` ON `{name}` (`slug`) WHERE `title` != 'skip'"
+            )
+        } else {
+            format!("CREATE UNIQUE INDEX `idx_{name}_slug` ON `{name}` (`slug`)")
+        };
+        collection.indexes.push(index);
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save unique collection");
+    }
+
     /// A collection with a non-empty `createRule` (batch items go through the
     /// regular record create handler, so the rule is enforced there).
     async fn create_gated_collection(app: &App, name: &str) {
@@ -978,6 +1133,8 @@ mod tests {
         create_file_collection(&app, "batch_files", true).await;
         create_gated_collection(&app, "batch_gated").await;
         create_context_collection(&app, "batch_context").await;
+        create_unique_collection(&app, "batch_unique", false).await;
+        create_unique_collection(&app, "batch_unique_partial", true).await;
 
         let mut settings = (*app.settings()).clone();
         settings.batch.enabled = true;
@@ -1150,6 +1307,92 @@ mod tests {
             .oneshot(builder.body(Body::from(body)).unwrap())
             .await
             .expect("batch multipart request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    /// Sends a raw batch body with an explicit content type and URI.
+    async fn send_raw_batch(
+        server: &TestServer,
+        uri: &str,
+        content_type: &str,
+        body: String,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, token);
+        }
+        let response = server
+            .router
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .expect("raw batch request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    /// Percent-encodes `pairs` as `application/x-www-form-urlencoded`.
+    fn urlencoded_body(pairs: &[(&str, &str)]) -> String {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in pairs {
+            serializer.append_pair(key, value);
+        }
+        serializer.finish()
+    }
+
+    async fn post_urlencoded_batch(
+        server: &TestServer,
+        uri: &str,
+        pairs: &[(&str, &str)],
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        send_raw_batch(
+            server,
+            uri,
+            "application/x-www-form-urlencoded",
+            urlencoded_body(pairs),
+            token,
+        )
+        .await
+    }
+
+    /// Direct record create (outside `/api/batch`) for parity assertions.
+    async fn post_record(
+        server: &TestServer,
+        collection: &str,
+        body: Value,
+        token: &str,
+    ) -> (StatusCode, Value) {
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("/api/collections/{collection}/records"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, token)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("record");
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value = if bytes.is_empty() {
@@ -2306,6 +2549,384 @@ mod tests {
         assert!(
             !storage.exists(),
             "a committed batch must delete cascade-deleted storage files"
+        );
+    }
+
+    fn slug_create(collection: &str, title: &str, slug: Option<&str>) -> Value {
+        let mut body = json!({"title": title});
+        if let Some(slug) = slug {
+            body["slug"] = json!(slug);
+        }
+        json!({
+            "method": "POST",
+            "url": format!("/api/collections/{collection}/records"),
+            "body": body,
+        })
+    }
+
+    #[tokio::test]
+    async fn urlencoded_json_payload_creates_records() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+        let payload = json!({
+            "requests": [
+                slug_create("batch_unique", "form1", Some("form1")),
+                slug_create("batch_unique", "form2", Some("form2")),
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_urlencoded_batch(
+            &server,
+            "/api/batch",
+            &[("@jsonPayload", payload.as_str())],
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let results = body.as_array().expect("array");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["body"]["title"], "form1");
+        assert_eq!(results[1]["body"]["title"], "form2");
+        assert_eq!(
+            count_records(&server.app, "batch_unique", Some("form1")).await,
+            1
+        );
+        assert_eq!(
+            count_records(&server.app, "batch_unique", Some("form2")).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn urlencoded_plain_item_keys_are_ignored_like_go() {
+        let server = test_server().await;
+
+        // Go's struct binder cannot fill the `[]*InternalRequest` slice from
+        // `requests.N.*` fields, so the batch form stays empty.
+        let (status, body) = post_urlencoded_batch(
+            &server,
+            "/api/batch",
+            &[
+                ("requests.0.method", "POST"),
+                ("requests.0.url", "/api/collections/batch_unique/records"),
+                ("requests.0.body", "{\"title\":\"plain\"}"),
+            ],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid batch request data.");
+        assert_eq!(body["data"]["requests"]["code"], "validation_required");
+        assert_eq!(body["data"]["requests"]["message"], "Cannot be blank.");
+        assert_eq!(count_records(&server.app, "batch_unique", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn urlencoded_malformed_payload_is_a_read_error() {
+        let server = test_server().await;
+
+        let (status, body) = post_urlencoded_batch(
+            &server,
+            "/api/batch",
+            &[("@jsonPayload", "{\"requests\": [}")],
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Failed to read the submitted batch data.");
+        assert_eq!(body["data"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn urlencoded_malformed_escape_is_a_read_error() {
+        let server = test_server().await;
+
+        let (status, body) = send_raw_batch(
+            &server,
+            "/api/batch",
+            "application/x-www-form-urlencoded",
+            "@jsonPayload=%zz".to_owned(),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Failed to read the submitted batch data.");
+
+        // Go's `url.ParseQuery` also rejects a `;` separator.
+        let (status, _) = send_raw_batch(
+            &server,
+            "/api/batch",
+            "application/x-www-form-urlencoded",
+            "a=1;b=2".to_owned(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn urlencoded_query_payload_wins_over_the_body() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+        let body_payload = json!({
+            "requests": [create_request("batch_unique", "body-payload")]
+        })
+        .to_string();
+        let query_payload = json!({
+            "requests": [create_request("batch_unique", "query-payload")]
+        })
+        .to_string();
+        let query = urlencoded_body(&[("@jsonPayload", query_payload.as_str())]);
+
+        let (status, body) = post_urlencoded_batch(
+            &server,
+            &format!("/api/batch?{query}"),
+            &[("@jsonPayload", body_payload.as_str())],
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // `Request.ParseForm` appends the query values after the body values
+        // and the binder applies every `@jsonPayload` in order, so the query
+        // payload is the effective one.
+        assert_eq!(body[0]["body"]["title"], "query-payload");
+        assert_eq!(
+            count_records(&server.app, "batch_unique", Some("body-payload")).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn urlencoded_max_requests_is_enforced() {
+        let server = test_server().await;
+        set_batch_settings(&server, |batch| batch.max_requests = 2).await;
+        let token = superuser_token(&server.app).await;
+        let payload = json!({
+            "requests": [
+                create_request("batch_unique", "a"),
+                create_request("batch_unique", "b"),
+                create_request("batch_unique", "c"),
+            ]
+        })
+        .to_string();
+
+        let (status, body) = post_urlencoded_batch(
+            &server,
+            "/api/batch",
+            &[("@jsonPayload", payload.as_str())],
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Invalid batch request data.");
+        assert_eq!(
+            body["data"]["requests"]["code"],
+            "validation_length_too_long"
+        );
+        assert_eq!(
+            body["data"]["requests"]["message"],
+            "The length must be no more than 2."
+        );
+        assert_eq!(count_records(&server.app, "batch_unique", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn multipart_body_payload_wins_over_the_query() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+        let boundary = "batch-query-payload";
+        let body_payload = json!({
+            "requests": [create_request("batch_unique", "body-payload")]
+        })
+        .to_string();
+        let query_payload = json!({
+            "requests": [create_request("batch_unique", "query-payload")]
+        })
+        .to_string();
+        let query = urlencoded_body(&[("@jsonPayload", query_payload.as_str())]);
+        let body = multipart_body(boundary, &[("@jsonPayload", &body_payload)], &[]);
+
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("/api/batch?{query}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header(header::AUTHORIZATION, token)
+            .body(Body::from(body))
+            .unwrap();
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("multipart query request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).expect("json body");
+
+        assert_eq!(status, StatusCode::OK, "{value}");
+        // `ParseMultipartForm` appends the multipart values after the query
+        // values, so the body payload wins here (unlike urlencoded).
+        assert_eq!(value[0]["body"]["title"], "body-payload");
+    }
+
+    #[tokio::test]
+    async fn duplicate_unique_values_in_a_batch_match_go() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    slug_create("batch_unique", "dup-one", Some("dup")),
+                    slug_create("batch_unique", "dup-two", Some("dup")),
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Batch transaction failed.");
+        let response = &body["data"]["requests"]["1"]["response"];
+        assert_eq!(response["message"], "Failed to create record.");
+        assert_eq!(response["data"]["slug"]["code"], "validation_not_unique");
+        assert_eq!(response["data"]["slug"]["message"], "Value must be unique.");
+        assert_eq!(count_records(&server.app, "batch_unique", None).await, 0);
+
+        // Normal (non-batch) creates keep the identical envelope.
+        let (status, _) = post_record(
+            &server,
+            "batch_unique",
+            json!({"title": "direct-one", "slug": "direct"}),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = post_record(
+            &server,
+            "batch_unique",
+            json!({"title": "direct-two", "slug": "direct"}),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], "Failed to create record.");
+        assert_eq!(body["data"]["slug"]["code"], "validation_not_unique");
+    }
+
+    #[tokio::test]
+    async fn duplicate_empty_unique_values_match_go() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+
+        // The app-level probe skips empty values (Go's `validation.Required`
+        // equivalent), so the database unique index decides. Go normalizes the
+        // constraint failure into the same per-field validation error; the
+        // batch must surface it instead of the generic data-less envelope.
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    slug_create("batch_unique", "empty-one", None),
+                    slug_create("batch_unique", "empty-two", None),
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let response = &body["data"]["requests"]["1"]["response"];
+        assert_eq!(response["data"]["slug"]["code"], "validation_not_unique");
+        assert_eq!(response["data"]["slug"]["message"], "Value must be unique.");
+        assert_eq!(count_records(&server.app, "batch_unique", None).await, 0);
+
+        let (status, _) = post_record(
+            &server,
+            "batch_unique",
+            json!({"title": "direct-empty-one"}),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = post_record(
+            &server,
+            "batch_unique",
+            json!({"title": "direct-empty-two"}),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["data"]["slug"]["code"], "validation_not_unique");
+    }
+
+    #[tokio::test]
+    async fn partial_unique_index_allows_rows_outside_its_predicate() {
+        let server = test_server().await;
+        let token = superuser_token(&server.app).await;
+
+        // The index is `WHERE title != 'skip'`, so two 'skip' rows with the
+        // same slug are not covered by it. Go permits them; the old app-level
+        // probe rejected them because it ignored the index predicate.
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    slug_create("batch_unique_partial", "skip", Some("same")),
+                    slug_create("batch_unique_partial", "skip", Some("same")),
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            count_records(&server.app, "batch_unique_partial", None).await,
+            2
+        );
+
+        let (status, _) = post_record(
+            &server,
+            "batch_unique_partial",
+            json!({"title": "skip", "slug": "same"}),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Rows inside the predicate still conflict, with the normalized Go
+        // envelope.
+        let (status, body) = post_batch(
+            &server,
+            json!({
+                "requests": [
+                    slug_create("batch_unique_partial", "keep", Some("kept")),
+                    slug_create("batch_unique_partial", "keep", Some("kept")),
+                ]
+            }),
+            Some(&token),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let response = &body["data"]["requests"]["1"]["response"];
+        assert_eq!(response["data"]["slug"]["code"], "validation_not_unique");
+        assert_eq!(response["message"], "Failed to create record.");
+        assert_eq!(
+            count_records(&server.app, "batch_unique_partial", None).await,
+            3
         );
     }
 }

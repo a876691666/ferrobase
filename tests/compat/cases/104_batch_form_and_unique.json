@@ -1,0 +1,422 @@
+{
+  "schema": 1,
+  "description": "W6 batch encodings and duplicate-unique semantics. Fixtures create three collections: compat_batch_form (plain), compat_batch_unique (full single-column unique index on slug) and compat_batch_partial (unique index WHERE title != 'skip'), then enable batch with maxRequests=2. Cases cover application/x-www-form-urlencoded batch bodies (Go binds the batch form only through @jsonPayload; plain requests.N.* keys are ignored; the URL query is parsed by ParseForm and overrides the body payload) plus Go duplicate-unique behavior: a duplicate value in a full unique index is rejected at its item index with validation_not_unique (empty values included), a partial unique index permits duplicate values for rows outside its predicate, and direct creates keep the same envelopes.",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_batch_form",
+      "method": "DELETE",
+      "path": "/api/collections/compat_batch_form",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_batch_unique",
+      "method": "DELETE",
+      "path": "/api/collections/compat_batch_unique",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_batch_partial",
+      "method": "DELETE",
+      "path": "/api/collections/compat_batch_partial",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_batch_form",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_batch_form",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "slug",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_compat_batch_unique",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_batch_unique",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "slug",
+            "type": "text"
+          }
+        ],
+        "indexes": [
+          "CREATE UNIQUE INDEX `idx_compat_batch_unique_slug` ON `compat_batch_unique` (`slug`)"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "create_compat_batch_partial",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_batch_partial",
+        "type": "base",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "slug",
+            "type": "text"
+          }
+        ],
+        "indexes": [
+          "CREATE UNIQUE INDEX `idx_compat_batch_partial_slug` ON `compat_batch_partial` (`slug`) WHERE `title` != 'skip'"
+        ]
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "enable_batch",
+      "method": "PATCH",
+      "path": "/api/settings",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "batch": {
+          "enabled": true,
+          "maxRequests": 2,
+          "timeout": 3
+        }
+      },
+      "expect_status": 200
+    },
+    {
+      "name": "seed_direct_unique",
+      "method": "POST",
+      "path": "/api/collections/compat_batch_unique/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "title": "direct",
+        "slug": "direct"
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "batch.form_urlencoded_payload_creates",
+      "description": "application/x-www-form-urlencoded batch: the batch data travels as serialized json under @jsonPayload (Go's struct binder cannot fill the requests slice from requests.N.* fields). Two creates commit in order.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22form1%22%2C%22slug%22%3A%22form1%22%7D%7D%2C%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22form2%22%2C%22slug%22%3A%22form2%22%7D%7D%5D%7D",
+      "expected_status": 200,
+      "golden": "batch_form_urlencoded_payload_creates.json"
+    },
+    {
+      "name": "batch.form_urlencoded_with_charset_parameter",
+      "description": "The same urlencoded batch is accepted when the content type carries a charset parameter (Go parses it with mime.ParseMediaType).",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+      },
+      "body": "%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22charset%22%2C%22slug%22%3A%22charset%22%7D%7D%5D%7D",
+      "expected_status": 200,
+      "golden": "batch_form_urlencoded_with_charset_parameter.json"
+    },
+    {
+      "name": "batch.form_urlencoded_plain_item_keys_ignored",
+      "description": "Plain requests.N.* urlencoded keys do not populate the Go batch form, so the request is rejected with the required-requests validation envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "requests.0.method=POST&requests.0.url=%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords&requests.0.body=%7B%22title%22%3A%22plain%22%7D",
+      "expected_status": 400,
+      "golden": "batch_form_urlencoded_plain_item_keys_ignored.json"
+    },
+    {
+      "name": "batch.form_urlencoded_invalid_payload",
+      "description": "A malformed serialized @jsonPayload fails the urlencoded body binding with Go's read-error envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "@jsonPayload=%7B%22requests%22%3A%5B%7D",
+      "expected_status": 400,
+      "golden": "batch_form_urlencoded_invalid_payload.json"
+    },
+    {
+      "name": "batch.form_urlencoded_max_requests",
+      "description": "Three urlencoded requests exceed maxRequests=2 and return validation_length_too_long under data.requests.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22a%22%2C%22slug%22%3A%22a%22%7D%7D%2C%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22b%22%2C%22slug%22%3A%22b%22%7D%7D%2C%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22c%22%2C%22slug%22%3A%22c%22%7D%7D%5D%7D",
+      "expected_status": 400,
+      "golden": "batch_form_urlencoded_max_requests.json"
+    },
+    {
+      "name": "batch.form_urlencoded_query_payload",
+      "description": "Request.ParseForm merges the URL query into the urlencoded form, so a query-string @jsonPayload is honored even when the body only carries an unrelated field.",
+      "method": "POST",
+      "path": "/api/batch?%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22query-only%22%2C%22slug%22%3A%22query-only%22%7D%7D%5D%7D",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "x=1",
+      "expected_status": 200,
+      "golden": "batch_form_urlencoded_query_payload.json"
+    },
+    {
+      "name": "batch.form_urlencoded_query_overrides_body",
+      "description": "When both the body and the URL query carry @jsonPayload, Go appends the query values after the body values and applies each payload in order, so the query payload wins.",
+      "method": "POST",
+      "path": "/api/batch?%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22query-wins%22%2C%22slug%22%3A%22query-wins%22%7D%7D%5D%7D",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "%40jsonPayload=%7B%22requests%22%3A%5B%7B%22method%22%3A%22POST%22%2C%22url%22%3A%22%2Fapi%2Fcollections%2Fcompat_batch_form%2Frecords%22%2C%22body%22%3A%7B%22title%22%3A%22body-loses%22%2C%22slug%22%3A%22body-loses%22%7D%7D%5D%7D",
+      "expected_status": 200,
+      "golden": "batch_form_urlencoded_query_overrides_body.json"
+    },
+    {
+      "name": "batch.duplicate_unique_rejected_like_go",
+      "description": "Two creates with the same value in a full unique index: Go's SQLite constraint (normalized by NormalizeUniqueIndexError) rejects item 1 with validation_not_unique and the batch rolls back.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_unique/records",
+            "body": {
+              "title": "dup-one",
+              "slug": "dup"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_unique/records",
+            "body": {
+              "title": "dup-two",
+              "slug": "dup"
+            }
+          }
+        ]
+      },
+      "expected_status": 400,
+      "golden": "batch_duplicate_unique_rejected_like_go.json"
+    },
+    {
+      "name": "batch.duplicate_unique_rollback_verified",
+      "description": "The rejected duplicate batch committed nothing (only the fixture direct record remains).",
+      "method": "GET",
+      "path": "/api/collections/compat_batch_unique/records?perPage=1&sort=slug",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200,
+      "golden": "batch_duplicate_unique_rollback_verified.json"
+    },
+    {
+      "name": "batch.duplicate_empty_unique_value",
+      "description": "The app-level unique probe skips empty values, so SQLite's full unique index decides; Go normalizes that constraint failure into data.slug.validation_not_unique and Ferrobase must return the same envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_unique/records",
+            "body": {
+              "title": "empty-one"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_unique/records",
+            "body": {
+              "title": "empty-two"
+            }
+          }
+        ]
+      },
+      "expected_status": 400,
+      "golden": "batch_duplicate_empty_unique_value.json"
+    },
+    {
+      "name": "batch.direct_duplicate_unique_still_rejected",
+      "description": "A non-batch create with the fixture unique slug keeps Go's validation_not_unique envelope (normal create behavior preserved).",
+      "method": "POST",
+      "path": "/api/collections/compat_batch_unique/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "title": "direct-two",
+        "slug": "direct"
+      },
+      "expected_status": 400,
+      "golden": "batch_direct_duplicate_unique_still_rejected.json"
+    },
+    {
+      "name": "batch.partial_unique_allows_rows_outside_predicate",
+      "description": "A partial unique index (WHERE title != 'skip') does not cover two rows titled skip, so Go permits the duplicate slug inside one batch; the app-level probe must not reject it.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_partial/records",
+            "body": {
+              "title": "skip",
+              "slug": "same"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_partial/records",
+            "body": {
+              "title": "skip",
+              "slug": "same"
+            }
+          }
+        ]
+      },
+      "expected_status": 200,
+      "golden": "batch_partial_unique_allows_rows_outside_predicate.json"
+    },
+    {
+      "name": "batch.partial_unique_skipped_rows_verified",
+      "description": "Both uncovered rows committed.",
+      "method": "GET",
+      "path": "/api/collections/compat_batch_partial/records?perPage=1&sort=slug",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expected_status": 200,
+      "golden": "batch_partial_unique_skipped_rows_verified.json"
+    },
+    {
+      "name": "batch.partial_unique_rejects_covered_rows",
+      "description": "Rows matching the partial index predicate are still unique: the second create is rejected at item 1 with the normalized validation_not_unique envelope.",
+      "method": "POST",
+      "path": "/api/batch",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "requests": [
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_partial/records",
+            "body": {
+              "title": "keep",
+              "slug": "kept"
+            }
+          },
+          {
+            "method": "POST",
+            "url": "/api/collections/compat_batch_partial/records",
+            "body": {
+              "title": "keep",
+              "slug": "kept"
+            }
+          }
+        ]
+      },
+      "expected_status": 400,
+      "golden": "batch_partial_unique_rejects_covered_rows.json"
+    }
+  ]
+}
