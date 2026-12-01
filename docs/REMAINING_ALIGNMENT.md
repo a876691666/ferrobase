@@ -280,7 +280,7 @@ staged-upload commit reported **2,045 / 0 / 9**, and the staged-upload commit
 `6e6c39c` reported **2,047 / 0 / 9**. These are evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`c0feb5f` (P0.2); that tree predates `ace4964`, so a rebuild is pending. The
+`58ff5f6` (P0.2; four-target verify after TLS `OnServe`). The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).

@@ -29,14 +29,26 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (status and P4) and the website `rust-routing` / `rust-overview` pages.
   `prepare_with_listener` is described as preparation, not TLS termination, and
   plugin ABI/CLI registry claims are unchanged.
-- **P0.2 archives:** the four-target verification in `/tmp/fb-release-r5` was
-  built at `c0feb5f`, which predates this commit (archive mtimes are older than
-  `ace4964`); a rebuild/verify after `ace4964` is **pending** and not claimed.
+- **P0.2 archives:** the four targets were rebuilt after this landing at
+  `58ff5f6` in `/tmp/fb-release-r5c` and verified **4/4 PASS** (checksum,
+  members, payload, extracted `--version`): `x86_64-unknown-linux-gnu`
+  `89abf7c2…`, `aarch64-unknown-linux-gnu` `187d6742…`,
+  `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin` `06dbc8e1…`.
 - **Remaining (unchanged otherwise):** plugin `RouteSpec`/`on_serve` ABI, CLI
   registry, hook priority ordering, `html/template` autoescaping, generic
   arbitrary-table model hooks, plugin-ABI record re-export/transaction,
   P0.3/P0.4. TLS `OnServe` is no longer on the remaining list; a
   caller-supplied TLS configuration (mTLS/custom certificate sources) still is.
+
+## 2026-12-02 — P0.2 re-verified after TLS OnServe
+
+- Rebuilt all four targets from `58ff5f6` after the TLS/HTTPS `OnServe`
+  landing and verified them with
+  `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5c`:
+  **4/4 PASS** (checksum, exact members, payload, extracted `--version`).
+- SHA-256: `x86_64-unknown-linux-gnu` `89abf7c26eeb…`, `aarch64-unknown-linux-gnu`
+  `187d67424fda…`, `aarch64-apple-darwin` `5326908de1fe…`,
+  `x86_64-apple-darwin` `06dbc8e1266b…`. GitHub upload remains manual.
 
 ## 2026-12-02 — staged file uploads landed in `RecordService`
 
