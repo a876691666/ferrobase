@@ -18,6 +18,7 @@ ferrobase-jobs.workspace = true
 ferrobase-auth.workspace = true
 ferrobase-schema.workspace = true
 ferrobase-record.workspace = true
+ferrobase-template.workspace = true
 rusqlite.workspace = true
 regex = "1"
 chrono.workspace = true

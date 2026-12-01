@@ -1135,6 +1135,7 @@ dependencies = [
  "ferrobase-realtime",
  "ferrobase-record",
  "ferrobase-schema",
+ "ferrobase-template",
  "ferrobase-ui",
  "futures-util",
  "http",
