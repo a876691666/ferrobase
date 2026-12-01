@@ -452,7 +452,7 @@
     },
     {
       "name": "oauth2.oidc_numeric_sub_is_rejected_by_go",
-      "description": "Tracked delta: Go decodes OIDC claims into typed strings, so a numeric `sub` fails the user fetch (400). Ferrobase's shared mapper stringifies numbers and completes the login (200). OIDC providers must send `sub` as a string, so only non-conforming payloads differ; see docs/REMAINING_ALIGNMENT.md W8.",
+      "description": "Go decodes OIDC claims into typed strings, so a numeric `sub` is a JSON type error and the user fetch answers 400 `Failed to fetch OAuth2 user.`; Ferrobase applies the same typed-claim validation instead of stringifying the number.",
       "method": "POST",
       "path": "/api/collections/users/auth-with-oauth2",
       "headers": {
@@ -463,18 +463,11 @@
         "code": "oidc-typed-id"
       },
       "expected_status": 400,
-      "xfail": {
-        "reason": "Go's typed OIDC struct rejects a non-string sub; Ferrobase's generic mapper coerces the number and creates the record.",
-        "expected_diff_kinds": [
-          "status",
-          "body"
-        ]
-      },
       "compare_content_length": false
     },
     {
       "name": "oauth2.oidc_missing_sub_envelope",
-      "description": "Tracked delta: without a provider user id both sides answer 400, but Go continues into the external-auth save and reports {providerId: validation_required} under 'Failed to authenticate.', while Ferrobase rejects the user fetch earlier with 'Failed to fetch OAuth2 user.'. Providers are required to return an id; see docs/REMAINING_ALIGNMENT.md W8.",
+      "description": "Without a provider user id both sides answer 400 from the required `_externalAuths.providerId` validation: `data.providerId` (`validation_required`) under `Failed to authenticate.`, and the record created in the same Go transaction is rolled back.",
       "method": "POST",
       "path": "/api/collections/users/auth-with-oauth2",
       "headers": {
@@ -485,12 +478,6 @@
         "code": "oidc-no-id"
       },
       "expected_status": 400,
-      "xfail": {
-        "reason": "Go validates the empty providerId during the transactional external-auth save; Ferrobase fails the user fetch earlier, so the 400 data payload differs.",
-        "expected_diff_kinds": [
-          "body"
-        ]
-      },
       "compare_content_length": false
     }
   ]

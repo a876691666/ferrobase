@@ -33,7 +33,9 @@
 //!   (`bot.owner.user`), Twitch (`data[0]`) and Microsoft (Graph `mail` only).
 //!   GitHub/Bitbucket/Gitea/Gitee re-fetch the verified primary address from
 //!   `/emails`; a transport/JSON failure there fails the login like Go's
-//!   `FetchAuthUser`.
+//!   `FetchAuthUser`. OIDC's typed standard claims are validated before the
+//!   generic mapper runs (see below), so a malformed claim fails the fetch
+//!   instead of being coerced.
 //! * **`id_token` claims are never trusted unverified.** OIDC validates the
 //!   common claims (`aud`, `exp`/`nbf`/`iat` with the 5-minute leeway), the
 //!   optional `issuers` allow-list and the signature via `jwksURL` or the
@@ -72,9 +74,24 @@
 //!   flow through a *different* enabled method (password/OTP) with that
 //!   `mfaId`. OAuth2 itself can also complete an MFA session started by
 //!   password/OTP.
+//! * **OIDC claims are type-checked like Go's typed struct.** Go decodes
+//!   `sub`, `name`, `preferred_username`, `picture` and `email` into typed
+//!   strings, so a numeric/boolean/object value is a user-fetch error
+//!   (`400 Failed to fetch OAuth2 user.`) rather than a stringified login.
+//!   `email_verified` stays `any` (`cast.ToBool`), and the generic mapper keeps
+//!   coercing provider-specific ids such as GitHub's integer `id`.
+//! * **A missing provider id reaches the external-auth validation.** Go's
+//!   typed providers return `Id: ""`; the transactional `_externalAuths` save
+//!   then rejects the required `providerId` field with
+//!   `{"data":{"providerId":{"code":"validation_required",...}},"message":"Failed to authenticate."}`
+//!   and rolls the create back. Here the empty id flows to the same
+//!   collection-schema validation, which runs before the non-transactional
+//!   record write so nothing is persisted.
 //! * **No transaction wrapper.** PocketBase runs the record upsert in a
 //!   transaction; the sequential statements below are idempotent enough for a
-//!   single-process SQLite deployment but are not atomic.
+//!   single-process SQLite deployment but are not atomic. The one exception is
+//!   the required `providerId` validation above, which is checked before the
+//!   record write so a failed external-auth save cannot leave a user behind.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -853,6 +870,11 @@ impl OAuth2Client for ReqwestOAuth2Client {
             // type for a boolean trust flag is a fetch error (third-round F7),
             // not a truthy string/number.
             validate_typed_provider_flags(&provider.name, &body)?;
+            // Go's OIDC struct types the standard claims as strings, so a
+            // numeric `sub` (or name/picture/email) is a JSON type error and
+            // ends the login as `Failed to fetch OAuth2 user.`; it must never
+            // be stringified and used as the provider id.
+            validate_typed_oidc_claims(&provider.name, &body)?;
 
             let mut user = map_user_info(&provider.name, &body, token);
             // GitHub/Bitbucket/Gitea always re-fetch the verified primary email
@@ -897,9 +919,12 @@ impl OAuth2Client for ReqwestOAuth2Client {
                 user.email = microsoft_claim_email(&claims, claim);
             }
 
-            if user.id.is_empty() {
-                return Err("missing OAuth2 user id".to_owned());
-            }
+            // A missing provider id is not a user-fetch failure: Go's typed
+            // providers return `Id: ""` and the login continues to the
+            // transactional `_externalAuths` save, whose required `providerId`
+            // field then answers the validation envelope. Keep the empty id
+            // here so that path stays reachable (Twitch/VK-style empty payloads
+            // still fail above in `validate_provider_account_status`).
             Ok(user)
         })
     }
@@ -2088,6 +2113,30 @@ fn validate_typed_provider_flags(provider: &str, body: &Value) -> Result<(), Str
     Ok(())
 }
 
+/// Rejects a non-string value for an OIDC standard claim Go decodes into a
+/// typed `string` (`tools/auth/oidc.go`).
+///
+/// Go's `FetchAuthUser` unmarshals the user-info (or verified id_token) JSON a
+/// second time into a struct whose `sub`, `name`, `preferred_username`,
+/// `picture` and `email` fields are `string`, so a numeric/boolean/object value
+/// is a JSON type error and the endpoint answers `Failed to fetch OAuth2 user.`
+/// Ferrobase's shared mapper would otherwise stringify a numeric `sub` and log
+/// the account in. Only `email_verified` is `any` in Go (read through
+/// `cast.ToBool`), so it is deliberately not checked here. Missing and `null`
+/// claims keep Go's zero value and stay valid.
+fn validate_typed_oidc_claims(provider: &str, body: &Value) -> Result<(), String> {
+    if !is_oidc_provider(provider) {
+        return Ok(());
+    }
+    for field in ["sub", "name", "preferred_username", "picture", "email"] {
+        match body.get(field) {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(_) => return Err(format!("OIDC claim {field} must be a string")),
+        }
+    }
+    Ok(())
+}
+
 fn token_expiry(token: &TokenResponse) -> Option<String> {
     let expires_in = token.expires_in?;
     if expires_in <= 0 {
@@ -2317,6 +2366,21 @@ pub(crate) async fn with_oauth2(
             Err(error) => return error.into_response(),
         }
     };
+
+    // Go saves the `_externalAuths` relation through the regular record model
+    // (`txApp.Save`) inside the auth transaction. Its `providerId` field is
+    // required by the `_externalAuths` schema, so a provider that returns no
+    // user id fails that save with the schema's validation envelope
+    // (`data.providerId`) and rolls back any record created in the same
+    // transaction. Validate the row up front (Ferrobase's record write is not
+    // part of one transaction) so the same envelope is returned and nothing is
+    // persisted.
+    if related.is_none()
+        && let Some(external) = app.collection(ferrobase_auth::COLLECTION_NAME_EXTERNAL_AUTHS)
+        && let Err(error) = validate_external_auth_provider_id(&external, &user.id)
+    {
+        return error.into_response();
+    }
 
     let mut is_new = false;
     if record_id.is_empty() {
@@ -2930,6 +2994,7 @@ async fn insert_external_auth(
             "Something went wrong while processing your request.",
         ));
     };
+    validate_external_auth_provider_id(&external, provider_id)?;
     let id = generate_id(&external);
     let now = now_timestamp();
     let collection_id = collection.id.clone();
@@ -2951,6 +3016,27 @@ async fn insert_external_auth(
             ApiError::bad_request(AUTH_ERROR)
         })?;
     Ok(())
+}
+
+/// Validates the `_externalAuths.providerId` value the same way Go's
+/// transactional external-auth save does.
+///
+/// Go builds a `core.ExternalAuth` record and saves it with `txApp.Save`, which
+/// runs the `_externalAuths` collection schema validation. `providerId` is a
+/// required text field there, so an empty provider user id produces
+/// `{"data":{"providerId":{"code":"validation_required",...}}}` under the
+/// endpoint's `Failed to authenticate.` message.
+fn validate_external_auth_provider_id(
+    external: &Collection,
+    provider_id: &str,
+) -> Result<(), ApiError> {
+    let Some(field) = external.field("providerId") else {
+        return Err(ApiError::internal(
+            "Something went wrong while processing your request.",
+        ));
+    };
+    ferrobase_schema::validate_value(field, &json!(provider_id))
+        .map_err(|error| crate::records::validation_errors(vec![error], AUTH_ERROR))
 }
 
 async fn load_record(
@@ -3807,6 +3893,63 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let body = body.expect("body");
         assert_eq!(body["message"], json!(FETCH_USER_ERROR));
+    }
+
+    /// W8: a missing provider user id is not a user-fetch failure. Go's typed
+    /// providers return `Id: ""`, the login reaches the transactional
+    /// `_externalAuths` save and the required `providerId` field aborts it with
+    /// the schema validation envelope; the transaction rolls the freshly
+    /// created record back, so nothing is persisted.
+    #[tokio::test]
+    async fn auth_with_oauth2_missing_provider_id_reaches_external_auth_validation() {
+        let (app, router) = test_app("users", vec![github_config()]).await;
+        let state = Arc::new(MockState {
+            token: Some(TokenResponse {
+                access_token: "access".to_owned(),
+                ..TokenResponse::default()
+            }),
+            user: Some(oauth_user(
+                "",
+                "no-provider-id@example.com",
+                "No Provider Id",
+            )),
+            ..MockState::default()
+        });
+
+        let (status, body, _) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            &auth_body("github", "code-missing-id"),
+            Some(mock_client(&state)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.expect("body");
+        assert_eq!(body["message"], json!(AUTH_ERROR));
+        assert_eq!(
+            body["data"]["providerId"],
+            json!({"code": "validation_required", "message": "Cannot be blank."})
+        );
+
+        assert_eq!(external_auth_count(&app).await, 0);
+        let email = "no-provider-id@example.com".to_owned();
+        let records: i64 = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM users WHERE email = ?1",
+                    rusqlite::params![email],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            records, 0,
+            "the failed external-auth save must not leave the created record behind"
+        );
     }
 
     // -- auth-with-oauth2 flow -------------------------------------------
@@ -4830,6 +4973,107 @@ mod tests {
         assert_eq!(user.name, "Apple User");
         assert_eq!(user.email, "apple@example.com");
         assert_eq!(user.avatar_url, "https://img.example.com/a.png");
+    }
+
+    /// W8: Go's OIDC `FetchAuthUser` decodes the standard claims into typed
+    /// strings, so a numeric/boolean/object claim is a user-fetch error instead
+    /// of being stringified. `email_verified` stays `any` (`cast.ToBool`) and
+    /// only OIDC providers are affected — GitHub's integer `id` still maps.
+    #[tokio::test]
+    async fn fetch_user_rejects_non_string_oidc_claims() {
+        let base = spawn_mock_provider(|_base| {
+            axum::Router::new()
+                .route(
+                    "/oidc/sub",
+                    get(|| async {
+                        axum::Json(json!({
+                            "sub": 12345,
+                            "name": "Typed Id User",
+                            "email": "typed@example.com",
+                            "email_verified": true,
+                        }))
+                    }),
+                )
+                .route(
+                    "/oidc/name",
+                    get(|| async {
+                        axum::Json(json!({
+                            "sub": "oidc-user",
+                            "name": ["not", "a", "string"],
+                        }))
+                    }),
+                )
+                .route(
+                    "/oidc/email",
+                    get(|| async {
+                        axum::Json(json!({
+                            "sub": "oidc-user",
+                            "email": false,
+                        }))
+                    }),
+                )
+                .route(
+                    "/oidc/ok",
+                    get(|| async {
+                        axum::Json(json!({
+                            "sub": "oidc-user",
+                            "name": "String Claims User",
+                            "preferred_username": "string-claims",
+                            "picture": null,
+                            "email": "string-claims@example.com",
+                            // `email_verified` is `any` in Go: the string is cast.
+                            "email_verified": "true",
+                        }))
+                    }),
+                )
+        })
+        .await;
+
+        let mut config = github_config();
+        config.name = "oidc".to_owned();
+        for (path, claim) in [
+            ("/oidc/sub", "sub"),
+            ("/oidc/name", "name"),
+            ("/oidc/email", "email"),
+        ] {
+            config.user_info_url = format!("{base}{path}");
+            let provider = provider_from_config(&config).expect("oidc provider");
+            let error = ReqwestOAuth2Client
+                .fetch_user(
+                    &provider,
+                    &TokenResponse {
+                        access_token: "access".to_owned(),
+                        ..TokenResponse::default()
+                    },
+                )
+                .await
+                .expect_err("a non-string OIDC claim must fail the user fetch");
+            assert!(error.contains(claim), "{path}: {error}");
+        }
+
+        config.user_info_url = format!("{base}/oidc/ok");
+        let provider = provider_from_config(&config).expect("oidc provider");
+        let user = ReqwestOAuth2Client
+            .fetch_user(
+                &provider,
+                &TokenResponse {
+                    access_token: "access".to_owned(),
+                    ..TokenResponse::default()
+                },
+            )
+            .await
+            .expect("string claims stay valid");
+        assert_eq!(user.id, "oidc-user");
+        assert_eq!(user.email, "string-claims@example.com");
+
+        // Non-OIDC providers keep their own typed mapping (GitHub's `id` is an
+        // `int64` in Go and becomes the decimal provider id string).
+        let github = map_user_info(
+            "github",
+            &json!({"id": 424242, "login": "githubuser"}),
+            &TokenResponse::default(),
+        );
+        assert_eq!(github.id, "424242");
     }
 
     #[test]

@@ -4090,7 +4090,10 @@ fn combine_upload_errors(
     combined
 }
 
-fn validation_errors(errors: Vec<ferrobase_schema::ValidationError>, message: &str) -> ApiError {
+pub(crate) fn validation_errors(
+    errors: Vec<ferrobase_schema::ValidationError>,
+    message: &str,
+) -> ApiError {
     let mut data = Map::new();
     let mut raw_details = Map::new();
     for error in &errors {

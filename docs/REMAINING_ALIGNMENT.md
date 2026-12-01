@@ -52,7 +52,7 @@ Everything else is a work item.
 |---|---|---|---|
 | **W6** ✅ closed | Batch now accepts `application/x-www-form-urlencoded` bodies with Go's `@jsonPayload`/ParseForm merge rules (query wins for urlencoded, body wins for multipart), charset and malformed-body envelopes. Premise correction: Go v0.42.3 **rejects** duplicate values covered by a full unique index inside one batch; both roll back. Real deltas fixed: empty-value unique errors now carry `data.<field>.validation_not_unique`, and partial unique indexes defer to SQLite predicate semantics. Evidence: 14 new Go-oracle cases (307/307 at merge), 37 batch tests. | Go-oracle differential cases for form batch with `@jsonPayload`, files, limits, and duplicate-unique semantics; 3/3 or explicit documented decision. | — |
 | **W7** ✅ closed | Filter relation joins: joined `listRule` applied as Go's extra constraint in filters and dotted sorts (`nil` still gates); SQL-function relation-path args supported; `:each` all-match and `:length` non-multi verification. Evidence: 291/291 differential cases at merge (8 new), live-SQL schema and HTTP API tests. | Differential filter/sort cases for each item, including multi-valued relations and forbidden joins; no xfail. | — |
-| **W8** | OAuth2: redirect/auth and provider user-info matrix are differentially covered, but **2 deltas remain** (xfail, malformed-provider payloads): Go rejects a numeric OIDC `sub` (Ferrobase stringifies and logs in); missing provider id yields Go `data.providerId` under `Failed to authenticate.` while Ferrobase fails earlier. | Close both xfail deltas or explicitly classify non-conforming-provider payloads as out of contract. | — |
+| **W8** ✅ closed | OAuth2: redirect/auth and provider user-info matrix are differentially covered, including the two malformed-provider deltas. **Closed 2026-12-01 (`w8b-oauth-work`):** OIDC claims are type-checked like Go's typed struct (`sub`, `name`, `preferred_username`, `picture` and `email` must be strings; `email_verified` stays `any`), so a numeric OIDC `sub` answers Go's `400 Failed to fetch OAuth2 user.` instead of being stringified into a login. A missing provider user id is no longer a user-fetch error: it flows to the external-auth save, whose required `_externalAuths.providerId` schema field yields `data.providerId` (`validation_required`) under `Failed to authenticate.`; the row is validated before Ferrobase's non-transactional record write so nothing is persisted (Go rolls the just-created record back inside its transaction). GitHub integer ids and every conforming provider mapping are unchanged. Evidence: `110_oauth2_provider_matrix.json` 27/27 exact (0 xfail), full suite 520/520, unit tests `fetch_user_rejects_non_string_oidc_claims` and `auth_with_oauth2_missing_provider_id_reaches_external_auth_validation`. | Close both xfail deltas or explicitly classify non-conforming-provider payloads as out of contract. | — |
 | **W9** ✅ closed | MFA password flow: full `401 {mfaId}` → second factor → token state machine, including wrong/expired/mismatched factors, consumed sessions and `?mfaId=`. Evidence: 18 differential cases, 0 failure. | Differential case for `401 {mfaId}` → second factor → token, including wrong/expired factors. | — |
 | **W10** ✅ closed | `POST /api/sql`: 32/32 differential cases (CRUD, multi-statement read/write, rollback, row/column caps, DDL `changes()`, error/auth/method/content-type/form envelopes). | Differential cases for SELECT/INSERT/UPDATE/DELETE, multi-statement, transaction and error envelopes; remove 🟡 or document delta. | — |
 | **W11** ✅ closed | View collections: 25/25 cases (materialized fields, CRUD/list/filter/sort/nested views, errors, deletion). Residual: collection create/update bind JSON only and match member names case-sensitively; SDK/dashboard traffic is exact-case JSON. | Go/Rust cases for materialized fields, sample rows, dry-run and deletion; remove 🟡 or document delta. | — |
@@ -71,9 +71,10 @@ Everything else is a work item.
 ### W8/W9 evidence (2026-12-01)
 
 Commit `Implement W8/W9 OAuth2 and MFA parity evidence` on branch
-`w8-oauth-work` (base `05fede4`). W9 is closed; W8 remains partial with two
-xfail deltas. Evidence is executable Go-oracle differential cases; no external
-network is used.
+`w8-oauth-work` (base `05fede4`), closing W9. The two remaining W8
+malformed-provider deltas were closed on branch `w8b-oauth-work` (base
+`1aa772c`); W8 is now fully closed. Evidence is executable Go-oracle
+differential cases; no external network is used.
 
 **W8 — OAuth2 redirect/auth/user-info envelope**
 
@@ -100,19 +101,23 @@ network is used.
   string `expires_in` (form-encoded and JSON), and the OAuth2 `meta` always
   carries Go's empty-string `expiry` when the token has no lifetime.
 
-Remaining W8 deltas, tracked as `xfail` in
-`110_oauth2_provider_matrix.json` and not emitted by conforming providers:
+The two W8 deltas that used to be tracked as `xfail` in
+`110_oauth2_provider_matrix.json` are closed (2026-12-01, `w8b-oauth-work`);
+malformed-provider payloads now match Go exactly:
 
 1. OIDC `sub` as a JSON number: Go decodes into a typed `string` and answers
-   `400 Failed to fetch OAuth2 user.`; Ferrobase's shared mapper stringifies the
-   number and completes the login (200). Same class applies to any typed-claim
-   provider field Ferrobase's generic finder coerces.
-2. Missing provider user id: both answer 400, but Go proceeds into the
-   transactional `_externalAuths` save and returns
-   `{"data":{"providerId":{"code":"validation_required",...}},"message":"Failed to authenticate."}`,
-   while Ferrobase fails the user fetch earlier with
-   `{"data":{},"message":"Failed to fetch OAuth2 user."}`. Matching it would
-   require external-auth validation plus the record-creation transaction.
+   `400 Failed to fetch OAuth2 user.`. Ferrobase now rejects a non-string value
+   for every OIDC string claim (`sub`, `name`, `preferred_username`, `picture`,
+   `email`) before mapping, so the numeric `sub` is never stringified into a
+   login. `email_verified` stays `any` (`cast.ToBool`), and non-OIDC providers
+   (GitHub's `int64` `id`, ...) keep their own typed mappings.
+2. Missing provider user id: both answer 400 from the transactional
+   external-auth save's required `providerId` validation —
+   `{"data":{"providerId":{"code":"validation_required","message":"Cannot be blank."}},"message":"Failed to authenticate.","status":400}`.
+   The empty id reaches that path, the `_externalAuths` row is validated with
+   the same collection-schema required rule Go's `txApp.Save` runs, and
+   Ferrobase validates it before its non-transactional record write so no
+   record/link survives (Go rolls the record back inside its transaction).
 
 Fixture limitations (documented, not gaps): a successful
 `/api/oauth2-redirect` relay needs a live SSE subscription client, so it is
@@ -153,14 +158,11 @@ unaffected.
 
 ## Status after the parallel wave (2026-12-01)
 
-Closed with evidence: W2, W3, W4, W5, W5b, W6, W7, W9, W10–W19,
-W21, W25, W26. W24 is mostly closed (record/cascade; `view_query.rs` remains).
-W1 is mostly closed (only batch-scope retry remains). W8 is partial by two
-malformed-provider OAuth2 xfails. W20 is partial by OLE
-`SummaryInformation`/infer edge cases. W22/W23 are intentional non-goals (frozen dbx, no dynamic record proxy).
-
-Final gates on the merged tree: **1738 workspace tests, 0 failed**;
-**520 differential cases, 518 exact + 2 tracked xfail, 0 failed**; clippy
+Closed with evidence: W1–W19, W21, W24–W26. W20 is partial by OLE
+`SummaryInformation`/infer edge cases. W22/W23 are intentional non-goals
+(frozen dbx, no dynamic record proxy).
+Final gates on the merged tree: **1740 workspace tests, 0 failed**;
+**520 differential cases, 520 exact + 0 tracked xfail, 0 failed**; clippy
 `--workspace --all-targets -D warnings` clean; `cargo fmt --all --check` clean.
 
 ## Suggested order

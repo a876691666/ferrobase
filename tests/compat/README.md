@@ -13,12 +13,12 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **520 cases / 518 exact matches / 2 tracked `xfail`
-differences**. The two tracked differences are malformed-provider OAuth2 payloads
-(a non-string OIDC `sub` and a missing provider id); every conforming provider
-payload in the matrix matches exactly. The newest files add the OAuth2 redirect
-and provider matrix (`109_*.json`, `110_*.json`, backed by
-[`fake-oauth2-provider.mjs`](fake-oauth2-provider.mjs)) and the MFA two-step
+Current coverage: **520 cases / 520 exact matches / 0 tracked `xfail`
+differences**. The previously tracked malformed-provider OAuth2 payloads (a
+non-string OIDC `sub` and a missing provider id) now match Go exactly, so every
+provider payload in the matrix is compared without exemptions. The newest files
+add the OAuth2 redirect and provider matrix (`109_*.json`, `110_*.json`, backed
+by [`fake-oauth2-provider.mjs`](fake-oauth2-provider.mjs)) and the MFA two-step
 flow (`111_*.json`).
 
 
