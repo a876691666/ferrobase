@@ -42,7 +42,7 @@ in the T06a/T10 tickets.
 
 | Gate | Command | Current result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | 1652 passed / 0 failed (before the T06a/T10 completion work) |
+| Workspace tests | `cargo test --workspace` | final run after T06a/T10: recorded in [T15](tickets/dbx-runtime-alignment/T15-final-docs-parity-map-and-full-validation.md) |
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | 283/283 passed |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
@@ -54,9 +54,25 @@ in the T06a/T10 tickets.
 Performance is **not** implied by compatibility. The benchmark
 ([`tools/bench/compare.mjs`](../tools/bench/compare.mjs)) starts both servers on
 fresh data dirs, seeds identical fixtures and runs the same HTTP workloads
-(health, list, filtered list, create, update) with warmups and multiple rounds.
-Results and methodology are in [`docs/bench/`](bench/README.md). Numbers are
-reported with median/spread, not as a single-run winner.
+(health, list, filtered list, create, update, delete) with warmups and three
+rounds. Full methodology and caveats: [`docs/bench/`](bench/README.md).
+
+Median paired ratio, Rust/Go (3 rounds, 1/8/32 concurrent clients):
+
+| Workload | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| Health | 1.23× | 1.01× | 1.19× |
+| List 50 | 2.35× | 2.56× | 2.85× |
+| Filter + sort | 2.05× | 2.57× | 2.80× |
+| Create | 1.32× | 1.40× | 1.31× |
+| Update | 1.71× | 1.65× | 1.55× |
+| Delete | **0.52×** | **0.28×** | **0.31×** |
+
+Reads/create/update are faster in this workload; **DELETE is consistently
+slower than Go** and is recorded as an open performance deviation, not hidden.
+The machine was loaded (load average ~9–11), so absolute req/s is lower than an
+idle host; the per-round directions were consistent. This does not change the
+capability verdict above.
 
 ## Bottom line
 
