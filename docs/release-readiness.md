@@ -40,8 +40,8 @@ evidence, not a re-certification of the older release archives.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
-| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS** — `/api/health` and `/_/` on all four targets |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5` | **PASS (current tree)** — 4/4 targets rebuilt at `c0feb5f`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `a5e08136…`, `aarch64-unknown-linux-gnu` `749d094c…`, `aarch64-apple-darwin` `d60d9912…`, `x86_64-apple-darwin` `8baf2aab…`) |
+| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5` set was verified with extracted `--version` per target |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
 | 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |
@@ -75,7 +75,9 @@ evidence, not a re-certification of the older release archives.
 - **P0.1 — clean-CI Docker build.** Re-run the official workflow (or an
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
-- **P0.2 — publish.** Attach the four verified archives and `.sha256` files to
+- **P0.2 — publish.** The four archives were rebuilt and verified from the
+  current `c0feb5f` tree in `/tmp/fb-release-r5`; attach them and their
+  `.sha256` files to
   a `v0.1.0` GitHub release once a tag exists. Until then they are build
   artifacts, not a release.
 

@@ -34,6 +34,16 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   model hooks, and the GA blockers P0.3/P0.4 (P0.2's four archives are 4/4
   PASS).
 
+## 2026-12-02 — P0.2 archives rebuilt from the current tree
+
+- Rebuilt all four release targets from `c0feb5f`: native
+  `aarch64-apple-darwin`/`x86_64-apple-darwin`, Docker
+  `aarch64-unknown-linux-gnu` (`rust:1.97-bookworm`, local cached image) and
+  `x86_64-unknown-linux-gnu` (`rust:1-slim-bookworm` amd64, local cached image).
+- `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5`
+  reports **4/4 PASS**: checksum, exact archive members, payload and extracted
+  `--version` per target. Publish/upload remains unrun.
+
 ## 2026-12-02 — model lifecycle hooks landed for the record pipeline
 
 - **Landed on `feat/model-hooks` (from master `d4c46d6`):** core `ModelEvent`,
