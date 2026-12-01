@@ -44,6 +44,18 @@
 //! model can carry upload bytes (or the upload path accepts an
 //! `Upload`-producing adapter) this is the single place to wire it in.
 //!
+//! # Hooks
+//!
+//! `save` and `delete` are the trigger points for the core record hooks
+//! ([`ferrobase_core::AppHooks::on_record_create`] and the matching
+//! update/delete/success/error slots). The before slot runs after the service's
+//! own view/staged-file checks but **before** the shared pipeline's rules and
+//! validation (PocketBase's `OnRecordCreate`/`OnRecordUpdate` stage); the
+//! success slot runs after the row and realtime broadcast exist; the error slot
+//! runs for every failure after the before hook. This commit deliberately wires
+//! the hooks only through this service seam: the HTTP create/update/delete
+//! handlers still bypass them and keep their byte-identical behavior.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -62,8 +74,8 @@
 
 use std::sync::Arc;
 
-use ferrobase_core::App;
-use ferrobase_record::{ProxyRecord, Record};
+use ferrobase_core::{App, AsyncHook, RecordAction, RecordErrorEvent, RecordEvent};
+use ferrobase_record::{Actor, ProxyRecord, Record, RequestContext};
 use ferrobase_schema::Collection;
 use serde_json::{Map, Value};
 
@@ -222,9 +234,54 @@ impl<'a> RecordService<'a> {
 
         let data = record.json().as_object().cloned().unwrap_or_else(Map::new);
         let creating = record.id().is_empty() || record.original_id().is_empty();
+        let action = if creating {
+            RecordAction::Create
+        } else {
+            RecordAction::Update
+        };
+
+        let actor_model = actor_from_auth(actor);
+        let context = record_context(actor_model.as_ref());
+        let tag = collection.name.clone();
+        let hooks = self.app.hooks();
+        let (before, success, error_hook) = if creating {
+            (
+                &hooks.on_record_create,
+                &hooks.on_record_create_success,
+                &hooks.on_record_create_error,
+            )
+        } else {
+            (
+                &hooks.on_record_update,
+                &hooks.on_record_update_success,
+                &hooks.on_record_update_error,
+            )
+        };
+
+        // PocketBase's `OnRecordCreate`/`OnRecordUpdate` stage: the service's
+        // local checks ran, the pipeline's rule/validation steps run next. A
+        // hook failure aborts before anything is written and fires the error
+        // hook, mirroring Go's trigger return value.
+        let mut event =
+            RecordEvent::new(record.clone(), actor_model.clone(), context.clone(), action);
+        if let Err(hook_error) = before.trigger_tagged(&tag, &mut event).await {
+            let failure = ApiError::internal("Something went wrong while processing your request.");
+            trigger_record_error(
+                error_hook,
+                &tag,
+                record,
+                actor_model,
+                context,
+                action,
+                failure.message.clone(),
+            )
+            .await;
+            tracing::warn!(%hook_error, "record save before hook failed");
+            return Err(failure);
+        }
 
         let saved = if creating {
-            create_record_internal(self.app, &collection, data, actor, None).await?
+            create_record_internal(self.app, &collection, data, actor, None).await
         } else {
             // Target the persisted row, not a mutated id: if the caller changed
             // the primary key, the shared pipeline reports Go's
@@ -241,10 +298,50 @@ impl<'a> RecordService<'a> {
                 None,
                 false,
             )
-            .await?
+            .await
         };
 
-        let saved = hydrate(record, saved)?;
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                trigger_record_error(
+                    error_hook,
+                    &tag,
+                    record,
+                    actor_model,
+                    context,
+                    action,
+                    error.message.clone(),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+
+        let saved = match hydrate(record, saved) {
+            Ok(saved) => saved,
+            Err(error) => {
+                trigger_record_error(
+                    error_hook,
+                    &tag,
+                    record,
+                    actor_model,
+                    context,
+                    action,
+                    error.message.clone(),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+
+        let mut event = RecordEvent::new(saved.clone(), actor_model, context, action);
+        if let Err(hook_error) = success.trigger_tagged(&tag, &mut event).await {
+            // The row is already committed: an after-success hook cannot roll
+            // it back, so the error is logged and the save still succeeds.
+            tracing::warn!(%hook_error, "record save success hook failed");
+        }
+
         Ok(SaveOutcome {
             record: saved,
             created: creating,
@@ -268,7 +365,111 @@ impl<'a> RecordService<'a> {
         record: &Record,
         actor: Option<&AuthContext>,
     ) -> Result<(), ApiError> {
-        delete_record_with_rules(self.app, record.collection(), record.id(), actor, None).await
+        let actor_model = actor_from_auth(actor);
+        let context = record_context(actor_model.as_ref());
+        let tag = record.collection().name.clone();
+        let hooks = self.app.hooks();
+
+        // PocketBase's `OnRecordDelete` stage: fires before the rule check and
+        // the write. A hook failure aborts the delete and fires the error hook.
+        let mut event = RecordEvent::new(
+            record.clone(),
+            actor_model.clone(),
+            context.clone(),
+            RecordAction::Delete,
+        );
+        if let Err(hook_error) = hooks
+            .on_record_delete
+            .trigger_tagged(&tag, &mut event)
+            .await
+        {
+            let failure = ApiError::internal("Something went wrong while processing your request.");
+            trigger_record_error(
+                &hooks.on_record_delete_error,
+                &tag,
+                record,
+                actor_model,
+                context,
+                RecordAction::Delete,
+                failure.message.clone(),
+            )
+            .await;
+            tracing::warn!(%hook_error, "record delete before hook failed");
+            return Err(failure);
+        }
+
+        match delete_record_with_rules(self.app, record.collection(), record.id(), actor, None)
+            .await
+        {
+            Ok(()) => {
+                let mut event =
+                    RecordEvent::new(record.clone(), actor_model, context, RecordAction::Delete);
+                if let Err(hook_error) = hooks
+                    .on_record_delete_success
+                    .trigger_tagged(&tag, &mut event)
+                    .await
+                {
+                    tracing::warn!(%hook_error, "record delete success hook failed");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                trigger_record_error(
+                    &hooks.on_record_delete_error,
+                    &tag,
+                    record,
+                    actor_model,
+                    context,
+                    RecordAction::Delete,
+                    error.message.clone(),
+                )
+                .await;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Maps the API auth context onto the record crate's plain actor.
+///
+/// `ferrobase-record` must not depend on `ferrobase-api` (or `ferrobase-auth`),
+/// so the record event carries the neutral [`Actor`] shape.
+fn actor_from_auth(auth: Option<&AuthContext>) -> Option<Actor> {
+    auth.map(|context| Actor {
+        id: context.record.id.clone(),
+        collection: context.record.collection_name.clone(),
+        is_superuser: context.record.is_superuser(),
+    })
+}
+
+/// Builds the request metadata for a service call.
+///
+/// There is no HTTP request on the service path, so PocketBase's
+/// `@request.context` stays `default`; only the actor is propagated.
+fn record_context(actor: Option<&Actor>) -> RequestContext {
+    RequestContext {
+        actor: actor.cloned(),
+        ..RequestContext::default()
+    }
+}
+
+/// Fires an `on_record_*_error` hook and logs a handler failure.
+///
+/// Called on every failure path after the before hook (rule denial, validation,
+/// database error, hydration error). The error hook cannot change the returned
+/// [`ApiError`], matching PocketBase's after-error stage.
+async fn trigger_record_error(
+    hook: &AsyncHook<RecordErrorEvent>,
+    tag: &str,
+    record: &Record,
+    actor: Option<Actor>,
+    context: RequestContext,
+    action: RecordAction,
+    message: String,
+) {
+    let mut event = RecordErrorEvent::new(record.clone(), actor, context, action, message);
+    if let Err(error) = hook.trigger_tagged(tag, &mut event).await {
+        tracing::warn!(%error, "record error hook failed");
     }
 }
 
@@ -327,4 +528,262 @@ fn hydrate(record: &mut Record, data: Map<String, Value>) -> Result<Record, ApiE
     let hydrated = record_from_map(collection, data)?;
     *record = hydrated.clone();
     Ok(hydrated)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ferrobase_core::Config;
+    use ferrobase_schema::{Collection, Field};
+
+    use super::*;
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ferrobase-api-record-service-{}-{}-{label}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Binds one `label-before` / `label-success` / `label-error` triple to the
+    /// create hooks.
+    fn bind_create_hooks(app: &mut App, seen: &Seen) {
+        let before = Arc::clone(seen);
+        app.hooks_mut().on_record_create.bind(move |event| {
+            let before = Arc::clone(&before);
+            let action = event.action;
+            Box::pin(async move {
+                before
+                    .lock()
+                    .unwrap()
+                    .push(format!("create-before-{action:?}"));
+                Ok(())
+            })
+        });
+        let success = Arc::clone(seen);
+        app.hooks_mut().on_record_create_success.bind(move |event| {
+            let success = Arc::clone(&success);
+            let action = event.action;
+            Box::pin(async move {
+                success
+                    .lock()
+                    .unwrap()
+                    .push(format!("create-success-{action:?}"));
+                Ok(())
+            })
+        });
+        let error = Arc::clone(seen);
+        app.hooks_mut().on_record_create_error.bind(move |event| {
+            let error = Arc::clone(&error);
+            let action = event.action;
+            let message = event.error.clone();
+            Box::pin(async move {
+                error
+                    .lock()
+                    .unwrap()
+                    .push(format!("create-error-{action:?}:{message}"));
+                Ok(())
+            })
+        });
+    }
+
+    fn bind_update_hooks(app: &mut App, seen: &Seen) {
+        let before = Arc::clone(seen);
+        app.hooks_mut().on_record_update.bind(move |event| {
+            let before = Arc::clone(&before);
+            let action = event.action;
+            Box::pin(async move {
+                before
+                    .lock()
+                    .unwrap()
+                    .push(format!("update-before-{action:?}"));
+                Ok(())
+            })
+        });
+        let success = Arc::clone(seen);
+        app.hooks_mut().on_record_update_success.bind(move |event| {
+            let success = Arc::clone(&success);
+            let action = event.action;
+            Box::pin(async move {
+                success
+                    .lock()
+                    .unwrap()
+                    .push(format!("update-success-{action:?}"));
+                Ok(())
+            })
+        });
+    }
+
+    fn bind_delete_hooks(app: &mut App, seen: &Seen) {
+        let before = Arc::clone(seen);
+        app.hooks_mut().on_record_delete.bind(move |event| {
+            let before = Arc::clone(&before);
+            let action = event.action;
+            Box::pin(async move {
+                before
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete-before-{action:?}"));
+                Ok(())
+            })
+        });
+        let success = Arc::clone(seen);
+        app.hooks_mut().on_record_delete_success.bind(move |event| {
+            let success = Arc::clone(&success);
+            let action = event.action;
+            Box::pin(async move {
+                success
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete-success-{action:?}"));
+                Ok(())
+            })
+        });
+    }
+
+    /// Creates a public (rule-less) base collection with a `title` text field.
+    async fn public_collection(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title"));
+        collection.create_rule = Some(String::new());
+        collection.update_rule = Some(String::new());
+        collection.delete_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+        collection
+    }
+
+    #[tokio::test]
+    async fn record_hooks_run_before_then_after_success_and_filter_by_collection() {
+        let dir = test_dir("order");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        bind_create_hooks(&mut app, &seen);
+        bind_update_hooks(&mut app, &seen);
+        bind_delete_hooks(&mut app, &seen);
+
+        // A tag that does not match the saved collection must be skipped.
+        let wrong = Arc::clone(&seen);
+        app.hooks_mut()
+            .on_record_create
+            .bind_tagged("some_other_collection", 0, move |_| {
+                let wrong = Arc::clone(&wrong);
+                Box::pin(async move {
+                    wrong.lock().unwrap().push("wrong-tag".to_owned());
+                    Ok(())
+                })
+            });
+        // A matching tag runs before the untagged handler (lower priority).
+        let tagged = Arc::clone(&seen);
+        app.hooks_mut()
+            .on_record_create
+            .bind_tagged("hook_posts", -10, move |_| {
+                let tagged = Arc::clone(&tagged);
+                Box::pin(async move {
+                    tagged.lock().unwrap().push("tagged-create".to_owned());
+                    Ok(())
+                })
+            });
+
+        app.bootstrap().await.expect("bootstrap");
+        let posts = public_collection(&app, "hook_posts").await;
+
+        let mut record = Record::new(Arc::new(posts));
+        record.set("title", "one");
+        let created = app
+            .record_service()
+            .save(&mut record, None)
+            .await
+            .expect("create record");
+        assert!(created.created);
+        assert!(!record.id().is_empty());
+
+        record.set("title", "two");
+        let updated = app
+            .record_service()
+            .save(&mut record, None)
+            .await
+            .expect("update record");
+        assert!(!updated.created);
+
+        app.record_service()
+            .delete(&record, None)
+            .await
+            .expect("delete record");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![
+                "tagged-create".to_owned(),
+                "create-before-Create".to_owned(),
+                "create-success-Create".to_owned(),
+                "update-before-Update".to_owned(),
+                "update-success-Update".to_owned(),
+                "delete-before-Delete".to_owned(),
+                "delete-success-Delete".to_owned(),
+            ]
+        );
+        assert!(
+            !seen.iter().any(|entry| entry == "wrong-tag"),
+            "a tag for another collection must not run: {seen:?}"
+        );
+
+        drop(seen);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn record_create_error_path_fires_the_error_hook_not_success() {
+        let dir = test_dir("error");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        bind_create_hooks(&mut app, &seen);
+        app.bootstrap().await.expect("bootstrap");
+
+        // A `nil` create rule means "superusers only"; the anonymous service
+        // actor is rejected inside the pipeline, after the before hook.
+        let mut locked = public_collection(&app, "hook_locked").await;
+        let previous = locked.clone();
+        locked.create_rule = None;
+        app.save_collection(&mut locked, Some(&previous))
+            .await
+            .expect("lock create rule");
+
+        let mut record = Record::new(Arc::new(locked));
+        record.set("title", "denied");
+        let error = app
+            .record_service()
+            .save(&mut record, None)
+            .await
+            .expect_err("an anonymous create against a nil rule must fail");
+        assert_eq!(error.status, axum::http::StatusCode::FORBIDDEN);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "before + error only: {seen:?}");
+        assert_eq!(seen[0], "create-before-Create");
+        assert!(
+            seen[1].starts_with("create-error-Create:"),
+            "unexpected error event: {}",
+            seen[1]
+        );
+        assert!(!seen[1].is_empty());
+
+        drop(seen);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

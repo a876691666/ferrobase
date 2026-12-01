@@ -17,16 +17,20 @@ pub use ferrobase_filter::Expr;
 ///
 /// Version 2 removed the never-triggered record hook variants; a plugin built
 /// against version 1 and matching those variants must be updated.
-pub const ABI_VERSION: u32 = 2;
+///
+/// Version 3 adds the settings/backup/collection/record event kinds that the
+/// core now actually triggers. The variants are additive, but the contract
+/// version is bumped because a plugin may want to assert the new events exist.
+pub const ABI_VERSION: u32 = 3;
 
 /// The lifecycle points a plugin can observe.
 ///
-/// Only hooks that are actually triggered are listed. Record lifecycle and
-/// list-query hooks are intentionally absent: Ferrobase has no JavaScript
-/// runtime and does not emulate `pb_hooks` record interception, so exposing
-/// those variants would compile a plugin against a hook that never fires.
-/// The enum is deliberately non-exhaustive so new, implemented events can be
-/// added without breaking downstream matches.
+/// Only hooks that are actually triggered are listed. List-query and request
+/// hooks (`OnRecordsListQuery`, `OnRecordCreateRequest`, ...) stay absent:
+/// Ferrobase has no JavaScript runtime and does not emulate `pb_hooks` request
+/// interception, so exposing those variants would compile a plugin against a
+/// hook that never fires. The enum is deliberately non-exhaustive so new,
+/// implemented events can be added without breaking downstream matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum HookKind {
@@ -39,18 +43,67 @@ pub enum HookKind {
     BootstrapClear,
     /// Fired when the process is shutting down.
     Terminate,
+    /// Fired after a settings snapshot was published (`on_settings_reload`).
+    ///
+    /// PocketBase's `OnSettingsReload`; also fires during the initial bootstrap
+    /// because PocketBase's bootstrap calls `ReloadSettings`.
+    SettingsReload,
+    /// Fired after a backup archive was created (`on_backup_create`).
+    BackupCreate,
+    /// Fired after a live restore committed the archive and before the process
+    /// restarts (`on_backup_restore`).
+    BackupRestore,
+    /// Fired after a collection was created (`on_collection_create`).
+    CollectionCreate,
+    /// Fired after a collection was updated (`on_collection_update`).
+    CollectionUpdate,
+    /// Fired after a collection was deleted (`on_collection_delete`).
+    CollectionDelete,
+    /// Fired around a record create through the Rust `RecordService`:
+    /// `on_record_create` before the pipeline, `on_record_create_success` after
+    /// the write and `on_record_create_error` on failure.
+    RecordCreate,
+    /// Fired around a record update through the Rust `RecordService`
+    /// (`on_record_update*`).
+    RecordUpdate,
+    /// Fired around a record delete through the Rust `RecordService`
+    /// (`on_record_delete*`).
+    RecordDelete,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::HookKind;
+    use super::{ABI_VERSION, HookKind};
 
-    /// The public enum must not advertise a record hook that has no trigger.
+    /// The public enum must not advertise a hook that has no trigger.
     #[test]
     fn only_triggered_lifecycle_hooks_are_exposed() {
         assert_eq!(format!("{:?}", HookKind::Bootstrap), "Bootstrap");
         assert_eq!(format!("{:?}", HookKind::BootstrapClear), "BootstrapClear");
         assert_eq!(format!("{:?}", HookKind::Terminate), "Terminate");
+        assert_eq!(format!("{:?}", HookKind::SettingsReload), "SettingsReload");
+        assert_eq!(format!("{:?}", HookKind::BackupCreate), "BackupCreate");
+        assert_eq!(format!("{:?}", HookKind::BackupRestore), "BackupRestore");
+        assert_eq!(
+            format!("{:?}", HookKind::CollectionCreate),
+            "CollectionCreate"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::CollectionUpdate),
+            "CollectionUpdate"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::CollectionDelete),
+            "CollectionDelete"
+        );
+        assert_eq!(format!("{:?}", HookKind::RecordCreate), "RecordCreate");
+        assert_eq!(format!("{:?}", HookKind::RecordUpdate), "RecordUpdate");
+        assert_eq!(format!("{:?}", HookKind::RecordDelete), "RecordDelete");
+    }
+
+    #[test]
+    fn abi_version_covers_the_triggered_hook_set() {
+        assert_eq!(ABI_VERSION, 3);
     }
 
     /// `BootstrapClear` is a real lifecycle trigger: `AppHooks` in
@@ -64,6 +117,25 @@ mod tests {
             serde_json::from_str::<HookKind>("\"BootstrapClear\"").unwrap(),
             HookKind::BootstrapClear
         );
+    }
+
+    /// Every new implemented kind round-trips through serde as well.
+    #[test]
+    fn implemented_hooks_are_serializable() {
+        for kind in [
+            HookKind::SettingsReload,
+            HookKind::BackupCreate,
+            HookKind::BackupRestore,
+            HookKind::CollectionCreate,
+            HookKind::CollectionUpdate,
+            HookKind::CollectionDelete,
+            HookKind::RecordCreate,
+            HookKind::RecordUpdate,
+            HookKind::RecordDelete,
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(serde_json::from_str::<HookKind>(&json).unwrap(), kind);
+        }
     }
 }
 

@@ -5,12 +5,14 @@
 //! singleton, no 198-method interface, and no JavaScript runtime.
 
 pub mod app;
+pub mod async_hooks;
 pub mod backup;
 pub mod collections;
 pub mod config;
 pub mod cron;
 pub mod crypto;
 pub mod error;
+pub mod events;
 pub mod hooks;
 mod notify_watcher;
 pub mod restore;
@@ -22,6 +24,7 @@ pub mod types_decl;
 pub mod view_fields;
 
 pub use app::{App, AppHooks, Plugin};
+pub use async_hooks::{AsyncHandler, AsyncHook, BoxHookFuture};
 pub use backup::backups_manager;
 pub use config::{Config, ConfigError, default_data_dir, default_public_dir, parse_http_addr};
 pub use cron::{
@@ -30,6 +33,10 @@ pub use cron::{
     OTP_CLEANUP_JOB,
 };
 pub use error::{Error, Result};
+pub use events::{
+    BackupAction, BackupEvent, CollectionAction, CollectionEvent, RecordAction, RecordErrorEvent,
+    RecordEvent, SettingsEvent, SettingsReloadSource,
+};
 pub use hooks::{Handler, Hook};
 pub use restore::{RestartHandler, RestoreOutcome};
 pub use settings::{

@@ -52,9 +52,11 @@ async fn health_and_404() {
 * **`ServerBuilder`**: not merged. `TestServer` starts the existing
   `ferrobase_api::router` with `axum::serve` + the production
   `abort_aware_make_service`; switch it in one place when `ServerBuilder` lands.
-* **Record/model hooks**: `ferrobase_core::AppHooks` currently exposes only
-  `on_bootstrap`/`on_terminate`. `RecordingHooks::bind_lifecycle` binds those;
-  `bind_record_hooks` is the documented no-op integration point (T08). The
+* **Record/model hooks**: `ferrobase_core::AppHooks` now exposes the async
+  `on_record_*` slots, but they fire only through
+  `ferrobase_api::record_service::RecordService`, which `RecordingHooks` does
+  not wrap. `bind_lifecycle` binds the sync bootstrap/terminate hooks;
+  `bind_record_hooks` remains the documented no-op integration point. The
   storage is already `Mutex<Vec<String>>`, so adding record closures later does
   not change assertions.
 

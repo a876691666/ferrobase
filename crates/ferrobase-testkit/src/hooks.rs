@@ -7,14 +7,14 @@
 //!
 //! # Record/model hooks (integration point)
 //!
-//! [`ferrobase_core::AppHooks`] currently exposes only `on_bootstrap` and
-//! `on_terminate`. The record/model event surface tracked in
-//! `docs/tickets/dbx-runtime-alignment/T08-wire-or-remove-declared-record-hooks.md`
-//! is not merged yet. When it is, bind the new hooks in
-//! [`RecordingHooks::bind_record_hooks`] and use the same append-only log; the
-//! expected names are documented on that method. Until then tests that need a
-//! record-ordering checkpoint can call [`RecordingHooks::record`] manually from
-//! a route/plugin shim, without changing this type's storage model.
+//! [`ferrobase_core::AppHooks`] exposes the async record slots
+//! (`on_record_create`/`_success`/`_error` and the update/delete variants), but
+//! they only fire through
+//! `ferrobase_api::record_service::RecordService`, not the HTTP handlers.
+//! [`RecordingHooks::bind_record_hooks`] remains the integration point for a
+//! recorder wired into that service path; tests that need a record-ordering
+//! checkpoint can still call [`RecordingHooks::record`] manually from a
+//! route/plugin shim, without changing this type's storage model.
 
 use std::sync::{Arc, Mutex};
 
@@ -195,17 +195,10 @@ impl RecordingHooks {
 
     /// Integration point for record/model hooks.
     ///
-    /// TODO(core-hooks): `AppHooks` has no record field yet. When the T08 work
-    /// lands, bind handlers here with [`RecordingHooks::bind_named`] and append
-    /// names such as:
-    ///
-    /// * `on_record_create:before:<collection>`
-    /// * `on_record_create:after:<collection>`
-    /// * `on_record_update:before:<collection>`
-    /// * `on_record_update:after:<collection>`
-    /// * `on_record_delete:before:<collection>`
-    /// * `on_record_delete:after:<collection>`
-    ///
+    /// TODO(core-hooks): bind the async `on_record_*` slots here once a server
+    /// path triggers them (the current commit only fires them through
+    /// `ferrobase_api::record_service::RecordService`). The expected names are
+    /// `on_record_{create,update,delete}:{before,success,error}:<collection>`.
     /// Keeping the storage as `Mutex<Vec<String>>` means the future binding
     /// only adds closures; assertions do not change.
     pub fn bind_record_hooks(&self, _hooks: &mut AppHooks) {

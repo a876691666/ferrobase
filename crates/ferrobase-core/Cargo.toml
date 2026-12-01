@@ -11,6 +11,7 @@ ferrobase-dbx.workspace = true
 ferrobase-files.workspace = true
 ferrobase-jobs.workspace = true
 ferrobase-plugin-api.workspace = true
+ferrobase-record.workspace = true
 ferrobase-schema.workspace = true
 ferrobase-realtime.workspace = true
 aes-gcm.workspace = true

@@ -181,7 +181,12 @@ async fn create_backup(app: Arc<App>, request: Request) -> Response {
         .await;
 
     match result {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(info) => {
+            // `on_backup_create` fires after the archive is stored; the
+            // manager's active-operation slot is already released.
+            app.trigger_backup_create(&info.key).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, "create backup failed");
             ApiError::bad_request("Failed to create backup.").into_response()
@@ -766,7 +771,13 @@ pub(crate) async fn backup_restore(
         })
         .await
         {
-            Ok(Ok(report)) => RestoreOutcome::Restored(report),
+            Ok(Ok(report)) => {
+                // Observable after-commit point: the data directory has been
+                // swapped, the pools are closed. The hook runs before the
+                // restart so plugins can record the completed restore.
+                restore_app.trigger_backup_restore(&report.backup).await;
+                RestoreOutcome::Restored(report)
+            }
             Ok(Err(error)) => {
                 tracing::error!(backup = %key, %error, "live backup restore failed");
                 RestoreOutcome::Failed {
@@ -2708,6 +2719,96 @@ mod tests {
 
         let (status, _body) = send(&router, Method::POST, "/api/crons/foo", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// `on_backup_create` fires after `POST /api/backups` stored the archive and
+    /// `on_backup_restore` fires after the live restore committed (before the
+    /// restart handler runs).
+    #[tokio::test]
+    async fn backup_create_and_restore_fire_the_core_hooks() {
+        let dir = temp_dir("backup-hooks");
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, ferrobase_core::BackupAction)>>>;
+        let seen: Seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let created = std::sync::Arc::clone(&seen);
+        app.hooks_mut().on_backup_create.bind(move |event| {
+            let created = std::sync::Arc::clone(&created);
+            let name = event.name.clone();
+            let action = event.action;
+            Box::pin(async move {
+                created.lock().unwrap().push((name, action));
+                Ok(())
+            })
+        });
+        let restored = std::sync::Arc::clone(&seen);
+        app.hooks_mut().on_backup_restore.bind(move |event| {
+            let restored = std::sync::Arc::clone(&restored);
+            let name = event.name.clone();
+            let action = event.action;
+            Box::pin(async move {
+                restored.lock().unwrap().push((name, action));
+                Ok(())
+            })
+        });
+
+        app.bootstrap().await.expect("bootstrap");
+        let app = std::sync::Arc::new(app);
+        let router = crate::router::router(std::sync::Arc::clone(&app));
+        let token = superuser_token(&app).await;
+
+        let (status, body) = send(&router, Method::POST, "/api/backups", Some(&token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        wait_for_idle_backups(&app).await;
+
+        let (backup, action) = {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                1,
+                "create must fire exactly one event: {seen:?}"
+            );
+            seen[0].clone()
+        };
+        assert_eq!(action, ferrobase_core::BackupAction::Create);
+        assert!(
+            app.config()
+                .data_dir
+                .join("backups")
+                .join(&backup)
+                .is_file(),
+            "the created archive {backup:?} is missing"
+        );
+
+        let (handler, outcome) = recording_restart();
+        app.set_restart_handler(handler);
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            &format!("/api/backups/{backup}/restore"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let outcome = wait_for_restore(&outcome).await;
+        assert!(
+            matches!(outcome, ferrobase_core::RestoreOutcome::Restored(_)),
+            "expected a restored outcome, got {outcome:?}"
+        );
+
+        // `trigger_backup_restore` is awaited before `restart_after_restore`,
+        // so the handler has run by the time the restart outcome is recorded.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "restore must fire one event: {seen:?}");
+        assert_eq!(seen[1].0, backup);
+        assert_eq!(seen[1].1, ferrobase_core::BackupAction::Restore);
+
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

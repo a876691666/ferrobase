@@ -20,9 +20,14 @@ use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig,
 use ferrobase_realtime::Broker;
 use ferrobase_schema::{Collection, Field};
 
+use crate::async_hooks::AsyncHook;
 use crate::config::Config;
 use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
+use crate::events::{
+    BackupAction, BackupEvent, CollectionAction, CollectionEvent, RecordErrorEvent, RecordEvent,
+    SettingsEvent, SettingsReloadSource,
+};
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
 use crate::restore::{self, RestartHandler, RestoreOutcome};
@@ -63,6 +68,16 @@ pub struct TerminateEvent {
 }
 
 /// All app-level hooks.
+///
+/// Lifecycle hooks ([`AppHooks::on_bootstrap`], [`AppHooks::on_bootstrap_clear`]
+/// and [`AppHooks::on_terminate`]) stay synchronous for backwards compatibility.
+/// Everything that can reasonably need database, storage or mailer work uses
+/// [`AsyncHook`]: settings reload, backup create/restore, collection writes and
+/// the record service pipeline.
+///
+/// Each async slot documents its exact trigger point. Some slots fire *after* a
+/// completed operation (the observable "success" point); handler errors there
+/// are logged and cannot roll the operation back.
 #[derive(Default)]
 pub struct AppHooks {
     /// Runs after the database and plugins are ready.
@@ -76,6 +91,79 @@ pub struct AppHooks {
     pub on_bootstrap_clear: Hook<BootstrapEvent>,
     /// Runs during graceful shutdown.
     pub on_terminate: Hook<TerminateEvent>,
+    /// Runs after a settings snapshot was published.
+    ///
+    /// Fired at the end of [`App::reload_settings`] and [`App::save_settings`]
+    /// (after log retention and after the new `Arc<Settings>` is visible through
+    /// [`App::settings`]), and during [`App::bootstrap`] after plugins are registered
+    /// (PocketBase registers plugins before `Bootstrap` and bootstrap calls
+    /// `ReloadSettings`, whose `OnSettingsReload` hook is the same trigger). The event's `source` distinguishes the three paths and
+    /// `old`/`new` expose both snapshots. A handler error is returned to the
+    /// caller, mirroring Go's trigger return value.
+    pub on_settings_reload: AsyncHook<SettingsEvent>,
+    /// Runs after a backup archive was created successfully.
+    ///
+    /// Fired by the API create endpoint and by [`App::trigger_backup_create`]
+    /// callers after the archive is stored (the manager's active-operation slot
+    /// is released by then, so a handler may start another backup). Handler
+    /// errors are logged and do not fail the completed operation. The automatic
+    /// backup cron is not wired to this slot in this stage.
+    pub on_backup_create: AsyncHook<BackupEvent>,
+    /// Runs after a backup archive was committed by a live restore, before the
+    /// process restart.
+    ///
+    /// The database pools are already closed at this point (the restore is
+    /// quiescing), so a handler should only inspect data it already holds. A
+    /// handler error is logged and never blocks the restart. Handler errors and
+    /// failed restores do not fire this slot (it is the observable
+    /// after-commit point, not PocketBase's pre-restore `OnBackupRestore`).
+    pub on_backup_restore: AsyncHook<BackupEvent>,
+    /// Runs after a new collection was persisted and published to the cache.
+    ///
+    /// Triggered at the end of [`App::save_collection`] (`old` was `None`), so
+    /// the event carries the stored collection including its generated id.
+    /// Handler errors are logged: the write already committed.
+    pub on_collection_create: AsyncHook<CollectionEvent>,
+    /// Runs after an existing collection was persisted and published.
+    ///
+    /// Triggered at the end of [`App::save_collection`] when `old` was `Some`.
+    /// A validation/database failure never fires it. Handler errors are logged.
+    pub on_collection_update: AsyncHook<CollectionEvent>,
+    /// Runs after a collection and its table were deleted and the cache reloaded.
+    ///
+    /// Triggered at the end of [`App::delete_collection`], after the reference
+    /// integrity check and the write transaction succeeded. Handler errors are
+    /// logged; like PocketBase's `OnCollectionAfterDeleteSuccess`, the delete
+    /// cannot be rolled back at this point.
+    pub on_collection_delete: AsyncHook<CollectionEvent>,
+    /// Runs before `RecordService::save` executes a create, after the
+    /// service's own type/staged-file checks.
+    ///
+    /// This is PocketBase's `OnRecordCreate` stage: the pipeline's rule,
+    /// preparation and validation steps still run afterwards. A handler error
+    /// aborts the save and fires `on_record_create_error`.
+    pub on_record_create: AsyncHook<RecordEvent>,
+    /// Runs after a create through `RecordService::save` succeeded.
+    ///
+    /// The event carries the hydrated stored record. Handler errors are logged;
+    /// the row already exists.
+    pub on_record_create_success: AsyncHook<RecordEvent>,
+    /// Runs after a create through `RecordService::save` failed.
+    pub on_record_create_error: AsyncHook<RecordErrorEvent>,
+    /// Runs before `RecordService::save` executes an update (see
+    /// [`AppHooks::on_record_create`] for the stage and error semantics).
+    pub on_record_update: AsyncHook<RecordEvent>,
+    /// Runs after an update through `RecordService::save` succeeded.
+    pub on_record_update_success: AsyncHook<RecordEvent>,
+    /// Runs after an update through `RecordService::save` failed.
+    pub on_record_update_error: AsyncHook<RecordErrorEvent>,
+    /// Runs before `RecordService::delete` executes the delete (after the
+    /// service's collection/rule checks).
+    pub on_record_delete: AsyncHook<RecordEvent>,
+    /// Runs after a delete through `RecordService::delete` succeeded.
+    pub on_record_delete_success: AsyncHook<RecordEvent>,
+    /// Runs after a delete through `RecordService::delete` failed.
+    pub on_record_delete_error: AsyncHook<RecordErrorEvent>,
 }
 
 /// Compile-time extension point.
@@ -355,13 +443,15 @@ impl App {
         let collections = crate::system::load(self.db()).await?;
         self.collections.store(collections);
 
+        let previous_settings = self.settings();
         let settings =
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?;
         // PocketBase's bootstrap calls `ReloadSettings`, whose
         // `OnSettingsReload` hook purges logs that no longer match
         // `logs.maxDays` / `logs.minLevel`.
         self.apply_log_retention(&settings).await;
-        self.settings.store(Arc::new(settings));
+        let settings = Arc::new(settings);
+        self.settings.store(Arc::clone(&settings));
         self.invalidate_storage();
 
         // PocketBase removes `.pb_temp_to_delete` on every bootstrap
@@ -404,6 +494,23 @@ impl App {
         for plugin in &plugins {
             plugin.register(self)?;
         }
+
+        // PocketBase fires `OnSettingsReload` from `ReloadSettings`, so the
+        // initial bootstrap triggers it too. It runs after the new snapshot is
+        // published, after log retention and after plugin registration (a
+        // PocketBase plugin is registered before `Bootstrap`), so a plugin can
+        // bind the hook and still observe the initial event. `new` is the
+        // currently published snapshot in case a plugin saved settings in
+        // `register`.
+        let mut settings_event = SettingsEvent::new(
+            previous_settings,
+            self.settings(),
+            SettingsReloadSource::Bootstrap,
+        );
+        self.hooks
+            .on_settings_reload
+            .trigger(&mut settings_event)
+            .await?;
 
         let mut event = BootstrapEvent { at: Utc::now() };
         self.hooks.on_bootstrap.trigger(&mut event)?;
@@ -628,6 +735,19 @@ impl App {
             tracing::warn!(%error, "failed to resync dependent view collection fields");
         }
         self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
+        // Observable after-write point: the row and the table are committed and
+        // the cache already exposes the new schema. Handler errors are logged
+        // because the write cannot be rolled back anymore.
+        let (hook, action) = if old.is_none() {
+            (&self.hooks.on_collection_create, CollectionAction::Create)
+        } else {
+            (&self.hooks.on_collection_update, CollectionAction::Update)
+        };
+        let tag = collection.name.clone();
+        let mut event = CollectionEvent::new(collection.clone(), action);
+        if let Err(error) = hook.trigger_tagged(&tag, &mut event).await {
+            tracing::warn!(collection = %tag, %error, "collection save hook failed");
+        }
         Ok(())
     }
 
@@ -775,6 +895,19 @@ impl App {
         self.delete_collection_without_cache(collection).await?;
         self.reload_collections().await?;
         self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
+        // Observable after-delete point (PocketBase's
+        // `OnCollectionAfterDeleteSuccess`): the table and the `_collections`
+        // row are gone and the cache no longer contains the collection.
+        let tag = collection.name.clone();
+        let mut event = CollectionEvent::new(collection.clone(), CollectionAction::Delete);
+        if let Err(error) = self
+            .hooks
+            .on_collection_delete
+            .trigger_tagged(&tag, &mut event)
+            .await
+        {
+            tracing::warn!(collection = %tag, %error, "collection delete hook failed");
+        }
         Ok(())
     }
 
@@ -821,6 +954,7 @@ impl App {
     /// The `--encryptionEnv` variable is resolved again on every reload, like
     /// Go's `loadParam`.
     pub async fn reload_settings(&self) -> Result<SharedSettings> {
+        let previous = self.settings();
         let settings = Arc::new(
             Settings::load_or_create(self.db(), &self.config.settings_encryption()).await?,
         );
@@ -831,6 +965,12 @@ impl App {
         // Go's `OnSettingsReload` destroys the rate limiters store and removes
         // its cleanup cron; the next rate-limited request re-creates both.
         self.cron.remove(crate::cron::RATE_LIMITERS_CLEANUP_JOB);
+        let mut event = SettingsEvent::new(
+            previous,
+            Arc::clone(&settings),
+            SettingsReloadSource::Reload,
+        );
+        self.hooks.on_settings_reload.trigger(&mut event).await?;
         Ok(settings)
     }
 
@@ -843,6 +983,7 @@ impl App {
     /// The `--encryptionEnv` variable is resolved at save time, so a rotated
     /// key encrypts subsequent writes with the new value.
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
+        let previous = self.settings();
         // PocketBase validates the model in `App.Save`; the API layer checks
         // `Settings::validate` first so it can return field-level errors.
         settings.validate().map_err(|errors| {
@@ -861,13 +1002,17 @@ impl App {
         // `ReloadSettings()` -> `__pbAppLoggerOnSettingsReload__`, which deletes
         // the existing rows that the new `logs` config excludes.
         self.apply_log_retention(&settings).await;
-        self.settings.store(Arc::new(settings));
+        let settings = Arc::new(settings);
+        self.settings.store(Arc::clone(&settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
         // Go's `OnSettingsReload` destroys the rate limiters store and removes
         // its cleanup cron; the next rate-limited request re-creates both.
         self.cron.remove(crate::cron::RATE_LIMITERS_CLEANUP_JOB);
         self.notify_other_processes(SETTINGS_MARKER_PREFIX).await;
+        let mut event =
+            SettingsEvent::new(previous, Arc::clone(&settings), SettingsReloadSource::Save);
+        self.hooks.on_settings_reload.trigger(&mut event).await?;
         Ok(())
     }
 
@@ -988,6 +1133,34 @@ impl App {
     #[must_use]
     pub fn backups(&self) -> &BackupManager {
         &self.backups
+    }
+
+    /// Fires [`AppHooks::on_backup_create`] after an archive was stored.
+    ///
+    /// The backup/restore API create endpoint calls this with the stored
+    /// archive key. The manager's active-operation slot is released before the
+    /// returned future is awaited (the create call returned), so a handler can
+    /// safely start another backup. Handler errors are logged and swallowed:
+    /// the archive already exists and the HTTP `204` must not turn into a
+    /// failure.
+    pub async fn trigger_backup_create(&self, name: &str) {
+        let mut event = BackupEvent::new(name, BackupAction::Create);
+        if let Err(error) = self.hooks.on_backup_create.trigger(&mut event).await {
+            tracing::warn!(backup = %name, %error, "backup create hook failed");
+        }
+    }
+
+    /// Fires [`AppHooks::on_backup_restore`] after a staged archive committed.
+    ///
+    /// The live restore calls this between `commit_staged_restore` and the
+    /// process restart. The database pools are already closed at that point, so
+    /// handlers must not perform database work. Handler errors are logged and
+    /// swallowed; a hook must never block the restart.
+    pub async fn trigger_backup_restore(&self, name: &str) {
+        let mut event = BackupEvent::new(name, BackupAction::Restore);
+        if let Err(error) = self.hooks.on_backup_restore.trigger(&mut event).await {
+            tracing::warn!(backup = %name, %error, "backup restore hook failed");
+        }
     }
 
     /// Prevents the process from touching the data directory any more.
@@ -1635,6 +1808,153 @@ mod tests {
         );
         assert!(app.is_bootstrapped());
         assert!(!app.try_db().expect("re-bootstrapped db").is_closed().await);
+
+        app.shutdown();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn settings_reload_hook_sees_the_published_snapshot_once_per_trigger() {
+        use std::sync::Mutex;
+
+        let dir = lifecycle_dir("settings-hook");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+
+        type Seen = Arc<Mutex<Vec<(SettingsReloadSource, String, String)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        app.hooks_mut().on_settings_reload.bind(move |event| {
+            let recorded = Arc::clone(&recorded);
+            let source = event.source;
+            let old_name = event.old.meta.app_name.clone();
+            let new_name = event.new.meta.app_name.clone();
+            Box::pin(async move {
+                recorded.lock().unwrap().push((source, old_name, new_name));
+                Ok(())
+            })
+        });
+
+        // PocketBase's bootstrap calls `ReloadSettings`, so the initial load
+        // fires `OnSettingsReload` exactly once.
+        app.bootstrap().await.expect("bootstrap");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "bootstrap must fire one settings reload");
+            assert_eq!(seen[0].0, SettingsReloadSource::Bootstrap);
+            assert_eq!(seen[0].2, app.settings().meta.app_name);
+        }
+
+        let mut settings = app.settings().as_ref().clone();
+        settings.meta.app_name = "HookApp".to_owned();
+        app.save_settings(settings).await.expect("save settings");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "save must fire exactly one reload");
+            assert_eq!(seen[1].0, SettingsReloadSource::Save);
+            assert_eq!(seen[1].1, "Acme", "old snapshot is the pre-save one");
+            assert_eq!(
+                seen[1].2, "HookApp",
+                "the hook must observe the newly published settings"
+            );
+            assert_eq!(seen[1].2, app.settings().meta.app_name);
+        }
+
+        app.reload_settings().await.expect("reload settings");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "reload must fire exactly one reload");
+            assert_eq!(seen[2].0, SettingsReloadSource::Reload);
+            assert_eq!(seen[2].2, "HookApp");
+        }
+
+        app.shutdown();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn collection_hooks_fire_for_create_update_and_delete() {
+        use std::sync::Mutex;
+
+        let dir = lifecycle_dir("collection-hooks");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+
+        type Seen = Arc<Mutex<Vec<(CollectionAction, String)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+
+        let created = Arc::clone(&seen);
+        app.hooks_mut().on_collection_create.bind(move |event| {
+            let created = Arc::clone(&created);
+            let name = event.collection.name.clone();
+            Box::pin(async move {
+                created
+                    .lock()
+                    .unwrap()
+                    .push((CollectionAction::Create, name));
+                Ok(())
+            })
+        });
+        let updated = Arc::clone(&seen);
+        app.hooks_mut().on_collection_update.bind(move |event| {
+            let updated = Arc::clone(&updated);
+            let name = event.collection.name.clone();
+            Box::pin(async move {
+                updated
+                    .lock()
+                    .unwrap()
+                    .push((CollectionAction::Update, name));
+                Ok(())
+            })
+        });
+        let deleted = Arc::clone(&seen);
+        app.hooks_mut().on_collection_delete.bind(move |event| {
+            let deleted = Arc::clone(&deleted);
+            let name = event.collection.name.clone();
+            Box::pin(async move {
+                deleted
+                    .lock()
+                    .unwrap()
+                    .push((CollectionAction::Delete, name));
+                Ok(())
+            })
+        });
+
+        app.bootstrap().await.expect("bootstrap");
+
+        let mut collection = Collection::new_base("hook_posts");
+        collection.add_field(Field::text("title"));
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("create collection");
+        assert!(!collection.id.is_empty());
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0], (CollectionAction::Create, "hook_posts".to_owned()));
+            assert_eq!(seen[0].0, CollectionAction::Create);
+        }
+
+        let old = collection.clone();
+        collection.add_field(Field::text("body"));
+        app.save_collection(&mut collection, Some(&old))
+            .await
+            .expect("update collection");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1], (CollectionAction::Update, "hook_posts".to_owned()));
+        }
+
+        app.delete_collection(&collection)
+            .await
+            .expect("delete collection");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[2], (CollectionAction::Delete, "hook_posts".to_owned()));
+        }
+        assert!(app.collection("hook_posts").is_none());
 
         app.shutdown();
         let _ = tokio::fs::remove_dir_all(&dir).await;
