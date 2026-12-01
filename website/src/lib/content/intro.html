@@ -4,41 +4,58 @@
 routes. The JavaScript hook runtime is replaced by compile-time Rust plugins.</p>
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Compatibility target: PocketBase v0.42.3.</strong> Ferrobase is an independent implementation and is not affiliated with or endorsed by PocketBase. The remaining differences are listed in <a href="#compatibility">Compatibility</a>.</p></div></div>
 <h2 id="overview">What is Ferrobase?</h2>
-<p>Ferrobase is a single-binary backend-as-a-service. It embeds SQLite with
-realtime subscriptions, manages application users and superusers, stores files
-locally or in S3, serves the PocketBase v0.42.3 dashboard with Ferrobase
-branding, and exposes the same REST-ish API that PocketBase clients already
-speak.</p>
-<p>The extension model is different on purpose: there is no goja, no
-<code>pb_hooks/*.js</code> and no JavaScript migration execution. Extensions are
-Rust code compiled into the binary through the
+<p>Ferrobase is a single-binary backend-as-a-service written in Rust. It embeds
+SQLite with realtime subscriptions, manages users and superusers, stores files
+locally or in S3, serves the PocketBase v0.42.3 dashboard, and exposes the
+REST-ish API PocketBase clients already speak.</p>
+<p>The target is the observable contract, not PocketBase's Go code shape: the
+data directory, JSON envelopes, JWT and bcrypt formats, filter language and
+dashboard API calls match. The extension surface deliberately differs: no goja,
+no <code>pb_hooks/*.js</code>, no JavaScript migrations. Extensions are Rust
+compiled into the binary through the
 <a href="/ferrobase/docs/use-as-framework/">plugin and hook API</a>.</p>
-<div class="table-wrap"><table><thead><tr><th>Surface</th><th>Status</th></tr></thead><tbody><tr><td>Data directory and schema</td><td>PocketBase v0.42.3 compatible; a Go <code>pb_data</code> boots in Ferrobase and vice versa</td></tr><tr><td>REST, SSE, JWT, bcrypt</td><td>Compatible; curated differential 272/272</td></tr><tr><td>Admin dashboard</td><td>PocketBase v0.42.3 routes and API calls, Ferrobase-branded build</td></tr><tr><td>JavaScript hooks, JSVM, JS migrations</td><td>Not implemented, by design</td></tr><tr><td>Go plugin ABI</td><td>Replaced by the compiled Rust <code>Plugin</code> trait</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Surface</th><th>Status</th></tr></thead><tbody><tr><td>Data directory and schema</td><td>PocketBase v0.42.3 compatible; a Go <code>pb_data</code> boots in Ferrobase and vice versa</td></tr><tr><td>REST, SSE, JWT, bcrypt</td><td>Compatible; curated differential 272/272</td></tr><tr><td>Admin dashboard</td><td>PocketBase v0.42.3 routes and API calls, Ferrobase-branded build</td></tr><tr><td>JS hooks, JSVM, JS migrations, Go plugin ABI</td><td>Not implemented; extensions are compiled Rust <code>Plugin</code>s</td></tr></tbody></table></div>
+<h2 id="architecture">Architecture</h2>
+<p>One process owns one data directory. The CLI parses flags, opens the
+databases and starts the HTTP layer; there is no external database, broker or
+sidecar to install.</p>
+<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>ferrobase-cli</code> / <code>ferrobase-api</code></td><td>Commands and listeners; axum routes and middleware: CORS, security headers, 32&nbsp;MiB body limit, rate limits, auth, superuser IP allowlist, request logs</td></tr><tr><td><code>ferrobase-core</code></td><td><code>App</code> lifecycle, settings snapshots, typed hooks, <code>Plugin</code> trait; db, schema, filter, auth, files, jobs and realtime crates support it</td></tr></tbody></table></div>
+<p>Requests pass through CORS, security headers, the body limit, rate limiting,
+token loading and the superuser IP allowlist before the handler. Bootstrap opens
+SQLite in WAL mode, materialises the system collections, records the built-in
+migrations as applied history, registers plugins and fires the bootstrap hook.
+One SQLite writer and a read pool serve the process; two processes must never
+share a data directory.</p>
 <h2 id="install">Installation</h2>
 <p>Build from source with Rust 1.89+ (edition 2024). SQLite is vendored and TLS
 uses rustls, so a C compiler is enough &mdash; there is no system OpenSSL, Go or
 Node dependency for the server.</p>
 <pre><code>cargo build --release -p ferrobase-cli
 ./target/release/ferrobase --version</code></pre>
-<p>Prebuilt archives for Linux and macOS (x86_64 and aarch64) are produced by
-the release workflow. A multi-stage <code>Dockerfile</code> is included as well;
-both are documented in <a href="/ferrobase/docs/going-to-production/">Going to production</a>.</p>
+<p>You can also download a release archive for Linux or macOS (x86_64 or
+aarch64, with a SHA-256 checksum), or build the included multi-stage
+<code>Dockerfile</code>.</p>
 <h2 id="start">Start the server</h2>
 <pre><code>./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data
 
 curl -s http://127.0.0.1:8090/api/health
 # {&quot;message&quot;:&quot;API is healthy.&quot;,&quot;code&quot;:200,&quot;data&quot;:{}}</code></pre>
 <p>On first start Ferrobase creates the data directory, the bootstrap schema and
-a placeholder installer superuser. Open <code>http://127.0.0.1:8090/_/</code> to
-finish the installer, or create a superuser from the CLI:</p>
-<pre><code>./ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;
-./ferrobase superuser create  admin@example.com &#x27;change-me-please&#x27;
-./ferrobase superuser update  admin@example.com &#x27;another-password&#x27;</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Route</th><th>Purpose</th></tr></thead><tbody><tr><td><code>http://127.0.0.1:8090/</code></td><td>Static files from <code>pb_public</code>, when the directory exists</td></tr><tr><td><code>http://127.0.0.1:8090/_/</code></td><td>Superuser dashboard (Ferrobase-branded)</td></tr><tr><td><code>http://127.0.0.1:8090/api/</code></td><td>REST / SSE API</td></tr></tbody></table></div>
-<p>Like PocketBase, default paths are anchored to the executable, not the
-working directory: <code>--dir</code> defaults to <code>&lt;exe dir&gt;/pb_data</code>
-and <code>--publicDir</code> to <code>&lt;exe dir&gt;/pb_public</code>. An explicit
-flag always wins. Migration files default to <code>&lt;dataDir&gt;/../pb_migrations</code>.</p>
+an installer placeholder, but it does not emit an installer link. Create the
+first superuser from the CLI:</p>
+<pre><code>./ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;</code></pre>
+<p>Passwords follow PocketBase's 8&ndash;71 character rule, the last superuser
+cannot be deleted, and the placeholder disappears once a real account exists.</p>
+<p>Like PocketBase, default paths are anchored to the executable, not the working
+directory: <code>--dir</code> is <code>&lt;exe dir&gt;/pb_data</code>,
+<code>--publicDir</code> is <code>&lt;exe dir&gt;/pb_public</code> and migrations
+default to <code>&lt;dataDir&gt;/../pb_migrations</code>.
+Routes: <code>/</code> serves <code>pb_public</code>, <code>/_/</code> the
+dashboard and <code>/api/</code> REST/SSE.</p>
+<h2 id="data">Data directory</h2>
+<div class="table-wrap"><table><thead><tr><th>Path</th><th>Contents</th></tr></thead><tbody><tr><td><code>data.db</code> / <code>auxiliary.db</code></td><td>SQLite database in WAL mode (schema, records, settings) and the log store</td></tr><tr><td><code>storage/</code></td><td>Uploaded files by collection and record</td></tr><tr><td><code>backups/</code></td><td>PocketBase-layout ZIP archives</td></tr><tr><td><code>.autocert_cache/</code></td><td>ACME and self-signed TLS material</td></tr></tbody></table></div>
+<p>Own the directory as the service user, keep it off any web root, and never
+copy <code>data.db</code> while the server runs.</p>
 <h2 id="compatibility">Compatibility</h2>
 <p>Ferrobase is verified against the Go implementation, not against prose:</p>
 <ul>
@@ -51,11 +68,11 @@ flag always wins. Migration files default to <code>&lt;dataDir&gt;/../pb_migrati
 </ul>
 <h3 id="differences">Known non-JS differences</h3>
 <ul>
-  <li>Five multi-relation sort cases can change page boundaries by a few records; Go itself is not deterministic there. Use <code>sort=field,id</code> for stable pagination.</li>
-  <li>One schema case closes a keep-alive connection where Go keeps it open; status and body match.</li>
-  <li>Two SMTP error strings differ; the diagnostic prefix is stable.</li>
-  <li>A panic log omits Go's goroutine stack.</li>
-  <li>Large ZIP64 backups are valid and restorable but not byte-identical to Go's layout.</li>
+  <li>In 5 of 10,900 query-fuzz cases a multi-relation sort selects a different representative related row; status, <code>totalItems</code> and the full id set match. Sort by <code>field,id</code> for deterministic pagination.</li>
+  <li>Two SMTP error strings differ (configured host versus certificate CN, and socket addresses in a reset message); status and envelope match.</li>
+  <li>A panic log omits Go's goroutine stack after the stable <code>[PANIC RECOVER]</code> prefix.</li>
+  <li>Large ZIP64 backups are valid and restorable but not byte-identical to Go's layout; normal archives are exact.</li>
+  <li>The installer row is created but no browser window is opened automatically.</li>
 </ul>
 <p>Full evidence: <a href="https://github.com/a876691666/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.</p>
 <h2 id="sdks">Client SDKs</h2>
@@ -63,24 +80,23 @@ flag always wins. Migration files default to <code>&lt;dataDir&gt;/../pb_migrati
 same endpoints and envelopes. Install the upstream packages and point them at
 your instance; there is no Ferrobase-specific SDK to learn.</p>
 <h3 id="js-sdk">JavaScript</h3>
-<p><code>npm install pocketbase</code> &mdash; the client is published as
-<code>pocketbase</code>. Initialise it with your instance URL and use the
-collection, auth, realtime and file helpers as usual.</p>
+<p>Install <code>pocketbase</code> with npm, import the default export and
+construct <code>new PocketBase(&#x27;http://127.0.0.1:8090&#x27;)</code>; collection,
+auth, realtime and file helpers then behave as documented upstream.</p>
 <h3 id="auto-cancellation">Auto cancellation</h3>
 <p>By default the SDK cancels a pending request when an identical one is issued
 (same method and URL), rejecting the previous promise with an abort error. This
-keeps rapid filter/search changes from racing; pass
-<code>requestKey: null</code> to opt out for a specific call.</p>
+keeps rapid filter changes from racing. Disable it globally with
+<code>pb.autoCancellation(false)</code>, or pass <code>requestKey: null</code> per
+call.</p>
 <h3 id="dart-sdk">Dart</h3>
 <p><code>dart pub add pocketbase</code> &mdash; import
 <code>package:pocketbase/pocketbase.dart</code> and construct
-<code>PocketBase('http://127.0.0.1:8090')</code>. The same applies to Flutter.</p>
+<code>PocketBase(&#x27;http://127.0.0.1:8090&#x27;)</code>, including in Flutter.</p>
 <p>See <a href="/ferrobase/docs/how-to-use/#connect">Connect an SDK</a> for a runnable
 example.</p>
 <h2 id="next">Next steps</h2>
 <ul>
   <li><a href="/ferrobase/docs/how-to-use/">How to use Ferrobase</a> &mdash; server, superuser, first collection and SDKs.</li>
-  <li><a href="/ferrobase/docs/collections/">Collections</a> and <a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>.</li>
-  <li><a href="/ferrobase/docs/api-records/">Web APIs reference</a> for the full endpoint list.</li>
-  <li><a href="/ferrobase/docs/rust-overview/">Extend with Rust</a> if you need custom behavior.</li>
+  <li><a href="/ferrobase/docs/collections/">Collections</a>, <a href="/ferrobase/docs/api-records/">Web APIs</a> and <a href="/ferrobase/docs/rust-overview/">Extend with Rust</a>.</li>
 </ul>

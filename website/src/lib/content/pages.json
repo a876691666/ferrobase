@@ -63,9 +63,16 @@
     "name": "going-to-production"
   },
   {
+    "slug": "faq",
+    "title": "FAQ",
+    "description": "Ferrobase FAQ: PocketBase compatibility, SDKs, data directory, JavaScript hooks, production, scaling, auth, files and backups.",
+    "breadcrumb": "FAQ",
+    "name": "faq"
+  },
+  {
     "slug": "api-records",
     "title": "API Records",
-    "description": "Records list, view, create, update, delete and batch endpoints in Ferrobase.",
+    "description": "Record CRUD, pagination, filters, expand, batch, multipart uploads and auth-record endpoints in Ferrobase.",
     "breadcrumb": "Web APIs reference - API Records",
     "name": "api-records"
   },
@@ -86,7 +93,7 @@
   {
     "slug": "api-collections",
     "title": "API Collections",
-    "description": "Collections CRUD, import, truncate, scaffolds and view validation endpoints in Ferrobase.",
+    "description": "Collection schema CRUD, field types, rules, auth options, view queries, import and meta endpoints.",
     "breadcrumb": "Web APIs reference - API Collections",
     "name": "api-collections"
   },
@@ -100,28 +107,28 @@
   {
     "slug": "api-logs",
     "title": "API Logs",
-    "description": "Request and application log list, detail, stats and truncate endpoints in Ferrobase.",
+    "description": "Request log list, filters, stats, levels, retention and truncation in Ferrobase.",
     "breadcrumb": "Web APIs reference - API Logs",
     "name": "api-logs"
   },
   {
     "slug": "api-backups",
     "title": "API Backups",
-    "description": "Create, list, download, upload, delete and restore backups in Ferrobase.",
+    "description": "Create, download, restore and manage backups, including S3 storage and archive format.",
     "breadcrumb": "Web APIs reference - API Backups",
     "name": "api-backups"
   },
   {
     "slug": "api-crons",
     "title": "API Crons",
-    "description": "List and run the built-in cron jobs in Ferrobase.",
+    "description": "List and run scheduled cron jobs, including the built-in backup, logs and rate-limit jobs.",
     "breadcrumb": "Web APIs reference - API Crons",
     "name": "api-crons"
   },
   {
     "slug": "api-sql",
     "title": "API SQL",
-    "description": "Run read-only SQL statements as a superuser in Ferrobase.",
+    "description": "Execute SQL as a superuser, with read/write transactions, limits and error envelopes.",
     "breadcrumb": "Web APIs reference - API SQL",
     "name": "api-sql"
   },

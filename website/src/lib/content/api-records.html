@@ -1,55 +1,1026 @@
 <h1>API Records</h1>
-<p class="lede">The record endpoints are the most-used part of the API. Paths,
-pagination envelopes, filters and error codes follow PocketBase v0.42.3.</p>
-<h2 id="endpoints">Endpoints</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections/{collection}/records</code></td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/records</code></td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>POST</td><td><code>/api/batch</code></td></tr></tbody></table></div>
-<p>All access is filtered by the collection's rules. Superusers bypass them.
-Requests without a valid token for a rule-protected collection return
-<code>404</code> for single-record access and an empty/limited list for list
-access, matching PocketBase.</p>
-<h2 id="list">List and search</h2>
-<pre><code>curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records?page=1&amp;perPage=20&quot;
+<p class="lede">Records are the rows of a collection, and the record endpoints are
+the part of the API most clients touch first. Ferrobase reproduces the
+PocketBase v0.42.3 wire contract: the same paths, the same pagination envelope,
+the same <code>filter</code>/<code>sort</code>/<code>expand</code>/<code>fields</code>
+parameters, the same validation envelope and the same auth-record flows. An
+official PocketBase SDK pointed at a Ferrobase server behaves as it does
+against PocketBase, so this page describes behaviour rather than a dialect.
+Everything below is checked against the Rust handlers in
+<code>crates/ferrobase-api</code> and the compatibility corpus in
+<code>tests/compat</code>, whose golden bodies are captured from the
+PocketBase v0.42.3 oracle.</p>
 
-{
-  &quot;page&quot;: 1,
-  &quot;perPage&quot;: 20,
-  &quot;totalItems&quot;: 2,
-  &quot;totalPages&quot;: 1,
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections/{collection}/records</code></td><td>List and search records</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/records</code></td><td>Create one record</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>View one record</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Partially update one record</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Delete one record</td></tr><tr><td>POST</td><td><code>/api/batch</code></td><td>Several record operations in one transaction</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/impersonate/{id}</code></td><td>Mint a static token for another auth record (superusers only)</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/auth-methods</code></td><td>Which login methods an auth collection offers</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-password</code></td><td>Password login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-oauth2</code></td><td>OAuth2 login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-otp</code></td><td>Send a one-time code</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-otp</code></td><td>OTP login (also the MFA second factor)</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-refresh</code></td><td>Extend the current auth token</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-verification</code> / <code>confirm-verification</code></td><td>Verify an auth record email</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-password-reset</code> / <code>confirm-password-reset</code></td><td>Reset a forgotten password</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-email-change</code> / <code>confirm-email-change</code></td><td>Change the email of a signed-in record</td></tr></tbody></table></div>
+<p>A <code>{collection}</code> segment accepts either the collection id
+(<code>pbc_1217859034</code>) or its name (<code>posts</code>). Unknown
+collections answer <code>404</code>, with a message that depends on the method:
+<code>POST</code> and <code>PATCH</code> report
+<code>Missing or invalid collection context.</code> while <code>GET</code> and
+<code>DELETE</code> report <code>Missing collection context.</code>. That
+asymmetry comes from PocketBase binding its dynamic body-limit middleware only
+on the write routes, and it is reproduced deliberately.</p>
+
+<h2 id="authentication">Authentication and rules</h2>
+<h3 id="auth-header">The Authorization header</h3>
+<p>Authenticate every request with the token returned by an auth endpoint:</p>
+<pre><code>curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
+  -H &quot;Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXBlIjoiYXV0aCIsLi4ufQ.signature&quot;</code></pre>
+<p>The <code>Bearer </code> prefix is optional and matched
+case-insensitively, so <code>Authorization: Bearer &lt;token&gt;</code> and
+<code>Authorization: &lt;token&gt;</code> are the same request. A missing or
+empty header makes the request a guest request; collection rules then decide
+what a guest may see.</p>
+<p>A non-empty but unusable token (bad signature, wrong collection, expired,
+or a token whose record rotated its <code>tokenKey</code>) is rejected before
+any handler runs, with <code>401</code> and
+<code>{&quot;status&quot;:401,&quot;message&quot;:&quot;Missing or invalid authentication.&quot;,&quot;data&quot;:{}}</code>.
+The one exception is <code>auth-refresh</code>, which owns its own message and
+answers <code>401 The request requires valid record authorization token.</code>
+so a client can tell &quot;your session died, log in again&quot; from &quot;this route
+needs a session&quot;.</p>
+<p>Superuser tokens pass the same loader but are gated a second time by the
+superuser IP whitelist: if the caller is not in <code>settings.superuserIPs</code>
+(the client IP is resolved through <code>settings.trustedProxy</code>), even a
+valid superuser token gets <code>403</code> with the generic
+<code>You are not allowed to perform this request.</code> body.</p>
+
+<h3 id="rule-semantics">What each rule guards</h3>
+<p>Every action consults exactly one collection rule. A rule has three states
+and each state maps to a different outcome, which is the single most common
+source of confusion when reading the API responses:</p>
+<div class="table-wrap"><table><thead><tr><th>Action</th><th>Rule</th><th>Rule is <code>null</code></th><th>Rule is <code>&quot;&quot;</code></th><th>Rule does not match</th></tr></thead><tbody><tr><td>List</td><td><code>listRule</code></td><td><code>403</code></td><td>all rows</td><td>row omitted from <code>items</code>, still <code>200</code></td></tr><tr><td>View</td><td><code>viewRule</code></td><td><code>403</code></td><td>allowed</td><td><code>404</code></td></tr><tr><td>Create</td><td><code>createRule</code></td><td><code>403</code></td><td>allowed</td><td><code>400</code> <code>Failed to create record.</code></td></tr><tr><td>Update</td><td><code>updateRule</code></td><td><code>403</code></td><td>allowed</td><td><code>404</code></td></tr><tr><td>Delete</td><td><code>deleteRule</code></td><td><code>403</code></td><td>allowed</td><td><code>404</code></td></tr></tbody></table></div>
+<p>A <code>null</code> rule means &quot;superusers only&quot; and answers
+<code>{&quot;status&quot;:403,&quot;message&quot;:&quot;Only superusers can perform this action.&quot;,&quot;data&quot;:{}}</code>.
+A <code>null</code> rule is not the same as an empty string: <code>&quot;&quot;</code>
+opens the action to everyone, including guests.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>View, update and delete answer <code>404</code> rather than <code>403</code> when the rule excludes a record. That is intentional in PocketBase: an attacker probing record ids cannot distinguish &quot;no such row&quot; from &quot;not yours&quot;. Only a <code>null</code> rule, which is visible in the schema anyway, returns <code>403</code>.</p></div></div>
+<p>Create is the odd one out. The submitted body is validated as a form for
+every caller, so a create rule that evaluates to false surfaces as a form
+failure: <code>400 Failed to create record.</code> with an empty <code>data</code>
+object, because a rule failure has no field to blame. The body is parsed
+<em>before</em> the nil-rule gate, so a malformed JSON body on a
+superuser-only collection answers <code>400</code>, not <code>403</code>.</p>
+<p>Superusers bypass list, view, create, update and delete rules entirely,
+including <code>null</code> rules. They also see hidden fields and every auth
+record's email, as described under <a href="#list-fields">fields</a>. The auth
+collection's extra <code>authRule</code> and <code>manageRule</code> live in the
+collection options; <code>authRule</code> gates login and refresh, never plain
+record reads.</p>
+
+<h3 id="request-context">Request context</h3>
+<p>Rules, filters and <code>@request.*</code> macros can branch on which flow
+is asking. Record CRUD requests use <code>default</code>:</p>
+<div class="table-wrap"><table><thead><tr><th><code>@request.context</code></th><th>Set while</th></tr></thead><tbody><tr><td><code>default</code></td><td>Any ordinary record request, including list, view, create, update and delete</td></tr><tr><td><code>expand</code></td><td>Evaluating the target <code>viewRule</code> of an <code>?expand=</code> relation</td></tr><tr><td><code>batch</code></td><td>Running an item inside <code>POST /api/batch</code></td></tr><tr><td><code>password</code>, <code>otp</code>, <code>oauth2</code></td><td>The matching auth flow, while <code>authRule</code> is checked</td></tr><tr><td><code>realtime</code></td><td>Realtime subscription rule checks</td></tr><tr><td><code>protectedFile</code></td><td>Serving a <code>protected</code> file field</td></tr></tbody></table></div>
+<p>So a rule such as <code>@request.context != &quot;realtime&quot;</code> can keep
+a record out of SSE while still allowing HTTP reads, and
+<code>@request.context = &quot;batch&quot;</code> can lock down bulk writes.</p>
+
+<h3 id="rule-macros">Superuser-only filter and sort fields</h3>
+<p>Client-supplied <code>?filter=</code> and <code>?sort=</code> may not reach
+the request-scoped macros. A non-superuser asking for
+<code>@request.auth.id</code> in a filter gets
+<code>403 Only superusers can filter by @request.</code>; the same attempt with
+<code>@collection.audit_events.action</code> gets
+<code>403 Only superusers can filter by @collection.</code>. The check is a
+substring test on the raw parameter, so it fires before the expression is even
+parsed.</p>
+<p>Hidden fields are a separate gate. A non-superuser filter or sort that names
+a field with <code>&quot;hidden&quot;: true</code>, directly or through a
+relation path such as <code>author.secret</code>, is rejected with
+<code>400</code> and the generic
+<code>Something went wrong while processing your request.</code> body; the
+parser detail goes to the server log only. Superusers may filter and sort on
+hidden fields, and a projection cannot re-expose a hidden field (see
+<a href="#list-fields">fields</a>).</p>
+
+<h2 id="list">List and search</h2>
+<p>Listing is one request: page window, ordering, filter, expansion and
+projection are all query parameters on the same URL.</p>
+<pre><code>curl -s -G &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
+  --data-urlencode &quot;page=2&quot; \
+  --data-urlencode &quot;perPage=50&quot; \
+  --data-urlencode &quot;sort=-created,id&quot; \
+  --data-urlencode &#x27;filter=published = true &amp;&amp; title ~ &quot;rust&quot;&#x27; \
+  --data-urlencode &quot;expand=author&quot; \
+  --data-urlencode &quot;fields=id,title,created,collectionId,collectionName,expand.author.id,expand.author.name&quot;</code></pre>
+<pre><code>{
+  &quot;page&quot;: 2,
+  &quot;perPage&quot;: 50,
+  &quot;totalItems&quot;: 137,
+  &quot;totalPages&quot;: 3,
   &quot;items&quot;: [
-    { &quot;id&quot;: &quot;rec1&quot;, &quot;title&quot;: &quot;Hello&quot;, &quot;published&quot;: true },
-    { &quot;id&quot;: &quot;rec2&quot;, &quot;title&quot;: &quot;World&quot;, &quot;published&quot;: true }
+    {
+      &quot;id&quot;: &quot;7k3m9q1tz0abcd&quot;,
+      &quot;collectionId&quot;: &quot;pbc_1217859034&quot;,
+      &quot;collectionName&quot;: &quot;posts&quot;,
+      &quot;created&quot;: &quot;2026-02-14 09:12:31.004Z&quot;,
+      &quot;title&quot;: &quot;Rust in production&quot;,
+      &quot;expand&quot;: {
+        &quot;author&quot;: { &quot;id&quot;: &quot;a1b2c3d4e5f6g7h&quot;, &quot;name&quot;: &quot;Ada&quot; }
+      }
+    }
   ]
 }</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Query</th><th>Notes</th></tr></thead><tbody><tr><td><code>page</code>, <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> max 500</td></tr><tr><td><code>filter</code></td><td>Filter expression combined with <code>listRule</code></td></tr><tr><td><code>sort</code></td><td>Comma-separated fields, <code>-</code> for descending</td></tr><tr><td><code>expand</code></td><td>Relation paths to inline (depth 6)</td></tr><tr><td><code>fields</code></td><td>Projection of returned fields</td></tr><tr><td><code>skipTotal</code></td><td>Omit <code>totalItems</code>/<code>totalPages</code></td></tr></tbody></table></div>
-<p>Multi-relation sorts can change page boundaries (documented edge). Append
-<code>id</code> to the sort for stable pagination.</p>
-<h2 id="create">Create</h2>
-<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
-  -H &quot;Authorization: $TOKEN&quot; \
-  -H &#x27;Content-Type: application/json&#x27; \
-  -d &#x27;{&quot;title&quot;:&quot;Hello&quot;,&quot;published&quot;:true}&#x27;
+<p>Every serialized record carries <code>collectionId</code> and
+<code>collectionName</code> in addition to its schema fields, unless a
+<code>fields</code> projection excludes them.
+<code>created</code> and <code>updated</code> are ordinary autodate fields, so
+they appear when the collection declares them: the built-in <code>users</code>
+and <code>_superusers</code> collections do, and so does anything created with
+the dashboard's default field set. A collection created through the API with an
+explicit <code>fields</code> list that omits them returns records without them.
+Timestamps use PocketBase's format, <code>YYYY-MM-DD HH:MM:SS.sssZ</code>,
+always UTC.</p>
+<p><code>totalPages</code> is <code>ceil(totalItems / perPage)</code> and is
+<code>0</code> for an empty result, not <code>1</code>. A <code>page</code>
+past the end returns <code>200</code> with an empty <code>items</code> array and
+the real totals, so a client loop can stop on <code>items.length === 0</code>
+without special-casing.</p>
 
-{ &quot;id&quot;: &quot;rec3&quot;, &quot;title&quot;: &quot;Hello&quot;, &quot;published&quot;: true, &quot;created&quot;: &quot;...&quot;, &quot;updated&quot;: &quot;...&quot; }</code></pre>
-<p>Create requests may be JSON, urlencoded or <code>multipart/form-data</code>
-when a file field is present. Validation failures use PocketBase's
-<code>{ "status": 400, "message": "...", "data": { ... } }</code> envelope.</p>
-<h2 id="crud">View, update, delete</h2>
-<div class="table-wrap"><table><thead><tr><th>Action</th><th>Response</th></tr></thead><tbody><tr><td>View</td><td><code>200</code> with the record, or <code>404</code> when the rule denies it</td></tr><tr><td>Update</td><td><code>200</code> with the updated record; partial JSON is merged</td></tr><tr><td>Delete</td><td><code>204</code> with an empty body</td></tr></tbody></table></div>
-<p>Updates re-run validation and token-key rotation for auth records (password or
-email changes). Deletes cascade through <code>cascadeDelete</code> relations and
-remove the record's files.</p>
-<h2 id="batch">Batch</h2>
-<p><code>POST /api/batch</code> executes up to the configured limit of record
-operations in a single transaction. Multipart bodies are supported.</p>
-<pre><code>curl -s -X POST http://127.0.0.1:8090/api/batch \
+<h3 id="list-pagination">page and perPage</h3>
+<div class="table-wrap"><table><thead><tr><th>Input</th><th>Result</th></tr></thead><tbody><tr><td>absent</td><td><code>page=1</code>, <code>perPage=30</code></td></tr><tr><td><code>page=0</code>, <code>page=-3</code></td><td>normalized to <code>1</code></td></tr><tr><td><code>perPage=0</code>, <code>perPage=-5</code></td><td>normalized to <code>30</code></td></tr><tr><td><code>page=+2</code></td><td>accepted as <code>2</code> (Go's <code>strconv.Atoi</code> allows a leading <code>+</code>)</td></tr><tr><td><code>perPage=5000</code></td><td>clamped to <code>1000</code>, the real maximum</td></tr><tr><td><code>page=abc</code>, <code>perPage=1.5</code></td><td><code>400</code> generic envelope; no silent fallback</td></tr></tbody></table></div>
+<p>The clamp is <code>1000</code>, not the <code>500</code> that older
+PocketBase documentation and a few third-party clients still assume. The
+normalized values are echoed back in the envelope, so <code>?perPage=0</code>
+returns <code>&quot;perPage&quot;:30</code>.</p>
+
+<h3 id="list-filter">filter</h3>
+<p><code>filter</code> is a PocketBase filter expression. It is combined with
+<code>listRule</code> as <code>(rule) AND (filter)</code>, so a filter can only
+narrow what the rule already allows; it can never widen access. The expression
+language — operators, parentheses, <code>&amp;&amp;</code>/<code>||</code>
+grouping, <code>?=</code> any-of, <code>~</code> contains, relation and
+back-relation paths, <code>@now</code>-style date helpers — is documented in
+<a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>.</p>
+<pre><code># published posts from the current year, newest first
+filter=published = true &amp;&amp; created &gt;= &quot;2026-01-01 00:00:00&quot;
+# records owned by the caller
+filter=owner = @request.auth.id
+# any tag matches, over a multi-value relation
+filter=tags.label ?= &quot;rust&quot;</code></pre>
+<p>An unparseable expression, an unknown field, or a type mismatch answers
+<code>400</code> with
+<code>Something went wrong while processing your request.</code> The
+parser's own message is written to the request log's <code>details</code>
+attribute, never into the response body.</p>
+
+<h3 id="list-sort">sort</h3>
+<p><code>sort</code> is a comma-separated list of fields, each optionally
+prefixed with <code>-</code> for descending or <code>+</code> for ascending
+(the default). Sort keys may be plain fields, dotted relation paths
+(<code>author.name</code>), JSON sub-paths (<code>meta.score</code>) or one of
+the specials <code>@random</code> and <code>@rowid</code>:</p>
+<pre><code>?sort=-created,id
+?sort=author.name,-title
+?sort=@random
+?sort=@rowid</code></pre>
+<p>An unknown field, a hidden field for a non-superuser, a macro such as
+<code>@now</code>, an empty key (<code>sort=,</code> or <code>sort=-</code>) or
+a stray token (<code>sort=author.name desc</code>) answers <code>400</code>
+with the generic envelope. Without a <code>sort</code> parameter the query
+orders by <code>_rowid_</code>: rows come back in insertion order
+(<code>@rowid</code> ascending) for base and auth collections. View
+collections have no rowid, so their order is whatever SQLite's query plan
+produces — always sort view-collection lists explicitly.</p>
+
+<h3 id="list-expand">expand</h3>
+<p><code>expand</code> inlines related records under an <code>expand</code>
+object. It accepts a comma-separated list of relation paths, nested up to six
+levels; deeper segments are ignored rather than rejected:</p>
+<pre><code>?expand=author
+?expand=author,author.org
+?expand=author.org,comments_via_post.author</code></pre>
+<p>The stored relation value is untouched: a single relation keeps the related
+id string, a multi relation keeps its id array, and <code>expand.author</code>
+is added next to it. A related record is only expanded when the requesting
+user may view it under that collection's <code>viewRule</code> (evaluated with
+<code>@request.context = &quot;expand&quot;</code>); a denied target is simply
+absent from <code>expand</code> instead of failing the request, so expansion
+can never leak a record.</p>
+<p>Back relations are addressable as
+<code>&lt;collection&gt;_via_&lt;relationField&gt;</code>, which is how a post
+can inline the comments that point at it. Expansion is scoped to the records
+actually returned: each requested path is resolved once per record on the page,
+and a record whose relation is empty simply contributes nothing. Very wide
+pages with several nested paths are therefore the expensive shape, not the
+depth alone.</p>
+<p>An invalid expand path never produces an error status. The path is logged
+and skipped. One nuance survives from PocketBase: <code>expand</code> is
+present as an empty object only when the expansion actually initialized the
+record's expand store. A completely unknown first segment
+(<code>?expand=nope</code>) therefore adds no <code>expand</code> key at all,
+while a valid first segment with an empty relation serializes as
+<code>&quot;expand&quot;:{}</code>.</p>
+
+<h3 id="list-fields">fields</h3>
+<p><code>fields</code> projects the response onto a comma-separated set of
+paths. <code>*</code> keeps every key at the current level, and a path such as
+<code>expand.author.name</code> drills into the expanded object:</p>
+<pre><code>?fields=id,title,created
+?fields=*,expand.author.name
+?fields=*,description:excerpt(200,true)</code></pre>
+<p>The <code>:excerpt(maxLength, withEllipsis)</code> modifier strips HTML to
+plain text and truncates to a rune count, which is handy for list cards that
+must not ship raw markup. Unknown paths are dropped silently; only a malformed
+expression (unbalanced quotes or parentheses, an unknown modifier, bad modifier
+arguments) answers <code>400</code>.</p>
+<p>Projection runs <em>after</em> visibility filtering, so a hidden field, a
+foreign record's <code>email</code>, or an auth record's
+<code>password</code>/<code>tokenKey</code> cannot be requested back into the
+response by naming it in <code>fields</code>. Three visibility rules apply to
+every record response:</p>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Visible to</th></tr></thead><tbody><tr><td>Fields with <code>&quot;hidden&quot;: true</code></td><td>Superusers only</td></tr><tr><td>Auth <code>email</code></td><td>Everyone when <code>emailVisibility</code> is on; otherwise the record owner, a caller the <code>manageRule</code> admits, and superusers</td></tr><tr><td><code>password</code>, <code>tokenKey</code></td><td>Never exported by any endpoint</td></tr></tbody></table></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>On Ferrobase, <code>fields</code> is honored on list and view only. Create and update responses accept <code>?expand=</code> but ignore <code>?fields=</code> and return the full record. This matches the v0.42.3 handlers; if you rely on a trimmed create response, project client-side or re-read the record with <code>fields</code>.</p></div></div>
+
+<h3 id="list-skiptotal">skipTotal</h3>
+<p>The total count is a second query. <code>skipTotal</code> drops it and
+reports <code>-1</code> for both counters:</p>
+<pre><code>GET /api/collections/posts/records?perPage=100&amp;skipTotal=true
+
+{ &quot;page&quot;: 1, &quot;perPage&quot;: 100, &quot;totalItems&quot;: -1, &quot;totalPages&quot;: -1, &quot;items&quot;: [ ... ] }</code></pre>
+<p><code>skipTotal</code> is parsed as a Go boolean, so <code>true</code>,
+<code>TRUE</code>, <code>t</code>, <code>1</code> and <code>T</code> all mean
+true and <code>false</code>, <code>0</code>, <code>f</code> mean false.
+Anything else (<code>?skipTotal=maybe</code>, <code>?skipTotal=2</code>) fails
+the whole request with <code>400</code>. The official SDK passes
+<code>skipTotal</code> automatically from <code>getFullList()</code> and
+<code>getFirstListItem()</code>, which is why those helpers return items
+without usable counters.</p>
+
+<h3 id="list-stable-pagination">Stable pagination</h3>
+<p>Offset pagination is only deterministic when the sort order is total. The
+common ways to break that:</p>
+<ul>
+  <li>Non-unique sort keys. If ten posts share <code>-created</code> to the
+      millisecond, their relative order is unspecified, and a concurrent
+      insert can move a row across a page boundary. Append the primary key:
+      <code>?sort=-created,id</code>.</li>
+  <li><code>@random</code>. Every request reshuffles, so page 2 is a fresh
+      random sample and will repeat or skip records. Use <code>@random</code>
+      only with <code>perPage</code> large enough to fetch everything at once.</li>
+  <li>Relation-derived keys. A multi-value or back-relation join multiplies
+      rows before the page window is applied.</li>
+</ul>
+<p>The third case needs a tie-break as well. Sorting by <code>tags.kind</code>
+on a multi-value relation orders each post by its first tag and, without a
+second key, leaves posts that share a kind in an arbitrary order. Ferrobase
+reproduces PocketBase's deduplicating query
+(<code>SELECT DISTINCT post.* ... ORDER BY tag.kind</code>) so that a page never
+repeats a post and no post vanishes between pages, and the record handler test
+suite walks 1000 tagged records across ten pages of 100 to prove the union is
+exactly the full set. That only fixes duplicates, not ordering:
+<code>?sort=tags.kind,id</code> is the form that is stable across pages.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>A record deleted or updated between two page requests can still shift rows, because offset pagination describes positions, not boundaries. If that matters, snapshot with a filter on <code>created &lt;= &lt;last seen&gt;</code> and sort by <code>created,id</code>, or fetch the whole set with <code>skipTotal</code> and a high <code>perPage</code>.</p></div></div>
+
+<h3 id="list-examples">Worked examples</h3>
+<p>A full cursor-style walk with the official JavaScript SDK:</p>
+<pre><code>import PocketBase from &quot;pocketbase&quot;;
+
+const pb = new PocketBase(&quot;http://127.0.0.1:8090&quot;);
+pb.autoCancellation(false); // several parallel page fetches
+
+let page = 1;
+for (;;) {
+  const result = await pb.collection(&quot;posts&quot;).getList(page++, 100, {
+    filter: &#x27;published = true &amp;&amp; created &gt;= &quot;2026-01-01 00:00:00&quot;&#x27;,
+    sort: &quot;-created,id&quot;,
+    expand: &quot;author&quot;,
+    fields: &quot;id,title,created,expand.author.name&quot;,
+  });
+  for (const post of result.items) console.log(post.id, post.expand?.author?.name);
+  if (page &gt; result.totalPages) break;
+}</code></pre>
+<p>The convenience helpers map onto the same parameters: <code>getFullList()</code>
+pages internally with <code>skipTotal</code>, and <code>getFirstListItem()</code>
+is a one-row list with <code>skipTotal</code>:</p>
+<pre><code>const newest = await pb.collection(&quot;posts&quot;).getFirstListItem(&#x27;title ~ &quot;rust&quot;&#x27;, {
+  sort: &quot;-created&quot;,
+  expand: &quot;author&quot;,
+});</code></pre>
+<p>The raw HTTP equivalent, including how to read an error:</p>
+<pre><code>const res = await fetch(url, { headers: { Authorization: pb.authStore.token } });
+if (!res.ok) {
+  const err = await res.json(); // { status, message, data }
+  console.error(err.status, err.message, err.data);
+}</code></pre>
+
+<h3 id="list-errors">List error cases</h3>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td><code>403</code></td><td><code>Only superusers can perform this action.</code></td><td><code>listRule</code> is <code>null</code> and the caller is not a superuser</td></tr><tr><td><code>403</code></td><td><code>Only superusers can filter by @collection.</code> / <code>@request.</code></td><td>Client filter or sort references a request macro</td></tr><tr><td><code>400</code></td><td><code>Something went wrong while processing your request.</code></td><td>Bad filter, sort, projection, pagination or <code>skipTotal</code> value; hidden-field reference</td></tr><tr><td><code>404</code></td><td><code>Missing collection context.</code></td><td>Unknown collection on <code>GET</code></td></tr><tr><td><code>429</code></td><td><code>Too Many Requests.</code></td><td>Rate limiting enabled and the <code>/api/</code> window exhausted</td></tr></tbody></table></div>
+
+<h2 id="view">View one record</h2>
+<p>A view request returns the record object itself, not an envelope:</p>
+<pre><code>GET /api/collections/posts/records/7k3m9q1tz0abcd?expand=author&amp;fields=*
+
+{
+  &quot;id&quot;: &quot;7k3m9q1tz0abcd&quot;,
+  &quot;collectionId&quot;: &quot;pbc_1217859034&quot;,
+  &quot;collectionName&quot;: &quot;posts&quot;,
+  &quot;created&quot;: &quot;2026-02-14 09:12:31.004Z&quot;,
+  &quot;updated&quot;: &quot;2026-02-14 09:12:31.004Z&quot;,
+  &quot;title&quot;: &quot;Rust in production&quot;,
+  &quot;expand&quot;: { &quot;author&quot;: { ... } }
+}</code></pre>
+<p>It accepts <code>expand</code> and <code>fields</code> and nothing else.
+Status handling:</p>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>When</th></tr></thead><tbody><tr><td><code>200</code></td><td>The row exists and the <code>viewRule</code> admits the caller</td></tr><tr><td><code>403</code></td><td><code>viewRule</code> is <code>null</code> and the caller is not a superuser</td></tr><tr><td><code>404</code></td><td>No row with that id, or the row exists but the <code>viewRule</code> excludes the caller</td></tr></tbody></table></div>
+<p>Both <code>404</code> cases return the same body,
+<code>The requested resource wasn&#x27;t found.</code>, and they are
+indistinguishable on purpose: the rule is part of the row lookup, so
+&quot;missing&quot; and &quot;not allowed&quot; collapse into one answer. A
+custom record id is a normal path segment: ids are 15-character lowercase
+alphanumerics by default, but any client-supplied id is served by the same
+route.</p>
+
+<h2 id="create">Create a record</h2>
+<p><code>POST</code> on the collection's <code>records</code> path creates one
+row and answers <code>200</code> with the stored record (not <code>201</code>):</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
   -H &quot;Authorization: $TOKEN&quot; \
-  -H &#x27;Content-Type: application/json&#x27; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{
+    &quot;title&quot;: &quot;Rust in production&quot;,
+    &quot;published&quot;: false,
+    &quot;author&quot;: &quot;a1b2c3d4e5f6g7h&quot;
+  }&#x27;
+
+{
+  &quot;id&quot;: &quot;7k3m9q1tz0abcd&quot;,
+  &quot;collectionId&quot;: &quot;pbc_1217859034&quot;,
+  &quot;collectionName&quot;: &quot;posts&quot;,
+  &quot;created&quot;: &quot;2026-02-14 09:12:31.004Z&quot;,
+  &quot;updated&quot;: &quot;2026-02-14 09:12:31.004Z&quot;,
+  &quot;title&quot;: &quot;Rust in production&quot;,
+  &quot;published&quot;: false,
+  &quot;author&quot;: &quot;a1b2c3d4e5f6g7h&quot;
+}</code></pre>
+
+<h3 id="create-body">Body encodings</h3>
+<p>Three content types are accepted, and they differ in how values are
+coerced:</p>
+<div class="table-wrap"><table><thead><tr><th>Content-Type</th><th>Behaviour</th></tr></thead><tbody><tr><td><code>application/json</code></td><td>Values are used as sent, then coerced per field type. An empty body is accepted as an empty form (required fields still fail). Invalid JSON, or a JSON value that is not an object, is a <code>400</code>.</td></tr><tr><td><code>application/x-www-form-urlencoded</code></td><td>Values arrive as strings and are converted from the field type: number fields parse (a non-numeric value becomes <code>0</code> rather than an error), bool fields treat <code>true</code>/<code>1</code> as true, JSON and multi-value fields are parsed as JSON. Repeated keys become an array.</td></tr><tr><td><code>multipart/form-data</code></td><td>Same coercion as the form encoding, plus file parts. Required for uploads.</td></tr></tbody></table></div>
+<p>Any other content type answers <code>400 Unsupported Content-Type.</code>
+(an XML body is reported as the generic bad request instead, because the record
+handlers have no XML decoder). A form or multipart body that cannot be read
+answers <code>400 Failed to load the submitted data due to invalid
+formatting.</code></p>
+<p>Both form encodings understand the special <code>@jsonPayload</code> key: its
+value is parsed as a JSON object and merged over the other keys, which is how
+the SDK sends nested JSON values through an HTML form.</p>
+
+<h3 id="create-values">What is stored</h3>
+<ul>
+  <li><code>id</code> is optional. Without it, Ferrobase generates a
+      15-character lowercase alphanumeric id. A supplied id is used instead, but
+      it must satisfy the system id field: exactly 15 characters from
+      <code>[a-z0-9]</code>.</li>
+  <li>Keys that are not part of the schema are ignored: they are neither stored
+      nor echoed. So are <code>collectionId</code>, <code>collectionName</code>,
+      <code>created</code>, <code>updated</code> and <code>expand</code>, which
+      are server-owned.</li>
+  <li>Autodate fields are filled by the server on create/update; a
+      client-supplied value is silently discarded.</li>
+  <li>Omitted fields take their zero value (empty string, <code>0</code>,
+      <code>false</code>, empty array), not <code>null</code>.</li>
+  <li>A missing required field, a value outside its <code>min</code>/<code>max</code>
+      range, a duplicate unique value or a dangling relation fails the request
+      with per-field detail (see <a href="#errors">the error envelope</a>).</li>
+</ul>
+<p>Only <code>expand</code> is read from the query string on create; see the
+note under <a href="#list-fields">fields</a> about projection.</p>
+
+<h3 id="create-auth-records">Creating auth records</h3>
+<p>Creating a record in an auth collection also requires the password pair, and
+both are validated as form state rather than schema fields:</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/records&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{
+    &quot;email&quot;: &quot;ada@example.com&quot;,
+    &quot;password&quot;: &quot;correct horse battery staple&quot;,
+    &quot;passwordConfirm&quot;: &quot;correct horse battery staple&quot;
+  }&#x27;</code></pre>
+<p><code>password</code> and <code>passwordConfirm</code> must both be present
+and equal, even for a superuser caller; the collection field's
+<code>min</code>/<code>max</code> rules and bcrypt's 72-byte limit apply before
+anything is written. The plaintext never reaches the database and never comes
+back in a response. A missing or empty pair is
+<code>password: validation_required</code>; a mismatch is
+<code>passwordConfirm: validation_values_mismatch</code>.</p>
+<p><code>verified</code> is not writable by a caller without manage access. A
+signup that submits <code>&quot;verified&quot;: true</code> is rejected with
+<code>verified: validation_values_mismatch</code>, which is what stops a client
+from self-verifying around a <code>verified = true</code> auth rule. Superusers
+and records admitted by <code>manageRule</code> may set it, and
+<code>_superusers</code> records are always stored as verified.</p>
+<p>Rule evaluation sees the same restriction from the other side: when a create
+rule is evaluated for a non-superuser, the dummy row it inspects has
+<code>verified = false</code>, so a create rule cannot be satisfied by a flag the
+client does not control.</p>
+
+<h3 id="create-errors">Create error cases</h3>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td><code>200</code></td><td>—</td><td>Created; body is the new record</td></tr><tr><td><code>400</code></td><td><code>Failed to create record.</code></td><td>Validation failure or a create rule that evaluates to false</td></tr><tr><td><code>400</code></td><td><code>Unsupported collection type.</code></td><td>The collection is a view collection</td></tr><tr><td><code>400</code></td><td><code>Something went wrong while processing your request.</code></td><td>Malformed or unsupported body</td></tr><tr><td><code>403</code></td><td><code>Only superusers can perform this action.</code></td><td><code>createRule</code> is <code>null</code></td></tr><tr><td><code>404</code></td><td><code>Missing or invalid collection context.</code></td><td>Unknown collection</td></tr><tr><td><code>413</code></td><td><code>Request entity too large.</code></td><td>Body over 32 MiB plus the collection's file/JSON/editor maxima</td></tr></tbody></table></div>
+
+<h2 id="crud">Update and delete</h2>
+<p>This section covers mutation of an existing record. Single-record reads are
+under <a href="#view">View one record</a>.</p>
+
+<h3 id="update">Update</h3>
+<p><code>PATCH</code> merges the submitted keys into the stored record and
+answers <code>200</code> with the full updated record. Omitted keys keep their
+current value; there is no way to clear a field by omitting it.</p>
+<pre><code>curl -s -X PATCH &quot;http://127.0.0.1:8090/api/collections/posts/records/7k3m9q1tz0abcd&quot; \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;title&quot;: &quot;Rust in production, revisited&quot;,&quot;published&quot;: true}&#x27;</code></pre>
+<p>Details that matter in practice:</p>
+<ul>
+  <li>An explicit <code>null</code> is <em>not</em> &quot;leave it alone&quot;: it
+      is coerced to the field's zero value before validation, exactly like
+      PocketBase's <code>PrepareValue</code>. Use the field's empty
+      representation (<code>&quot;&quot;</code>, <code>0</code>, <code>[]</code>)
+      if that is what you mean.</li>
+  <li>Changing <code>id</code> is rejected with
+      <code>400</code> and
+      <code>{&quot;id&quot;:{&quot;code&quot;:&quot;validation_pk_change&quot;,&quot;message&quot;:&quot;The record primary key cannot be changed.&quot;}}</code>.</li>
+  <li>The validation pass runs over the merged record, so a field that was
+      valid when written but is invalid alongside the new values (for example a
+      required relation cleared by a cascade) can fail an unrelated PATCH.</li>
+  <li>For auth collections, a changed <code>password</code> or <code>email</code>
+      rotates <code>tokenKey</code>: previously issued tokens stop working with
+      <code>401</code>, pending OTPs for the record are deleted, and live
+      realtime clients signed in as that record lose their auth state.</li>
+  <li>Also for auth collections, a caller without manage access (not a
+      superuser and not admitted by <code>manageRule</code>) cannot change
+      <code>email</code> or <code>verified</code> through a plain record update.
+      Both come back as <code>validation_values_mismatch</code>
+      (<code>Values don&#x27;t match.</code>); use <code>request-email-change</code>
+      instead, and an admin action for verification.</li>
+  <li>Self-service password changes require <code>oldPassword</code>. Superusers
+      and callers the <code>manageRule</code> admits may set a new password
+      without it; everyone else gets <code>oldPassword:
+      validation_required</code> or <code>validation_invalid_old_password</code>.
+      Supplying <code>password</code> without <code>passwordConfirm</code>, or
+      with a mismatched confirmation, fails with
+      <code>400 Failed to update record.</code> and field-level detail.</li>
+  <li>Only <code>expand</code> is read from the query string on update.</li>
+</ul>
+<p>Updates also understand PocketBase's form modifiers, which apply to a single
+field without a read-modify-write round trip. They work in JSON, urlencoded and
+multipart bodies:</p>
+<pre><code>{ &quot;tags+&quot;: &quot;news&quot; }      // append to a multi-value field
+{ &quot;tags-&quot;: &quot;news&quot; }      // remove one value
+{ &quot;+tags&quot;: &quot;pinned&quot; }     // prepend instead of append
+{ &quot;views+&quot;: 1 }          // numeric increment
+{ &quot;views-&quot;: 2 }          // numeric decrement
+{ &quot;files-&quot;: &quot;cover_x1.jpg&quot; } // remove an uploaded file by stored name</code></pre>
+<p>The modifier key is resolved against the already-loaded record, then stored
+under the plain field name. A modifier on a type that cannot support it is
+ignored rather than rejected: <code>title+</code> on a plain text field leaves
+<code>title</code> untouched, while <code>tags+</code> on a select or relation
+field appends. Numeric <code>+</code>/<code>-</code> and the file
+<code>-</code> removal are the other two useful cases.</p>
+
+<h3 id="delete">Delete</h3>
+<p><code>DELETE</code> answers <code>204 No Content</code> with an empty
+body:</p>
+<pre><code>curl -s -i -X DELETE &quot;http://127.0.0.1:8090/api/collections/posts/records/7k3m9q1tz0abcd&quot; \
+  -H &quot;Authorization: $TOKEN&quot;
+
+HTTP/1.1 204 No Content</code></pre>
+<p>Deleting is not just a row delete. In one transaction the server also:</p>
+<ul>
+  <li>deletes the records that reference this one through a relation field with
+      <code>&quot;cascadeDelete&quot;: true</code>, recursively, and terminates
+      self-referential cycles;</li>
+  <li>removes this record's id from non-cascading relation fields in other
+      collections, leaving those records in place with a shorter relation
+      array or an empty single relation;</li>
+  <li>removes the record's uploaded files from local storage or S3.</li>
+</ul>
+<p>If another record points at this one through a relation marked
+<code>&quot;required&quot;: true</code>, the delete is refused with
+<code>400 Failed to delete record. Make sure that the record is not part of a
+required relation reference.</code> and nothing is changed. The same envelope
+covers any other failure inside the delete transaction.</p>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>When</th></tr></thead><tbody><tr><td><code>204</code></td><td>Deleted (cascade and file cleanup included)</td></tr><tr><td><code>400</code></td><td>Required relation reference, view collection, or a failed cleanup</td></tr><tr><td><code>403</code></td><td><code>deleteRule</code> is <code>null</code></td></tr><tr><td><code>404</code></td><td>No such row, or the <code>deleteRule</code> excludes it</td></tr></tbody></table></div>
+
+<h2 id="files">File fields and upload bodies</h2>
+<p>A file field stores a generated file name (or an array of names), not bytes,
+so the record body itself stays JSON. The bytes travel in a
+<code>multipart/form-data</code> request that also carries the other fields.</p>
+
+<h3 id="files-multipart">Request shape</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -F &quot;title=With a cover&quot; \
+  -F &quot;cover=@./cover.png&quot; \
+  -F &quot;gallery=@./one.jpg&quot; \
+  -F &quot;gallery=@./two.jpg&quot;</code></pre>
+<p>Each part is named after its file field. A single-value field
+(<code>maxSelect</code> 1) takes one part and serializes as a string; a
+multi-value field takes several parts and serializes as an array. The JSON
+response echoes the stored name:</p>
+<pre><code>{ &quot;id&quot;: &quot;l8q738ylfpilybx&quot;, &quot;title&quot;: &quot;With a cover&quot;, &quot;cover&quot;: &quot;cover_37nqew9bf0.png&quot;, &quot;gallery&quot;: [&quot;one_r0o86bwlpk.jpg&quot;] }</code></pre>
+
+<h3 id="files-names">What gets stored</h3>
+<p>A stored name always looks like
+<code>&lt;clean base&gt;_&lt;10 random [a-z0-9]&gt;&lt;.ext&gt;</code>. The base
+is the original filename with its path components removed (so a crafted
+<code>filename=&quot;../../evil.png&quot;</code> lands as
+<code>evil_&lt;rand&gt;.png</code>), snake-cased and lowercased
+(<code>myCover Photo.PNG</code> becomes <code>my_cover_photo_&lt;rand&gt;.PNG</code>),
+capped at 100 bytes. Double extensions survive (<code>a.tar.gz</code> keeps
+<code>.tar.gz</code>), a name too short to be useful gets an extra random
+prefix, and a name that is entirely non-ASCII falls back to a random base with
+the extension detected from the content when possible. Browsers sending
+<code>blob</code> or an empty filename still yield a usable name, and a
+zero-byte part is accepted and stored rather than rejected.</p>
+<p>Field options bound the upload: <code>maxSize</code> per file (default 5
+MiB), <code>maxSelect</code> (default 1), <code>mimeTypes</code> for a
+content-type allowlist, and <code>thumbs</code> for the generated sizes. The
+request body limit for a record write is 32 MiB plus the collection's own file,
+JSON and editor maxima, so a collection with large file fields accepts
+correspondingly larger multipart bodies; anything beyond that is
+<code>413 Request entity too large.</code></p>
+
+<h3 id="files-modifiers">Append, replace and remove</h3>
+<div class="table-wrap"><table><thead><tr><th>Goal</th><th>Request</th></tr></thead><tbody><tr><td>Replace the single file</td><td>Send one new part for the field; the old file is deleted after the write</td></tr><tr><td>Append to a multi-value field</td><td>Name the part <code>gallery+</code> (or <code>+gallery</code>)</td></tr><tr><td>Remove one stored file</td><td>Send the field's removal modifier with the stored name: <code>gallery-=&lt;stored name&gt;</code></td></tr><tr><td>Clear a multi-value field</td><td>Send an empty string for the field</td></tr></tbody></table></div>
+<p>A JSON body may contain only the stored names, never new bytes: naming a
+file that was not actually uploaded in this request is rejected with
+<code>validation_invalid_file</code>. The compat corpus covers the dangling-name
+case on both create and update, because it is the most common way a hand-rolled
+uploader breaks.</p>
+
+<h3 id="files-errors">Upload validation errors</h3>
+<div class="table-wrap"><table><thead><tr><th>Code</th><th>Message shape</th><th>Cause</th></tr></thead><tbody><tr><td><code>validation_invalid_file</code></td><td><code>Invalid new files: [ghost.png].</code> with <code>params.invalidFiles</code></td><td>A stored name that was never uploaded</td></tr><tr><td><code>validation_invalid_mime_type</code></td><td><code>&quot;&lt;name&gt;&quot; mime type must be one of: image/png, image/jpeg.</code></td><td>Content type outside <code>mimeTypes</code></td></tr><tr><td><code>validation_file_size_limit</code></td><td><code>Failed to upload big.png - the maximum allowed file size is 16 bytes.</code> with <code>params.file</code>/<code>params.maxSize</code></td><td>Part larger than the field's <code>maxSize</code></td></tr><tr><td><code>validation_too_many_files</code></td><td><code>The maximum allowed files is 3.</code> with <code>params.maxSelect</code></td><td>More parts than <code>maxSelect</code></td></tr></tbody></table></div>
+<p>These appear inside the usual create/update envelope, keyed by field name,
+with <code>Failed to create record.</code> or <code>Failed to update
+record.</code> as the top-level message.</p>
+
+<h3 id="files-download">Reading files back</h3>
+<p>Download through <code>/api/files/{collection}/{recordId}/{filename}</code>.
+A file field marked <code>protected</code> additionally requires a short-lived
+file token from <code>POST /api/files/token</code> (default lifetime 180
+seconds, one per signed-in record), appended as
+<code>?token=&lt;file token&gt;</code>. Thumbnails use
+<code>?thumb=WxH</code>, and <code>?download=1</code> switches the response to
+<code>Content-Disposition: attachment</code>. Access to the file follows the
+record's <code>viewRule</code>; the full contract is on
+<a href="/ferrobase/docs/api-files/">API Files</a>.</p>
+
+<h2 id="auth">Auth record endpoints</h2>
+<p>These routes exist only for <code>auth</code>-type collections. An unknown
+collection answers <code>404 Missing or invalid collection context.</code>; a
+collection that exists but is a base or view collection answers
+<code>404 Missing or invalid auth collection context.</code>
+(<code>impersonate</code> uses the auth-context message for an unknown
+collection too).</p>
+<p>Password, OTP and OAuth2 logins share one success envelope:</p>
+<pre><code>{
+  &quot;token&quot;: &quot;eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&quot;,
+  &quot;record&quot;: {
+    &quot;id&quot;: &quot;9g0t6phkg2amk7r&quot;,
+    &quot;collectionId&quot;: &quot;pbc_792227337&quot;,
+    &quot;collectionName&quot;: &quot;users&quot;,
+    &quot;email&quot;: &quot;member@example.com&quot;,
+    &quot;emailVisibility&quot;: false,
+    &quot;verified&quot;: false
+  }
+}</code></pre>
+<p>The record is serialized as its own owner, so its email is always visible
+here even when <code>emailVisibility</code> is off. Hidden fields stay hidden
+unless the caller is a superuser. Tokens are HS256 JWTs carrying the record id,
+the collection id, a <code>refreshable</code> flag and a five-day default
+lifetime (the collection's <code>authToken.duration</code> overrides it). They
+are signed with the collection's auth secret plus the record's
+<code>tokenKey</code>, which is why rotating the key or the secret invalidates
+every outstanding token.</p>
+
+<h3 id="auth-with-password">auth-with-password</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-password&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{
+    &quot;identity&quot;: &quot;ada@example.com&quot;,
+    &quot;password&quot;: &quot;correct horse battery staple&quot;,
+    &quot;identityField&quot;: &quot;email&quot;
+  }&#x27;</code></pre>
+<p><code>identity</code> is matched against the collection's
+<code>passwordAuth.identityFields</code> (email, username, or both). The optional
+<code>identityField</code> forces one of them and wins over the configured
+order; naming a field the collection does not enable answers
+<code>400</code> with <code>identityField: validation_in_invalid</code>.
+<code>expand</code> is accepted and expands the returned record with the
+freshly authenticated user as the request auth.</p>
+<p>Unknown identity and wrong password are indistinguishable:
+<code>400 {&quot;status&quot;:400,&quot;message&quot;:&quot;Failed to authenticate.&quot;,&quot;data&quot;:{}}</code>
+(the log carries <code>invalid login credentials</code>). Missing fields are a
+different, field-level <code>400</code> with
+<code>An error occurred while validating the submitted data.</code> and
+<code>identity</code>/<code>password</code> entries. If the collection's
+<code>authRule</code> excludes the record, the response is
+<code>403 The request doesn&#x27;t satisfy the collection requirements to
+authenticate.</code> even with correct credentials. With MFA enabled the
+response becomes <code>401 {&quot;mfaId&quot;:&quot;...&quot;}</code>, to be finished
+with <code>auth-with-otp</code>.</p>
+<p>The same route answers <code>403 The collection is not configured to allow
+password authentication.</code> when password auth is disabled, and accepts
+<code>application/x-www-form-urlencoded</code> and multipart bodies as well as
+JSON.</p>
+
+<h3 id="auth-refresh">auth-refresh</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-refresh&quot; \
+  -H &quot;Authorization: $TOKEN&quot;</code></pre>
+<p>Re-issues the token and returns the same <code>{token, record}</code>
+envelope. It is not a no-op: the current <code>authRule</code> is re-evaluated
+before the token is minted, so a record that stopped satisfying the rule (for
+example an unverified user after verification was made mandatory) can no longer
+refresh. Token-key rotation invalidates the old token; refreshing with a revoked
+token answers <code>401 The request requires valid record authorization token.</code>
+A token from another auth collection answers
+<code>403 The request requires auth record from &lt;collection&gt; collection.</code>
+A non-refreshable token (the kind impersonation mints) is echoed back unchanged
+instead of failing.</p>
+
+<h3 id="auth-methods">auth-methods</h3>
+<p><code>GET</code> on the collection describes what a login form should offer.
+This is the exact shape the compat suite compares byte for byte:</p>
+<pre><code>{
+  &quot;password&quot;: { &quot;identityFields&quot;: [&quot;email&quot;], &quot;enabled&quot;: true },
+  &quot;oauth2&quot;: { &quot;providers&quot;: [], &quot;enabled&quot;: false },
+  &quot;mfa&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 0 },
+  &quot;otp&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 0 },
+  &quot;authProviders&quot;: [],
+  &quot;usernamePassword&quot;: false,
+  &quot;emailPassword&quot;: true
+}</code></pre>
+<p>When OAuth2 is enabled, every configured provider appears in
+<code>oauth2.providers</code> with <code>name</code>,
+<code>displayName</code>, an embedded SVG <code>logo</code>, a fresh
+<code>state</code>, an <code>authURL</code> whose
+<code>redirect_uri</code> is left empty for the client to append, an
+<code>authUrl</code> alias kept for older clients, and the PKCE triple
+<code>codeVerifier</code>/<code>codeChallenge</code>/<code>codeChallengeMethod</code>.
+The legacy <code>authProviders</code> array mirrors those entries without the
+logo. <code>usernamePassword</code> and <code>emailPassword</code> are derived
+booleans for pre-0.23 clients.</p>
+
+<h3 id="auth-verification">Email verification</h3>
+<p><code>request-verification</code> takes <code>{&quot;email&quot;: &quot;...&quot;}</code>
+and always answers <code>204</code> for a well-formed address, whether or not a
+record exists, whether or not it is already verified, and whether or not the
+resend window is open. That is deliberate: the endpoint must not become an
+account oracle. Only an invalid or oversized address fails, with
+<code>400</code> and a field-level <code>email</code> error. A second request
+for the same record inside the two-minute resend window is a silent
+<code>204</code> that sends nothing. <code>_superusers</code> is exempt
+(<code>400 All superusers are verified by default.</code>).</p>
+<p><code>confirm-verification</code> takes <code>{&quot;token&quot;: &quot;...&quot;}</code>
+from the verification email and answers <code>204</code>. An empty token is a
+field-level <code>validation_required</code>; an expired or malformed token is
+a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
+token.</code>) under the
+<code>An error occurred while validating the submitted data.</code> envelope.
+Confirming twice is harmless: an already-verified record is left untouched,
+with no <code>updated</code> bump. When password auth is disabled for the
+collection, a successful verification also rotates the token key, closing a
+pre-hijacking window.</p>
+
+<h3 id="auth-password-reset">Password reset</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-password-reset&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;email&quot;:&quot;ada@example.com&quot;}&#x27;
+
+# 204, mail sent (or silently skipped)
+
+curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/confirm-password-reset&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;token&quot;:&quot;$TOKEN_FROM_MAIL&quot;,&quot;password&quot;:&quot;new secret&quot;,&quot;passwordConfirm&quot;:&quot;new secret&quot;}&#x27;
+
+# 204</code></pre>
+<p><code>request-password-reset</code> mirrors verification: <code>204</code>
+for any valid address, a two-minute per-record resend window, and
+<code>400 The collection is not configured to allow password authentication.</code>
+when password auth is off. <code>confirm-password-reset</code> validates
+<code>token</code>, <code>password</code> and <code>passwordConfirm</code>
+together (<code>validation_required</code>, the collection's password
+<code>min</code> and a 255-character cap, and
+<code>passwordConfirm: validation_values_mismatch</code> when they differ),
+then answers <code>204</code>; a bad token is a field-level
+<code>validation_invalid_token</code> (<code>Invalid or expired token.</code>)
+under the <code>An error occurred while validating the submitted data.</code>
+envelope. A successful reset rotates <code>tokenKey</code>, so existing
+sessions die.</p>
+
+<h3 id="auth-email-change">Email change</h3>
+<p>Both halves are different from the other mail flows: they require a
+signed-in record from the same collection.</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-email-change&quot; \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;newEmail&quot;:&quot;ada@new.example.com&quot;}&#x27;
+
+# 204, confirmation mail goes to the new address</code></pre>
+<p>A guest gets <code>401 The request requires valid record authorization
+token.</code>; a token from another auth collection gets <code>403</code>.
+<code>newEmail</code> is validated as an email of at most 255 characters, must
+differ from the current address
+(<code>validation_not_in_invalid</code>) and must not already belong to another
+record (<code>validation_invalid_new_email</code>). The confirmation mail goes
+to the <em>new</em> address and fails loudly if SMTP cannot deliver it
+(<code>400 Failed to request email change.</code>), unlike the other flows.</p>
+<p><code>confirm-email-change</code> takes
+<code>{&quot;token&quot;: &quot;...&quot;, &quot;password&quot;: &quot;...&quot;}</code>:
+the token alone is not enough, the current password must also be supplied
+(<code>validation_invalid_password</code> otherwise), which stops a stolen
+token from taking over the account. Success <code>204</code>; an expired token
+is a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
+token.</code>) under the
+<code>An error occurred while validating the submitted data.</code> envelope.
+<code>_superusers</code> cannot
+use either endpoint (<code>400 All superusers can change their emails
+directly.</code>).</p>
+
+<h3 id="auth-otp">OTP</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-otp&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;email&quot;:&quot;ada@example.com&quot;}&#x27;
+
+{ &quot;otpId&quot;: &quot;3f9k2m8q1z0x7bc&quot; }
+
+curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-otp&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;otpId&quot;:&quot;3f9k2m8q1z0x7bc&quot;,&quot;password&quot;:&quot;12345678&quot;}&#x27;</code></pre>
+<p><code>request-otp</code> answers <code>200</code> with an
+<code>otpId</code> for every well-formed address; an unknown address receives a
+synthetic id of the same shape so the endpoint stays non-enumerable. The code is
+emailed, stored only as a bcrypt hash, and is single-use. At most the ten most
+recent codes per record are kept; beyond that the newest row is reused and no
+mail is sent. <code>403 The collection is not configured to allow OTP
+authentication.</code> when OTP is off.</p>
+<p><code>auth-with-otp</code> takes the id plus the code in the
+<code>password</code> field (the field name is a PocketBase quirk) and returns
+the standard <code>{token, record}</code> envelope. A wrong, expired or
+unknown id/code pair is <code>400 Invalid or expired OTP.</code> Attempts are
+limited to five per 180 seconds per record and client IP, after which the sixth
+attempt answers <code>429 Too many attempts, please try again later with a new
+OTP.</code> — a limiter on top of, and independent of, the general rate limiter.</p>
+
+<h3 id="auth-oauth2">OAuth2</h3>
+<p>The browser flow is: <code>auth-methods</code> to get a provider's
+<code>authURL</code> and <code>state</code>, redirect the user there with
+<code>redirect_uri={PUBLIC_URL}/api/oauth2-redirect</code>, then exchange the
+returned code on the server or client:</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-oauth2&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{
+    &quot;provider&quot;: &quot;github&quot;,
+    &quot;code&quot;: &quot;$CODE&quot;,
+    &quot;codeVerifier&quot;: &quot;$VERIFIER_FROM_AUTH_METHODS&quot;,
+    &quot;redirectURL&quot;: &quot;https://app.example.com/api/oauth2-redirect&quot;,
+    &quot;createData&quot;: { &quot;name&quot;: &quot;Ada&quot; }
+  }&#x27;</code></pre>
+<p><code>provider</code> and <code>code</code> are required;
+<code>codeVerifier</code> is required when the provider uses PKCE,
+<code>redirectURL</code> must match the one used in the redirect, and
+<code>createData</code> is merged into a first-time record when the provider
+account is new. The response is the usual <code>{token, record}</code>.
+<code>403 The collection is not configured to allow OAuth2 authentication.</code>
+when OAuth2 is off, and a field-level <code>400</code> with
+<code>provider</code>/<code>code</code> entries for missing input. A record that
+already exists and is signed in can be linked by sending the same request with
+an auth token.</p>
+
+<h3 id="auth-impersonate">Impersonation</h3>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/impersonate/9g0t6phkg2amk7r&quot; \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;duration&quot;: 3600}&#x27;
+
+{ &quot;token&quot;: &quot;...&quot;, &quot;record&quot;: { ... } }</code></pre>
+<p>Superuser only. <code>duration</code> is optional, counts seconds, and must
+be zero or positive; zero means &quot;use the collection's auth token
+duration&quot; (five days when unset). The minted token is
+<em>non-refreshable</em>: calling <code>auth-refresh</code> with it returns the
+same token instead of extending the session, so impersonation cannot outlive
+its window. A non-superuser caller gets
+<code>403 The authorized record is not allowed to perform this action.</code>;
+a missing token is <code>401</code>; a negative duration is
+<code>400</code> with
+<code>duration: validation_min_greater_equal_than_required</code>; an unknown
+record answers <code>404</code>.</p>
+
+<h3 id="auth-sdk">SDK walkthrough</h3>
+<pre><code>import PocketBase from &quot;pocketbase&quot;;
+
+const pb = new PocketBase(&quot;http://127.0.0.1:8090&quot;);
+const users = pb.collection(&quot;users&quot;);
+
+await users.authWithPassword(&quot;ada@example.com&quot;, &quot;correct horse battery staple&quot;);
+pb.authStore.token;   // the JWT
+pb.authStore.record;  // the auth record
+
+await users.authRefresh();
+const methods = await users.listAuthMethods();
+
+await users.requestVerification(&quot;ada@example.com&quot;);
+await users.confirmVerification(tokenFromMail);
+
+await users.requestPasswordReset(&quot;ada@example.com&quot;);
+await users.confirmPasswordReset(tokenFromMail, &quot;new secret&quot;, &quot;new secret&quot;);
+
+await users.requestEmailChange(&quot;ada@new.example.com&quot;);
+await users.confirmEmailChange(tokenFromMail, &quot;current password&quot;);
+
+const { otpId } = await users.requestOTP(&quot;ada@example.com&quot;);
+await users.authWithOTP(otpId, &quot;12345678&quot;);
+
+const auth = await users.authWithOAuth2({ provider: &quot;github&quot; });
+auth.meta?.rawUser; // provider payload</code></pre>
+<p>The SDK stores the token in <code>pb.authStore</code>, attaches it to every
+request, and turns a non-2xx response into a
+<code>ClientResponseError</code> whose <code>status</code>, <code>message</code>
+and <code>response.data</code> mirror the envelope described below. Passing
+<code>expand</code> to an auth helper expands the returned record. For
+impersonation, <code>users.impersonate(recordId, durationSeconds)</code> hits
+the superuser route and leaves the caller's own session untouched.</p>
+
+<h2 id="batch">Batch</h2>
+<p><code>POST /api/batch</code> runs several record operations in one database
+transaction. It is disabled by default: with <code>batch.enabled</code> false
+(or <code>maxRequests</code> zero) the endpoint answers
+<code>403 Batch requests are not allowed.</code> The defaults when enabled are
+<code>maxRequests</code> 50, a 3-second processing timeout and a 128 MiB body
+limit.</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/batch&quot; \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
   -d &#x27;{
     &quot;requests&quot;: [
-      {&quot;method&quot;:&quot;POST&quot;,&quot;url&quot;:&quot;/api/collections/posts/records&quot;,&quot;body&quot;:{&quot;title&quot;:&quot;A&quot;}},
-      {&quot;method&quot;:&quot;PATCH&quot;,&quot;url&quot;:&quot;/api/collections/posts/records/rec1&quot;,&quot;body&quot;:{&quot;title&quot;:&quot;B&quot;}}
+      { &quot;method&quot;: &quot;POST&quot;,  &quot;url&quot;: &quot;/api/collections/posts/records&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;A&quot; } },
+      { &quot;method&quot;: &quot;PATCH&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/7k3m9q1tz0abcd&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;B&quot; } },
+      { &quot;method&quot;: &quot;DELETE&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/000000000000001&quot; }
     ]
-  }&#x27; </code></pre>
-<p>Each result carries its own status; a failed operation rolls the whole batch
-back, matching PocketBase.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules, filters, sort and expand are documented in <a href='../api-rules-and-filters/'>API rules and filters</a>. The semantic fuzz suites cover 10,900 query cases and 19,947 schema cases.</p></div></div>
+  }&#x27;</code></pre>
+<p>On success the status is <code>200</code> and the body is a JSON <em>array</em>
+with one <code>{&quot;status&quot;: &lt;code&gt;, &quot;body&quot;: &lt;json&gt;}</code>
+object per request, in submission order. A <code>204</code> item carries
+<code>&quot;body&quot;: null</code>:</p>
+<pre><code>[
+  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;A&quot;, ... } },
+  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;B&quot;, ... } },
+  { &quot;status&quot;: 204, &quot;body&quot;: null }
+]</code></pre>
+<p>The whole batch is all-or-nothing. The first failing item rolls back every
+earlier change and the response becomes a single <code>400</code> envelope with
+the failing item nested under its index:</p>
+<pre><code>{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;Batch transaction failed.&quot;,
+  &quot;data&quot;: {
+    &quot;requests&quot;: {
+      &quot;0&quot;: {
+        &quot;code&quot;: &quot;batch_request_failed&quot;,
+        &quot;message&quot;: &quot;Batch request failed.&quot;,
+        &quot;response&quot;: {
+          &quot;status&quot;: 400,
+          &quot;message&quot;: &quot;Failed to create record.&quot;,
+          &quot;data&quot;: { &quot;name&quot;: { &quot;code&quot;: &quot;validation_required&quot;, &quot;message&quot;: &quot;Cannot be blank.&quot; } }
+        }
+      }
+    }
+  }
+}</code></pre>
+<p>Only record actions are accepted: <code>POST .../records</code>,
+<code>PATCH .../records/{id}</code>, <code>DELETE .../records/{id}</code>, and
+the upsert <code>PUT .../records</code> whose body carries an <code>id</code>
+(create when missing, update when present). Anything else is reported under that
+item's index as <code>400 Something went wrong while processing your request.</code>
+Each item may carry its own <code>url</code> query string
+(<code>?expand=author</code> works) and its own <code>headers</code>, but the
+auth state is the outer request's: a per-item <code>Authorization</code> header
+is ignored, and every item's rules run against the same caller, with
+<code>@request.context = &quot;batch&quot;</code>.</p>
+<p>For uploads, send the batch as <code>multipart/form-data</code>: the
+<code>requests</code> array travels as a JSON string in <code>@jsonPayload</code>
+and files use <code>requests.0.cover</code> or <code>requests[0].cover</code>
+keys. A body that is neither JSON nor multipart answers
+<code>400 Failed to read the submitted batch data.</code>; more items than
+<code>maxRequests</code> answers <code>400 Invalid batch request data.</code>
+with a <code>requests: validation_length_too_long</code> entry. Realtime events
+for a batch are emitted only after the transaction commits, so a rolled-back
+batch broadcasts nothing.</p>
+<p>In the SDK:</p>
+<pre><code>const batch = pb.createBatch();
+batch.collection(&quot;posts&quot;).create({ title: &quot;A&quot; });
+batch.collection(&quot;posts&quot;).update(&quot;RECORD_ID&quot;, { title: &quot;B&quot; });
+batch.collection(&quot;posts&quot;).delete(&quot;RECORD_ID&quot;);
+const results = await batch.send(); // [{ status, body }, ...]</code></pre>
+
+<h2 id="realtime">Realtime interaction</h2>
+<p>Every successful record change is published to realtime subscribers as
+<code>{&quot;action&quot;:&quot;create&quot;|&quot;update&quot;|&quot;delete&quot;,&quot;record&quot;:{...}}</code>
+under the topic the client subscribed to. The record in the event is serialized
+by the same visibility rules as an HTTP response, evaluated against
+<em>that subscriber's</em> auth and the subscription's own
+<code>fields</code>/<code>expand</code> options, so a hidden field or another
+user's email cannot leak through SSE. Delivery is gated twice: a record topic
+(<code>posts/{id}</code>) is admitted by the collection's <code>viewRule</code>,
+a collection or wildcard topic by its <code>listRule</code>, and the
+subscription's own <code>filter</code> must then match the record. A filter that
+cannot parse, or one that names <code>@request.*</code>/<code>@collection.*</code>
+for a non-superuser, drops the event for that subscriber instead of failing the
+whole broadcast.</p>
+<pre><code>await pb.collection(&quot;posts&quot;).subscribe(&quot;*&quot;, (e) =&gt; {
+  console.log(e.action, e.record.id);
+});</code></pre>
+<p>The transport, <code>PB_CONNECT</code> handshake, topic syntax, options and
+timeouts are covered on <a href="/ferrobase/docs/api-realtime/">API Realtime</a>.</p>
+
+<h2 id="errors">Error envelope and status codes</h2>
+<p>Every API error uses the same three-key body. There is no
+<code>code</code> key at the top level, and <code>data</code> is always an
+object (empty for errors that are not field-level):</p>
+<pre><code>{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;Failed to create record.&quot;,
+  &quot;data&quot;: {
+    &quot;title&quot;: {
+      &quot;code&quot;: &quot;validation_required&quot;,
+      &quot;message&quot;: &quot;Cannot be blank.&quot;
+    },
+    &quot;doc&quot;: {
+      &quot;code&quot;: &quot;validation_file_size_limit&quot;,
+      &quot;message&quot;: &quot;Failed to upload big.png - the maximum allowed file size is 16 bytes.&quot;,
+      &quot;params&quot;: { &quot;file&quot;: &quot;big.png&quot;, &quot;maxSize&quot;: 16 }
+    }
+  }
+}</code></pre>
+<p>Field-level entries carry <code>code</code> and <code>message</code>, plus
+<code>params</code> when the rule has a threshold. Nested forms (a JSON field
+with its own validation tree, or the batch <code>requests</code> map) nest with
+the same shape. Messages are sentence-cased with a trailing period, so
+<code>Cannot be blank.</code> not <code>cannot be blank</code> — the raw
+lowercase form only appears in the request log.</p>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Typical message</th><th>Meaning</th></tr></thead><tbody><tr><td><code>400</code></td><td><code>Something went wrong while processing your request.</code></td><td>Malformed query or body; filter/sort/projection/paging problem</td></tr><tr><td><code>400</code></td><td><code>Failed to create record.</code> / <code>Failed to update record.</code></td><td>Field validation, or a create/update rule that produced false</td></tr><tr><td><code>400</code></td><td><code>Failed to delete record. Make sure that the record is not part of a required relation reference.</code></td><td>Delete blocked by a required relation, or cleanup failed</td></tr><tr><td><code>400</code></td><td><code>Unsupported collection type.</code></td><td>Write attempted on a view collection</td></tr><tr><td><code>401</code></td><td><code>Missing or invalid authentication.</code></td><td>Invalid or expired token on any route except <code>auth-refresh</code></td></tr><tr><td><code>401</code></td><td><code>The request requires valid record authorization token.</code></td><td>Route needs a session and none was supplied</td></tr><tr><td><code>403</code></td><td><code>Only superusers can perform this action.</code></td><td>Rule is <code>null</code></td></tr><tr><td><code>403</code></td><td><code>Only superusers can filter by @collection.</code></td><td>Client filter/sort uses a request macro</td></tr><tr><td><code>403</code></td><td><code>The authorized record is not allowed to perform this action.</code></td><td>Superuser-only route called by a normal auth record</td></tr><tr><td><code>404</code></td><td><code>The requested resource wasn&#x27;t found.</code></td><td>No such row, or the rule excludes it</td></tr><tr><td><code>404</code></td><td><code>Missing collection context.</code></td><td>Unknown collection</td></tr><tr><td><code>413</code></td><td><code>Request entity too large.</code></td><td>Body over the applicable limit</td></tr><tr><td><code>429</code></td><td><code>Too Many Requests.</code></td><td>Rate limit window exhausted (when rate limiting is enabled)</td></tr></tbody></table></div>
+<p>Rate limiting is off in the default settings. When enabled it applies named
+windows (a login window, a create window, a batch window, a general
+<code>/api/</code> window) and a limited request gets <code>429</code> with no
+<code>Retry-After</code> header, matching PocketBase v0.42.3. The OTP attempt
+limiter described above is separate and always active.</p>
+
+<h2 id="differences">Ferrobase notes and differences</h2>
+<p>The page above is the reference; this list collects the places where
+behaviour is easy to misread, plus the handful of known deviations from the
+PocketBase v0.42.3 oracle.</p>
+<ul>
+  <li><strong><code>perPage</code> caps at 1000.</strong> Ferrobase follows the
+      v0.42.3 provider, which clamps at 1000. Some older guides say 500; asking
+      for more than 1000 silently returns 1000, it is not an error.</li>
+  <li><strong><code>fields</code> is list/view only.</strong> Create and update
+      accept <code>expand</code> and ignore <code>fields</code>; the full record
+      is returned. Do not depend on a projected create response.</li>
+  <li><strong>Two missing-collection messages.</strong> <code>POST</code> and
+      <code>PATCH</code> say <code>Missing or invalid collection
+      context.</code>, other methods say <code>Missing collection
+      context.</code> A strict client should match on the status, not the
+      string.</li>
+  <li><strong>Batch bodies are JSON or multipart.</strong> A urlencoded batch is
+      reported as <code>Failed to read the submitted batch data.</code> rather
+      than being decoded into a form; use <code>@jsonPayload</code> for nested
+      data.</li>
+  <li><strong>Oversized streamed bodies always answer 413.</strong> A request
+      with a declared over-limit <code>Content-Length</code> is identical to
+      PocketBase; when a body is streamed without a length, Ferrobase returns
+      <code>413</code> uniformly, where Go distinguishes 413 from a handler's
+      generic 400.</li>
+  <li><strong>Relation sorts need a tie-break.</strong> Ferrobase reproduces
+      PocketBase's deduplicating page query, so a join never duplicates or
+      drops a record inside a page, but ordering across pages is only
+      deterministic when the sort ends in a unique key.</li>
+  <li><strong>Invalid expand paths are silent.</strong> There is no 400 for a
+      bad <code>expand</code>; the path is skipped and only the config shape
+      (<code>&quot;expand&quot;:{}</code> versus no key) hints at it.</li>
+  <li><strong>Create-rule failures are 400, not 403.</strong> Only a
+      <code>null</code> rule is a 403; a rule that evaluates to false is a form
+      failure.</li>
+  <li><strong>Ids are 15 characters</strong> of lowercase alphanumerics when
+      generated, and a client-supplied id must fit the same system field
+      (exactly 15 characters from <code>[a-z0-9]</code>). Existing PocketBase
+      data keeps its ids.</li>
+  <li><strong>Tokens die on password or email changes.</strong> Rotation is per
+      record; a client should treat a sudden <code>401</code> after a profile
+      update as expected and re-authenticate.</li>
+  <li><strong>Rules and filters are shared code.</strong> The expression
+      language, macros and date helpers used here are documented once in
+      <a href="/ferrobase/docs/api-rules-and-filters/">API rules and
+      filters</a>; the semantic fuzz suites cover 10,900 query cases and 19,947
+      schema cases for them.</li>
+</ul>
+<p>What this page does not cover: the MFA handshake beyond the
+<code>401 {&quot;mfaId&quot;}</code> answer (there are no separate MFA endpoints —
+the second factor is a second call to a <em>different</em> enabled method
+carrying the same <code>mfaId</code>), and the dashboard's own <code>/_/</code>
+routes. The request/response shapes above are pinned by the compatibility
+corpus in <code>tests/compat/cases</code>, whose golden bodies come from
+PocketBase v0.42.3, and by the per-handler test suites in the crates.</p>

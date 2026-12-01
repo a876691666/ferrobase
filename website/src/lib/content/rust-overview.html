@@ -1,8 +1,12 @@
 <h1>Rust Overview</h1>
 <p class="lede">Ferrobase's extension model is a compile-time trait, not a
-scripting runtime. A plugin is linked into the binary, gets the full typed
-<code>App</code> and never pays for a JavaScript VM.</p>
+scripting runtime. A plugin is linked into the binary, receives the typed
+<code>App</code> during bootstrap and never pays for a JavaScript VM.</p>
 <h2 id="plugin">The Plugin trait</h2>
+<p>A plugin implements <code>ferrobase_core::Plugin</code>: a stable
+<code>name</code> and an optional <code>register</code> step. Both methods are
+synchronous, and the trait requires <code>Send + Sync</code> because the
+registration is kept for the process lifetime.</p>
 <pre><code>use ferrobase_core::{App, Plugin, Result};
 
 pub struct TenantScope;
@@ -13,9 +17,10 @@ impl Plugin for TenantScope {
     }
 
     fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
-        // Runs before on_bootstrap: bind handlers and prepare state here.
-        app.hooks_mut().on_bootstrap.bind(|_event| {
-            tracing::info!(&quot;tenant-scope ready&quot;);
+        // Runs once per bootstrap, before on_bootstrap is triggered.
+        let app_name = app.settings().meta.app_name.clone();
+        app.hooks_mut().on_bootstrap.bind(move |event| {
+            tracing::info!(at = %event.at, app = %app_name, &quot;tenant-scope ready&quot;);
             Ok(())
         });
         Ok(())
@@ -23,27 +28,96 @@ impl Plugin for TenantScope {
 }
 
 fn main() -&gt; Result&lt;()&gt; {
-    let config = ferrobase_core::Config::default();
-    let mut app = App::new(config);
+    let mut app = App::new(ferrobase_core::Config::new(
+        &quot;pb_data&quot;,
+        &quot;127.0.0.1:8090&quot;.parse().expect(&quot;valid listen address&quot;),
+        false,
+    ));
     app.use_plugin(TenantScope);
-    // ... hand `app` to the server bootstrap ...
+    // ... hand `app` to the async bootstrap and the server ...
     Ok(())
 }</code></pre>
-<p><code>register</code> runs once during bootstrap, before the
-<code>on_bootstrap</code> hook and before the server starts listening. A plugin
-can bind hooks, read configuration, prepare state and register cron jobs. It
-must be <code>Send + Sync</code>.</p>
+<p><code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code> and returns
+<code>&amp;mut Self</code>, so registrations chain. It runs nothing itself:
+<code>register</code> is invoked later by <code>App::bootstrap</code>. A plugin added
+after bootstrap has finished does not run until the next bootstrap, and because
+<code>App</code> is not <code>Clone</code>, a plugin cannot stash the app for
+later use. Capture
+the handles you need while registering (<code>app.db().clone()</code>,
+<code>app.settings()</code>, an <code>Arc&lt;Vec&lt;Collection&gt;&gt;</code>
+snapshot) and move those into closures instead.</p>
+<h2 id="lifecycle">Lifecycle and bootstrap order</h2>
+<p><code>App::bootstrap</code> is the only place plugins run, in a fixed order:</p>
+<ol>
+  <li>create the data directory and the <code>.notify</code> directory;</li>
+  <li>open <code>&lt;dataDir&gt;/data.db</code> and ping it;</li>
+  <li>refresh <code>types.d.ts</code> (a failure is logged, not fatal);</li>
+  <li>bootstrap the system tables and load the collections cache;</li>
+  <li>load or create settings, apply log retention, publish the snapshot;</li>
+  <li>remove the <code>.pb_temp_to_delete</code> restore scratch directory;</li>
+  <li>register the default cron jobs (DB optimize, MFA/OTP/logs cleanup and, when configured, automatic backups);</li>
+  <li>call each plugin's <code>register</code> in <code>use_plugin</code> order;</li>
+  <li>trigger <code>on_bootstrap</code>, then log version and compatibility.</li>
+</ol>
+<p>The cron ticker is not started by bootstrap: <code>serve</code> calls
+<code>app.start_cron()</code> explicitly, which keeps a test bootstrap
+deterministic. By the time <code>register</code> runs, the database is open, the
+schema snapshot is populated and settings are resolved.</p>
+<p><code>App::shutdown</code> stops the cron ticker, triggers
+<code>on_terminate</code> while the database is still usable, and only then
+drops the database handle. It does not unbind handlers or clear plugins. A
+second <code>bootstrap</code> calls <code>shutdown</code> first and then runs
+<code>register</code> again, which appends duplicate handlers because
+<code>bind</code> has no removal counterpart; bootstrap once and restart the
+process instead.</p>
 <h2 id="abi">Hook ABI</h2>
-<p><code>ferrobase-plugin-api</code> defines the stable boundary:
-<code>ABI_VERSION</code> (currently <code>1</code>) and the non-exhaustive
-<code>HookKind</code> enum (<code>Bootstrap</code>, <code>Terminate</code>,
-<code>RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code>,
-<code>RecordsListQuery</code>). The enum is versioned independently so a future
-WASM or out-of-process host can be added without changing core semantics.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Current surface:</strong> <code>AppHooks</code> exposes <code>on_bootstrap</code> and <code>on_terminate</code>. The record/query hook kinds are declared for the next milestone; binding them through <code>AppHooks</code> is not available yet.</p></div></div>
+<p><code>ferrobase-plugin-api</code> is the stable, independently versioned
+boundary. It contains <code>ABI_VERSION</code> (currently <code>1</code>), the
+<code>#[non_exhaustive]</code> <code>HookKind</code> enum and a re-export of the
+opaque filter type <code>Expr</code>. The declared kinds are
+<code>Bootstrap</code>, <code>Terminate</code>, <code>RecordCreate</code>,
+<code>RecordUpdate</code>, <code>RecordDelete</code> and
+<code>RecordsListQuery</code>.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Only two kinds are wired.</strong> <code>AppHooks</code> exposes <code>on_bootstrap</code> and <code>on_terminate</code>; the record and list-query kinds have no event payload type and no trigger site, so they cannot be bound today. They are reserved names, not an API.</p></div></div>
+<h2 id="pb-surface">PocketBase extension surface</h2>
+<p>Ferrobase mirrors PocketBase's extension taxonomy, but only where it has a
+real Rust extension point. Everything below maps a PocketBase doc page to its
+Ferrobase equivalent.</p>
+<div class="table-wrap"><table><thead><tr><th>PocketBase (Go / JS)</th><th>Ferrobase</th></tr></thead><tbody>
+<tr><td>Overview, Event hooks</td><td>Subset: <code>Plugin</code> plus the bootstrap/terminate hooks in <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
+<tr><td>Database</td><td><code>app.db()</code>: pooled reads, serialized writes, transactions in <a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
+<tr><td>Collection operations</td><td>Schema cache plus save/delete/truncate in <a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
+<tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>, see <a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>
+<tr><td>Jobs scheduling</td><td><code>app.cron()</code> and <code>start_cron()</code>, see <a href="/ferrobase/docs/rust-jobs-scheduling/">Jobs scheduling</a></td></tr>
+<tr><td>Sending emails</td><td><code>app.mailer()</code>, see <a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a></td></tr>
+<tr><td>Realtime messaging</td><td><code>app.realtime_broker()</code>, see <a href="/ferrobase/docs/rust-realtime/">Realtime messaging</a></td></tr>
+<tr><td>Filesystem</td><td><code>app.storage()</code> / <code>async_storage()</code>, see <a href="/ferrobase/docs/rust-filesystem/">Filesystem</a></td></tr>
+<tr><td>Logging</td><td><code>tracing</code> plus the logs database, see <a href="/ferrobase/docs/rust-logging/">Logging</a></td></tr>
+<tr><td>Testing</td><td>Tests against a bootstrapped <code>App</code>, see <a href="/ferrobase/docs/rust-testing/">Testing</a></td></tr>
+<tr><td>Miscellaneous</td><td>Settings, expiring store, backups, see <a href="/ferrobase/docs/rust-miscellaneous/">Miscellaneous</a></td></tr>
+<tr><td>Routing / middleware</td><td>Not supported: no plugin router, route or middleware registration</td></tr>
+<tr><td>Rendering templates</td><td>Not supported: no template engine and no render hook</td></tr>
+<tr><td>Console commands</td><td>Not supported: no command registry on <code>App</code></td></tr>
+<tr><td>Record operations / Record proxy</td><td>Not supported: no <code>Record</code> model, no <code>app.dao()</code>; use SQL or the HTTP record API</td></tr>
+<tr><td>JS HTTP requests / JS types</td><td>Not supported: no JavaScript host, no <code>$http</code>, no plugin-visible <code>types.d.ts</code></td></tr>
+</tbody></table></div>
+<p>The unsupported rows have no extension point yet; they are not hidden behind
+a differently named Rust method. Adding one is a core change, so do not invent
+wrappers that look like PocketBase APIs. Where a feature is missing, the honest
+plugin design is to keep that logic outside Ferrobase.</p>
 <h2 id="why">Why not Go plugins or JavaScript?</h2>
 <div class="table-wrap"><table><thead><tr><th>Model</th><th>Ferrobase</th></tr></thead><tbody><tr><td>goja / <code>pb_hooks/*.js</code></td><td>Not embedded; no scripting runtime</td></tr><tr><td>Go plugin ABI</td><td>Not supported</td></tr><tr><td>Dynamic native loading</td><td>Not supported; link the plugin at build time</td></tr><tr><td>Rust code in the binary</td><td>Supported first-class extension model</td></tr></tbody></table></div>
 <h2 id="app">App at a glance</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td>Configuration, listeners, data/public dirs</td></tr><tr><td><code>app.db()</code> / <code>try_db()</code></td><td>SQLite read pool, write connection, transactions</td></tr><tr><td><code>app.collections()</code> / <code>collection()</code></td><td>Cached schema</td></tr><tr><td><code>app.settings()</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code> / <code>async_storage()</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td>SMTP or sendmail transport</td></tr><tr><td><code>app.cron()</code></td><td>Cron scheduler</td></tr><tr><td><code>app.realtime_broker()</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td>Backup manager</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td>Typed hook registry</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td>Configuration, listeners, data/public dirs</td></tr><tr><td><code>app.db()</code> / <code>try_db()</code></td><td>SQLite read pool, write connection, transactions</td></tr><tr><td><code>app.collections()</code> / <code>collection()</code></td><td>Cached schema snapshot and lookup by name or id</td></tr><tr><td><code>app.settings()</code></td><td>Lock-free settings snapshot</td></tr><tr><td><code>app.storage()</code> / <code>async_storage()</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td>SMTP or sendmail transport</td></tr><tr><td><code>app.cron()</code></td><td>Cron scheduler</td></tr><tr><td><code>app.realtime_broker()</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td>Backup manager</td></tr><tr><td><code>app.store()</code></td><td>Process-wide expiring key store</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td>Typed hook registry</td></tr></tbody></table></div>
+<h2 id="errors">Errors and failure modes</h2>
+<p>Plugin entry points return <code>ferrobase_core::Result&lt;T&gt;</code> over
+the <code>Error</code> enum. The variants a plugin normally meets are
+<code>Error::Hook(String)</code> (see
+<code>ferrobase_core::hooks::hook_error</code>), <code>Error::Db</code>,
+<code>Error::Schema</code>, <code>Error::Validation(Vec&lt;ValidationError&gt;)</code>
+and <code>Error::NotImplemented</code>. An <code>Err</code> from
+<code>register</code> or from an <code>on_bootstrap</code> handler aborts
+bootstrap and is returned to the caller; <code>App::unsupported()</code> builds
+the <code>NotImplemented</code> error for features that need a plugin.</p>
 <p>Continue with <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> and
 <a href="/ferrobase/docs/rust-database/">Database</a>.</p>

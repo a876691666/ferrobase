@@ -31,6 +31,7 @@
     <div class="header-section right">
       <nav class="main-menu" aria-label="Main">
         {#if onDocs}
+          <a class="menu-link" href="{base}/docs/faq/">FAQ</a>
           <a class="menu-link" href="{base}/#compatibility">Compatibility</a>
           <a
             class="btn btn-circle btn-secondary"
@@ -41,6 +42,7 @@
           <a class="btn btn-outline" href="{base}/#start"><span class="txt">Get started</span></a>
         {:else}
           <a class="menu-link" href="{base}/docs/">Docs</a>
+          <a class="menu-link" href="{base}/docs/faq/">FAQ</a>
           <a
             class="btn btn-circle btn-secondary"
             href={site.repo}

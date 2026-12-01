@@ -1,97 +1,257 @@
 <h1>Going to production</h1>
 <p class="lede">A production Ferrobase deployment is the same shape as a
 PocketBase one: one process, one data directory, backups and TLS.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Before exposing the instance, change the installer superuser, set the application URL in <em>Settings &rarr; Application</em>, and persist <code>pb_data</code> on durable storage.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Before exposure:</strong> replace the installer superuser, set the application URL in <em>Settings &rarr; Application</em>, restrict <code>/_/</code>, and put <code>pb_data</code> on durable storage.</p></div></div>
 <h2 id="checklist">Checklist</h2>
 <ul>
-  <li>Serve over HTTPS and redirect HTTP to it.</li>
-  <li>Persist the data directory (SQLite database, uploaded files, backups).</li>
-  <li>Configure <code>settings.smtp</code> for verification, reset and OTP emails.</li>
-  <li>Configure S3 if files must survive container replacement.</li>
-  <li>Schedule backups and test a restore.</li>
-  <li>Restrict <code>/_/</code> and <code>/api/</code> at the perimeter as needed.</li>
-  <li>Watch logs and set rate limits.</li>
+  <li>Serve over HTTPS and redirect HTTP to it; add HSTS at the proxy.</li>
+  <li>Persist the data directory on a volume owned by the service user, mode <code>0700</code>.</li>
+  <li>Create superusers out-of-band with a password from a secret manager.</li>
+  <li>Configure <code>settings.smtp</code> for verification, reset and OTP mail.</li>
+  <li>Configure <code>settings.s3</code> if files must outlive a container, and <code>settings.backups.s3</code> for off-host archives.</li>
+  <li>Enable <code>settings.rateLimits</code>, a superuser IP allowlist, and MFA/OTP for <code>_superusers</code>.</li>
+  <li>Schedule backups, copy them off-host, and rehearse a restore.</li>
+  <li>Configure <code>trustedProxy</code> when a reverse proxy sits in front.</li>
 </ul>
+<h2 id="deploy">Deployment model</h2>
+<p>One Ferrobase process owns one data directory. SQLite runs in WAL mode with a
+single writer and a read pool, so a second process on the same directory is not
+supported; scale vertically rather than by sharing files between replicas. The
+binary is the server: there is no JS runtime, no <code>pb_hooks</code> and no
+external service to install.</p>
+<p>Structured <code>tracing</code> output goes to stderr; request rows land
+in <code>auxiliary.db</code> and are queryable at <code>/api/logs</code>.</p>
 <h2 id="tls">TLS and HTTPS</h2>
-<pre><code># self-signed for IP/localhost, ACME for a DNS domain
+<pre><code># ACME for a DNS domain: HTTP :80 answers the challenge, HTTPS :443 serves
 ./ferrobase serve example.com --https 0.0.0.0:443 --http 0.0.0.0:80
 
-# local TLS only
+# local TLS: self-signed certificate for 127.0.0.1/localhost
 ./ferrobase serve --https 127.0.0.1:8443</code></pre>
-<p>Ferrobase terminates TLS in-process with rustls. With a domain argument it
-uses ACME HTTP-01 and caches certificates in
-<code>&lt;dataDir&gt;/.autocert_cache</code>. The HTTP listener answers ACME
-challenges and redirects everything else; non-GET/HEAD requests get
-<code>400 Use HTTPS</code>. For a self-signed certificate the files are reused
-across restarts and regenerated when the host set changes or after 365 days.</p>
-<p>Public CA issuance for your domain, renewal and failure fallback should be
-validated for your own deployment. If you already run a reverse proxy, terminate
-TLS there and forward to the HTTP listener.</p>
+<p>A domain argument defaults HTTP to <code>0.0.0.0:80</code> and HTTPS to
+<code>0.0.0.0:443</code>; explicit non-empty <code>--http</code> and
+<code>--https</code> win. The plain HTTP listener answers
+<code>/.well-known/acme-challenge/</code> and 302-redirects everything else;
+non-GET/HEAD requests receive <code>400 Use HTTPS</code>. <code>www.&lt;domain&gt;</code>
+is added to the certificate and 307-redirects to the bare domain.</p>
+<p>Ferrobase terminates TLS in-process with rustls. DNS domains use ACME
+HTTP-01 against Let's Encrypt production; the account key, certificate and
+self-signed material live in <code>&lt;dataDir&gt;/.autocert_cache</code> (mode
+<code>0700</code>, files <code>0600</code>). Certificates are reused across
+restarts. The ACME order starts at server startup, so the host needs outbound
+HTTPS to the CA; if it is offline, TLS handshakes fail until a certificate
+exists, while HTTP redirects keep working. <code>FERROBASE_ACME_DIRECTORY</code>
+overrides the directory URL for a private CA such as step-ca.</p>
+<p>For an IP literal or <code>localhost</code>, Ferrobase generates a self-signed
+certificate covering the requested host plus <code>localhost</code>,
+<code>127.0.0.1</code> and <code>::1</code>; it is regenerated when the host set
+changes or after 365 days. This deliberately turns PocketBase's unusable
+local-IP TLS path into a working one. Public CA issuance and renewal were not
+certified against a live vendor; validate them for your own domain, or terminate
+TLS at the proxy.</p>
 <h2 id="proxy">Reverse proxy</h2>
-<ul>
-  <li>Forward the original <code>Host</code>, <code>X-Forwarded-For</code> and
-      <code>X-Forwarded-Proto</code> headers.</li>
-  <li>Set <code>settings.meta.appURL</code> so OAuth redirects and file URLs are absolute.</li>
-  <li>Allow request bodies large enough for the configured upload limits.</li>
-  <li>Keep SSE (<code>/api/realtime</code>) connections unbuffered and without
-      short read timeouts.</li>
-</ul>
+<p>Terminate TLS at the proxy and forward to Ferrobase on loopback. Forward the
+original <code>Host</code>, <code>X-Forwarded-For</code> and
+<code>X-Forwarded-Proto</code>; allow request bodies up to the 32&nbsp;MiB
+router limit; disable response buffering and allow long read timeouts for the
+realtime SSE endpoint <code>/api/realtime</code>; and do not cache <code>/_/</code>
+or <code>/api/</code>.</p>
+<pre><code>server {
+    listen 443 ssl;
+    server_name pb.example.com;
+    ssl_certificate     /etc/letsencrypt/live/pb.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pb.example.com/privkey.pem;
+    client_max_body_size 32m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}</code></pre>
+<p>Set <code>settings.meta.appURL</code> so OAuth redirects, file URLs and email
+links are absolute. If you enforce <code>settings.superuserIPs</code> or per-IP
+rate limits, add <code>X-Forwarded-For</code> to
+<code>settings.trustedProxy.headers</code> and set <code>useLeftmostIP</code>
+according to whether your proxy appends or replaces the header. Only trust
+headers set by your own proxy.</p>
 <h2 id="systemd">systemd</h2>
 <pre><code>[Unit]
 Description=Ferrobase
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/ferrobase
-ExecStart=/opt/ferrobase/ferrobase serve --http 127.0.0.1:8090 --dir /var/lib/ferrobase/pb_data
-Restart=on-failure
 User=ferrobase
-Environment=FERROBASE_SETTINGS_KEY=0123456789abcdef0123456789abcdef
+Group=ferrobase
+WorkingDirectory=/var/lib/ferrobase
+EnvironmentFile=-/etc/ferrobase/env
+ExecStart=/usr/local/bin/ferrobase serve --http 127.0.0.1:8090 --dir /var/lib/ferrobase/pb_data
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ferrobase
 
 [Install]
 WantedBy=multi-user.target</code></pre>
+<p>Keep the settings key in <code>/etc/ferrobase/env</code> (mode <code>0600</code>)
+and append <code>--encryptionEnv FERROBASE_SETTINGS_KEY</code> when settings
+encryption is used. <code>SIGTERM</code> stops the cron ticker, fires the
+terminate hook and releases SQLite; <code>systemctl stop</code> and
+<code>docker stop</code> therefore shut down cleanly.</p>
 <h2 id="docker">Docker</h2>
 <pre><code>docker build -t ferrobase:local .
-docker run --rm -p 8090:8090 -v ferrobase_data:/pb_data ferrobase:local
-
-docker run --rm -v ferrobase_data:/pb_data ferrobase:local \
+docker run -d --name ferrobase \
+  -p 127.0.0.1:8090:8090 \
+  -v ferrobase_data:/pb_data \
+  --restart unless-stopped \
+  ferrobase:local</code></pre>
+<p>The image builds from <code>rust:1.97-bookworm</code> to
+<code>debian:bookworm-slim</code> and runs as uid/gid 1000 with
+<code>/pb_data</code> writable. Its default command is
+<code>serve --http 0.0.0.0:8090 --dir /pb_data</code>. Named volumes inherit the
+image ownership; bind mounts must be <code>chown 1000:1000</code> and mode
+<code>0700</code>. Inject <code>FERROBASE_SETTINGS_KEY</code> with
+<code>--env-file</code>, never bake it into the image, and publish the port to
+loopback behind the proxy.</p>
+<p>Create the first superuser against the same volume:</p>
+<pre><code>docker run --rm -v ferrobase_data:/pb_data ferrobase:local \
   superuser upsert admin@example.com &#x27;change-me-please&#x27;</code></pre>
-<p>The image runs as uid/gid 1000 with <code>/pb_data</code> as the only
-writable path.</p>
 <h2 id="data">Data directory and backups</h2>
-<div class="table-wrap"><table><thead><tr><th>Path</th><th>Contents</th></tr></thead><tbody><tr><td><code>pb_data/data.db</code></td><td>SQLite database (WAL mode)</td></tr><tr><td><code>pb_data/storage/</code></td><td>Uploaded files by collection/record</td></tr><tr><td><code>pb_data/backups/</code></td><td>Backup archives</td></tr><tr><td><code>pb_data/.autocert_cache/</code></td><td>TLS certificates</td></tr><tr><td><code>pb_data/auxiliary.db</code></td><td>Request and application logs</td></tr></tbody></table></div>
-<p>Create backups from the dashboard or <code>POST /api/backups</code>. Archives
-are standard ZIP files with PocketBase's layout; normal (non-ZIP64) archives are
-byte-identical to Go. A restore validates and stages the archive before
-quiescing the database, then re-execs the process; a failed download keeps the
-server serving.</p>
+<div class="table-wrap"><table><thead><tr><th>Path</th><th>Contents</th></tr></thead><tbody><tr><td><code>data.db</code></td><td>SQLite database (schema, records, settings); WAL adds <code>-wal</code>/<code>-shm</code></td></tr><tr><td><code>auxiliary.db</code></td><td>Request and application logs</td></tr><tr><td><code>storage/&lt;collectionId&gt;/&lt;recordId&gt;/</code></td><td>Uploaded files and thumbnails</td></tr><tr><td><code>backups/*.zip</code></td><td>Manual (<code>pb_backup_*</code>) and automatic (<code>@auto_pb_backup_*</code>) archives</td></tr><tr><td><code>.autocert_cache/</code></td><td>TLS account keys and certificates</td></tr><tr><td><code>types.d.ts</code></td><td>Generated type declarations</td></tr><tr><td><code>.notify/</code>, <code>.pb_temp_to_delete/</code></td><td>Runtime marker and restore scratch space</td></tr></tbody></table></div>
+<p>Use an absolute <code>--dir</code> in production, own it as the service user,
+and never copy <code>data.db</code> with a plain <code>cp</code> while the server
+runs: pending WAL contents may live in <code>data.db-wal</code>. Size the volume
+for the database, <code>storage/</code> and the backup retention window.</p>
+<h3 id="backups">Backup creation and restore</h3>
+<p>Create a backup from the dashboard or the API; the response is
+<code>204</code> and the archive is written to <code>pb_data/backups/</code>:</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/backups \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
+
+curl -s http://127.0.0.1:8090/api/backups \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;</code></pre>
+<p>Archives are ZIP files whose entries are relative to <code>pb_data</code>:
+<code>data.db</code>, <code>auxiliary.db</code>, <code>storage/</code> and
+<code>types.d.ts</code>, excluding <code>backups/</code>,
+<code>.autocert_cache/</code>, <code>.notify/</code> and SQLite sidecars. Normal
+(non-ZIP64) archives are byte-identical to Go's layout; large ZIP64 archives are
+valid but differ. Restoring either implementation's archive works in both.</p>
+<p>Schedule automatic backups with <code>settings.backups.cron</code> (five-field
+cron) and <code>cronMaxKeep</code>; the job re-registers on save, so no restart is
+needed:</p>
+<pre><code>{&quot;backups&quot;: {&quot;cron&quot;: &quot;0 3 * * *&quot;, &quot;cronMaxKeep&quot;: 7}}</code></pre>
+<p>Set <code>settings.backups.s3</code> to upload every archive to a separate
+bucket and keep <code>cronMaxKeep</code> over the objects' age. Without S3,
+download with a short-lived file token (<code>GET /api/backups/{key}?token=...</code>)
+and sync the <code>backups/</code> directory off-host with restic, rclone or
+rsync.</p>
+<p>Restore over the API uses an uploaded archive, validates it before quiescing
+the database, swaps the data directory and re-execs. A failed download or
+extraction keeps the old data serving. For an offline restore, stop the service,
+move the old directory aside, unzip the archive into an empty <code>pb_data</code>,
+fix ownership, start the service, then verify health, schema, record count and
+one file hash. The archive's top level is the content of <code>pb_data</code>; do
+not create a nested <code>pb_data/pb_data</code>. RPO is the backup interval plus
+off-host transfer; RTO is extract time plus SQLite open and host provisioning, so
+rehearse with production-sized data.</p>
 <h2 id="smtp">SMTP</h2>
-<p>Set <code>settings.smtp</code> (host, port, username/password, TLS mode,
-sender). <code>tls: true</code> uses implicit TLS (usually port 465);
+<p>Configure <code>settings.smtp</code> with host, port, username/password,
+authentication method (<code>PLAIN</code> or <code>LOGIN</code>), TLS mode and
+local name. <code>tls: true</code> uses implicit TLS (usually port 465);
 <code>tls: false</code> upgrades with STARTTLS when the server advertises it.
 Credentials are refused on a non-localhost relay that does not offer STARTTLS,
-matching Go. Send a test email with <code>POST /api/settings/test/email</code>.</p>
-<h2 id="s3">S3</h2>
-<p>Configure <code>settings.s3</code> for S3-compatible storage. Use
-<code>POST /api/settings/test/s3</code> to verify connectivity. Files, thumbs and
-backup uploads use the same backend. A real provider should be validated with
-large multipart uploads and permission failures.</p>
-<h2 id="superusers">Superuser access</h2>
-<p>Put <code>/_/</code> behind your admin network. Ferrobase supports
-<code>superuser ips</code> for the CLI-managed allowlist in settings; a reverse
-proxy or VPN is still recommended as the outer perimeter. Set
-<code>settings.superuserIPs</code> to restrict superuser API access.</p>
-<h2 id="observability">Logs, cron and limits</h2>
-<ul>
-  <li>Request logs are queryable at <code>/api/logs</code> and in the dashboard.</li>
-  <li>Built-in cron jobs: SQLite optimize, MFA cleanup, OTP cleanup, logs retention, optional auto-backup.</li>
-  <li><code>settings.rateLimits</code> throttles auth, file and other endpoints.</li>
-  <li><code>settings.batch</code> limits batch request size and concurrency.</li>
-</ul>
+matching Go. The sender name and address come from
+<code>settings.meta.senderName</code> and <code>senderAddress</code>.</p>
+<p>Send a test with <code>POST /api/settings/test/email</code>. For
+deliverability, use a real relay, publish SPF/DKIM, and check the verification,
+password-reset, email-change and OTP templates. A relay that requires a private
+CA can point <code>FERROBASE_SMTP_CA_FILE</code> at the CA bundle.</p>
+<h2 id="s3">S3 storage</h2>
+<p><code>settings.s3</code> stores record files and thumbnails in an
+S3-compatible bucket (bucket, region, endpoint, access key, secret and
+<code>forcePathStyle</code>). Probe it with
+<code>POST /api/settings/test/s3</code>. Archives use a separate destination:
+<code>settings.backups.s3</code>, so the data bucket and the backup bucket do not
+have to be the same. Validate large multipart uploads and permission failures
+against your provider; <code>FERROBASE_S3_MAX_ATTEMPTS</code> controls retry
+attempts. When S3 is enabled, record files are not written under
+<code>storage/</code>.</p>
+<h2 id="rate-limits">Rate limits and batch</h2>
+<p>Rate limiting is configured in <code>settings.rateLimits</code> and is
+disabled by default. Rules match a label (<code>*:auth</code>,
+<code>*:create</code>, a path or a path prefix), an audience
+(<code>@guest</code>, <code>@auth</code> or empty) and a window with a maximum
+request count. The default rule set covers auth, create, <code>/api/batch</code>
+and the whole <code>/api/</code> namespace. <code>excludedIPs</code> bypasses the
+limiter for health checks or internal callers.</p>
+<p>Enable it, then tune per route. Behind a proxy, the limiter sees the peer
+address unless <code>settings.trustedProxy</code> is configured.
+<code>settings.batch</code> separately controls the batch endpoint.</p>
+<h2 id="logs">Logs and observability</h2>
+<p>Application logs are written to stderr through <code>tracing</code> and
+to <code>auxiliary.db</code>; query them at <code>/api/logs</code> or in the
+dashboard. <code>settings.logs</code> sets the maximum data size, retention in
+days (default 5), minimum level, and whether client IPs and auth ids are stored.
+A cron job (<code>__pbLogsCleanup__</code>) applies retention; the other built-in
+jobs are SQLite optimize, MFA cleanup, OTP cleanup and optional auto-backup.</p>
+<h3 id="observability">Observability</h3>
+<p>Ship stdout to your log system, scrape <code>/api/health</code>, and alert on
+disk space, failed backups, 5xx rates and rate-limit rejections. The
+<code>/api/crons</code> endpoint lists jobs and lets a superuser run one
+immediately.</p>
+<h2 id="security">Security headers and perimeter</h2>
+<p>Ferrobase adds <code>X-XSS-Protection: 1; mode=block</code>,
+<code>X-Content-Type-Options: nosniff</code>,
+<code>X-Frame-Options: SAMEORIGIN</code> and
+<code>Cross-Origin-Opener-Policy: same-origin</code> to responses.
+<code>X-Frame-Options</code> is dropped for successfully served record files so
+they can be embedded. Dashboard responses also carry a restrictive
+<code>Content-Security-Policy</code>. Ferrobase does not emit HSTS: add
+<code>Strict-Transport-Security</code> at the reverse proxy after confirming
+HTTPS works for every hostname.</p>
+<h3 id="superusers">Superuser access</h3>
+<p>Put <code>/_/</code> behind your admin network or VPN. Set
+<code>settings.superuserIPs</code> to an exact IP/CIDR allowlist; a non-empty
+list is enforced only for superuser requests and yields 403 outside it. Enable
+MFA/OTP for <code>_superusers</code> and keep a local CLI path for recovery,
+since <code>ferrobase superuser</code> bypasses HTTP entirely. Never expose the
+data directory through a web server.</p>
+<h2 id="upgrades">Upgrades and rollback</h2>
+<p>Ferrobase has no online self-update: <code>ferrobase update</code> is rejected.
+Replace the binary and restart. Back up first, apply compiled migrations, then
+start the new binary and verify health:</p>
+<pre><code>systemctl stop ferrobase
+install -m 0755 ferrobase-new /usr/local/bin/ferrobase
+sudo -u ferrobase /usr/local/bin/ferrobase migrate up --dir /var/lib/ferrobase/pb_data
+systemctl start ferrobase
+curl -fsS http://127.0.0.1:8090/api/health</code></pre>
+<p>Keep the previous binary and a pre-upgrade backup. A rollback is the same
+sequence with the previous binary; if a migration changed the schema, restore
+the matching backup rather than running the old binary against the new schema.</p>
 <h2 id="limits">Known operational limits</h2>
 <ul>
-  <li>Single-node SQLite architecture, like PocketBase; no built-in clustering.</li>
-  <li>No online self-update: replace the binary and restart.</li>
-  <li>JavaScript migrations and hooks are not executed and no migration runner is planned; port the schema before cutover.</li>
+  <li>Single-node SQLite architecture, like PocketBase; no built-in clustering.
+      One process per data directory.</li>
+  <li>No online self-update channel; deploy through your package manager or
+      image pipeline.</li>
+  <li>JavaScript migrations and hooks are not executed and no JS migration
+      runner is planned; port the schema before cutover.</li>
+  <li>The installer creates its placeholder row but emits no installer link;
+      create the first superuser with the CLI.</li>
+  <li>ACME, OAuth, SMTP and S3 vendors were validated with mocks or private
+      services; certify your own integrations.</li>
 </ul>

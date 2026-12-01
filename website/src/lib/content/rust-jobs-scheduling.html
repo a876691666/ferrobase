@@ -1,27 +1,105 @@
 <h1>Rust Jobs scheduling</h1>
 <p class="lede">The scheduler is a tokio-driven, PocketBase-shaped cron with
-fire-and-forget job bodies.</p>
+fire-and-forget job bodies owned by the app.</p>
 <h2 id="register">Register a job</h2>
-<pre><code>// The scheduler is owned by the app; start() attaches it to the runtime.
-app.cron().add(&quot;nightlyReport&quot;, &quot;0 3 * * *&quot;, || async {
-    tracing::info!(&quot;nightly report&quot;);
-})?;
+<p><code>app.cron()</code> returns the shared <code>ferrobase_jobs::cron::Scheduler</code>.
+<code>add</code> takes an id, a five-field expression and a closure returning a
+future; it parses immediately and returns <code>Result&lt;()&gt;</code>, so a bad
+expression is an error rather than a panic (there is no <code>MustAdd</code>
+variant). Register from <code>Plugin::register</code>, the only lifecycle method
+bootstrap calls with <code>&amp;mut App</code>:</p>
+<pre><code>use ferrobase_core::{App, Plugin, Result};
 
-app.cron().add(&quot;hourlyCleanup&quot;, &quot;0 * * * *&quot;, move || async move {
-    // job bodies are fire-and-forget and must not panic the ticker
-    let _ = tokio::task::spawn_blocking(|| {}).await;
-})?;
+impl Plugin for ReportsPlugin {
+    fn name(&amp;self) -&gt; &amp;'static str {
+        &quot;reports&quot;
+    }
 
-app.start_cron()?;
-// app.stop_cron();</code></pre>
-<p>The expression is a standard five-field cron in the scheduler's timezone.
-Adding an id that already exists replaces the job and moves it to the end of
-the list, matching PocketBase's <code>Cron.Add</code>. Jobs whose id starts with
-<code>__pb</code> are reserved for system jobs.</p>
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        app.cron().add(&quot;nightlyReport&quot;, &quot;0 3 * * *&quot;, || async {
+            tracing::info!(&quot;nightly report&quot;);
+        })?;
+        Ok(())
+    }
+}</code></pre>
+<p>An empty id is rejected with <code>cron job id must not be empty</code>, and a
+malformed expression with <code>invalid cron expression - must be a valid macro
+or to have exactly 5 space separated segments</code>. Adding an id that already
+exists replaces the job and moves it to the end of the registration order, which
+is PocketBase's <code>Cron.Add</code> remove-then-append behaviour.
+<code>insert</code> applies the same rule to a pre-built job, <code>remove</code>
+drops one by id, and <code>remove_all</code> clears the registry. Jobs whose id
+starts with <code>__pb</code> are system jobs (<code>Job::is_internal()</code>)
+and are sorted last by the API.</p>
+<h2 id="timing">Expressions and timing</h2>
+<p>Expressions are exactly five space-separated fields (minute, hour, day of
+month, month, day of week <code>0</code>&ndash;<code>6</code>) and support
+numbers, lists, ranges and steps. There is no seconds field: six fields are a
+parse error, not a silently accepted extension. The macros
+<code>@yearly</code>/<code>@annually</code>, <code>@monthly</code>,
+<code>@weekly</code>, <code>@daily</code>/<code>@midnight</code> and
+<code>@hourly</code> are expanded at registration, and
+<code>Job::expression()</code> returns the expanded form (so
+<code>@daily</code> is reported as <code>0 0 * * *</code>).</p>
+<p>The ticker fires once per interval — one minute by default — aligned to the
+next interval boundary, and skips ticks it could not keep up with. Each due job
+is spawned as its own task, so a slow or panicking job never blocks the ticker or
+its siblings; a panic unwinds only that task. Blocking work must therefore be
+moved into <code>tokio::task::spawn_blocking</code>, and failures must be logged
+inside the body because nothing awaits it. <code>stop()</code> stops the ticker
+only and leaves running jobs alone, matching <code>Cron.Stop</code>;
+<code>start()</code> restarts a running scheduler; <code>set_interval</code>
+also restarts it. Both <code>start</code> and <code>spawn_now</code> return
+<code>JobsError::NoRuntime</code> outside a tokio runtime.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Schedules are evaluated in UTC.</strong> A fresh <code>Scheduler</code> defaults to UTC and nothing in <code>App</code> or <code>serve</code> changes it, so a <code>0 3 * * *</code> job runs at 03:00 UTC, not local time. Call <code>app.cron().set_timezone(chrono_tz::Europe::Berlin)</code> (or build your own scheduler with <code>with_timezone</code>) if you need wall-clock local time.</p></div></div>
 <h2 id="run">Run now</h2>
-<pre><code>app.cron().run_now(&quot;nightlyReport&quot;)?;   // synchronously await one run
-app.cron().spawn_now(&quot;nightlyReport&quot;)?;  // fire and forget</code></pre>
+<pre><code>// run_now returns the job; it has not run yet.
+let job = app.cron().run_now(&quot;nightlyReport&quot;)?;
+job.run().await;                         // await exactly one run
+
+app.cron().spawn_now(&quot;nightlyReport&quot;)?;   // fire and forget (needs a runtime)</code></pre>
+<p><code>run_now</code> is a lookup helper: it returns
+<code>Result&lt;Job&gt;</code> and does not start anything, so the caller decides
+whether to <code>await</code> the body. <code>spawn_now</code> is what
+<code>POST /api/crons/{id}</code> uses — it spawns the body and returns
+immediately. An unknown id is <code>JobsError::JobNotFound</code>. For
+deterministic tests the scheduler also exposes <code>due_jobs(at)</code>,
+<code>run_due(at)</code> (spawned, returns the count) and
+<code>run_due_and_wait(at)</code> (sequential, awaited), plus <code>tick()</code>
+for the current instant.</p>
 <h2 id="defaults">Default jobs</h2>
-<div class="table-wrap"><table><thead><tr><th>Id</th><th>Expression</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>SQLite optimize</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Expire MFA records</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Expire OTP records</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply log retention</td></tr><tr><td><code>__pbAutoBackup__</code></td><td><code>settings.backups.cron</code></td><td>Conditional auto backup (absent by default)</td></tr></tbody></table></div>
-<p>The API exposes the same list at <code>GET /api/crons</code> and runs a job
-with <code>POST /api/crons/{id}</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Id</th><th>Expression</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>WAL checkpoint plus <code>PRAGMA optimize</code> on the main and auxiliary DBs</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Delete expired <code>_mfas</code> rows</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Delete expired <code>_otps</code> rows</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply <code>settings.logs</code> retention</td></tr><tr><td><code>__pbAutoBackup__</code></td><td><code>settings.backups.cron</code></td><td>Conditional auto backup (absent while the expression is empty)</td></tr></tbody></table></div>
+<p><code>bootstrap</code> registers the four unconditional jobs and synchronizes
+<code>__pbAutoBackup__</code> with <code>settings.backups.cron</code>: an empty
+expression removes it, a valid one adds or replaces it, and an invalid one leaves
+the previous job in place (the settings write is rejected first). The backup body
+re-reads the settings snapshot, so <code>cronMaxKeep</code> and the app name apply
+to the next run without re-registering; it writes
+<code>@auto_pb_backup_&lt;snake(appName)&gt;_&lt;UTC yyyymmddHHMMSS&gt;.zip</code>
+and keeps the newest <code>cronMaxKeep</code> archives (<code>0</code> =
+unlimited). Registration never starts the ticker: <code>serve</code> calls
+<code>app.start_cron()</code> explicitly, so tests and the CLI stay
+deterministic.</p>
+<h2 id="api">HTTP surface</h2>
+<pre><code>curl -s http://127.0.0.1:8090/api/crons \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
+
+curl -s -o /dev/null -w &#x27;%{http_code}\n&#x27; -X POST \
+  http://127.0.0.1:8090/api/crons/__pbLogsCleanup__ \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;</code></pre>
+<p><code>GET /api/crons</code> is superuser-only and returns the live registry as
+<code>{&quot;id&quot;,&quot;expression&quot;}</code> pairs: user jobs sorted by id
+first, then the <code>__pb*</code> jobs in registration order.
+<code>POST /api/crons/{id}</code> fires the job fire-and-forget and answers
+<code>204</code>; an unknown id is a <code>404</code> with
+<code>Missing or invalid cron job.</code> Because the run is detached, the
+response says nothing about whether the body succeeded.</p>
+<h2 id="limits">Unsupported PocketBase job surface</h2>
+<ul>
+  <li><strong>Seconds and richer syntax:</strong> no six-field expressions, no <code>@every</code>, no timezone suffix in the expression; set the scheduler timezone instead.</li>
+  <li><strong>Panic-free API only:</strong> no <code>MustAdd</code>; every registration is a <code>Result</code>.</li>
+  <li><strong>Run control:</strong> no per-job timeout, cancellation, retry or concurrency limit, and no way to await the run started by <code>POST /api/crons/{id}</code>.</li>
+  <li><strong>Introspection:</strong> <code>/api/crons</code> exposes only id and expression — no last-run, duration, error or history.</li>
+  <li><strong>Persistence:</strong> jobs live in memory and are registered at boot, so there is no job table, no job hook, and a plugin must re-register its jobs on every start.</li>
+  <li><strong>Independent instances:</strong> <code>Scheduler::new()</code> works, but it is a plain value you must own, start and stop yourself; it is not wired to <code>/api/crons</code>.</li>
+</ul>

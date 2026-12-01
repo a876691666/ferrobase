@@ -1,17 +1,70 @@
 <h1>API Crons</h1>
-<p class="lede">Cron jobs follow PocketBase's default jobs and expose list/run
-endpoints. Schedules use standard five-field cron expressions.</p>
+<p class="lede">Cron jobs expose PocketBase's scheduler as a read-only list plus
+an immediate-run trigger. Schedules use standard five-field cron expressions.</p>
 <h2 id="endpoints">Endpoints</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/crons</code></td><td>List registered jobs</td></tr><tr><td>POST</td><td><code>/api/crons/{id}</code></td><td>Run a job immediately</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/crons</code></td><td>List the registered jobs</td></tr><tr><td>POST</td><td><code>/api/crons/{id}</code></td><td>Fire one job now and return <code>204</code></td></tr></tbody></table></div>
+<p>Both endpoints are superuser-only. There is no create, update or delete
+endpoint: the registry belongs to the process, and jobs are added or removed by
+the code that owns them (the built-ins below, or a Rust plugin registering its
+own job).</p>
+<h2 id="response">Response envelope</h2>
+<pre><code>GET /api/crons
+Authorization: &lt;superuser token&gt;
+
+[
+  { &quot;id&quot;: &quot;__pbDBOptimize__&quot;, &quot;expression&quot;: &quot;0 0 * * *&quot; },
+  { &quot;id&quot;: &quot;__pbMFACleanup__&quot;, &quot;expression&quot;: &quot;0 * * * *&quot; },
+  { &quot;id&quot;: &quot;__pbOTPCleanup__&quot;, &quot;expression&quot;: &quot;0 * * * *&quot; },
+  { &quot;id&quot;: &quot;__pbLogsCleanup__&quot;, &quot;expression&quot;: &quot;0 */6 * * *&quot; }
+]</code></pre>
+<p>The body is a bare array &mdash; not a pagination envelope &mdash; because the
+list is neither filtered nor truncated. Each item carries only <code>id</code>
+and the normalized <code>expression</code>; there is no next-run timestamp and
+no last-run status, so a monitoring loop has to derive the next fire time from
+the expression and the server timezone. Macros are expanded before they are
+reported, so a job registered as <code>@daily</code> shows
+<code>0 0 * * *</code>.</p>
+<p>Ordering follows PocketBase: user jobs first, sorted by id, then the internal
+<code>__pb*</code> jobs in registration order. The list is a snapshot of the
+live registry rather than a constant, so it changes as settings change.</p>
 <h2 id="default-jobs">Default jobs</h2>
-<div class="table-wrap"><table><thead><tr><th>Id</th><th>Schedule</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>SQLite optimize</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Remove expired MFA records</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Remove expired OTP records</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply log retention</td></tr><tr><td><code>__pbAutoBackup__</code></td><td>from settings</td><td>Only registered when <code>settings.backups.cron</code> is set</td></tr></tbody></table></div>
-<p>The list includes each job's id, expression and next run. Jobs with an
-internal <code>__pb</code> prefix cannot be removed through the API, matching
-PocketBase.</p>
+<div class="table-wrap"><table><thead><tr><th>Id</th><th>Schedule</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>WAL checkpoint plus <code>PRAGMA optimize</code> on both databases</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Delete expired <code>_mfas</code> rows</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Delete expired <code>_otps</code> rows</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply <code>settings.logs</code> retention to <code>_logs</code></td></tr></tbody></table></div>
+<p>Two more jobs are conditional and may be absent:</p>
+<div class="table-wrap"><table><thead><tr><th>Id</th><th>Schedule</th><th>Appears when</th></tr></thead><tbody><tr><td><code>__pbAutoBackup__</code></td><td><code>settings.backups.cron</code></td><td>The expression is non-empty; clearing it removes the job again, and <code>cronMaxKeep</code> prunes old automatic archives</td></tr><tr><td><code>__pbRateLimitersCleanup__</code></td><td><code>2 * * * *</code></td><td>Rate limits are enabled and the first request matched a rule; the job is registered lazily and dropped on a settings reload</td></tr></tbody></table></div>
+<p>A fresh install therefore lists exactly the four built-ins, in the order
+shown above. The <code>__pb</code> prefix marks a job as internal.</p>
+<h2 id="schedules">Schedules</h2>
+<p>An expression has five space-separated fields &mdash; minute, hour,
+day-of-month, month, day-of-week &mdash; with the usual <code>*</code>,
+<code>a,b</code>, <code>a-b</code> and <code>*/n</code> forms. The
+<code>@yearly</code>, <code>@annually</code>, <code>@monthly</code>,
+<code>@weekly</code>, <code>@daily</code>, <code>@midnight</code> and
+<code>@hourly</code> macros are accepted and expanded when the job is
+registered. Anything without exactly five fields is rejected with
+<code>validation_invalid_cron</code> when it arrives through
+<code>PATCH /api/settings</code> for <code>settings.backups.cron</code>.</p>
+<p>The scheduler ticks once a minute, on the minute boundary, and evaluates the
+wall clock it is configured with &mdash; UTC unless the embedding application
+changes it. Only the current minute is considered, so a window that passed while
+the process was down is not replayed; the job simply runs at its next
+occurrence. Each due job is spawned independently and there is no overlap guard,
+so a slow job can still be running when its next occurrence fires, and a manual
+<code>POST /api/crons/{id}</code> can start a second copy at any time.</p>
 <h2 id="run">Run now</h2>
 <pre><code>POST /api/crons/__pbLogsCleanup__
 Authorization: &lt;superuser token&gt;
 
-# 204</code></pre>
-<p>A job runs once in the background; the response does not wait for it. Invalid
-or unknown ids answer <code>404</code>.</p>
+# 204 No Content</code></pre>
+<p>The job is spawned and the response returns immediately; it does not wait
+for the work to finish and reports nothing about the outcome. Running a job
+through the API is the same code path the ticker uses, so it is safe to trigger
+a cleanup twice, and a job that fails affects only the process log.</p>
+<p>An unknown or misspelled id answers <code>404</code> with
+<code>&quot;Missing or invalid cron job.&quot;</code>. Only <code>POST</code> is
+registered for this path: <code>GET</code> and <code>HEAD</code> fall through to
+the static-file catch-all (<code>&quot;File not found.&quot;</code>) and other
+methods get the generic resource envelope. Method checks run before
+authentication, so an unauthenticated <code>GET</code> is a <code>404</code>
+rather than a <code>401</code>.</p>
+<h2 id="errors">Errors</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td><code>200</code></td><td><em>job array</em></td><td>List succeeded</td></tr><tr><td><code>204</code></td><td><em>empty</em></td><td>Job fired</td></tr><tr><td><code>401</code></td><td><code>The request requires valid record authorization token.</code></td><td>No token on a <code>POST</code></td></tr><tr><td><code>403</code></td><td><code>The authorized record is not allowed to perform this action.</code></td><td>Token belongs to a non-superuser</td></tr><tr><td><code>404</code></td><td><code>Missing or invalid cron job.</code></td><td>Unknown id on <code>POST</code></td></tr><tr><td><code>404</code></td><td><code>File not found.</code></td><td><code>GET</code>/<code>HEAD</code> on <code>/api/crons/{id}</code></td></tr><tr><td><code>500</code></td><td><code>Failed to run the cron job.</code></td><td>The runtime refused to spawn the task</td></tr></tbody></table></div>

@@ -1,34 +1,189 @@
 <h1>API Backups</h1>
-<p class="lede">Backups archive the SQLite database and uploaded files into a
-PocketBase-compatible ZIP, optionally uploaded to S3.</p>
+<p class="lede">Backups archive the SQLite databases and uploaded files into a
+PocketBase-compatible ZIP, either in <code>pb_data/backups</code> or in an S3
+bucket.</p>
 <h2 id="endpoints">Endpoints</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/backups</code></td><td>List backup files</td></tr><tr><td>POST</td><td><code>/api/backups</code></td><td>Create a new backup (204, asynchronous)</td></tr><tr><td>POST</td><td><code>/api/backups/upload</code></td><td>Upload an archive</td></tr><tr><td>GET</td><td><code>/api/backups/{key}</code></td><td>Download (supports <code>?token=</code>)</td></tr><tr><td>DELETE</td><td><code>/api/backups/{key}</code></td><td>Delete</td></tr><tr><td>POST</td><td><code>/api/backups/{key}/restore</code></td><td>Stage and restore</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th><th>Auth</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/backups</code></td><td>List backup archives</td><td>superuser</td></tr><tr><td>POST</td><td><code>/api/backups</code></td><td>Create a backup (<code>204</code>)</td><td>superuser</td></tr><tr><td>POST</td><td><code>/api/backups/upload</code></td><td>Store an uploaded archive (<code>204</code>)</td><td>superuser</td></tr><tr><td>GET</td><td><code>/api/backups/{key}</code></td><td>Download one archive</td><td><code>?token=</code> file token</td></tr><tr><td>DELETE</td><td><code>/api/backups/{key}</code></td><td>Delete one archive (<code>204</code>)</td><td>superuser</td></tr><tr><td>POST</td><td><code>/api/backups/{key}/restore</code></td><td>Stage and restore (<code>204</code>)</td><td>superuser</td></tr></tbody></table></div>
+<p>Everything except the download authenticates with a superuser
+<code>Authorization</code> header; the download is the one endpoint that takes a
+short-lived file token instead. A guest gets <code>401</code>, a non-superuser
+token gets <code>403</code>, and an unsupported method on a known path gets
+PocketBase's <code>404</code> envelope rather than a <code>405</code>.</p>
+<h2 id="storage">Where archives live</h2>
+<p>With the default settings the archives are files in
+<code>pb_data/backups</code>. When <code>settings.backups.s3.enabled</code> is
+true they live at the root of the configured bucket instead, and nothing is
+written to <code>pb_data/backups</code>. Either way the list is the same shape,
+sorted by key ascending:</p>
+<pre><code>GET /api/backups
+Authorization: &lt;superuser token&gt;
+
+[
+  { &quot;modified&quot;: &quot;2026-11-30 12:13:01.364Z&quot;, &quot;key&quot;: &quot;compat_test.zip&quot;, &quot;size&quot;: 237666 }
+]</code></pre>
+<p>An empty directory answers <code>200 []</code>, not an error. A filesystem or
+bucket failure answers <code>400</code> with
+<code>Failed to retrieve backup items. Raw error: </code> followed by the driver
+message, which is how a misconfigured S3 destination usually surfaces first.</p>
 <h2 id="create">Create</h2>
 <pre><code>POST /api/backups
 Authorization: &lt;superuser token&gt;
+Content-Type: application/json
 
-# 204: the archive is written to pb_data/backups/</code></pre>
-<p>An automatic backup job exists when <code>settings.backups.cron</code> is
-set; <code>cronMaxKeep</code> controls how many archives are retained. Only one
-backup runs at a time (PocketBase's <code>@activeBackup</code> guard).</p>
+{ &quot;name&quot;: &quot;nightly.zip&quot; }
+
+# 204 No Content</code></pre>
+<p>The request is synchronous: the databases are snapshotted with
+<code>VACUUM INTO</code>, the archive is built in
+<code>pb_data/.pb_temp_to_delete</code> and then stored, and only then does the
+<code>204</code> arrive. The <code>name</code> field is optional; omitting it,
+sending <code>null</code> or sending a blank string generates
+<code>pb_backup_&lt;snake_case_app_name&gt;_&lt;YYYYMMDDHHMMSS&gt;.zip</code> in
+UTC. A supplied name must be 5&ndash;150 characters and match
+<code>^[a-z0-9_-]+\.zip$</code>, and it must not already exist in the same
+filesystem.</p>
+<div class="table-wrap"><table><thead><tr><th>Validation code</th><th>Condition</th></tr></thead><tbody><tr><td><code>validation_length_out_of_range</code></td><td>Length is outside 1&ndash;150</td></tr><tr><td><code>validation_match_invalid</code></td><td>Not a lowercase <code>*.zip</code> name</td></tr><tr><td><code>validation_backup_name_exists</code></td><td>An archive with that key already exists</td></tr></tbody></table></div>
+<p>Only one backup or restore runs at a time, process-wide. A second request
+while one is in flight answers
+<code>400 Try again later - another backup/restore process has already been started.</code>
+A failure during snapshotting or storing answers
+<code>400 Failed to create backup.</code>, and the temporary archive in
+<code>.pb_temp_to_delete</code> is removed.</p>
+<p>An automatic job exists only when <code>settings.backups.cron</code> is set.
+It produces <code>@auto_pb_backup_&lt;app&gt;_&lt;ts&gt;.zip</code> archives and
+then keeps the newest <code>settings.backups.cronMaxKeep</code> of them
+(<code>0</code> means unlimited; the default is <code>3</code>). Automatic and
+manual archives share the same storage and the same activity guard, so a cron
+backup can make a manual <code>POST</code> answer <code>400</code>.</p>
+<h2 id="upload">Upload</h2>
+<pre><code>POST /api/backups/upload
+Authorization: &lt;superuser token&gt;
+Content-Type: multipart/form-data; boundary=...
+
+--...
+Content-Disposition: form-data; name=&quot;file&quot;; filename=&quot;nightly.zip&quot;
+Content-Type: application/zip
+...</code></pre>
+<p>The part may be named <code>file</code> or <code>backup</code>. The content
+is sniffed, not trusted by extension, and a body that is not a ZIP is rejected
+with <code>validation_invalid_mime_type</code>; a missing part is
+<code>validation_required</code> under <code>data.file</code>. The archive is
+stored under the original base name, without overwriting an existing one, and
+the route lifts the global 32 MiB body limit so large archives can be uploaded.
+Success is <code>204</code>.</p>
 <h2 id="format">Archive format</h2>
-<ul>
-  <li>Normal (non-ZIP64) archives are byte-identical to Go's output.</li>
-  <li>Large ZIP64 archives are valid and restorable, but not byte-identical.</li>
-  <li>The layout includes <code>data.db</code>, <code>auxiliary.db</code>, uploaded
-      files, <code>types.d.ts</code> and the archive attribute files, as in PocketBase.</li>
-  <li>Restoring an archive created by either implementation works in both.</li>
-</ul>
-<h2 id="restore">Restore</h2>
-<pre><code>POST /api/backups/{key}/restore
+<p>Entries are relative to the <code>pb_data</code> root, with forward slashes
+and no wrapping directory:</p>
+<pre><code>data.db
+auxiliary.db
+settings.json
+storage/posts/rec1/cover.jpg
+types.d.ts</code></pre>
+<p><code>data.db</code> comes from a <code>VACUUM INTO</code> snapshot so a live
+WAL database is captured consistently, and <code>auxiliary.db</code> is included
+when it exists. Any other regular file in the data directory is archived as-is
+&mdash; <code>types.d.ts</code>, per-file <code>.attrs</code> sidecars and so on
+&mdash; while these roots are never included, together with the SQLite
+<code>-wal</code>/<code>-shm</code> sidecars:</p>
+<div class="table-wrap"><table><thead><tr><th>Excluded</th><th>Why</th></tr></thead><tbody><tr><td><code>backups/</code></td><td>A backup must not contain backups</td></tr><tr><td><code>.pb_temp_to_delete/</code></td><td>Scratch space for snapshots and restores</td></tr><tr><td><code>.notify/</code></td><td>Inter-process runtime files</td></tr><tr><td><code>.autocert_cache/</code></td><td>Certificate cache</td></tr><tr><td><code>lost+found/</code></td><td>Filesystem recovery directory</td></tr></tbody></table></div>
+<p>Only regular files and directories are archived; symlinks, sockets and other
+irregular entries are skipped. Timestamps are written the way Go's
+<code>archive/zip</code> writes them (UTC in the legacy DOS fields plus an
+Info-ZIP <code>0x5455</code> extra field), so ordinary archives are
+byte-identical to Go's output. Archives above the ZIP64 threshold are valid and
+restorable in both implementations but are not byte-identical.</p>
+<h2 id="downloading">Downloading and file tokens</h2>
+<p>The download endpoint deliberately ignores <code>Authorization</code>: it
+requires a <strong>file token</strong> in the query string, which is what the
+dashboard uses so it can hand a plain link to the browser.</p>
+<pre><code>POST /api/files/token
 Authorization: &lt;superuser token&gt;
 
-# 204: the restore is staged and validated, then the process re-execs</code></pre>
-<p>The archive is downloaded, extracted and validated <em>before</em> the
-database is quiesced. On success the process swaps the data directory and
-re-execs. A failed download, extraction or invalid archive returns
-<code>204</code>, logs the driver error, keeps the pools open and does not
-restart &mdash; the server stays healthy.</p>
-<h2 id="downloading">Downloading</h2>
-<p>Downloads accept a short-lived <code>?token=</code> so the dashboard can use
-a plain link. S3 destinations upload the archive after it is produced locally.</p>
+{ &quot;token&quot;: &quot;&lt;file JWT, 3 minute default lifetime&gt;&quot; }</code></pre>
+<pre><code>GET /api/backups/nightly.zip?token=&lt;file token&gt;
+HEAD /api/backups/nightly.zip?token=&lt;file token&gt;</code></pre>
+<p>The token must be a file token whose record is a
+<code>_superusers</code> record, and the request must also pass the
+<code>settings.superuserIPs</code> allow-list when configured. A missing, typoed
+or superseded token &mdash; including a superuser auth token passed in
+<code>Authorization</code> &mdash; answers
+<code>403 Insufficient permissions to access the resource.</code> A valid token
+with an unknown key answers the generic <code>404</code> envelope.</p>
+<p>The response is the ZIP stream: <code>Content-Type: application/zip</code>,
+<code>Content-Disposition: attachment</code>,
+<code>Accept-Ranges: bytes</code>, <code>Last-Modified</code>,
+<code>Cache-Control</code> and a content-security policy. <code>Range</code>
+requests get <code>206</code> (a multipart body when several ranges are asked
+for), <code>If-Modified-Since</code> gets <code>304</code>, a bad range gets
+Go's plain-text <code>416</code>, and <code>HEAD</code> returns the headers with
+no bytes. S3 downloads stream the object straight through and are opened at the
+negotiated offset, so a ranged download is a single <code>GET Object</code>.</p>
+<h2 id="delete">Delete</h2>
+<pre><code>DELETE /api/backups/nightly.zip
+Authorization: &lt;superuser token&gt;
+
+# 204 No Content</code></pre>
+<p>A missing or already deleted archive is not a <code>404</code>; it answers
+<code>400</code> with <code>Invalid or already deleted backup file. Raw error:</code>
+and the blob driver text (for the local backend, the full
+<code>remove &lt;path&gt;: no such file or directory</code> line). Deleting the
+archive that a running operation is using answers
+<code>400 The backup is currently being used and cannot be deleted.</code></p>
+<h2 id="restore">Restore</h2>
+<pre><code>POST /api/backups/nightly.zip/restore
+Authorization: &lt;superuser token&gt;
+
+# 204: staged, validated, then the process re-execs</code></pre>
+<p>Restore validates before it destroys anything. The handler first checks
+superuser auth and the method, refuses on Windows with
+<code>400 Restore is not supported on Windows.</code>, then answers
+<code>400</code> for a busy instance or an unknown key &mdash; all before any
+file moves. Only a request that passes those checks receives <code>204</code>,
+and the destructive work then runs in the background:</p>
+<ol>
+  <li>a one-second grace period lets the <code>204</code> reach the client;</li>
+  <li>the archive is staged: an S3 archive is streamed into
+      <code>pb_data/.pb_temp_to_delete</code> (bounded at 20 GiB), extracted and
+      validated &mdash; <code>data.db</code> must be present &mdash; while the
+      server keeps answering requests;</li>
+  <li>the cron ticker stops and the SQLite pools close;</li>
+  <li>the current data directory content is moved aside and the staged content
+      moved in, reverting if the swap fails;</li>
+  <li>the process re-executes with the same arguments and environment, and the
+      new process removes the temporary old-data directory on bootstrap.</li>
+</ol>
+<p>A download, extraction or validation failure after the <code>204</code> is
+logged and stops the sequence: the live data directory is untouched, the pools
+stay open and the process keeps serving. Two concurrent restores cannot both
+receive <code>204</code>; the second is rejected by the activity guard.</p>
+<h2 id="s3">S3 behaviour</h2>
+<div class="table-wrap"><table><thead><tr><th>Operation</th><th>Local</th><th>S3</th></tr></thead><tbody><tr><td>List</td><td>Directory read</td><td><code>ListObjectsV2</code> with an empty prefix</td></tr><tr><td>Create</td><td>Temp ZIP, then atomic rename</td><td>Temp ZIP, then <code>PUT Object</code></td></tr><tr><td>Download</td><td>File read, optional range</td><td><code>GET Object</code>, ranged when possible</td></tr><tr><td>Delete</td><td>Missing key errors</td><td>Idempotent <code>DELETE</code></td></tr><tr><td>Retention</td><td>Modification time</td><td><code>LastModified</code></td></tr></tbody></table></div>
+<p>Keys sit at the bucket root, use <code>Content-Type: application/zip</code>
+and carry PocketBase's original-filename metadata. Connection settings come from
+<code>settings.backups.s3</code>: <code>enabled</code>, <code>bucket</code>,
+<code>region</code>, <code>endpoint</code>, <code>accessKey</code>,
+<code>secret</code> and <code>forcePathStyle</code>. A restore from S3 always
+downloads to a local temporary file first, so a bucket outage cannot leave the
+data directory half-swapped.</p>
+<h2 id="errors">Error summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td><code>400</code></td><td><code>Try again later - another backup/restore process has already been started.</code></td><td>Activity guard is taken</td></tr><tr><td><code>400</code></td><td><code>Failed to create backup.</code></td><td>Snapshot or store failed</td></tr><tr><td><code>400</code></td><td><code>Failed to retrieve backup items. Raw error: ...</code></td><td>List failed</td></tr><tr><td><code>400</code></td><td><code>Invalid or already deleted backup file. Raw error: ...</code></td><td>Delete of a missing key</td></tr><tr><td><code>400</code></td><td><code>Missing or invalid backup file.</code></td><td>Restore of an unknown key</td></tr><tr><td><code>400</code></td><td><code>An error occurred while validating the submitted data.</code></td><td>Name or upload validation</td></tr><tr><td><code>401</code></td><td><code>The request requires valid record authorization token.</code></td><td>No superuser token</td></tr><tr><td><code>403</code></td><td><code>Insufficient permissions to access the resource.</code></td><td>Download without a valid file token</td></tr><tr><td><code>404</code></td><td><code>The requested resource wasn't found.</code></td><td>Unknown route, e.g. <code>POST /api/backups/restore</code></td></tr></tbody></table></div>
+<h2 id="examples">End-to-end example</h2>
+<pre><code># 1. mint a download token
+curl -s -X POST http://127.0.0.1:8090/api/files/token \
+  -H &quot;Authorization: $SU&quot;
+
+# 2. create, list, download
+curl -s -X POST http://127.0.0.1:8090/api/backups \
+  -H &quot;Authorization: $SU&quot; -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;name&quot;:&quot;nightly.zip&quot;}&#x27;
+
+curl -s http://127.0.0.1:8090/api/backups -H &quot;Authorization: $SU&quot;
+
+curl -s -OJ &quot;http://127.0.0.1:8090/api/backups/nightly.zip?token=$FILE_TOKEN&quot;
+
+# 3. restore it (the request returns before the swap runs)
+curl -s -o /dev/null -w &#x27;%{http_code}&#x27; -X POST \
+  http://127.0.0.1:8090/api/backups/nightly.zip/restore \
+  -H &quot;Authorization: $SU&quot;</code></pre>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Restore replaces the whole data directory, including collections, settings and superusers. Treat it as a destructive administrative action and keep a copy of the current <code>pb_data</code> before triggering it.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Download links are the one place a backup is reachable without a superuser header. Keep file tokens short-lived, avoid logging URLs that contain them, and restrict <code>/api/backups</code> at the perimeter.</p></div></div>

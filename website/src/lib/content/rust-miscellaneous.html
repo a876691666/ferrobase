@@ -1,33 +1,242 @@
 <h1>Rust Miscellaneous</h1>
-<p class="lede">Smaller App surfaces that plugins commonly need.</p>
+<p class="lede">The remaining App surfaces a plugin usually reaches for:
+settings, the expiring key store, backups, the restart hook, version constants
+and the small crypto helpers that mirror PocketBase's security package.</p>
 <h2 id="settings">Settings</h2>
 <pre><code>let settings = app.settings();          // Arc&lt;Settings&gt; snapshot
 println!(&quot;{}&quot;, settings.meta.app_name);
 
-// Persist a change; validation runs before the row is written.
+// Persist a change: validation, the database write and the snapshot swap all
+// happen inside save_settings.
 let mut next = (*settings).clone();
-next.meta.app_name = &quot;My Box&quot;.into();
+next.meta.app_name = &quot;My Box&quot;.to_owned();
 app.save_settings(next).await?;</code></pre>
-<p><code>settings()</code> is lock-free: a save publishes a new snapshot, and
-caches that hold the old snapshot stay valid until replaced.</p>
+<p><code>app.settings()</code> is a lock-free <code>ArcSwap</code> read: it
+returns an immutable snapshot, and every save or reload publishes a new
+<code>Arc</code>. A plugin that clones the snapshot therefore keeps a stable view
+and does not observe later writes; re-read <code>app.settings()</code> when the
+current value matters, especially after awaiting. The storage cache is keyed by
+the snapshot pointer, which is why a settings save also invalidates the cached
+local/S3 backend.</p>
+<div class="table-wrap"><table><thead><tr><th>Call</th><th>Behavior</th></tr></thead><tbody><tr><td><code>app.settings()</code></td><td>Current snapshot (<code>Arc&lt;Settings&gt;</code>), never blocks</td></tr><tr><td><code>app.reload_settings().await</code></td><td>Re-reads <code>_params</code>, applies log retention, invalidates the storage cache, resyncs <code>__pbAutoBackup__</code>, republishes, returns the new snapshot</td></tr><tr><td><code>app.save_settings(settings).await</code></td><td>Validates, writes the <code>settings</code> row, applies retention, republishes, invalidates storage, resyncs <code>__pbAutoBackup__</code></td></tr><tr><td><code>settings.validate()</code></td><td>Field-level <code>Vec&lt;SettingsValidationError&gt;</code> without saving</td></tr></tbody></table></div>
+<p>The settings groups are <code>superuser_ips</code> (JSON
+<code>superuserIPs</code>), <code>smtp</code>, <code>backups</code>,
+<code>s3</code>, <code>meta</code>, <code>rate_limits</code>
+(<code>rateLimits</code>), <code>trusted_proxy</code>
+(<code>trustedProxy</code>), <code>batch</code> and <code>logs</code>. Secrets
+(<code>smtp.password</code>, <code>s3.secret</code>,
+<code>backups.s3.secret</code>) are omitted from
+<code>GET /api/settings</code>, but <code>app.settings()</code> returns the real
+values, so a plugin must not log the whole struct. When
+<code>--encryptionEnv</code> names a non-empty variable, the row is encrypted
+with AES-GCM using that value as the key; the key is resolved again on every
+load and save, so rotation does not need a restart.</p>
+<h2 id="validation">Validation and failure modes</h2>
+<p><code>Settings::validate()</code> mirrors PocketBase's
+<code>PostValidate</code>: it collects at most one error per field, returns all
+of them, and uses the same codes and messages. The rules that most often bite:</p>
+<div class="table-wrap"><table><thead><tr><th>Group</th><th>Rule</th></tr></thead><tbody><tr><td><code>superuserIPs</code></td><td>Every entry must be an IP or CIDR subnet</td></tr><tr><td><code>meta</code></td><td><code>appName</code>/<code>senderName</code> required (1&ndash;255 bytes); <code>accentColor</code> exactly 7 bytes and a hex color; <code>appURL</code> required URL; <code>senderAddress</code> required email</td></tr><tr><td><code>logs</code></td><td><code>maxDataSize</code>/<code>maxDays</code> must be non-negative; <code>minLevel</code> must fit a safe JSON integer</td></tr><tr><td><code>smtp</code></td><td>When enabled, <code>host</code> and <code>port</code> are required; <code>authMethod</code> is <code>LOGIN</code> or <code>PLAIN</code></td></tr><tr><td><code>s3</code> / <code>backups.s3</code></td><td>A non-empty endpoint must be a URL; when enabled, <code>endpoint</code>, <code>bucket</code>, <code>region</code>, <code>accessKey</code> and <code>secret</code> are all required</td></tr><tr><td><code>backups.cron</code></td><td>Empty disables automatic backups; otherwise a valid five-segment cron (or macro), with <code>cronMaxKeep</code> at least 1 when the cron is set</td></tr><tr><td><code>rateLimits</code></td><td>When enabled, at least one rule; labels unique/non-conflicting; duration and maxRequests at least 1</td></tr></tbody></table></div>
+<p><code>app.save_settings</code> maps a validation failure to
+<code>Error::Settings</code> with the messages joined into one string; it does
+not return the field map. Call <code>settings.validate()</code> first when you
+need field paths, which is what <code>PATCH /api/settings</code> does to build
+its nested <code>data</code> envelope. Building the S3 backend validates the
+credentials and endpoint shape but never connects, so an unreachable bucket
+fails on the first storage call rather than at save time.</p>
 <h2 id="store">Expiring store</h2>
-<p><code>app.store()</code> is the in-memory expiring store used for OTP/MFA
-flows, OAuth2 state and short-lived tokens. It is not a general-purpose cache;
-use the database for anything that must survive a restart.</p>
+<pre><code>use std::time::Duration;
+
+app.store().set(&quot;export:rec1&quot;, Duration::from_secs(60));
+
+if app.store().has(&quot;export:rec1&quot;) {
+    println!(&quot;{:?} left&quot;, app.store().ttl(&quot;export:rec1&quot;));
+}
+
+app.store().remove(&quot;export:rec1&quot;);
+assert!(app.store().is_empty());</code></pre>
+<p><code>app.store()</code> is a concurrent map of key to expiration deadline,
+not a key/value cache. <code>set</code> stores only a key and a TTL,
+<code>has</code>/<code>ttl</code> treat an expired entry as absent and remove it,
+and <code>set</code> sweeps the whole map before inserting so the map cannot grow
+without bound when callers never read their keys back. <code>len</code>
+prunes before counting, <code>remove</code> returns whether the key was still
+live, and <code>clear</code> drops everything.</p>
+<p>The store lives on <code>App</code>, is process-local and is lost on restart;
+it is what the auth handlers use for email resend throttling, so keys beginning
+with <code>@limitVerificationEmail_</code> or
+<code>@limitPasswordResetEmail_</code> are already taken. It is not a general
+cache and not durable: use the database for state that must survive, and an
+owned <code>Arc&lt;Mutex&lt;...&gt;&gt;</code> or <code>ArcSwap</code> for values
+that must be shared in memory.</p>
 <h2 id="backups">Backups</h2>
-<p><code>app.backups()</code> exposes the backup manager: create, list, delete
-and stage/commit restores. Restore is split into a non-destructive stage
-(download/extract/validate) and a commit that runs after quiescing, so a failed
-download keeps the process serving.</p>
-<h2 id="restart">Restart handler</h2>
-<p>The CLI installs a restart handler so a successful restore can re-exec the
-process. Plugins embedding the App can provide their own:</p>
-<pre><code>app.set_restart_handler(Arc::new(|outcome| {
-    tracing::info!(?outcome, &quot;restarting after restore&quot;);
-    std::process::exit(0);
-}));</code></pre>
+<p><code>app.backups()</code> is the process-wide <code>BackupManager</code>. Its
+main purpose in a plugin is the shared activity slot: the API, the automatic
+backup cron and your code must not create or restore two archives at once
+(PocketBase's <code>@activeBackup</code> guard).
+<code>app.backups().activity()</code> is the handle to share;
+<code>active_operation()</code> names the current one and
+<code>begin_operation(name)</code> reserves it, returning a guard and a
+<code>Busy</code> error when another operation holds it. The manager created by
+<code>App::new</code> is always local with the default app name; it is not
+rebuilt from settings, so use the helper below when the archive destination or
+<code>appName</code> should follow <code>settings</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>BackupManager call</th><th>Purpose</th></tr></thead><tbody><tr><td><code>create(None)</code></td><td>Archive <code>pb_backup_&lt;snake_app&gt;_&lt;UTC timestamp&gt;.zip</code>; copies the database files, so use it offline</td></tr><tr><td><code>create_with_snapshot(name, data_db, aux_db)</code></td><td>Live-safe archive using <code>VACUUM INTO</code> snapshots of both databases</td></tr><tr><td><code>list()</code> / <code>stat(key)</code> / <code>exists(key)</code></td><td>Inspect stored archives</td></tr><tr><td><code>upload(key, bytes)</code> / <code>delete(key)</code></td><td>Store or remove an archive by key</td></tr><tr><td><code>restore(key)</code> / <code>restore_with(key, options)</code></td><td>Full restore; destructive and expects the app to be offline</td></tr><tr><td><code>stage_restore_reserved(key)</code></td><td>Download, extract and validate without touching <code>pb_data</code></td></tr><tr><td><code>commit_staged_restore(staged)</code></td><td>Swap the staged content into place after quiescing</td></tr><tr><td><code>prune_backups(prefix, n)</code> / <code>prune_auto_backups(n)</code></td><td>Delete the oldest archives; <code>n = 0</code> keeps everything</td></tr></tbody></table></div>
+<p>The manager's methods are blocking (filesystem, SQLite and optional S3), so
+wrap them in <code>tokio::task::spawn_blocking</code> from async code. For a
+settings-aware manager use the helper, which applies
+<code>settings.meta.appName</code> and <code>settings.backups.s3</code>:</p>
+<pre><code>let manager =
+    ferrobase_core::backups_manager(&amp;app.config().data_dir, app.settings().as_ref())?
+        .with_activity(app.backups().activity().clone());
+
+let info = manager.create(None)?;            // offline copy
+println!(&quot;{} ({} bytes)&quot;, info.key, info.size);</code></pre>
+<p>For a live snapshot, run <code>create_with_snapshot</code> on the main
+connection without the query deadline, the way <code>POST /api/backups</code>
+does:</p>
+<pre><code>// `manager` as built above.
+let info = app
+    .db()
+    .with_conn_unbounded(|conn| {
+        manager
+            .create_with_snapshot(None, conn, None)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    })
+    .await?;</code></pre>
+<p>A local archive contains the whole data directory except
+<code>backups/</code>, <code>.pb_temp_to_delete/</code>, <code>.notify/</code>,
+<code>.autocert_cache/</code> and <code>lost+found/</code>; the local
+<code>storage/</code> tree is included, but record files in an S3 bucket are
+not. Restores validate that the archive contains <code>data.db</code>, refuse
+entries that escape the destination and enforce extraction limits. Call
+<code>RestoreOptions::uploaded()</code> for an archive you did not create
+yourself: it applies the stricter <code>ExtractLimits::UPLOAD</code> (10,000
+entries, 20 GiB uncompressed) instead of the default unlimited extraction. A
+remote archive is streamed and capped at 20 GiB by default
+(<code>RestoreOptions::max_download_bytes</code>; <code>0</code> disables the
+cap).</p>
+<p>Automatic backups are governed by <code>settings.backups.cron</code> (empty by
+default, which means no job) and <code>cronMaxKeep</code> (default
+<code>3</code>). Saving settings re-registers or removes the
+<code>__pbAutoBackup__</code> job immediately; the generated names use the
+<code>@auto_pb_backup_</code> prefix so pruning never deletes a manual archive.
+Backup S3 credentials live under <code>settings.backups.s3</code> and are
+independent of <code>settings.s3</code>, which is only for record files.</p>
+<h2 id="restore">Restore and restart</h2>
+<p>A live restore is deliberately two-phase. The archive is downloaded,
+extracted and validated while the process keeps serving; only a fully staged
+archive may then quiesce the app:</p>
+<ol>
+  <li>reserve the slot with <code>begin_operation(key)</code> (or let the API do it);</li>
+  <li>stage with <code>stage_restore_reserved(key)</code> — a bad S3 object, a corrupt zip or a missing <code>data.db</code> fails here and leaves the live directory untouched;</li>
+  <li><code>app.quiesce_for_restore().await</code> stops the cron ticker and closes the SQLite writer/read pool; after this call the app can only be restarted, not used;</li>
+  <li><code>commit_staged_restore(staged)</code> moves the old <code>pb_data</code> content aside and the staged content into place;</li>
+  <li><code>app.restart_after_restore(&amp;outcome)</code> runs the configured restart step.</li>
+</ol>
+<p><code>app.set_restart_handler</code> replaces that last step. The handler is
+<code>Arc&lt;dyn Fn(&amp;RestoreOutcome) + Send + Sync&gt;</code>; the default
+logs the outcome and re-executes the current binary with the same arguments and
+environment. Tests install a handler that records the outcome instead of
+replacing the test process:</p>
+<pre><code>use std::sync::Arc;
+
+use ferrobase_core::{RestartHandler, RestoreOutcome};
+
+let handler: RestartHandler = Arc::new(|outcome| match outcome {
+    RestoreOutcome::Restored(report) =&gt; {
+        tracing::info!(
+            backup = %report.backup,
+            files = report.files_restored,
+            &quot;restart requested after a successful restore&quot;
+        );
+    }
+    RestoreOutcome::Failed { backup, error } =&gt; {
+        tracing::error!(%backup, %error, &quot;restart requested after a failed restore&quot;);
+    }
+});
+app.set_restart_handler(handler);</code></pre>
+<p><code>RestoreOutcome::Restored</code> carries a <code>RestoreReport</code>
+(<code>backup</code>, <code>files_restored</code>,
+<code>directories_restored</code>, <code>old_data_dir</code>);
+<code>RestoreOutcome::Failed</code> carries the backup key and the error string.
+With the default handler both variants end in a restart, because the SQLite
+handles stay closed for the rest of the process lifetime; a custom handler may
+return instead, which is how tests observe the outcome.
+<code>app.clear_restart_handler()</code> restores the default. On Windows a live
+restore is refused with <code>Restore is not supported on Windows.</code> before
+anything is touched; the non-Unix default restart exits instead of re-execing.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>The library restore does not reopen anything.</strong> <code>BackupManager::restore</code> only swaps bytes into <code>pb_data</code>. It is an offline operation unless you drive the stage/quiesce/commit sequence yourself and then restart; calling it while the app is serving leaves open handles pointing at the old inode.</p></div></div>
 <h2 id="version">Version constants</h2>
-<pre><code>ferrobase_core::VERSION                    // Ferrobase version
-ferrobase_core::COMPAT_POCKETBASE_VERSION   // &quot;0.42.3&quot;</code></pre>
-<p>Use them in health output, User-Agent strings and support bundles instead of
-hard-coding versions.</p>
+<pre><code>ferrobase_core::VERSION                    // CARGO_PKG_VERSION, e.g. &quot;0.1.0&quot;
+ferrobase_core::COMPAT_POCKETBASE_VERSION  // &quot;0.42.3&quot;
+ferrobase_plugin_api::ABI_VERSION          // 1</code></pre>
+<p><code>VERSION</code> is the Ferrobase release; <code>COMPAT_POCKETBASE_VERSION</code>
+is the PocketBase contract Ferrobase targets, which is not a claim to run
+PocketBase itself. Both appear in the bootstrap log line, and
+<code>ferrobase --version</code> prints
+<code>ferrobase version &lt;VERSION&gt;</code>. Use them for User-Agent strings and
+support bundles instead of hard-coded strings.
+<code>ABI_VERSION</code> versions the compile-time plugin boundary
+(<code>HookKind</code> and the filter <code>Expr</code>) and should be checked by
+a plugin that is published separately.</p>
+<p>Two installer helpers live beside <code>VERSION</code>:
+<code>DEFAULT_INSTALLER_EMAIL</code> (<code>__pbinstaller@example.com</code>) and
+<code>is_installer_email(email)</code>, which compares case-insensitively. The
+placeholder is created by <code>serve</code>, not by <code>App::bootstrap</code>,
+and the CLI deletes it once a real superuser exists. Note that
+<code>GET /api/health</code> does <strong>not</strong> expose the version in its
+envelope; the constants are for code and logs.</p>
+<h2 id="security">Security helpers</h2>
+<p>The small PocketBase <code>security</code> helpers are split across two
+crates. AES-GCM lives in core because settings encryption uses it; random
+strings, hashing and comparison live in <code>ferrobase-auth</code>, which a
+plugin must depend on explicitly.</p>
+<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td><code>security.RandomString(n)</code></td><td><code>ferrobase_auth::random::random_string(n)</code></td></tr><tr><td><code>security.RandomStringWithAlphabet</code></td><td><code>random_string_with_alphabet(n, alphabet)</code></td></tr><tr><td><code>security.Equal</code></td><td><code>ferrobase_auth::crypto::constant_time_eq_str</code></td></tr><tr><td><code>security.SHA256</code></td><td><code>ferrobase_auth::crypto::sha256_hex</code></td></tr><tr><td><code>security.HS256</code></td><td><code>ferrobase_auth::crypto::hs256_hex</code></td></tr><tr><td><code>security.Encrypt</code>/<code>Decrypt</code></td><td><code>ferrobase_core::crypto::{encrypt, decrypt}</code></td></tr><tr><td>Password hashing</td><td><code>ferrobase_auth::password::{hash_password, verify_password}</code></td></tr></tbody></table></div>
+<pre><code>use ferrobase_auth::crypto::constant_time_eq_str;
+use ferrobase_auth::random::random_string;
+use ferrobase_core::crypto::{decrypt, encrypt};
+
+let id = random_string(10);
+let key = &quot;maWbzqANVZoFBykE2R10tBZuMMxvezTW&quot;; // 16, 24 or 32 bytes
+let sealed = encrypt(b&quot;payload&quot;, key)?;
+assert_eq!(decrypt(&amp;sealed, key)?, b&quot;payload&quot;);
+assert!(constant_time_eq_str(&quot;abc&quot;, &quot;abc&quot;));</code></pre>
+<p>The AES-GCM format is <code>base64(nonce || ciphertext || tag)</code> with a
+12-byte nonce and a 16-byte tag, byte-compatible with Go's
+<code>security.Encrypt</code>, so settings or values written by one
+implementation decrypt in the other. Keys may be 16, 24 or 32 bytes; any other
+length is an error. <code>random_string</code> uses the alphanumeric alphabet
+(<code>A-Za-z0-9</code>), and <code>random_string_with_alphabet</code> rejects an
+empty alphabet. For JWTs, use <code>ferrobase_auth::jwt</code>
+(<code>sign_record_token</code>, <code>verify</code>,
+<code>verify_allowed</code>) rather than assembling claims by hand.</p>
+<h2 id="runtime">Runtime helpers</h2>
+<pre><code>let started = app.started_at();       // DateTime&lt;Utc&gt; when App::new ran
+let uptime = app.uptime_seconds();    // clamped to &gt;= 0
+
+let addr = ferrobase_core::parse_http_addr(&quot;:8090&quot;)?;  // 0.0.0.0:8090
+let default_data = ferrobase_core::default_data_dir();   // &lt;argv[0]&gt;/pb_data
+let default_public = ferrobase_core::default_public_dir();
+
+let error = ferrobase_core::App::unsupported(&quot;record operations&quot;);
+// Error::NotImplemented(&quot;record operations&quot;)</code></pre>
+<p><code>started_at</code> records construction, not bootstrap completion, so
+it is a process-lifetime measure rather than a readiness timestamp.
+<code>uptime_seconds</code> never goes negative if the system clock moves.
+<code>parse_http_addr</code> accepts the CLI's shorthand (<code>:8090</code>
+becomes <code>0.0.0.0:8090</code>) and returns
+<code>ConfigError::InvalidHttpAddr</code> for garbage.
+<code>App::unsupported(feature)</code> is the honest error for a code path that
+would need a PocketBase feature Ferrobase does not implement: it returns
+<code>Error::NotImplemented</code> instead of pretending to succeed.</p>
+<h2 id="limits">Unsupported PocketBase miscellaneous surface</h2>
+<ul>
+  <li><strong>No generic value store:</strong> <code>app.Store()</code>'s <code>Get</code>, <code>Set</code>, <code>GetOrSet</code>, <code>RemoveAll</code> and <code>Reset</code> do not exist, nor does <code>store.New[K, T]</code>. <code>ExpiringStore</code> holds keys and TTLs only; it cannot store values and there is no atomic get-or-insert.</li>
+  <li><strong>No App logger / log query:</strong> <code>app.Logger()</code>, its <code>slog</code> methods, <code>With</code>/<code>WithGroup</code> and <code>app.LogQuery()</code> are absent; use <code>tracing</code>, <code>LogStore</code> and <code>/api/logs</code>.</li>
+  <li><strong>No settings-reload hook:</strong> there is no <code>OnSettingsReload</code> and no hook fired by <code>save_settings</code>; observe changes by re-reading <code>app.settings()</code> at the point of use.</li>
+  <li><strong>No log-write interception:</strong> <code>OnModelCreate(core.LogsTableName)</code> and the other model hooks have no equivalent, so persisted logs cannot be mutated or forwarded from Rust.</li>
+  <li><strong>No public <code>App::restart()</code>:</strong> the restart step exists only as <code>restart_after_restore</code> plus the pluggable handler. There is no API or CLI command that restarts a running server on demand.</li>
+  <li><strong>No cross-process store or watch:</strong> <code>ExpiringStore</code> is per process; the <code>.notify</code> directory exists for PocketBase compatibility but Ferrobase does not watch it, so a change made by another process is not pushed to this one.</li>
+  <li><strong>No self-update:</strong> the CLI's <code>update</code> command fails with an explicit message; a new release is installed by replacing the binary, with <code>--dir</code> data preserved. <code>--automigrate</code> is accepted but has no effect because collection changes never generate migrations.</li>
+  <li><strong>No live restore on Windows:</strong> the endpoint refuses before touching <code>pb_data</code>, matching PocketBase's platform guard.</li>
+</ul>

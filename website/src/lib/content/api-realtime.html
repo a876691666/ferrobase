@@ -1,49 +1,150 @@
 <h1>API Realtime</h1>
-<p class="lede">Realtime is server-sent events at <code>/api/realtime</code>,
-using PocketBase's client id, topics and <code>PB_CONNECT</code> frame.</p>
+<p class="lede">Realtime is Server-Sent Events: one long-lived
+<code>GET /api/realtime</code> connection per client, plus a <code>POST</code> to
+the same path that installs that client's subscriptions. Every
+<strong>create</strong>, <strong>update</strong> and <strong>delete</strong> a
+subscriber may see is pushed over the open stream.</p>
 <h2 id="connect">Connect</h2>
-<pre><code>GET /api/realtime
+<p>Open a normal HTTP request and keep it open; no intermediary may buffer the
+response:</p>
+<pre><code>GET /api/realtime HTTP/1.1
 Accept: text/event-stream
 
-event: PB_CONNECT
-data: {&quot;clientId&quot;:&quot;&lt;40-char id&gt;&quot;}</code></pre>
-<p>The first event is always <code>PB_CONNECT</code> with the generated client
-id. Sessions live for 5 minutes without an SSE connection at the end and 30
-minutes overall; an already connected client can keep its id.</p>
-<h2 id="subscribe">Subscribe</h2>
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-store
+X-Accel-Buffering: no</code></pre>
+<p>The first frame is always <code>PB_CONNECT</code>, carrying the generated
+client id, and it arrives before any broadcast:</p>
+<pre><code>id:3kQ8mS2rT4vW6xY8zA0bC2dE4fG6hJ8kL0mN2oP4
+event:PB_CONNECT
+data:{&quot;clientId&quot;:&quot;3kQ8mS2rT4vW6xY8zA0bC2dE4fG6hJ8kL0mN2oP4&quot;}</code></pre>
+<p>Client ids are 40 characters drawn uniformly from <code>[A-Za-z0-9]</code> with
+the OS random source. The id is also the SSE <code>id:</code> field of every
+frame, so <code>Last-Event-ID</code> is an id, not a sequence number. Frames use
+no space after the field name, carry no <code>retry:</code> field, and end with a
+blank line.</p>
+<p>Two timers recycle a connection. The <strong>idle timeout</strong>
+is 5 minutes and resets on every delivered message, so only a fully silent window
+expires it. The <strong>maximum lifetime</strong> is 30 minutes and never resets.
+When either fires the stream ends, the client is unregistered, and a later
+<code>POST</code> naming it answers
+<code>404 Missing or invalid client id.</code></p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Disable response buffering at every hop (<code>X-Accel-Buffering: no</code> covers nginx), raise proxy read timeouts above 30 minutes, and do not compress <code>/api/realtime</code>.</p></div></div>
+<h2 id="subscribe">Set subscriptions</h2>
+<p>The connection carries no identity; a subscription request does.
+<code>POST /api/realtime</code> replaces the client's whole list and answers
+<code>204</code>:</p>
 <pre><code>POST /api/realtime
 Content-Type: application/json
-Authorization: &lt;optional token&gt;
+Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 
 {
-  &quot;clientId&quot;: &quot;&lt;from PB_CONNECT&gt;&quot;,
-  &quot;subscriptions&quot;: [&quot;collections/posts/*&quot;, &quot;collections/posts/rec1&quot;]
+  &quot;clientId&quot;: &quot;3kQ8mS2rT4vW6xY8zA0bC2dE4fG6hJ8kL0mN2oP4&quot;,
+  &quot;subscriptions&quot;: [&quot;posts/*&quot;, &quot;posts/rec1&quot;]
 }</code></pre>
-<p>A <code>204</code> means the subscriptions were accepted. Options can be
-attached to a topic with <code>?filter=...&fields=...</code>. Repeat the POST to
-replace subscriptions, or send an empty list to clear them.</p>
-<div class="table-wrap"><table><thead><tr><th>Topic</th><th>Events</th></tr></thead><tbody><tr><td><code>collections/{collection}/*</code></td><td>Create/update/delete for every record in the collection</td></tr><tr><td><code>collections/{collection}/{id}</code></td><td>Changes to one record</td></tr><tr><td><code>PB_CONNECT</code></td><td>The initial connection event</td></tr><tr><td><code>@oauth2</code></td><td>OAuth2 completion events</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>clientId</code> <em>required</em></td><td>String</td><td>The id from <code>PB_CONNECT</code>. 1&ndash;255 characters.</td></tr><tr><td><code>subscriptions</code></td><td>Array&lt;String&gt;</td><td>The full replacement list: at most 1000 entries of at most 2500 characters. Empty or omitted removes everything.</td></tr></tbody></table></div>
+<p>The body may be JSON, <code>application/x-www-form-urlencoded</code> or
+<code>multipart/form-data</code>; JSON names match case-insensitively,
+<code>null</code> falls back to the empty value, and repeated
+<code>subscriptions</code> fields are collected in order. Any other content type,
+an empty body, or a non-string <code>clientId</code> is the generic
+<code>400</code>.</p>
+<h3 id="auth">Binding an identity</h3>
+<p>Authorization comes from the <code>Authorization</code> header of this request,
+not of the <code>GET</code>; a connection that never sent it stays a guest. Only
+two transitions are allowed: a guest may upgrade to an authenticated record, and a
+client may re-subscribe as the same record (same collection id <em>and</em> record
+id). Dropping back to guest, or switching records, answers that <code>403</code>
+and leaves the subscriptions untouched. Rotating a token key or resetting a
+password clears the bound identity.</p>
+<h2 id="topics">Topics</h2>
+<p>A topic is an opaque string matched by prefix; these are the
+shapes the API and SDKs produce:</p>
+<div class="table-wrap"><table><thead><tr><th>Topic</th><th>Receives</th><th>Rule</th></tr></thead><tbody><tr><td><code>posts/rec1</code></td><td>Changes to one record</td><td><code>viewRule</code></td></tr><tr><td><code>posts/*</code></td><td>Changes to every record of the collection</td><td><code>listRule</code></td></tr><tr><td><code>posts</code></td><td>Deprecated alias for <code>posts/*</code></td><td><code>listRule</code></td></tr><tr><td><code>@oauth2</code></td><td>OAuth2 all-in-one redirect results</td><td>connection only</td></tr><tr><td><em>anything else</em></td><td>A custom topic your application broadcasts</td><td>application-defined</td></tr></tbody></table></div>
+<p><code>posts</code> may be a collection <em>name</em> or <em>id</em>; both are
+expanded server-side. Matching appends a sentinel <code>?</code> before comparing,
+which is why <code>posts/1</code> never receives <code>posts/10</code> and a
+wildcard does not shadow a record subscription. A path with more than one slash,
+an empty topic, or one starting with <code>@</code> stays custom. Subscriptions
+are keyed by their full raw string, so entries differing only in options are
+independent and an exact duplicate collapses.</p>
+<h2 id="options">Per-subscription options</h2>
+<p>Options are serialized JSON in an <code>options</code> query parameter on the
+topic itself. They are applied server-side at broadcast time and never echoed to
+other clients:</p>
+<pre><code>posts/*?options={&quot;query&quot;:{&quot;filter&quot;:&quot;published=true&quot;,&quot;expand&quot;:&quot;author&quot;,&quot;fields&quot;:&quot;id,title&quot;},&quot;headers&quot;:{&quot;x-token&quot;:&quot;abc&quot;}}</code></pre>
+<p>The payload has a <code>query</code> map and a <code>headers</code> map. Query keys are the parameters an HTTP request would take
+&mdash; <code>filter</code>, <code>expand</code> and <code>fields</code> are the
+useful ones &mdash; and header names are normalized to snake_case
+(<code>X-Token</code> becomes <code>x_token</code>), so
+<code>@request.headers.x_token</code> works in a rule. Values are coerced to
+strings; invalid JSON or a missing parameter means "no options", not an error.
+<code>expand</code> runs before <code>fields</code>, both against the
+subscriber's identity and the target's view rule, and an unparsable
+<code>fields</code> expression is logged with the full record sent instead.</p>
 <h2 id="events">Event envelope</h2>
-<pre><code>event: collections/posts/rec1
-data: {&quot;action&quot;:&quot;update&quot;,&quot;record&quot;:{&quot;id&quot;:&quot;rec1&quot;,&quot;title&quot;:&quot;Hello&quot;}}</code></pre>
-<p>Subscription rules and filters are enforced per client: a record the client
-may not view under <code>viewRule</code> is not delivered.</p>
+<p>Each broadcast is one frame whose event name is the subscriber's own
+subscription string &mdash; options included &mdash; and whose data is the changed
+record plus the action:</p>
+<pre><code>id:3kQ8mS2rT4vW6xY8zA0bC2dE4fG6hJ8kL0mN2oP4
+event:posts/*?options={&quot;query&quot;:{&quot;filter&quot;:&quot;published=true&quot;}}
+data:{&quot;record&quot;:{&quot;id&quot;:&quot;rec1&quot;,&quot;title&quot;:&quot;Hello&quot;},&quot;action&quot;:&quot;update&quot;}</code></pre>
+<p><code>action</code> is <code>create</code>, <code>update</code> or
+<code>delete</code>. <code>record</code> is what this subscriber may see,
+serialized before <code>action</code>. For a delete it is the pre-image: the rules
+run before the row is removed. A client subscribed to both <code>posts/*</code>
+and a filtered variant must branch on <code>event</code>.</p>
+<h2 id="rules">Rule enforcement</h2>
+<p>Access is evaluated per client and per subscription at broadcast time, never at
+subscribe time: subscribing to a collection that does not exist is accepted and
+simply never fires.</p>
+<div class="table-wrap"><table><thead><tr><th>Collection rule</th><th>Effect on delivery</th></tr></thead><tbody><tr><td><code>null</code></td><td>Denied. Only superusers receive these events.</td></tr><tr><td><code>&quot;&quot;</code></td><td>Public: every subscriber receives the event.</td></tr><tr><td><em>an expression</em></td><td>Compiled with <code>@request.auth</code> from the bound identity.</td></tr></tbody></table></div>
+<p>Superusers bypass the collection rule but not their own filter, so a record
+failing the filter is skipped silently, never reported as an error. Non-superuser
+filters may not reference the superuser-only <code>@collection.*</code> or
+<code>@request.*</code> macros; that event is denied, so an over-broad filter
+fails closed.</p>
+<p>Hidden fields such as <code>password</code> and <code>tokenKey</code> are
+stripped and another user's email stays hidden unless
+<code>emailVisibility</code> allows it, so one broadcast can carry different
+payloads per subscriber. Broadcasts raised inside a transaction &mdash;
+<code>POST /api/batch</code> or a cascade delete &mdash; are queued and flushed
+after the commit; a rolled-back batch emits nothing.</p>
+<h2 id="lifecycle">Reconnect</h2>
+<p>The server never extends a stream past its maximum lifetime, so clients must
+reconnect &mdash; and a reconnect starts over: the new <code>GET</code> yields a
+<em>new</em> client id and invalidates the old one, so subscriptions must be
+posted again. The SDKs do both and restore the recorded set, which is why the
+documented <code>subscribe</code> calls survive a reconnect; a raw
+<code>EventSource</code> does not, and its retry hands you an id you have not
+subscribed yet.</p>
+<p>Deliveries are broadcast, not journaled, so anything that happened while the
+stream was down is missed. Treat realtime as a cache invalidator and re-fetch on
+connect when state matters.</p>
 <h2 id="javascript">JavaScript SDK</h2>
 <pre><code>import PocketBase from &#x27;pocketbase&#x27;;
 
 const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
 
-// the client id is negotiated on the first GET /api/realtime connection
-pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
+// Authorize first when the collection rules require it.
+await pb.collection(&#x27;users&#x27;).authWithPassword(&#x27;test@example.com&#x27;, &#x27;1234567890&#x27;);
+
+// Every record of the collection (listRule).
+const unsubAll = await pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
   console.log(event.action, event.record);
 });
 
-// filter the subscription
-pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, callback, {
-  filter: &#x27;published = true&#x27;,
-  fields: &#x27;id,title&#x27;,
-});</code></pre>
-<p>Call <code>unsubscribe()</code> to remove all subscriptions, or
-<code>unsubscribe(topic)</code> for one. The SDK reconnects and re-subscribes
-automatically.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Keep proxies from buffering SSE responses and allow long-lived connections. The transport edges (keep-alive, chunked bodies, generic 400 for oversized unsupported bodies) follow Go's <code>net/http</code> behavior.</p></div></div>
+// One record (viewRule), with a per-subscription filter and field selection.
+await pb.collection(&#x27;posts&#x27;).subscribe(&#x27;rec1&#x27;, (event) =&gt; {
+  console.log(event.action, event.record);
+}, { filter: &#x27;published = true&#x27;, fields: &#x27;id,title&#x27;, expand: &#x27;author&#x27; });
+
+await pb.collection(&#x27;posts&#x27;).unsubscribe(&#x27;rec1&#x27;); // one topic
+await unsubAll();                                      // all &#x27;*&#x27; topics
+await pb.realtime.unsubscribe();                       // everything</code></pre>
+<h2 id="errors">Errors</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td>204</td><td><em>empty</em></td><td>Subscriptions replaced.</td></tr><tr><td>400</td><td><code>Something went wrong while processing your request.</code></td><td>Body could not be bound, or a limit was exceeded; <code>data</code> names the field, with an <code>index</code> for an oversized entry.</td></tr><tr><td>403</td><td><code>The current and the previous request authorization don't match.</code></td><td>The client already had a different auth record.</td></tr><tr><td>404</td><td><code>Missing or invalid client id.</code></td><td>Unknown id, or the stream already ended.</td></tr><tr><td>404</td><td><code>The requested resource wasn't found.</code></td><td>Any method other than <code>GET</code>, <code>POST</code> or <code>OPTIONS</code>.</td></tr><tr><td>500</td><td><code>Failed to initialize SSE connection.</code></td><td>The stream could not be started.</td></tr></tbody></table></div>
+<p>If the body is both large and of an unsupported content type, the connection
+closes with the payload unread, so a raw client may see a reset instead of the
+<code>400</code> &mdash; Go's <code>net/http</code> behaviour.</p>

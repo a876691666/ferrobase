@@ -1,20 +1,197 @@
 <h1>Rust Logging</h1>
-<p class="lede">Diagnostics use the <code>tracing</code> crate; request and error
-logs are stored in the auxiliary database and exposed at <code>/api/logs</code>.</p>
+<p class="lede">Ferrobase has two logging paths, and they are not connected:
+<code>tracing</code> events go to the operator's console, while request activity
+is batched into the <code>_logs</code> table that the dashboard and
+<code>/api/logs</code> read.</p>
+<h2 id="sinks">Two sinks</h2>
+<div class="table-wrap"><table><thead><tr><th>Sink</th><th>Who writes</th><th>Where it lands</th><th>Read by</th></tr></thead><tbody><tr><td><code>tracing</code></td><td>Any crate using the macros</td><td><code>tracing_subscriber</code> chosen by the binary</td><td>stderr, a collector, an embedding app</td></tr><tr><td><code>_logs</code></td><td>The request-log middleware; code using <code>LogStore</code></td><td><code>&lt;dataDir&gt;/auxiliary.db</code></td><td><code>/api/logs</code> and the dashboard</td></tr></tbody></table></div>
+<p>The CLI installs a <code>tracing_subscriber::fmt</code> layer that writes to
+stderr, with <code>RUST_LOG</code> as the filter. The default is
+<code>warn</code>; <code>--dev</code> raises it to <code>debug</code>.
+<code>with_target(false)</code> keeps module paths out of the default format,
+and <code>try_init</code> means an embedding binary that already installed a
+subscriber keeps its own. Ferrobase does not install a second subscriber for
+plugins, and no tracing event is copied into <code>_logs</code>.</p>
 <h2 id="tracing">Use tracing</h2>
 <pre><code>tracing::debug!(user = %id, &quot;processing export&quot;);
 tracing::info!(rows = count, &quot;export finished&quot;);
 tracing::warn!(error = %err, &quot;falling back to local storage&quot;);
-tracing::error!(error = %err, &quot;backup failed&quot;);</code></pre>
-<p>Fields are structured, so the CLI log output and any JSON layer keep names
-and values. Avoid ad-hoc <code>println!</code> in server code.</p>
-<h2 id="log-store">Request logs</h2>
-<p>The API middleware records requests and errors into the logs database with
-PocketBase's entry shape: <code>level</code>, <code>message</code>,
-<code>created</code>, <code>data</code> and the <code>auth</code> identity. The
-dashboard and <code>/api/logs</code> read those rows, with filters and stats.</p>
-<h2 id="retention">Retention</h2>
-<p><code>settings.logs</code> controls retention and
-<code>__pbLogsCleanup__</code> applies it every six hours. Truncate on demand
-with <code>DELETE /api/logs</code>.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Logs can contain request metadata and user identifiers. Restrict log access to superusers and keep <code>/_/</code> behind your admin perimeter.</p></div></div>
+tracing::error!(error = %err, &quot;backup failed&quot;);
+
+// Fields stay structured; the subscriber, not the call site, decides how to
+// render them.
+tracing::info!(
+    collection = %collection.name,
+    fields = collection.fields.len(),
+    streamed = true,
+    &quot;schema loaded&quot;
+);</code></pre>
+<p><code>%value</code> uses <code>Display</code>, <code>?value</code> uses
+<code>Debug</code>, and a bare <code>name = value</code> requires
+<code>Value</code>. Keep messages as fixed phrases and put data in fields: that
+is what makes a log queryable when a subscriber emits JSON, and it is why the
+first log line in a request context should not be built with
+<code>format!</code>. <code>println!</code> bypasses both the filter and the
+subscriber, so it never belongs in server code.</p>
+<p>Levels follow the usual contract: <code>debug</code> for diagnostics that are
+off by default, <code>info</code> for lifecycle events (bootstrap, restore,
+settings save), <code>warn</code> for degraded but recoverable behaviour
+(falling back to local storage, a failed retention pass), and
+<code>error</code> for an operation that failed. Ferrobase's own startup line
+is an <code>info</code> event carrying <code>version</code>,
+<code>compat</code>, <code>data_dir</code> and <code>sqlite</code> fields.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>A tracing event is not a log row.</strong> <code>tracing::error!</code> in a plugin does not appear in <code>/api/logs</code>, and changing <code>settings.logs.minLevel</code> does not silence console output. Use <code>RUST_LOG</code> for the console and the logs settings for the database.</p></div></div>
+<h2 id="request-logs">Request logs</h2>
+<p><code>ferrobase_api::router</code> installs
+<code>request_log::middleware</code> behind a <code>RequestLogState</code>. Every
+completed request becomes one row with
+<code>data.type = &quot;request&quot;</code>. The middleware captures the method,
+URI, peer address, referer, user agent and auth context before the handler
+consumes the request, then re-reads the settings snapshot after the response so
+a <code>PATCH /api/settings</code> is filtered by the configuration it just
+saved.</p>
+<div class="table-wrap"><table><thead><tr><th>Attribute</th><th>Value</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>&quot;request&quot;</code></td></tr><tr><td><code>method</code>, <code>url</code></td><td>Upper-cased method (max 50 bytes) and the raw request URI including the query (max 3000 bytes)</td></tr><tr><td><code>status</code></td><td>Numeric response status</td></tr><tr><td><code>execTime</code></td><td>Handler duration in <strong>milliseconds</strong>, as a float</td></tr><tr><td><code>auth</code></td><td>Authenticated collection name, or <code>&quot;&quot;</code> for a guest</td></tr><tr><td><code>authId</code></td><td>Only when <code>settings.logs.logAuthId</code> is enabled</td></tr><tr><td><code>userIP</code>, <code>remoteIP</code></td><td>Only when <code>settings.logs.logIP</code> is enabled; both omitted otherwise</td></tr><tr><td><code>referer</code>, <code>userAgent</code></td><td>Truncated to 2000 bytes; <code>&quot;&quot;</code> when absent</td></tr><tr><td><code>error</code>, <code>details</code></td><td>API error responses only: the public envelope message and the raw detail (often <code>null</code>)</td></tr></tbody></table></div>
+<p>The message is <code>METHOD path-and-query</code> with the URI
+percent-decoded; the status is deliberately not part of it. A response in
+<code>200..=399</code> is logged at <code>info</code>, everything else at
+<code>error</code>. Successful requests to <code>/api/logs*</code>, to
+<code>GET /api/realtime</code>, to the OAuth2 redirect and to static/UI files are
+skipped to avoid self-noise, but their failures are still recorded. CORS
+preflights terminate before the middleware and are never logged;
+<code>/api/health</code> is logged like any other route.</p>
+<h2 id="writes">Batched writes</h2>
+<p>Requests never touch SQLite. Each accepted entry is pushed onto a bounded
+channel (1024 entries) and one background task drains it. A batch is written
+when it reaches 200 entries, or about three seconds after the last queued entry,
+whichever comes first; the flush timer is re-armed for every new entry rather
+than firing on fixed boundaries. Each flush is one auxiliary transaction, and a
+full queue drops the new entry instead of blocking the response — the log path
+is fire-and-forget, exactly like PocketBase's batch handler.</p>
+<p>The writer opens <code>auxiliary.db</code> lazily on the first write and
+reports open/write failures only through <code>tracing</code>, so a broken log
+database cannot turn a successful request into a <code>500</code>.
+<code>RequestLogState::flush()</code> writes the pending tail and awaits it;
+<code>shutdown()</code> flushes and stops the writer. Tests inject a shorter
+cadence with
+<code>router_with_request_log(app, Duration::from_millis(50))</code> and call
+<code>flush</code> before asserting, because the default path really does wait
+about three seconds.</p>
+<h2 id="model">The log row</h2>
+<pre><code>CREATE TABLE IF NOT EXISTS `_logs` (
+    `id`      TEXT PRIMARY KEY DEFAULT (&#x27;r&#x27;||lower(hex(randomblob(7)))) NOT NULL,
+    `level`   INTEGER DEFAULT 0 NOT NULL,
+    `message` TEXT DEFAULT &quot;&quot; NOT NULL,
+    `data`    JSON DEFAULT &quot;{}&quot; NOT NULL,
+    `created` TEXT DEFAULT (strftime(&#x27;%Y-%m-%d %H:%M:%fZ&#x27;)) NOT NULL
+);</code></pre>
+<p>There is no <code>updated</code> column: a log row is immutable once written.
+<code>level</code> is the Go <code>slog</code> integer —
+<code>debug = -4</code>, <code>info = 0</code>, <code>warn = 4</code>,
+<code>error = 8</code> — and <code>created</code> is stamped at event time, not
+at flush time, so ordering survives batching. <code>message</code> is truncated
+to 8000 bytes. <code>data</code> is capped by
+<code>settings.logs.maxDataSize</code> (<code>0</code> means the 16 KiB
+default): oversized payloads lose trailing attributes in lexicographic order and
+gain <code>&quot;__pb_truncated__&quot;: true</code>.</p>
+<p><code>ferrobase-jobs</code> exposes the model as
+<code>LogEntry</code> (<code>new(level, message)</code>,
+<code>with_data</code>, <code>with_data_map</code>,
+<code>with_created</code>) and <code>LogLevel</code> (<code>as_i32</code>,
+<code>name</code>, <code>label</code>, <code>from_i32</code>,
+<code>from_name</code>). <code>LogStore</code> owns reads, writes, stats and
+retention over a <code>rusqlite::Connection</code>.</p>
+<h2 id="retention">Levels and retention</h2>
+<div class="table-wrap"><table><thead><tr><th>Setting</th><th>Default</th><th>Effect</th></tr></thead><tbody><tr><td><code>logs.maxDays</code></td><td><code>5</code></td><td><code>0</code> (or negative) disables log writes entirely and purges the table; a positive value deletes rows older than that many days</td></tr><tr><td><code>logs.minLevel</code></td><td><code>0</code></td><td>Entries below the level are dropped before they reach the queue; the default therefore drops <code>debug</code> (<code>-4</code>)</td></tr><tr><td><code>logs.maxDataSize</code></td><td><code>0</code> (16 KiB)</td><td>Serialized <code>data</code> cap before truncation</td></tr><tr><td><code>logs.logIP</code></td><td><code>true</code></td><td>Stores <code>userIP</code>/<code>remoteIP</code></td></tr><tr><td><code>logs.logAuthId</code></td><td><code>false</code></td><td>Stores <code>authId</code></td></tr></tbody></table></div>
+<p>Retention runs in three places. Bootstrap and every
+<code>save_settings</code>/<code>reload_settings</code> apply the new policy
+immediately, deleting rows older than <code>maxDays</code> or below
+<code>minLevel</code> (<code>maxDays = 0</code> also vacuums the auxiliary
+database). The built-in <code>__pbLogsCleanup__</code> job runs on
+<code>0 */6 * * *</code>, i.e. every six hours, using the current settings
+snapshot; the job is registered during bootstrap and only ticks after
+<code>app.start_cron()</code>. Finally, <code>DELETE /api/logs</code> truncates
+the table on demand.</p>
+<pre><code>use chrono::Utc;
+use ferrobase_jobs::logs::{LogStore, RetentionPolicy};
+
+let connection = rusqlite::Connection::open(data_dir.join(&quot;auxiliary.db&quot;))?;
+let store = LogStore::new(&amp;connection);
+let policy = RetentionPolicy {
+    max_days: 30,
+    min_level: Some(4),
+    max_rows: Some(10_000),
+};
+let deleted = store.cleanup(&amp;policy, Utc::now())?;
+println!(&quot;{deleted} rows removed&quot;);</code></pre>
+<p><code>RetentionPolicy</code> adds <code>max_rows</code>, which the settings
+model does not expose; it exists for programmatic pruning. The job body and the
+settings pass use the same <code>LogStore::cleanup</code>/delete primitives, so a
+manual call cannot drift from the cron behaviour.</p>
+<h2 id="app-logs">Writing application logs</h2>
+<p>A plugin that wants an entry in the dashboard writes it through
+<code>LogStore</code>. This is a direct SQLite insert, not a tracing layer:
+<code>ensure_schema</code> creates the table if no request has been logged yet,
+and <code>insert</code> applies the same truncation rules as the request path
+(8000-byte message, 16 KiB data unless <code>with_max_data_size</code> was
+used).</p>
+<pre><code>use std::path::Path;
+
+use ferrobase_jobs::logs::{LogEntry, LogLevel, LogStore};
+
+fn record_export(data_dir: &amp;Path, rows: usize) -&gt; ferrobase_jobs::Result&lt;()&gt; {
+    let connection = rusqlite::Connection::open(data_dir.join(&quot;auxiliary.db&quot;))?;
+    let store = LogStore::new(&amp;connection);
+    store.ensure_schema()?;
+    store.insert(
+        &amp;LogEntry::new(LogLevel::Info, &quot;export finished&quot;)
+            .with_data(&quot;type&quot;, &quot;app&quot;)
+            .with_data(&quot;rows&quot;, rows),
+    )?;
+    Ok(())
+}</code></pre>
+<p>Do the write on <code>tokio::task::spawn_blocking</code> when you are on the
+runtime, keep the connection short-lived, and treat a logging failure as a
+warning rather than failing the business operation — the same trade-off the
+request logger makes. Give application entries a distinct
+<code>data.type</code> so dashboard filters can separate them from
+<code>&quot;request&quot;</code> rows. <code>insert</code> is synchronous and
+unbatched; a high-frequency plugin should aggregate before writing or it becomes
+the slow path the request logger exists to avoid.</p>
+<h2 id="query">Querying logs</h2>
+<pre><code>use ferrobase_jobs::logs::{LogQuery, LogStore};
+
+let recent = store.list(
+    &amp;LogQuery::default()
+        .with_min_level(4)
+        .with_search(&quot;backup&quot;)
+        .with_limit(50),
+)?;
+
+let stats = store.stats(&amp;LogQuery::default())?;
+let one = store.find(&amp;recent[0].id)?;
+let total = store.total()?;</code></pre>
+<p><code>LogQuery</code> supports an exact level, a minimum and maximum level, a
+message substring, an <code>auth_not</code> exclusion, a
+<code>created</code> window, a compiled <code>predicate</code> plus its bound
+values, a limit/offset and a <code>LogOrder</code>. <code>stats</code> returns
+hourly buckets (<code>date</code>, <code>total</code>). Every value is bound,
+never interpolated.</p>
+<p>Over HTTP, the same data is available to superusers only:
+<code>GET /api/logs</code> (filter, sort, <code>page</code>/<code>perPage</code>,
+<code>skipTotal</code>), <code>GET /api/logs/{id}</code>,
+<code>GET /api/logs/stats</code> and <code>DELETE /api/logs</code>. A guest gets
+<code>401</code>, a regular auth record <code>403</code>. Filters use the full
+PocketBase DSL, so <code>data</code> is reachable with a dot path, e.g.
+<code>level &gt;= 8 &amp;&amp; data.type = &quot;request&quot;</code>. See
+<a href="/ferrobase/docs/api-logs/">API Logs</a> for the envelopes and the
+exact pagination contract.</p>
+<h2 id="limits">Unsupported PocketBase logging surface</h2>
+<ul>
+  <li><strong>No <code>app.Logger()</code>:</strong> there is no <code>slog</code> logger on <code>App</code>, no <code>With</code>/<code>WithGroup</code> derivative logger, and no DB-backed logger. Use the <code>tracing</code> macros for diagnostics and <code>LogStore</code> for rows.</li>
+  <li><strong>No automatic bridge:</strong> nothing copies tracing events, spans or fields into <code>_logs</code>, and <code>settings.logs</code> does not affect console output.</li>
+  <li><strong>No <code>app.LogQuery()</code>:</strong> the <code>dbx</code> query builder does not exist. Query <code>_logs</code> with <code>LogStore</code>, SQL, or the HTTP logs API.</li>
+  <li><strong>No model-log hooks:</strong> <code>OnModelCreate(core.LogsTableName)</code>, log mutation before persist and forwarding to an external system cannot be bound; Ferrobase has no model hooks at all.</li>
+  <li><strong>No custom handler/sink registration:</strong> the request logger's batching, skip rules, queue size and field set are fixed. An embedding binary may install its own <code>tracing</code> subscriber for console output, which is a separate channel.</li>
+  <li><strong>No built-in JSON console format:</strong> the CLI uses the human-readable <code>fmt</code> layer; structured fields are carried on the event, but JSON rendering is the embedder's subscriber choice.</li>
+  <li><strong>No JavaScript logger:</strong> <code>$app.logger()</code> and the <code>pb_hooks</code> logging surface do not exist because there is no scripting runtime.</li>
+</ul>

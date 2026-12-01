@@ -16,34 +16,117 @@ for collection in collections.iter() {
 if let Some(posts) = app.collection(&quot;posts&quot;) {
     println!(&quot;posts id = {}&quot;, posts.id);
 }</code></pre>
-<p><code>collections()</code> returns the cached snapshot without touching
-SQLite. The cache is replaced after a collection save, import or schema
-reload.</p>
+<p><code>collections()</code> returns an <code>Arc&lt;Vec&lt;Collection&gt;&gt;</code>
+snapshot without touching SQLite; <code>collection(name_or_id)</code> resolves
+either key against that snapshot. The cache is replaced, not mutated, after a
+collection save or delete, a collections import and an explicit
+<code>reload_collections()</code>. A snapshot you hold therefore keeps its old
+contents until you take a new one.</p>
 <h2 id="save">Save a collection</h2>
-<pre><code>let mut collection = ferrobase_schema::Collection {
-    id: String::new(),           // generated when empty
-    system: false,
-    collection_type: ferrobase_schema::CollectionType::Base,
-    name: &quot;widgets&quot;.into(),
-    fields: vec![],
-    indexes: vec![],
-    list_rule: None,
-    view_rule: None,
-    create_rule: None,
-    update_rule: None,
-    delete_rule: None,
-    options: Default::default(),
-    created: String::new(),
-    updated: String::new(),
-};
+<p><code>App::save_collection</code> is the persistence step only: it applies
+PocketBase's save hooks, writes the <code>_collections</code> row and creates or
+alters the table and indexes in one transaction, then reloads the cache and
+re-derives dependent views (failures there are logged, not fatal). It does not
+assign ids or timestamps and does not run schema validation, so call
+<code>prepare_for_save()</code> and <code>validate()</code> first, exactly as the
+HTTP collections API does.</p>
+<pre><code>use ferrobase_core::{App, Result};
+use ferrobase_schema::{Collection, Field};
 
-ferrobase_core::collections::save(app.db(), app.collections().as_slice(), &amp;mut collection, None).await?;</code></pre>
-<p>The save normalizes ids, timestamps and rules, writes the
-<code>_collections</code> row and creates/alters the table and indexes inside
-one transaction. View collections additionally derive their fields from the
-query and reject a query without an <code>id</code> column.</p>
+async fn ensure_widgets(app: &amp;App) -&gt; Result&lt;()&gt; {
+    let mut widgets = Collection::new_base(&quot;widgets&quot;);
+    widgets.add_field(Field::text(&quot;label&quot;).with_required(true));
+    widgets.add_field(Field::number(&quot;count&quot;));
+    widgets.ensure_timestamps(); // created/updated are not implicit
+    widgets.prepare_for_save(); // ids, timestamps, index table names
+    widgets
+        .validate()
+        .map_err(|error| ferrobase_core::Error::Schema(error.to_string()))?;
+
+    app.save_collection(&amp;mut widgets, None).await?;
+    Ok(())
+}</code></pre>
+<p>For an update, pass the previously persisted value as <code>old</code> so the
+save can rename or drop columns and re-derive views, and validate against it
+instead:</p>
+<pre><code>let old = app.collection(&quot;widgets&quot;).expect(&quot;widgets exists&quot;);
+let mut updated = old.as_ref().clone();
+updated.list_rule = Some(&quot;owner = @request.auth.id&quot;.into());
+updated.prepare_for_save();
+updated
+    .validate_update(&amp;old)
+    .map_err(|error| ferrobase_core::Error::Schema(error.to_string()))?;
+app.save_collection(&amp;mut updated, Some(old.as_ref())).await?;</code></pre>
+<p><code>save_collection</code> is asynchronous and needs <code>&amp;App</code>,
+while <code>Plugin::register</code> and hook bodies are synchronous. Use
+<code>tokio::spawn</code> from a hook if a plugin must create schema at
+startup.</p>
+<h2 id="fields">Fields and indexes</h2>
+<p>A collection owns a <code>Vec&lt;Field&gt;</code>; all fourteen PocketBase
+field types are modelled. Constructors such as <code>Field::text</code>,
+<code>Field::number</code>, <code>Field::select(name, values, max_select)</code>
+and <code>Field::relation(name, collection_id, max_select)</code> fill the
+type-specific options; <code>with_required</code>, <code>with_hidden</code>,
+<code>with_system</code> and <code>with_option(key, value)</code> adjust the
+common ones. <code>add_field</code> inserts or replaces by id or name and
+generates a stable id (<code>&lt;type&gt;&lt;crc32(name)&gt;</code>, suffixed on
+collision), so repeated saves do not churn ids.</p>
+<p><code>ensure_default_fields()</code> adds the system fields for the
+collection type (base: <code>id</code>; auth: <code>id</code>,
+<code>password</code>, <code>tokenKey</code>, <code>email</code>,
+<code>emailVisibility</code>, <code>verified</code> plus the unique indexes).
+<code>ensure_timestamps()</code> adds the usual <code>created</code> and
+<code>updated</code> autodate fields when missing. Indexes are raw
+<code>CREATE INDEX</code> strings in <code>collection.indexes</code>;
+<code>add_index(name, unique, columns_expr, where_expr)</code> builds one,
+<code>remove_index</code> drops one by name and
+<code>prepare_for_save</code> retargets any index whose table name is stale. A
+syntactically invalid index makes the save fail as
+<code>Error::Validation</code>.</p>
 <h2 id="rules">Rules and options</h2>
-<p>Rules are stored as <code>Option&lt;String&gt;</code>: <code>None</code> means
-superusers only, <code>Some("")</code> means everyone, and any other value is a
-filter expression. Type-specific options keep PocketBase's JSON shape in
-<code>collection.options</code>.</p>
+<p>Each API rule is an <code>Option&lt;String&gt;</code> with three states:
+<code>None</code> means superusers only, <code>Some(&quot;&quot;)</code> means
+everyone, and any other value is a filter expression compiled by the filter
+engine. The same semantics apply to <code>list_rule</code>,
+<code>view_rule</code>, <code>create_rule</code>, <code>update_rule</code> and
+<code>delete_rule</code>.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Rules are HTTP-layer gates.</strong> They are evaluated by the record endpoints, never by <code>App::save_collection</code> or by raw SQL. A plugin write through <code>app.db()</code> bypasses every rule, so enforce the same constraints in your own code.</p></div></div>
+<p>Type-specific settings live in <code>collection.options</code>, a
+<code>CollectionOptions</code> enum: <code>Base</code> (only preserved unknown
+keys), <code>Auth</code> (<code>auth_rule</code>, <code>manage_rule</code>,
+password/OTP/MFA/OAuth2 blocks, token durations and email templates) and
+<code>View</code> (<code>view_query</code>). Use <code>as_auth</code>,
+<code>as_auth_mut</code>, <code>as_view</code> or <code>as_view_mut</code>
+rather than matching the enum by hand. Unknown option keys are preserved
+verbatim, so a round-trip through Ferrobase does not drop future PocketBase
+settings.</p>
+<h2 id="operations">Delete, truncate and views</h2>
+<ul>
+  <li><code>delete_collection</code> refuses system collections and drops the table or view with the <code>_collections</code> row.</li>
+  <li><code>truncate_collection</code> refuses views and returns the number of removed rows.</li>
+  <li><code>save_collection_without_cache</code> and <code>delete_collection_without_cache</code> are the transactional variants: call <code>reload_collections()</code> yourself after commit or rollback.</li>
+  <li><code>save_collection_with_schema</code> saves against an explicit schema snapshot, which is how the import resolves a view whose source collection is created in the same transaction.</li>
+  <li><code>resync_view_fields(exclude_ids)</code> re-derives view fields and returns how many views changed.</li>
+</ul>
+<p>For a view collection, <code>save_collection</code> derives the fields from
+<code>view_query</code>, rejects a query that does not expose an <code>id</code>
+column with <code>Error::Schema</code>, stores the user's query text but
+materializes a normalized SQLite view. Change the source schema and the
+dependent views are re-derived automatically; a broken view only logs a
+warning.</p>
+<h2 id="validation">Validation</h2>
+<p><code>validate()</code> checks the PocketBase static rules (id, name, field
+ids and names, duplicates, system fields, reserved auth fields) and returns
+<code>SchemaError</code>; <code>validate_update(&amp;old)</code> additionally
+enforces immutability: the type, the system flag, a system collection's name,
+system fields and a system collection's rules cannot change. <code>App</code>
+does not run these checks for you, and the HTTP API serializes
+<code>Error::Validation</code> as PocketBase's nested <code>data</code> object
+when a table or index sync fails.</p>
+<h2 id="limits">Unsupported PocketBase collection surface</h2>
+<ul>
+  <li><strong>Collection hooks:</strong> no before/after create, update or delete hook, and no schema-change event.</li>
+  <li><strong>Auto migrations:</strong> <code>--automigrate</code> is accepted but has no effect; Ferrobase never generates migration files from schema changes.</li>
+  <li><strong>Schema dry runs:</strong> the schema crate exposes <code>validate_view_query</code> and the physical helpers <code>sync_table</code> / <code>materialize_view_fields</code>, but those helpers touch only the table; there is no planner that predicts column changes without saving.</li>
+  <li><strong>Unknown types:</strong> a collection type other than base, auth or view round-trips as <code>CollectionType::Other</code> but cannot be synced to a table.</li>
+</ul>

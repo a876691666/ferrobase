@@ -1,32 +1,331 @@
 <h1>Rust Testing</h1>
-<p class="lede">The workspace tests run against real SQLite files and the same
-bootstrap path as production, so plugin tests can use the App directly.</p>
-<h2 id="plugin-test">A plugin test</h2>
-<pre><code>#[tokio::test]
-async fn plugin_binds_bootstrap_hook() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = ferrobase_core::Config::default();
-    config.data_dir = dir.path().join(&quot;pb_data&quot;);
+<p class="lede">There is no <code>tests.TestApp</code> equivalent: a Ferrobase
+test bootstraps the real <code>App</code> against a throw-away data directory,
+drives the real router, and asserts on rows or on the wire.</p>
+<h2 id="harness">The harness model</h2>
+<p>PocketBase ships <code>tests.NewTestApp</code>, <code>tests.ApiScenario</code>
+and <code>MockMultipartData</code>. Ferrobase ships none of them, because the
+<code>App</code> is cheap to build and the router takes an
+<code>Arc&lt;App&gt;</code> directly. A plugin test therefore has three building
+blocks: <code>Config::new</code> with an isolated directory,
+<code>App::bootstrap</code>, and <code>ferrobase_api::router</code> with
+<code>tower::ServiceExt::oneshot</code> when HTTP behaviour matters.</p>
+<p><code>App::bootstrap</code> is the same path production uses: it creates the
+data directory and <code>.notify</code>, opens <code>data.db</code>, creates the
+six system collections, loads or creates settings, removes the restore scratch
+directory, registers the default cron jobs (without starting the ticker), calls
+every plugin's <code>register</code>, then triggers
+<code>on_bootstrap</code>. It does <strong>not</strong> create a superuser; the
+CLI's <code>serve</code> seeds the <code>__pbinstaller@example.com</code>
+placeholder later, so a directly bootstrapped test app starts with an empty
+<code>_superusers</code> table.</p>
+<h2 id="app">Bootstrap a test app</h2>
+<pre><code>use ferrobase_core::{App, Config};
 
-    let mut app = ferrobase_core::App::new(config);
-    app.use_plugin(TenantScope);
-    app.bootstrap().await.unwrap();
+fn test_data_dir(label: &amp;str) -&gt; std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect(&quot;clock&quot;)
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        &quot;ferrobase-{label}-{}-{nanos}-{id}&quot;,
+        std::process::id()
+    ))
+}
+
+#[tokio::test]
+async fn bootstrap_creates_the_system_schema() {
+    let dir = test_data_dir(&quot;bootstrap&quot;);
+    let config = Config::new(&amp;dir, &quot;127.0.0.1:0&quot;.parse().expect(&quot;addr&quot;), true);
+    let mut app = App::new(config);
+    app.bootstrap().await.expect(&quot;bootstrap&quot;);
+
+    assert!(app.collection(&quot;_superusers&quot;).is_some());
     assert!(app.collection(&quot;users&quot;).is_some());
+    assert!(dir.join(&quot;data.db&quot;).is_file());
+    assert!(dir.join(&quot;.notify&quot;).is_dir());
+
     app.shutdown();
 }</code></pre>
-<p><code>Config::default()</code> uses the executable-relative data directory;
-assign <code>config.data_dir</code> to a temporary path in tests. Bootstrap
-creates the schema and the system collections, fires the plugin, then runs the
-bootstrap hook.</p>
+<p><code>Config::new(data_dir, http_addr, dev)</code> is the constructor; there
+is no <code>Config::default()</code>. The third argument mirrors the CLI's
+<code>--dev</code> flag and relaxes dashboard caching inside the app; console
+verbosity is a separate <code>RUST_LOG</code> filter, not this flag. The listen
+address is parsed eagerly, so <code>&quot;127.0.0.1:0&quot;</code> is the right
+placeholder when the test never binds a socket. The default data directory is
+<code>&lt;argv[0] dir&gt;/pb_data</code> and the default public directory is
+<code>&lt;argv[0] dir&gt;/pb_public</code>, both resolved from the test binary's
+path — always override <code>data_dir</code>, and set
+<code>with_public_dir(...)</code> when a test exercises static files or the SPA
+fallback.</p>
+<p>A plugin test additionally registers the plugin before bootstrapping, which
+also proves the ordering guarantee that <code>register</code> runs before the
+<code>on_bootstrap</code> hooks:</p>
+<pre><code>use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ferrobase_core::{App, Config, Plugin, Result};
+
+struct CountingPlugin(Arc&lt;AtomicUsize&gt;);
+
+impl Plugin for CountingPlugin {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;counting&quot;
+    }
+
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        let counter = Arc::clone(&amp;self.0);
+        app.hooks_mut().on_bootstrap.bind(move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn plugin_register_runs_before_the_bootstrap_hook() {
+    let dir = test_data_dir(&quot;plugin&quot;);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut app = App::new(Config::new(&amp;dir, &quot;127.0.0.1:0&quot;.parse().unwrap(), true));
+    app.use_plugin(CountingPlugin(Arc::clone(&amp;counter)));
+    app.bootstrap().await.expect(&quot;bootstrap&quot;);
+
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    app.shutdown();
+}</code></pre>
+<p><code>shutdown</code> takes <code>&amp;mut App</code>, so call it before
+wrapping the app in an <code>Arc</code>. Dropping the app releases the database
+pool but does not trigger the terminate hooks, so tests that assert on cleanup
+should call <code>shutdown</code> explicitly. A second <code>bootstrap</code> on
+the same app calls <code>shutdown</code> first and re-runs
+<code>register</code>, which appends duplicate handlers — restart the app object
+instead of re-bootstrapping it.</p>
+<h2 id="temp">Temporary directories</h2>
+<ul>
+  <li>Never share a data directory between tests. SQLite, the logs database, storage and <code>.notify</code> are all per-directory state, and tests run in parallel by default.</li>
+  <li>The core and API crates do not depend on <code>tempfile</code>; their tests use the <code>std::env::temp_dir()</code> helper above (<code>process::id</code> + time + counter). <code>ferrobase-files</code> and <code>ferrobase-jobs</code> have <code>tempfile</code> as a dev-dependency because their tests need automatic cleanup.</li>
+  <li>If you add <code>tempfile</code> to your own crate, keep the <code>TempDir</code> alive for the whole test: binding it to <code>_</code> drops it immediately and deletes the directory the app is using. Return it from the helper (<code>(TempDir, Arc&lt;App&gt;)</code>) or bind it to a named <code>_dir</code>.</li>
+  <li>The unique-directory helper never deletes anything. That is deliberate in the repo: leftovers live under the OS temp directory and are cleaned by the OS, not by test code.</li>
+  <li>Create the directory through <code>App::bootstrap</code>, not before it. Bootstrap is what creates the schema and the <code>.notify</code> directory, and it tolerates an existing directory.</li>
+</ul>
+<h2 id="http">HTTP tests</h2>
+<pre><code>use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+let app = Arc::new(app);
+let response = ferrobase_api::router(Arc::clone(&amp;app))
+    .oneshot(
+        Request::builder()
+            .method(Method::GET)
+            .uri(&quot;/api/health&quot;)
+            .body(Body::empty())
+            .expect(&quot;request&quot;),
+    )
+    .await
+    .expect(&quot;response&quot;);
+
+assert_eq!(response.status(), StatusCode::OK);
+let bytes = response
+    .into_body()
+    .collect()
+    .await
+    .expect(&quot;body&quot;)
+    .to_bytes();
+assert!(String::from_utf8_lossy(&amp;bytes).contains(&quot;API is healthy.&quot;));</code></pre>
+<p>No socket is involved: <code>oneshot</code> runs the full middleware stack,
+including auth, rate limiting and the body limit. Keep an <code>Arc</code> clone
+if the test also inspects the database or the app after the request. Because the
+request did not come through a TCP listener, it carries no
+<code>ConnectInfo</code>, so <code>remoteIP</code>/<code>userIP</code> are absent
+from its request-log row; use a real server when the peer address matters.</p>
+<p><code>router</code> starts the request-log writer with the production 3-second
+cadence. To assert on log rows deterministically, use
+<code>router_with_request_log</code> with a short interval and flush explicitly:</p>
+<pre><code>use std::time::Duration;
+
+let (router, logs) =
+    ferrobase_api::router_with_request_log(Arc::clone(&amp;app), Duration::from_millis(50));
+
+// ... send requests through `router` ...
+
+logs.flush().await;
+
+let connection = rusqlite::Connection::open(app.config().data_dir.join(&quot;auxiliary.db&quot;))
+    .expect(&quot;auxiliary.db&quot;);
+let store = ferrobase_jobs::logs::LogStore::new(&amp;connection);
+let entries = store
+    .list(&amp;ferrobase_jobs::logs::LogQuery::default())
+    .expect(&quot;list logs&quot;);
+assert!(entries.iter().any(|entry| entry.message == &quot;GET /api/health&quot;));
+
+// Call `logs.shutdown().await` at the end when the test wants the writer task
+// gone before the runtime is torn down.</code></pre>
+<p>The assertion needs <code>ferrobase-jobs</code> and a matching
+<code>rusqlite</code> in the test crate's dev-dependencies; the core and API
+crates already depend on both.</p>
+<p>Multipart request bodies have no helper type. Build the boundary-delimited
+body, set <code>Content-Type: multipart/form-data; boundary=...</code>, and send
+it as a normal body; the router disables axum's 2 MiB extractor default, so the
+route-aware 32 MiB global body limit (and the per-field upload limits) apply.
+The CLI and API integration tests in the repository do exactly this, including
+multi-megabyte uploads
+(<code>crates/ferrobase-api/tests/body_limit.rs</code>).</p>
+<h2 id="superuser">Superuser and auth helpers</h2>
+<p>There is no <code>NewAuthToken()</code>, because there is no record model.
+Two patterns work. The one the API tests use signs a token directly for a row
+inserted by hand:</p>
+<pre><code>use std::time::Duration;
+
+use ferrobase_auth::{jwt, now_unix};
+use ferrobase_core::App;
+
+async fn seed_superuser(app: &amp;App) -&gt; String {
+    app.db()
+        .with_write(|conn| {
+            conn.execute(
+                &quot;INSERT INTO `_superusers`
+                     (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                 VALUES (&#x27;su_test&#x27;, &#x27;&#x27;, &#x27;tokenkey_test&#x27;, &#x27;su@example.com&#x27;, 0, 1,
+                         &#x27;2024-01-01 00:00:00.000Z&#x27;, &#x27;2024-01-01 00:00:00.000Z&#x27;)&quot;,
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect(&quot;insert superuser&quot;);
+
+    let collection = app.collection(&quot;_superusers&quot;).expect(&quot;_superusers collection&quot;);
+    let secret = collection
+        .options
+        .as_auth()
+        .expect(&quot;superusers are an auth collection&quot;)
+        .auth_token
+        .secret
+        .clone();
+
+    jwt::sign_record_token(
+        jwt::auth_claims(&quot;su_test&quot;, collection.id.clone()),
+        &quot;tokenkey_test&quot;,
+        &amp;secret,
+        Duration::from_secs(3600),
+        now_unix(),
+    )
+    .expect(&quot;sign superuser token&quot;)
+}</code></pre>
+<p>The signing key is <code>record.tokenKey + collection.authToken.secret</code>,
+and <code>sign_record_token</code> composes it for you. Send the result as the
+<code>Authorization</code> header; both the raw token and
+<code>Bearer &lt;token&gt;</code> are accepted. The same helper works for a
+regular auth collection if you pass that record's <code>tokenKey</code> and its
+collection id. The inserted row has an empty password because this path never
+logs in; use a real bcrypt hash from
+<code>ferrobase_auth::password::hash_password</code> when the test needs
+<code>auth-with-password</code>.</p>
+<p>The second pattern is end-to-end: run the CLI against the same data directory,
+then log in over HTTP.</p>
+<pre><code>ferrobase superuser upsert admin@example.com secret123 --dir ./test_pb_data
+
+curl -s -X POST http://127.0.0.1:8090/api/collections/_superusers/auth-with-password \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;identity&quot;:&quot;admin@example.com&quot;,&quot;password&quot;:&quot;secret123&quot;}&#x27;</code></pre>
+<p><code>upsert</code> is idempotent, which is convenient in a fixture step;
+<code>create</code> fails when the email already exists. The CLI also removes
+the <code>__pbinstaller@example.com</code> placeholder when a real superuser is
+created.</p>
+<h2 id="db">Asserting on state</h2>
+<pre><code>let rows: Vec&lt;String&gt; = app
+    .db()
+    .with_conn(|conn| {
+        let mut stmt = conn.prepare(&quot;SELECT name FROM _collections ORDER BY name&quot;)?;
+        let names = stmt.query_map([], |row| row.get(0))?;
+        names.collect()
+    })
+    .await
+    .expect(&quot;query collections&quot;);
+
+assert!(rows.iter().any(|name| name == &quot;posts&quot;));</code></pre>
+<p><code>with_conn</code> and <code>with_write</code> return
+<code>rusqlite::Result&lt;T&gt;</code> from the closure inside
+<code>ferrobase_db::Result&lt;T&gt;</code>, so <code>?</code> works for both
+layers and <code>expect</code> gives a readable failure. Reads are bounded by
+the configured query timeout; writes have no statement deadline. To create
+schema for a plugin test, save a <code>Collection</code> through
+<code>app.save_collection(&amp;mut collection, None).await</code> rather than
+issuing DDL by hand — that also updates the cache the API reads.</p>
+<h2 id="cli">CLI and integration tests</h2>
+<p>Behaviour that depends on process startup, argument parsing or real sockets
+is tested against the binary. Integration tests in the CLI package get the path
+from Cargo:</p>
+<pre><code>const BIN: &amp;str = env!(&quot;CARGO_BIN_EXE_ferrobase&quot;);
+
+let port = std::net::TcpListener::bind(&quot;127.0.0.1:0&quot;)
+    .expect(&quot;bind&quot;)
+    .local_addr()
+    .expect(&quot;addr&quot;)
+    .port();
+let data = test_data_dir(&quot;serve&quot;);
+let http = format!(&quot;127.0.0.1:{port}&quot;);
+let data_arg = data.to_str().expect(&quot;utf-8 path&quot;);
+
+let mut server = std::process::Command::new(BIN)
+    .arg(&quot;serve&quot;)
+    .arg(&quot;--http&quot;)
+    .arg(&amp;http)
+    .arg(&quot;--dir&quot;)
+    .arg(data_arg)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .expect(&quot;spawn server&quot;);
+// A small helper (not shown) polls GET /api/health until it answers 200 or a
+// deadline expires; the repository's bootstrap_cli.rs is the reference.
+wait_for_health(port, &amp;mut server);
+server.kill().expect(&quot;stop server&quot;);
+let _ = server.wait();</code></pre>
+<p><code>CARGO_BIN_EXE_&lt;name&gt;</code> is only defined for tests in the crate
+that declares that binary; a separate plugin crate should build/point at the
+binary itself. Bind an ephemeral port, poll <code>/api/health</code> with a
+deadline, and always kill and reap the child so a failing assertion cannot leave
+a server running. No superuser exists after bootstrap, so seed one with
+<code>superuser upsert --dir &lt;data&gt;</code> before a test logs in.</p>
+<h2 id="parity">Parity and differential tests</h2>
+<ul>
+  <li><code>cargo test --workspace</code> runs unit tests, integration tests and doctests. Doctests are real compile checks; mark examples that touch disk or network with <code>no_run</code> and examples that must not compile with <code>compile_fail</code>.</li>
+  <li><code>crates/ferrobase-files/tests/thumbnails_parity.rs</code> compares encoded thumbnail bytes against Go oracle fixtures for darwin arm64 and amd64 (Go's FMA contraction differs per architecture); <code>storage.rs</code> and <code>deflate_parity.rs</code> cover layout and encoder parity.</li>
+  <li><code>npm run compat:oracle</code> builds the Rust server and the Go PocketBase oracle, starts both on separate temporary directories, replays <code>tests/compat/cases/*.json</code> and prints a PASS/FAIL table; <code>tests/compat/golden/</code> holds captured responses. Node 22+ is required, Go only when <code>target/oracle/pocketbase-go</code> is missing.</li>
+  <li><code>npm run compat:go-boot</code> is the reverse check: Go PocketBase boots, authenticates and restores a Ferrobase-created data directory.</li>
+  <li>For a plugin, the equivalent discipline is to assert the exact wire shape (status, headers, JSON envelope) and the exact stored rows, not just that a call returned <code>Ok</code>.</li>
+</ul>
 <h2 id="commands">Commands</h2>
-<pre><code>cargo test --workspace          # unit, integration and doctests
+<pre><code>cargo test --workspace                    # unit, integration and doctests
+cargo test -p ferrobase-core              # one crate while iterating
+cargo test -p ferrobase-files --test thumbnails_parity
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings</code></pre>
-<h2 id="patterns">Patterns</h2>
+<p>CI runs the same commands with <code>--locked</code> and pins the toolchain,
+so add <code>--locked</code> locally when validating dependency changes:
+<code>cargo test --workspace --locked</code>. The dev/test profile unwinds even
+though release uses <code>panic = &quot;abort&quot;</code>, so a failing
+<code>assert!</code> still produces a test failure rather than aborting the
+harness.</p>
+<h2 id="limits">Unsupported PocketBase testing surface</h2>
 <ul>
-  <li>Use <code>tempfile::tempdir()</code> for data directories; do not share a SQLite file between tests.</li>
-  <li>Use <code>#[tokio::test]</code> for async App and database tests.</li>
-  <li>Prefer asserting on wire behavior (status, body, headers) for API-adjacent code.</li>
-  <li>The differential oracle and fuzz suites live in <code>scripts/</code>; see <a href="https://github.com/a876691666/ferrobase/blob/master/docs/audit/after.md">the audit scoreboard</a>.</li>
+  <li><strong>No <code>tests.TestApp</code>:</strong> no <code>NewTestApp(dataDir)</code>, no <code>app.Cleanup()</code>, no fixture app and no automatic reapplication of hooks. Build <code>App</code>, register plugins and bootstrap yourself.</li>
+  <li><strong>No <code>tests.ApiScenario</code>:</strong> no scenario runner, no <code>TestAppFactory</code>, no expected-status/content table. Send requests with <code>tower::ServiceExt::oneshot</code> or a real server.</li>
+  <li><strong>No <code>MockMultipartData</code>:</strong> construct multipart bodies by hand or with a client library; no server-side test helper builds them.</li>
+  <li><strong>No <code>record.NewAuthToken()</code>:</strong> there is no record model. Insert the row and sign a token with <code>ferrobase_auth::jwt</code>, or log in through HTTP.</li>
+  <li><strong>No in-memory database:</strong> <code>Config</code> always opens files under a real data directory, and the request logger writes to <code>&lt;dataDir&gt;/auxiliary.db</code>; there is no <code>:memory:</code> shortcut, so every test needs a temporary directory.</li>
+  <li><strong>No injectable clock:</strong> token expiry is checked against the system clock; <code>sign_for</code>/<code>verify_at</code> and the <code>now</code> arguments exist for deterministic unit tests, but the running app is not time-controllable.</li>
+  <li><strong>No automatic rollback or cleanup:</strong> each test owns its directory; there is no per-test transaction that undoes writes and no global state reset. Avoid process-wide environment mutation in parallel tests, or run those tests with <code>--test-threads=1</code>.</li>
+  <li><strong>No JavaScript test surface:</strong> there is no <code>jsvm</code> runtime, no JS hooks and no JS mock host; only Rust tests exist. The Playwright suite under <code>tests/playwright</code> is a separate, optional admin-UI check.</li>
 </ul>

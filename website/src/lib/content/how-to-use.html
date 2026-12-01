@@ -2,27 +2,66 @@
 <p class="lede">From a fresh binary to a running API and dashboard in a few
 commands &mdash; then point an existing PocketBase client at it.</p>
 <h2 id="serve">Run the server</h2>
-<pre><code>./ferrobase serve --http 127.0.0.1:8090 --dir pb_data</code></pre>
-<p>The defaults mirror PocketBase, including the <code>--dir</code> location
-next to the executable. Useful flags:</p>
-<div class="table-wrap"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--http ADDR</code></td><td>HTTP listener; default <code>127.0.0.1:8090</code></td></tr><tr><td><code>--https ADDR</code></td><td>HTTPS listener; self-signed for IP/localhost, ACME for a domain</td></tr><tr><td><code>--dir DIR</code></td><td>Data directory; default <code>&lt;exe dir&gt;/pb_data</code></td></tr><tr><td><code>--publicDir DIR</code></td><td>Static files directory; default <code>&lt;exe dir&gt;/pb_public</code></td></tr><tr><td><code>--dev</code></td><td>Development mode (verbose logs, development cache policy)</td></tr><tr><td><code>--encryptionEnv NAME</code></td><td>Encrypt the settings row with the key in this environment variable</td></tr></tbody></table></div>
+<pre><code>./ferrobase serve --http 127.0.0.1:8090 --dir pb_data
+
+curl -s http://127.0.0.1:8090/api/health
+# {&quot;message&quot;:&quot;API is healthy.&quot;,&quot;code&quot;:200,&quot;data&quot;:{}}</code></pre>
+<p>The defaults mirror PocketBase, including the data directory next to the
+executable. A bare <code>ferrobase</code> prints the root help and exits 0; it
+does not start the server implicitly. Useful flags:</p>
+<div class="table-wrap"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--http ADDR</code></td><td>HTTP listener; default <code>127.0.0.1:8090</code>. <code>:8090</code> binds all interfaces</td></tr><tr><td><code>--https ADDR</code></td><td>HTTPS listener; self-signed for IP/localhost, ACME for a domain</td></tr><tr><td><code>--dir DIR</code></td><td>Data directory; default <code>&lt;exe dir&gt;/pb_data</code></td></tr><tr><td><code>--publicDir DIR</code></td><td>Static files; default <code>&lt;exe dir&gt;/pb_public</code></td></tr><tr><td><code>--migrationsDir DIR</code></td><td>Migration directory; default <code>&lt;dataDir&gt;/../pb_migrations</code></td></tr><tr><td><code>--dev</code></td><td>Verbose logs and development UI caching</td></tr><tr><td><code>--encryptionEnv NAME</code></td><td>Encrypt the settings row with the key in this environment variable</td></tr><tr><td><code>--origins LIST</code></td><td>Comma-separated CORS origins; default <code>*</code></td></tr><tr><td><code>--queryTimeout N</code></td><td>Per-SELECT deadline and SQLite lock budget; default 30 s</td></tr><tr><td><code>--indexFallback BOOL</code></td><td>Serve <code>index.html</code> for missing static paths; default true</td></tr><tr><td><code>--hooksDir DIR</code></td><td>Rejected: Ferrobase has no JavaScript hooks</td></tr></tbody></table></div>
+<p><code>--dir</code>, <code>--encryptionEnv</code>, <code>--dev</code> and the
+other global flags may appear before or after the subcommand. <code>--automigrate</code>
+is accepted for compatibility but has no effect: collection changes never
+generate migrations. <code>--hooksPool</code> and <code>--hooksWatch</code> are
+ignored with a warning, while a non-empty <code>--hooksDir</code> fails with an
+explicit error.</p>
+<h3 id="first-run">First start</h3>
+<p>The first <code>serve</code> creates the data directory, the bootstrap schema,
+the system collections and an installer placeholder. It does not open a browser
+or emit an installer link. With <code>--dev</code> (or
+<code>RUST_LOG=info</code>) the process logs <code>Ferrobase bootstrapped</code>
+with the version, compatibility target, data directory and SQLite version, then
+<code>Server started</code> and the bound address.
+<code>GET /api/health</code> returns the envelope shown above.</p>
+<p>To bind ports 80/443 as a non-root user, grant the capability
+(<code>setcap 'cap_net_bind_service=+ep' ./ferrobase</code>), use a reverse proxy,
+or bind a high port such as 8090 and forward from the proxy.</p>
 <h2 id="superuser">Create a superuser</h2>
-<p>A fresh instance creates the <code>__pbinstaller@example.com</code>
-placeholder so the dashboard installer can run. Replace it with a real account:</p>
+<p>A fresh instance creates the <code>__pbinstaller@example.com</code> placeholder
+but does not emit an installer link. Create a real account from the CLI:</p>
 <pre><code>./ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;
 ./ferrobase superuser create  admin@example.com &#x27;change-me-please&#x27;
-./ferrobase superuser update  admin@example.com &#x27;another-password&#x27;</code></pre>
+./ferrobase superuser update  admin@example.com &#x27;another-password&#x27;
+./ferrobase superuser delete  old-admin@example.com
+./ferrobase superuser otp     admin@example.com
+./ferrobase superuser ips     203.0.113.10 10.0.0.0/8</code></pre>
 <p>Emails and passwords are validated with PocketBase's rules (8&ndash;71
-password characters). The last superuser cannot be deleted. The installer
-placeholder is removed as soon as a real superuser exists.</p>
+password characters). <code>create</code> fails when the email already exists,
+<code>upsert</code> creates or resets the password, and <code>delete</code>
+refuses to remove the last superuser. <code>otp</code> generates a code when OTP
+is enabled for <code>_superusers</code>, and <code>ips</code> replaces the
+superuser IP allowlist (empty arguments clear it). The installer placeholder is
+removed as soon as a real superuser exists.</p>
+<p>The CLI opens the same SQLite database as the server, so run it before
+starting or after stopping the server. <code>--encryptionEnv</code> is global and
+must name the same variable the server uses, otherwise settings cannot be read.</p>
 <h2 id="dashboard">Open the dashboard</h2>
 <p>Visit <code>http://127.0.0.1:8090/_/</code>. The dashboard is the PocketBase
-v0.42.3 bundle with Ferrobase branding: collections, records, logs, settings
-and backups use the same routes and API calls. Existing dashboard sessions keep
+v0.42.3 bundle with Ferrobase branding: collections, records, logs, settings and
+backups use the same routes and API calls. Existing dashboard sessions keep
 working because the superuser store stays keyed
 <code>__pb_superusers__/&lt;mount&gt;</code>.</p>
+<p>Ferrobase creates the placeholder row but does not produce a dashboard
+installer link, so create the first superuser with the CLI and then log in at
+<code>/_/</code>. Set <em>Settings &rarr; Application &rarr; Application URL</em>
+before enabling OAuth2 or sending email links, because redirects and templates
+use it as an absolute base.</p>
 <h2 id="first-collection">Create your first collection</h2>
-<p>Use the dashboard, or call the collections API with a superuser token:</p>
+<p>Use the dashboard or the collections API with a superuser token. The token is
+returned by <code>auth-with-password</code> and is sent as
+<code>Authorization: &lt;token&gt;</code> (a <code>Bearer</code> prefix is also
+accepted):</p>
 <pre><code>TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/collections/_superusers/auth-with-password \
   -H &#x27;Content-Type: application/json&#x27; \
   -d &#x27;{&quot;identity&quot;:&quot;admin@example.com&quot;,&quot;password&quot;:&quot;change-me-please&quot;}&#x27; | jq -r .token)
@@ -34,13 +73,52 @@ curl -s -X POST http://127.0.0.1:8090/api/collections \
     &quot;type&quot;: &quot;base&quot;,
     &quot;fields&quot;: [
       {&quot;name&quot;:&quot;title&quot;,&quot;type&quot;:&quot;text&quot;,&quot;required&quot;:true},
-      {&quot;name&quot;:&quot;published&quot;,&quot;type&quot;:&quot;bool&quot;}
+      {&quot;name&quot;:&quot;published&quot;,&quot;type&quot;:&quot;bool&quot;},
+      {&quot;name&quot;:&quot;cover&quot;,&quot;type&quot;:&quot;file&quot;,&quot;maxSelect&quot;:1}
     ],
     &quot;listRule&quot;: &quot;published = true&quot;,
     &quot;viewRule&quot;: &quot;published = true&quot;
-  }&#x27; </code></pre>
-<p>See <a href="/ferrobase/docs/collections/">Collections</a> for field types, rules and
-view collections.</p>
+  }&#x27;</code></pre>
+<p>The collection row and its physical SQLite table are written in one
+transaction; a failed schema sync rolls the metadata back. A <code>null</code>
+rule means superusers only, while an empty string means everyone. Create a
+record and read it back:</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
+  -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;title&quot;:&quot;Hello Ferrobase&quot;,&quot;published&quot;:true}&#x27;
+
+curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records?filter=(published=true)&amp;sort=-created&quot; \
+  -H &quot;Authorization: $TOKEN&quot;</code></pre>
+<p>See <a href="/ferrobase/docs/collections/">Collections</a> for the 14 field
+types, view collections and schema rules, and
+<a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a> for the
+expression language.</p>
+<h2 id="users">Users and authentication</h2>
+<p>Every fresh data directory contains an auth-type <code>users</code> collection
+with <code>email</code>, <code>password</code>, <code>name</code>,
+<code>avatar</code> and the standard auth fields. Its <code>createRule</code> is
+empty (public sign-up), while list/view/update/delete are limited to the record
+owner by <code>id = @request.auth.id</code>. Register a user, then authenticate:</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/users/records \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;email&quot;:&quot;user@example.com&quot;,&quot;password&quot;:&quot;secret12345&quot;,
+       &quot;passwordConfirm&quot;:&quot;secret12345&quot;,&quot;name&quot;:&quot;Ada&quot;}&#x27;
+
+curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-password \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;identity&quot;:&quot;user@example.com&quot;,&quot;password&quot;:&quot;secret12345&quot;}&#x27;</code></pre>
+<p>The auth response carries a <code>token</code> and the sanitized
+<code>record</code>. Tokens are HS256 JWTs; call <code>auth-refresh</code> to
+rotate them. A password or email change rotates the record's <code>tokenKey</code>,
+which invalidates older tokens. <code>passwordConfirm</code> is required on every
+auth-record create and must match <code>password</code>.</p>
+<p>Auth collection options cover password login (including a second identity
+field), OTP, MFA, OAuth2 providers, <code>authRule</code>, <code>manageRule</code>,
+verification and password-reset templates. Before exposing sign-up publicly,
+tighten <code>createRule</code> or <code>authRule</code>, require email
+verification, and configure SMTP. See
+<a href="/ferrobase/docs/authentication/">Authentication</a> for OTP, MFA, OAuth2
+and the email flows.</p>
 <h2 id="connect">Connect an SDK</h2>
 <p>The official PocketBase SDKs work unchanged. Install the upstream package and
 point it at Ferrobase:</p>
@@ -51,18 +129,85 @@ import PocketBase from &#x27;pocketbase&#x27;;
 
 const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
 
-const posts = await pb.collection(&#x27;posts&#x27;).getList(1, 50);
+await pb.collection(&#x27;users&#x27;).authWithPassword(&#x27;user@example.com&#x27;, &#x27;secret12345&#x27;);
+console.log(pb.authStore.record);
+
+const posts = await pb.collection(&#x27;posts&#x27;).getList(1, 50, {
+  filter: &#x27;published = true&#x27;,
+  sort: &#x27;-created&#x27;,
+});
+
 await pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
   console.log(event.action, event.record);
 });</code></pre>
-<p>The Dart SDK uses the same endpoints. A separate <code>ferrobase</code> SDK
-package is not published yet; use the upstream <code>pocketbase</code> package.</p>
+<p>Auto cancellation is on by default: an identical method and URL cancels the
+pending request and rejects its promise with an abort error. Disable it globally
+with <code>pb.autoCancellation(false)</code>, or pass <code>requestKey: null</code>
+per call. In Node.js or React Native, realtime subscriptions additionally need an
+<code>EventSource</code> implementation.</p>
+<p>For Dart, run <code>dart pub add pocketbase</code>, import
+<code>package:pocketbase/pocketbase.dart</code> and construct
+<code>PocketBase(&#x27;http://127.0.0.1:8090&#x27;)</code>; Flutter uses the same
+client. No separate <code>ferrobase</code> SDK is published.</p>
 <h2 id="migrating">Migrate a PocketBase project</h2>
-<p>Point <code>--dir</code> at a copy of the existing <code>pb_data</code> and
-start Ferrobase. The schema, records, files, settings and backups are read in
-place; a Ferrobase-created data directory can also be opened by PocketBase.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations and hooks are not executed.</strong> Ferrobase refuses to start when <code>pb_migrations/*.js</code> or <code>pb_migrations/*.ts</code> files are present instead of silently serving a schema that was never applied. There is no JS&rarr;Rust migration runner and none is planned: a project whose schema lives only in JavaScript migrations is not adopted as-is. Run PocketBase once for that migration step, then port the schema to compiled Rust migrations before switching.</p></div></div>
+<ol>
+  <li>Stop the PocketBase server. Take a backup or copy the whole
+      <code>pb_data</code> directory to a staging path.</li>
+  <li>Start Ferrobase with <code>--dir</code> pointing at that copy. The schema,
+      records, files, settings and backups are read in place; the bootstrap is
+      idempotent and does not recreate existing tables.</li>
+  <li>Verify <code>/api/health</code>, the collection list, a record count, one
+      downloaded file and a superuser login before switching traffic.</li>
+  <li>Keep the original directory and PocketBase binary until the new instance
+      passes your checks; a Ferrobase-created <code>pb_data</code> can also be
+      opened by PocketBase again.</li>
+</ol>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations and hooks are not executed.</strong> Ferrobase refuses to start when <code>pb_migrations/*.js</code> or <code>pb_migrations/*.ts</code> files are present instead of silently serving a schema that was never applied. There is no JS&rarr;Rust migration runner and none is planned. Run PocketBase once for that migration step, then port the schema to compiled Rust migrations before switching.</p></div></div>
+<p>Create a Rust migration with <code>ferrobase migrate create add_widgets</code>.
+It writes an inert <code>&lt;unix&gt;_add_widgets.rs</code> stub under
+<code>&lt;dataDir&gt;/../pb_migrations</code>; register it in
+<code>crates/ferrobase-cli/src/migrations.rs</code> and rebuild. Until then it is
+not applied. Go system migrations found in an existing history are listed by
+<code>migrate history</code> and reported by <code>migrate down</code> rather than
+faked.</p>
+<p>Carry over the settings encryption key: <code>--encryptionEnv</code> must name
+an environment variable holding the same 16, 24 or 32 character key that
+PocketBase used, or startup fails when it tries to decrypt
+<code>_params.settings</code>.</p>
 <h2 id="cli">CLI reference</h2>
-<div class="table-wrap"><table><thead><tr><th>Command</th><th>Behavior</th></tr></thead><tbody><tr><td><code>ferrobase</code></td><td>Prints root help, exits 0 (like PocketBase)</td></tr><tr><td><code>ferrobase serve</code></td><td>Starts HTTP/HTTPS listeners</td></tr><tr><td><code>ferrobase superuser create|update|upsert|delete|ips|otp</code></td><td>Manages superusers with Go-compatible validation and messages</td></tr><tr><td><code>ferrobase migrate up|down|history|create</code></td><td>Applies/reverts compiled migrations, lists history, writes a Rust stub</td></tr><tr><td><code>ferrobase update</code></td><td>Rejected: there is no online self-update channel; replace the binary</td></tr></tbody></table></div>
-<p><code>--hooksDir</code> is rejected on purpose: Ferrobase has no JavaScript
-hooks. Use the <a href="/ferrobase/docs/use-as-framework/">Rust plugin API</a>.</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Behavior</th></tr></thead><tbody><tr><td><code>ferrobase</code></td><td>Prints root help, exits 0 (like PocketBase)</td></tr><tr><td><code>ferrobase serve</code></td><td>Starts HTTP/HTTPS listeners</td></tr><tr><td><code>ferrobase superuser create|update|upsert|delete|ips|otp</code></td><td>Manages superusers with Go-compatible validation and messages</td></tr><tr><td><code>ferrobase migrate up|down [steps]|history|create &lt;name&gt;</code></td><td>Applies/reverts compiled migrations, lists history, writes a Rust stub</td></tr><tr><td><code>ferrobase update</code></td><td>Rejected: no online self-update channel; replace the binary</td></tr></tbody></table></div>
+<p><code>migrate</code> without an action runs <code>up</code>, matching
+PocketBase. <code>migrate down</code> prompts for confirmation and only reverts
+migrations registered in the binary; when none are registered it shows the Go
+system migrations and refuses instead of claiming a reversion. <code>update</code>
+exits non-zero with an explanation, and unknown commands print
+<code>unknown command ...</code> and exit 1.</p>
+<div class="table-wrap"><table><thead><tr><th>Global option</th><th>Notes</th></tr></thead><tbody><tr><td><code>--dir</code></td><td>Data directory; default <code>&lt;exe dir&gt;/pb_data</code></td></tr><tr><td><code>--migrationsDir</code></td><td><code>migrate create</code> writes there; other commands reject <code>.js</code>/<code>.ts</code> files in it</td></tr><tr><td><code>--encryptionEnv</code></td><td>Name of the variable holding the settings key</td></tr><tr><td><code>--dev</code></td><td>Verbose logs and development caching</td></tr><tr><td><code>--queryTimeout</code></td><td>Seconds; <code>0</code> or negative falls back to 30</td></tr><tr><td><code>--automigrate</code></td><td>Accepted but inert</td></tr><tr><td><code>--publicDir</code>, <code>--indexFallback</code></td><td>Static file serving and SPA fallback</td></tr></tbody></table></div>
+<p>Serve-only options are <code>--http</code>, <code>--https</code>,
+<code>--origins</code> and one or more domain arguments. <code>--version</code>
+(and <code>-v</code>) prints <code>ferrobase version &lt;version&gt;</code>.
+Success exits 0; validation, migration and startup failures exit 1.</p>
+<h2 id="examples">Examples</h2>
+<h3 id="example-smoke">Smoke test</h3>
+<pre><code>./ferrobase --version
+curl -fsS http://127.0.0.1:8090/api/health</code></pre>
+<p><code>curl -f</code> fails on a non-2xx response, which makes this safe in a
+startup script or container health probe.</p>
+<h3 id="example-file">Upload and serve a file</h3>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -F &#x27;title=Cover photo&#x27; -F &#x27;published=true&#x27; -F &#x27;cover=@./cover.jpg&#x27;</code></pre>
+<p>Use the file field's name as the multipart key. The record stores the
+generated filename; fetch it from
+<code>/api/files/posts/{recordId}/{filename}</code>. Thumbnails use the
+<code>thumb</code> query parameter, and protected files require a short-lived file
+token from <code>/api/files/token</code>.</p>
+<h3 id="example-realtime">Realtime from Node.js</h3>
+<pre><code>import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+await pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
+  console.log(event.action, event.record.id);
+});</code></pre>
+<p>The SSE endpoint is <code>/api/realtime</code>. Proxies must not buffer it, and
+long read timeouts are required for idle connections.</p>

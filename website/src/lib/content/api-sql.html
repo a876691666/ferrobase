@@ -1,23 +1,91 @@
 <h1>API SQL</h1>
-<p class="lede">The SQL endpoint executes a single statement and returns the
-result shape of PocketBase (columns + rows for reads, affected/rows for writes).</p>
+<p class="lede">The SQL endpoint runs a raw SQLite script as a superuser and
+answers with PocketBase's column/row result shape.</p>
 <h2 id="request">Request</h2>
 <pre><code>POST /api/sql
 Authorization: &lt;superuser token&gt;
 Content-Type: application/json
 
-{ &quot;query&quot;: &quot;SELECT id, title FROM posts LIMIT 3&quot; }</code></pre>
+{ &quot;query&quot;: &quot;SELECT id, title, views FROM posts LIMIT 2&quot; }</code></pre>
+<p>Superuser only: a guest gets <code>401</code> and a regular auth record gets
+<code>403</code>. The field name is case-insensitive, a duplicate member is a
+<code>400</code>, and a form-urlencoded body works too. The query must be
+non-empty and at most 5000 bytes; a longer one fails
+<code>validation_length_too_long</code> before execution. An empty body is bound
+as an empty string and fails <code>validation_required</code> rather than
+reporting a binding error.</p>
 <h2 id="response">Response</h2>
 <pre><code>{
-  &quot;execTime&quot;: 0.0012,
+  &quot;execTime&quot;: 0,
   &quot;affectedRows&quot;: 0,
   &quot;columns&quot;: [
-    { &quot;name&quot;: &quot;id&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: false },
-    { &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: true }
+    { &quot;name&quot;: &quot;id&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: true },
+    { &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: true },
+    { &quot;name&quot;: &quot;views&quot;, &quot;type&quot;: &quot;INTEGER&quot;, &quot;nullable&quot;: true }
   ],
-  &quot;rows&quot;: [[&quot;rec1&quot;, &quot;Hello&quot;], [&quot;rec2&quot;, &quot;World&quot;]]
+  &quot;rows&quot;: [
+    [&quot;rec1&quot;, &quot;Hello&quot;, &quot;42&quot;],
+    [&quot;rec2&quot;, &quot;World&quot;, &quot;7&quot;]
+  ]
 }</code></pre>
-<p>Superuser-only. The endpoint runs with a 3-minute budget and does not accept
-multiple statements. Use the record API for rule-aware access; SQL bypasses
-collection rules.</p>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Value</th></tr></thead><tbody><tr><td><code>execTime</code></td><td>Integer milliseconds spent executing the script, not fractional seconds.</td></tr><tr><td><code>affectedRows</code></td><td><code>sqlite3_changes()</code> after the last statement; <code>0</code> for a read script.</td></tr><tr><td><code>columns</code></td><td>Always present; <code>type</code> is the declared column type in upper case and an empty string for an expression such as <code>SELECT 1</code>.</td></tr><tr><td><code>rows</code></td><td>Always present; at most 1000 rows, silently truncated beyond that.</td></tr></tbody></table></div>
+<p>Every value is scanned the way Go's driver scans into a string, so integers,
+reals and blobs arrive as JSON <strong>strings</strong>; only SQL
+<code>NULL</code> becomes JSON <code>null</code>. <code>nullable</code> is
+always <code>true</code>. A write script returns
+<code>&quot;columns&quot;: []</code> and <code>&quot;rows&quot;: []</code>.</p>
+<h2 id="transactions">Transactions and statements</h2>
+<p>A script is split with SQLite's own tokenizer, so multiple statements &mdash;
+string literals, comments and <code>CREATE TRIGGER &hellip; BEGIN &hellip; END;</code>
+bodies included &mdash; are accepted. Classification is a plain prefix test on
+the trimmed script: if it starts with <code>INSERT</code>, <code>CREATE</code>,
+<code>UPDATE</code>, <code>DELETE</code>, <code>DROP</code>,
+<code>DETACH</code>, <code>ALTER</code> or <code>REPLACE</code>
+(case-insensitive) the whole script runs inside one transaction and any failure
+rolls all of it back. A script starting with <code>SELECT</code> is always a
+read, and anything else is treated as one too &mdash; so a leading comment
+before an <code>INSERT</code> quietly changes the path. On the read path every
+statement executes, but only the <em>last</em> one contributes
+<code>columns</code> and <code>rows</code>.</p>
+<p><code>affectedRows</code> is the connection's change counter, and SQLite does
+not reset it for DDL, so a <code>CREATE TABLE</code> can report the previous
+insert count. A script that contains only comments or stray semicolons is not an
+error: it answers <code>200</code> with an empty result.</p>
+<h2 id="permissions">Permissions and safety</h2>
+<p>This is not a read-only endpoint: a superuser can run arbitrary SQLite,
+including writes, <code>PRAGMA</code> statements and schema changes, and the
+statements bypass every collection rule and field validator. Use the record API
+when rule-aware access matters.</p>
 <div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Treat SQL access as administrative. Restrict superuser accounts and expose <code>/api/sql</code> only to trusted operators.</p></div></div>
+<h2 id="errors">Errors</h2>
+<pre><code>POST /api/sql
+{ &quot;query&quot;: &quot;syntax error here&quot; }
+
+{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;Failed to execute query. Raw error:\nSQL logic error: near \&quot;error\&quot;: syntax error (1).&quot;,
+  &quot;data&quot;: {}
+}</code></pre>
+<p>The raw driver text is passed through with Go's trailing period, and
+<code>data</code> stays an empty object. Common cases: <code>?</code>
+placeholders without bound arguments report
+<code>missing argument with index 1.</code>, and a whitespace-only query
+reports <code>empty query.</code>.</p>
+<p>An unsupported <code>Content-Type</code> is a plain
+<code>400 Unsupported Content-Type.</code> <code>GET</code>/<code>HEAD</code> on
+<code>/api/sql</code> answer <code>404 File not found.</code>, and other methods
+get the generic <code>404</code> resource envelope instead of a
+<code>405</code>.</p>
+<h2 id="examples">Examples</h2>
+<pre><code># a read: values come back as strings
+curl -s http://127.0.0.1:8090/api/sql -H &quot;$SU&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;query&quot;:&quot;select id, email from _superusers limit 5&quot;}&#x27;
+
+# a write: affectedRows counts the changed rows
+curl -s http://127.0.0.1:8090/api/sql -H &quot;$SU&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;query&quot;:&quot;update posts set views = views + 1 where id = \&#x27;rec1\&#x27;&quot;}&#x27;</code></pre>
+<p>The write answers <code>affectedRows: 1</code> with empty
+<code>columns</code> and <code>rows</code>; run a follow-up
+<code>select</code> to read the new value back.</p>

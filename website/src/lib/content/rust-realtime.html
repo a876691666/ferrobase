@@ -1,29 +1,103 @@
 <h1>Rust Realtime messaging</h1>
 <p class="lede">The SSE server is thin: the broker owns clients and
-subscriptions and lets the app broadcast typed messages.</p>
+subscriptions and lets your code broadcast typed messages, while the API layer
+decides who may see a record event.</p>
 <h2 id="broadcast">Broadcast</h2>
-<pre><code>use ferrobase_realtime::{Message, SlowClientPolicy};
+<pre><code>use ferrobase_realtime::{Message, SlowClientPolicy, record_topic_prefix};
 
-let payload = serde_json::json!({
-    &quot;action&quot;: &quot;update&quot;,
-    &quot;record&quot;: { &quot;id&quot;: &quot;rec1&quot;, &quot;title&quot;: &quot;Hello&quot; },
-});
+let payload = serde_json::json!({ &quot;test&quot;: 123 });
+let prefix = record_topic_prefix(&quot;posts&quot;, &quot;rec1&quot;); // &quot;posts/rec1?&quot;
+let message = Message::json(&quot;example&quot;, &amp;payload).expect(&quot;serialize payload&quot;);
 
 app.realtime_broker()
-    .broadcast_message(
-        &quot;collections/posts/*&quot;,
-        Message::json(&quot;collections/posts/rec1&quot;, &amp;payload)?,
-        SlowClientPolicy::Drop,
-    )
+    .broadcast_message(&amp;prefix, message, SlowClientPolicy::Drop)
     .await;</code></pre>
-<p><code>broadcast_message</code> delivers the same event name to every client
-whose subscription matches the prefix. For record events use the raw
-subscription string as the event name (PocketBase semantics); for
-administrative events a fixed name is fine.</p>
+<p><code>app.realtime_broker()</code> returns the app-wide
+<code>Arc&lt;Broker&gt;</code>. Three broadcast shapes exist; they differ in how
+the SSE event name is chosen, and <code>broadcast_message</code> sends one
+message per client instead of one per matching subscription:</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Event name delivered</th><th>Use for</th></tr></thead><tbody><tr><td><code>broadcast(prefix, data, policy)</code></td><td>the client's raw subscription string</td><td>record events (PocketBase semantics)</td></tr><tr><td><code>broadcast_topic(&amp;Topic, data, policy)</code></td><td>the raw subscription string, via <code>Topic::prefix()</code></td><td>the same, with a parsed topic</td></tr><tr><td><code>broadcast_message(prefix, Message, policy)</code></td><td><code>message.name</code> for everyone</td><td>custom/administrative events</td></tr></tbody></table></div>
+<p>All three are async, fan out to every client with at least one matching
+subscription, and return a <code>BroadcastReport</code> with
+<code>matched_clients</code>, <code>delivered</code>, <code>dropped</code>,
+<code>disconnected</code> and <code>failed</code> (plus <code>attempted()</code>
+and <code>is_empty()</code>). For the topic form, <code>Topic::parse</code> (or
+<code>Topic::record</code>, <code>Topic::record_wildcard</code>,
+<code>Topic::collection_wide</code>, <code>Topic::custom</code>) builds the value
+<code>broadcast_topic</code> expects. The future is cancel-safe: messages already
+enqueued stay enqueued, and dropping it stops the remaining fan-out.</p>
+<h2 id="topics">Topics and prefixes</h2>
+<p>Subscription forms are <code>&lt;collection&gt;/&lt;recordId&gt;</code>,
+<code>&lt;collection&gt;/*</code>, the deprecated
+<code>&lt;collection&gt;</code> alias and <code>@oauth2</code>, where
+<code>&lt;collection&gt;</code> is a collection id or name; anything else is a
+custom topic. Matching is prefix based — Go's
+<code>strings.HasPrefix(subscription + &quot;?&quot;, prefix)</code> — so a
+prefix must end in <code>?</code> to anchor the boundary, which is what keeps
+<code>posts/rec1?</code> from also delivering to <code>posts/rec10</code>. Helpers
+<code>record_topic_prefix</code>, <code>record_wildcard_topic_prefix</code>,
+<code>collection_topic_prefix</code> and <code>oauth2_topic_prefix</code> build
+those strings; <code>record_broadcast_prefixes</code> returns all six PocketBase
+registers for one record (name and id variants of the record, wildcard and
+collection forms, deduplicated when the id equals the name), and
+<code>subscription_matches_prefix</code> applies the rule directly.</p>
 <h2 id="clients">Clients and subscriptions</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>register</code> / <code>unregister</code></td><td>Attach or remove an SSE client</td></tr><tr><td><code>get</code> / <code>client_by_id</code></td><td>Look up a client</td></tr><tr><td><code>send_to</code></td><td>Send one message to one client</td></tr><tr><td><code>metrics()</code></td><td>Broadcast/delivery/drop counters</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>register</code> / <code>unregister</code></td><td>Attach a client (returns the replaced one) / remove and discard it</td></tr><tr><td><code>get</code> / <code>client_by_id</code></td><td>Look up a client; the latter returns <code>BrokerError::ClientNotFound</code></td></tr><tr><td><code>clients</code> / <code>clients_vec</code> / <code>chunked_clients</code></td><td>Registry snapshots, id-sorted or partitioned for batched sends</td></tr><tr><td><code>send_to</code></td><td>Send one message to one client</td></tr><tr><td><code>update_subscriptions</code></td><td>Replace all subscriptions and the auth identity</td></tr><tr><td><code>unset_auth_by_id</code> / <code>unset_auth_by_record</code> / <code>unset_auth_by_collection</code></td><td>Demote clients after a logout, password reset or token-key rotation</td></tr><tr><td><code>metrics()</code></td><td>Broadcast/delivery/drop/disconnect counters</td></tr></tbody></table></div>
+<p><code>update_subscriptions</code> is the broker half of
+<code>POST /api/realtime</code>: resolve the client, reject an auth change other
+than guest&rarr;authenticated or unchanged with
+<code>BrokerError::AuthMismatch</code> (403), store the new
+<code>AuthIdentity</code>, then replace <em>all</em> previous subscriptions. A
+client holds one bounded channel (64 messages) plus a metadata map keyed by
+string (<code>set_metadata</code>/<code>metadata</code>), which the API layer uses
+for the connection IP and the OAuth2 redirect marker.</p>
 <p>Slow clients are handled by <code>SlowClientPolicy</code>:
-<code>Drop</code>, <code>Disconnect</code> or <code>Wait</code>. Topic helpers
-(<code>collections/{collection}/*</code>, <code>records/{id}</code>) mirror the
-API surface.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules are enforced by the API layer before delivering an event: the client's auth identity and the record's <code>viewRule</code> decide visibility. The broker itself is a transport.</p></div></div>
+<code>Drop</code> loses the message and keeps the connection,
+<code>Disconnect</code> unregisters the client, and <code>Wait</code> awaits
+channel capacity. <code>Wait</code> is lossless but blocks the broadcaster, which
+is a deliberate deviation from Go's fire-and-forget dispatch.</p>
+<h2 id="sse">SSE connection</h2>
+<pre><code>curl -N http://127.0.0.1:8090/api/realtime
+# id:8f3c...
+# event:PB_CONNECT
+# data:{&quot;clientId&quot;:&quot;8f3c...&quot;}
+
+curl -s -o /dev/null -w &#x27;%{http_code}\n&#x27; -X POST \
+  http://127.0.0.1:8090/api/realtime \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;clientId&quot;:&quot;8f3c...&quot;,&quot;subscriptions&quot;:[&quot;posts/rec1&quot;,&quot;posts/*&quot;]}&#x27;</code></pre>
+<p><code>GET /api/realtime</code> registers a fresh <code>Client</code> and writes
+<code>PB_CONNECT</code> with <code>{&quot;clientId&quot;:&quot;&lt;id&gt;&quot;}</code>
+before entering the delivery loop. Frames are
+<code>id:&lt;clientId&gt;\nevent:&lt;name&gt;\ndata:&lt;json&gt;\n\n</code>, and the
+response carries <code>content-type: text/event-stream</code>,
+<code>cache-control: no-store</code> and
+<code>x-accel-buffering: no</code>. <code>POST /api/realtime</code> validates the
+body (client id 1&ndash;255 chars, at most 1000 subscriptions, each at most 2500
+chars), then answers <code>204</code>; an unknown id is
+<code>404 Missing or invalid client id.</code> Idle connections expire after 5
+minutes and every connection ends after 30 minutes, matching PocketBase's
+timers. Dropping the response body — disconnect, expiry or
+<code>Disconnect</code> — unregisters the client.</p>
+<h2 id="records">Record events</h2>
+<p>Record create/update/delete events are emitted by the record API layer after a
+successful write (delete prepares them before the <code>DELETE</code> so the
+access rules still see the record). The payload is
+<code>{&quot;record&quot;: {...}, &quot;action&quot;: &quot;create&quot;|&quot;update&quot;|&quot;delete&quot;}</code>
+and each subscription may carry
+<code>?options={&quot;query&quot;:{&quot;filter&quot;:&quot;...&quot;,&quot;expand&quot;:&quot;author&quot;,&quot;fields&quot;:&quot;id,title&quot;}}</code>,
+which shapes both the access check and the delivered record. The rule depends on
+the matched prefix: <code>viewRule</code> for a record topic, and
+<code>listRule</code> for the wildcard and deprecated collection forms.
+Superusers bypass the collection rule but still get their own subscription
+filter applied.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules are enforced before delivering an event: the client's auth identity and the record's <code>viewRule</code>/<code>listRule</code> decide visibility, and the broker itself is only a transport. Calling <code>broadcast</code> directly skips that check, so fan out yourself only to clients you have already authorized.</p></div></div>
+<h2 id="limits">Unsupported PocketBase realtime surface</h2>
+<ul>
+  <li><strong>Hooks:</strong> no realtime connect/message hooks; a plugin cannot observe a connection or veto a subscription.</li>
+  <li><strong>Auth record on the client:</strong> <code>AuthIdentity</code> is only <code>(collection_id, id)</code>. There is no equivalent of Go's <code>client.Get(apis.RealtimeClientAuthKey)</code> that returns the record model, so load it from the database if you need fields.</li>
+  <li><strong>Direct writes:</strong> events come from the HTTP layer; a plugin writing through <code>app.db()</code> (or a migration) broadcasts nothing unless it calls the broker itself.</li>
+  <li><strong>Delivery guarantees:</strong> no persistence, no <code>Last-Event-ID</code> replay and no resume — the SSE <code>id</code> is the client id, not a sequence, so a reconnect misses earlier events.</li>
+  <li><strong>Transport:</strong> SSE only; there is no WebSocket endpoint and no per-client compression or heartbeat option.</li>
+  <li><strong>Parallel fan-out:</strong> no <code>errgroup</code> helper; <code>chunked_clients(n)</code> only partitions the registry, and you drive the tasks. The <code>Wait</code> policy makes fan-out block on slow clients.</li>
+</ul>

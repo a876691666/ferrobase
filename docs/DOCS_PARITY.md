@@ -1,0 +1,127 @@
+# Documentation parity with PocketBase
+
+This document tracks how the Ferrobase documentation maps to the public
+PocketBase documentation and where the content intentionally differs.
+
+- **Ferrobase compatibility target:** PocketBase **v0.42.3** (`022d53e`).
+- **PocketBase reference site:** <https://pocketbase.io/docs/> (the upstream
+  site currently documents a newer release; newer-only behavior is not copied
+  into Ferrobase docs without a matching implementation and test).
+- **Parity definition:** same information architecture and the same concepts,
+  endpoints, parameters, response envelopes and operational guidance. Prose,
+  examples and branding are written for Ferrobase; this is not a verbatim copy
+  of the PocketBase documentation.
+
+## Coverage snapshot
+
+The site now carries 32 pages: 1 introduction, 7 How-to guides, 1 production
+guide, 10 Web API reference pages, 12 Rust extension pages and 1 FAQ. The
+PocketBase-only Go/JavaScript extension pages are either mapped to a Rust
+equivalent or explicitly marked unsupported in the table below; adding a page
+that describes an API Ferrobase does not expose would be worse than leaving it
+out.
+
+Expanded in December 2026 from the short "contract summary" pages to full
+reference/guide depth. The API Records, API Collections, settings, logs,
+authentication, files and relations pages are now comparable to their
+PocketBase counterparts in section coverage and wire-level detail, while every
+claim remains tied to the Rust handlers and the compatibility cases.
+
+## Page map
+
+| PocketBase page | Ferrobase page | Status |
+|---|---|---|
+| Introduction | [`intro.html`](../website/src/lib/content/intro.html) | Aligned, Ferrobase-specific compatibility notes |
+| How to use PocketBase | [`how-to-use.html`](../website/src/lib/content/how-to-use.html) | Aligned |
+| Collections | [`collections.html`](../website/src/lib/content/collections.html) | Aligned |
+| API rules and filters | [`api-rules-and-filters.html`](../website/src/lib/content/api-rules-and-filters.html) | Aligned |
+| Authentication | [`authentication.html`](../website/src/lib/content/authentication.html) | Aligned |
+| Files upload and handling | [`files-handling.html`](../website/src/lib/content/files-handling.html) | Aligned |
+| Working with relations | [`working-with-relations.html`](../website/src/lib/content/working-with-relations.html) | Aligned |
+| Extending PocketBase | [`use-as-framework.html`](../website/src/lib/content/use-as-framework.html) | Rust plugin model replaces Go/JS |
+| Going to production | [`going-to-production.html`](../website/src/lib/content/going-to-production.html) | Aligned |
+| FAQ | [`faq.html`](../website/src/lib/content/faq.html) | Ferrobase-specific |
+| API Records | [`api-records.html`](../website/src/lib/content/api-records.html) | Aligned |
+| API Realtime | [`api-realtime.html`](../website/src/lib/content/api-realtime.html) | Aligned |
+| API Files | [`api-files.html`](../website/src/lib/content/api-files.html) | Aligned |
+| API Collections | [`api-collections.html`](../website/src/lib/content/api-collections.html) | Aligned |
+| API Settings | [`api-settings.html`](../website/src/lib/content/api-settings.html) | Aligned |
+| API Logs | [`api-logs.html`](../website/src/lib/content/api-logs.html) | Aligned |
+| API Backups | [`api-backups.html`](../website/src/lib/content/api-backups.html) | Aligned |
+| API Crons | [`api-crons.html`](../website/src/lib/content/api-crons.html) | Aligned |
+| API SQL | [`api-sql.html`](../website/src/lib/content/api-sql.html) | Aligned |
+| API Health | [`api-health.html`](../website/src/lib/content/api-health.html) | Aligned |
+
+## Extension pages
+
+PocketBase ships two extension stacks (Go and JavaScript). Ferrobase has one
+compile-time Rust stack, so the page names are not identical.
+
+| PocketBase Go/JS page | Ferrobase Rust page | Status |
+|---|---|---|
+| Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Aligned |
+| Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
+| Record operations | [`rust-database.html`](../website/src/lib/content/rust-database.html) (`Database`/SQL section) | Different API: records are manipulated through SQL, not `App` helpers |
+| Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
+| Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
+| Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
+| Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned |
+| Routing | — | Not exposed by the plugin API; there is no dynamic route extension point yet |
+| Rendering templates | — | Not exposed by the plugin API; build HTML in Rust or serve it from your own layer |
+| Console commands | — | Not exposed; migrations and jobs are registered from Rust |
+| Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned |
+| Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned |
+| Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
+| Testing | [`rust-testing.html`](../website/src/lib/content/rust-testing.html) | Aligned |
+| Miscellaneous | [`rust-miscellaneous.html`](../website/src/lib/content/rust-miscellaneous.html) | Aligned |
+| Record proxy | — | Go-specific; use an HTTP proxy or a Rust middleware around your own service |
+| Sending HTTP requests (JS) | — | JS-only; use a Rust HTTP client such as `reqwest` in your plugin |
+| Types reference (JS) | — | JS-only; Rust types are checked at compile time |
+
+## Documented deviations
+
+These are intentional, code-verified differences and are called out on the
+relevant page rather than hidden:
+
+- `api-collections`: truncate is a bare `DELETE FROM` (records only; uploaded
+  files and child relation references remain); deleting a referenced collection
+  has no PocketBase-style pre-delete scan; collection `?fields=` projection is
+  not applied; a bad/expired token on write methods is rejected with
+  `Missing or invalid authentication.` (the GET/HEAD path keeps the route
+  message).
+- `api-files` / `files-handling`: stored files emit no `ETag` (Last-Modified /
+  `If-Modified-Since` only); non-protected files are public; a file token
+  identifies the viewer and is evaluated against the target record's
+  `viewRule`, not scoped to one record.
+- `api-realtime`: topics are `<collection>/<recordId>` / `<collection>/*`, not
+  `collections/<name>/*`; subscription options are a JSON `options` parameter.
+- `api-rules-and-filters`: `:changed` parses but is inert for record rules;
+  `:upper` is a Ferrobase extension.
+- `api-sql`: SQL can write (not read-only); `execTime` is integer milliseconds;
+  multi-statement scripts are accepted.
+- `rust-overview`: routing, rendering templates, console commands, record
+  operations/record proxy, JS `$http` and JS types have no Rust extension
+  point.
+- `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
+  does not auto-apply registered migrations; `--automigrate` is a no-op.
+
+## What "aligned" means here
+
+- Every endpoint, query parameter, response envelope and error shape exposed by
+  Ferrobase for that area is documented.
+- Examples are runnable with `curl` against a local server; client examples use
+  the official PocketBase SDKs, not an unpublished Ferrobase package.
+- Ferrobase-specific behavior (Rust plugins, no JS runtime, no Go plugin ABI,
+  branding, target version) is called out explicitly.
+- Claims are checked against `crates/ferrobase-api`, `crates/ferrobase-core`,
+  the compatibility cases and the generated inventories in `docs/generated/`.
+
+## Maintenance
+
+When PocketBase publishes a new release, compare its docs navigation with the
+table above, then update the affected pages and the compatibility target. Do
+not copy a page only because upstream added it: first verify the behavior in
+Ferrobase and add a differential case. The page bodies live in
+`website/src/lib/content/`; navigation and ordering live in
+`website/src/lib/content/pages.json`, `pages.js` and `website/src/lib/site.js`.

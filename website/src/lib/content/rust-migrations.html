@@ -1,45 +1,121 @@
 <h1>Rust Migrations</h1>
-<p class="lede">Migrations are Rust functions registered in the binary and
-recorded in <code>_migrations</code> with PocketBase's file naming.</p>
+<p class="lede">Migrations are Rust functions compiled into the binary and recorded
+in <code>_migrations</code> under PocketBase's file naming, so the data directory
+stays readable by the Go binary.</p>
 <h2 id="register">Register a migration</h2>
+<p>A migration is a <code>ferrobase_db::Migration</code> value: a stable
+<code>file</code> name plus two function pointers that receive a
+transaction-bound <code>&amp;rusqlite::Connection</code> and return
+<code>rusqlite::Result&lt;()&gt;</code>. Both callbacks are synchronous — a
+migration cannot <code>.await</code> — and they get no <code>App</code> handle,
+so a migration is plain SQL, not a PocketBase <code>core.App</code> callback.</p>
 <pre><code>// crates/ferrobase-cli/src/migrations.rs
-let mut runner = ferrobase_db::MigrationsRunner::new();
+pub fn system_migrations() -&gt; MigrationsRunner {
+    let mut runner = MigrationsRunner::new();
 
-runner.register(ferrobase_db::Migration {
-    file: &quot;1796034486_add_widgets.rs&quot;,
-    up: |conn| {
-        conn.execute_batch(
-            &quot;CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL)&quot;,
-        )?;
-        Ok(())
-    },
-    down: |conn| {
-        conn.execute_batch(&quot;DROP TABLE widgets&quot;)?;
-        Ok(())
-    },
-});</code></pre>
-<p>Registration is explicit: the CLI registry lives in
-<code>crates/ferrobase-cli/src/migrations.rs</code>. A migration is pending
-until <code>migrate up</code> runs it; only then is the file name written to
-<code>_migrations</code>.</p>
+    runner.register(ferrobase_db::Migration {
+        file: &quot;1796034486_add_widgets.rs&quot;,
+        up: |conn| {
+            conn.execute_batch(
+                &quot;CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL)&quot;,
+            )?;
+            Ok(())
+        },
+        down: |conn| {
+            conn.execute_batch(&quot;DROP TABLE widgets&quot;)?;
+            Ok(())
+        },
+    });
+
+    runner
+}</code></pre>
+<p><code>register</code> behaves like an insert into a set keyed on
+<code>file</code>: the first registration wins and a duplicate file name is
+ignored, so replaying the registry can never double-apply a name. The registry is
+compile-time only — <code>system_migrations()</code> in
+<code>crates/ferrobase-cli/src/migrations.rs</code> is the one place
+<code>ferrobase migrate</code> reads from, so a plugin cannot add a migration at
+runtime and any change requires a rebuild.</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Behaviour</th></tr></thead><tbody><tr><td><code>register</code></td><td>Appends a migration; duplicate <code>file</code> values are dropped</td></tr><tr><td><code>migrations()</code></td><td>The registered slice, in apply order</td></tr><tr><td><code>applied(db)</code></td><td><code>_migrations</code> file names ordered by <code>applied, file</code></td></tr><tr><td><code>pending(db)</code></td><td>Registered names that are not in <code>_migrations</code></td></tr><tr><td><code>up(db)</code></td><td>Applies pending migrations, returning the names it applied</td></tr><tr><td><code>down(db, steps)</code></td><td>Reverts the last <code>steps</code> applied registered migrations</td></tr></tbody></table></div>
+<h2 id="order">Ordering and rollback</h2>
+<p>Order is the order you call <code>register</code>, <strong>not</strong> the
+numeric prefix in the file name: the prefix is PocketBase naming for history
+readability, and the runner never sorts by it. <code>up</code> walks the
+registry from the first entry and skips any file already present in
+<code>_migrations</code>. Each migration runs in its own transaction that also
+inserts the <code>file</code>/<code>applied</code> row, so a failure leaves the
+earlier migrations applied and the failing one unrecorded — resumable, not atomic
+across the whole set.</p>
+<p><code>down</code> walks the registry in reverse, reverts only entries that are
+actually applied, stops after <code>steps</code> (default <code>1</code>), and
+deletes each <code>_migrations</code> row in the same transaction as the
+<code>down</code> body. A migration in the database history but not in this
+binary cannot be reverted and is reported instead of being faked.</p>
 <h2 id="cli">CLI</h2>
 <pre><code>ferrobase migrate up                  # apply pending migrations
 ferrobase migrate down [steps]        # revert the last registered migrations
 ferrobase migrate history             # list the _migrations rows
 ferrobase migrate create add_widgets  # write a Rust stub to &lt;migrationsDir&gt;</code></pre>
+<p><code>migrate</code> without an action behaves like <code>up</code>, matching
+PocketBase. <code>up</code> prints <code>No new migrations to apply.</code> or one
+<code>Applied &lt;file&gt;</code> line per migration and is therefore idempotent;
+<code>history</code> prints <code>Applied migrations (N):</code> followed by
+<code>&lt;file&gt;  &lt;UTC timestamp&gt;</code>, and
+<code>No migrations have been applied.</code> for a fresh directory.
+<code>down</code> prints <code>Reverted &lt;file&gt;</code>, or
+<code>No migrations to revert.</code> when the history is empty.</p>
 <p><code>migrate create</code> writes <code>&lt;unix&gt;_&lt;name&gt;.rs</code>
 under the global <code>--migrationsDir</code> (default
-<code>&lt;dataDir&gt;/../pb_migrations</code>). The stub is inert until it is
-registered and the binary is rebuilt. Existing files are never overwritten.</p>
+<code>&lt;dataDir&gt;/../pb_migrations</code>, the sibling directory PocketBase
+uses) and prints <code>Successfully created file &quot;&lt;path&gt;&quot;</code>.
+Names are validated to ASCII letters, digits, <code>_</code> and <code>-</code>;
+existing files are never overwritten (the file is opened with
+<code>create_new</code>), so a second create in the same second fails instead of
+clobbering the first. The stub mirrors Go's <code>up</code>/<code>down</code>
+template and is inert until you move it under
+<code>crates/ferrobase-cli/src/</code>, declare the module, register it with the
+exact <code>file</code> value, and rebuild.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><code>serve</code> does <strong>not</strong> apply pending migrations. PocketBase runs them on startup; Ferrobase only seeds PocketBase's built-in history during bootstrap, so run <code>ferrobase migrate up</code> after deploying a new binary and before sending traffic.</p></div></div>
+<p><code>migrate</code> opens the database without loading settings (the loader
+cannot decode the BLOB-encoded <code>_params.value</code> of PocketBase v0.42),
+which is also why <code>history</code> and <code>down</code> work on a real
+PocketBase data directory.</p>
 <h2 id="js">JavaScript migrations</h2>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations are rejected, not ignored.</strong> Any command that would apply migrations fails with exit code 1 when <code>--migrationsDir</code> is non-empty or the default directory contains <code>.js</code>/<code>.ts</code> files. Silently booting without them would serve a schema that was never applied.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations are rejected, not ignored.</strong> <code>serve</code>, <code>superuser</code> and <code>migrate up|down|history</code> fail with exit code 1 when the selected directory contains <code>.js</code>/<code>.ts</code> files. Silently booting without them would serve a schema that was never applied.</p></div></div>
+<p>The check uses <code>--migrationsDir</code> when given, otherwise the default
+<code>&lt;dataDir&gt;/../pb_migrations</code>, and matches Go's
+<code>^.*(\.js|\.ts)$</code> against files only — directories are skipped, and a
+missing directory is accepted. Empty directories and non-JavaScript files
+(including Ferrobase's own <code>.rs</code> stubs) are fine, because PocketBase
+ignores them too. The error lists the offending files and points at
+<code>ferrobase migrate create</code>.</p>
 <p>This is a product decision, not a gap: there is no JS&rarr;Rust migration
-runner and none is planned. A schema that exists only as JavaScript migration
-history is not adopted as-is &mdash; run PocketBase once for that step, then keep
-the schema as compiled Rust migrations.</p>
+runner and none is planned. Run PocketBase once for that step, then keep the
+schema as compiled Rust migrations.</p>
 <h2 id="history">History semantics</h2>
-<p>Bootstrap records PocketBase v0.42.3's eight built-in system migrations as
-already applied, because the schema is materialized directly. That keeps a
-Ferrobase-created <code>pb_data</code> openable by the Go binary without
-replaying <code>1640988000_init.go</code>. Existing Go histories are left
-untouched, and files under <code>pb_migrations/</code> are never marked applied.</p>
+<p><code>bootstrap</code> records PocketBase v0.42.3's eight built-in system
+migrations as already applied, because the schema is materialized directly
+instead of being produced by those Go functions. Keeping the rows is what lets a
+Ferrobase-created <code>pb_data</code> be opened by the Go binary without
+replaying <code>1640988000_init.go</code> and failing on
+<code>table '_params' already exists</code>. The names are the two
+<code>1640988000_*.go</code> files, the four
+<code>171723355x_v0.23_migrate*.go</code> rewrites,
+<code>1763020353_update_default_auth_alert_templates.go</code> and
+<code>1778828400_normalize_indexes.go</code>.</p>
+<p>Seeding is conservative. An empty history gets all eight rows with strictly
+increasing microsecond timestamps. A history made only of Ferrobase
+<code>.rs</code> rows keeps those rows and gains any missing built-in. A history
+containing a single <code>.go</code> row is treated as PocketBase-owned and left
+byte-for-byte untouched, so opening a Go directory with Ferrobase stays
+read-only. Files under <code>pb_migrations/</code> are never inspected, and a
+user migration file on disk is never marked applied.
+<code>migrate history</code> also formats older second/millisecond rows.</p>
+<h2 id="limits">Unsupported PocketBase migration surface</h2>
+<ul>
+  <li><strong>Other commands:</strong> <code>migrate collections</code> and <code>migrate history-sync</code> are not implemented; any unknown action prints <code>unsupported command: &quot;&lt;cmd&gt;&quot;</code> and exits 1.</li>
+  <li><strong>Automigrate:</strong> <code>--automigrate</code> is accepted but ignored; no migration file is ever generated from a collection change.</li>
+  <li><strong>App-level callbacks:</strong> no <code>core.App</code>, collection API or settings save inside a migration — only <code>&amp;Connection</code>. Seeding settings or a superuser needs the API/CLI or explicit SQL.</li>
+  <li><strong>Go migrations history:</strong> the eight built-in names cannot be reverted. <code>migrate down</code> shows the rows, asks for confirmation, and fails with an explanation when confirmed; an empty answer or EOF cancels with exit code 0.</li>
+  <li><strong>Runtime registry:</strong> no <code>m.Register</code> equivalent and no plugin hook; the compiled registry is the only source of truth.</li>
+</ul>

@@ -1,31 +1,72 @@
 <h1>API Health</h1>
-<p class="lede">A tiny endpoint that returns the PocketBase health envelope and
-serves as a deployment smoke test.</p>
+<p class="lede">A tiny, unauthenticated endpoint that returns PocketBase's health
+envelope and doubles as a deployment smoke test.</p>
 <h2 id="request">Request</h2>
 <pre><code>GET /api/health
-
-{
+HEAD /api/health</code></pre>
+<p>No credentials are required. A guest call answers <code>200</code> with the
+fixed envelope below, which is exactly 50 bytes with
+<code>Content-Type: application/json</code> and <code>Content-Length: 50</code>,
+byte-identical to PocketBase v0.42.3.</p>
+<pre><code>{
   &quot;message&quot;: &quot;API is healthy.&quot;,
   &quot;code&quot;: 200,
   &quot;data&quot;: {}
 }</code></pre>
-<p>The response is byte-identical to PocketBase v0.42.3 (50-byte body,
-<code>application/json</code>). It does not require authentication.</p>
+<p>The success envelope uses <code>code</code>, not <code>status</code>; the
+error envelopes further down use <code>status</code>. <code>HEAD</code> keeps
+the same status and headers, including <code>Content-Length: 50</code>, and
+sends no body.</p>
+<p>A valid superuser token leaves <code>message</code> and <code>code</code>
+untouched but fills <code>data</code> with
+<code>canBackup: true</code>, the resolved <code>realIP</code> (first
+trusted-proxy header, then <code>X-Forwarded-For</code>, then
+<code>X-Real-IP</code>, then the socket peer) and
+<code>possibleProxyHeader</code>, the first proxy header actually present.</p>
 <h2 id="cors">CORS</h2>
-<p>Requests with an <code>Origin</code> header receive
-<code>Access-Control-Allow-Origin: *</code> and <code>Vary: Origin</code>.
-<code>OPTIONS</code> answers <code>204</code> with the allowed methods and
-headers; simple requests carry the same headers as Go.</p>
+<p>With the default allowed origins, a request carrying an <code>Origin</code>
+header is answered with <code>Access-Control-Allow-Origin: *</code>, and every
+response &mdash; including one without an <code>Origin</code> &mdash; carries
+<code>Vary: Origin</code>.</p>
+<pre><code>OPTIONS /api/health
+Origin: https://example.com
+Access-Control-Request-Method: GET
+Access-Control-Request-Headers: content-type
+
+# 204, empty body
+Access-Control-Allow-Origin: https://example.com
+Access-Control-Allow-Methods: GET,HEAD,PUT,PATCH,POST,DELETE
+Access-Control-Allow-Headers: content-type
+Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers</code></pre>
+<p>Preflight ends in the middleware with a bare <code>204</code> and no
+<code>Allow</code> header; credentials, exposed headers and
+<code>Max-Age</code> are not advertised. Wildcard origins such as
+<code>https://*.example.com</code> echo the request origin instead of
+<code>*</code>, and an origin that matches nothing gets no
+<code>Access-Control-Allow-Origin</code> header at all.</p>
 <h2 id="security">Security headers</h2>
 <div class="table-wrap"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody><tr><td><code>X-XSS-Protection</code></td><td><code>1; mode=block</code></td></tr><tr><td><code>X-Content-Type-Options</code></td><td><code>nosniff</code></td></tr><tr><td><code>X-Frame-Options</code></td><td><code>SAMEORIGIN</code></td></tr><tr><td><code>Cross-Origin-Opener-Policy</code></td><td><code>same-origin</code></td></tr></tbody></table></div>
+<p>The set matches the upstream golden for this endpoint; there is no
+<code>Strict-Transport-Security</code> or <code>Referrer-Policy</code> in it.
+<code>X-Frame-Options</code> is dropped for successfully served
+<code>/api/files/...</code> downloads, which carry
+<code>Cache-Control</code>, <code>Content-Security-Policy</code> and
+<code>Last-Modified</code> instead.</p>
 <h2 id="errors">Errors and 404s</h2>
+<p>Unknown routes answer with a JSON envelope, and the message depends on the
+method: <code>GET</code>/<code>HEAD</code> fall through to the static-file
+catch-all, while everything else gets the generic resource envelope.</p>
 <pre><code>GET /api/nope
+
+{ &quot;status&quot;: 404, &quot;message&quot;: &quot;File not found.&quot;, &quot;data&quot;: {} }</code></pre>
+<pre><code>POST /api/health
 
 {
   &quot;status&quot;: 404,
-  &quot;message&quot;: &quot;File not found.&quot;,
+  &quot;message&quot;: &quot;The requested resource wasn't found.&quot;,
   &quot;data&quot;: {}
 }</code></pre>
-<p>Unknown routes return the resource envelope, not an empty body. Wrong methods
-on known routes also map to the same 404 envelope (PocketBase behavior) rather
-than a 405 with an <code>Allow</code> header.</p>
+<p>There is no <code>405</code> and no <code>Allow</code> header. Failures are
+written to the request log like any other error, and successful
+<code>/api/health</code> calls are logged too, although successful
+<code>/api/logs*</code> calls are not.</p>

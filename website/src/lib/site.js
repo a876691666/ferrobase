@@ -17,6 +17,7 @@ export const guideItems = [
 ];
 
 export const productionItem = ['going-to-production', 'Going to production'];
+export const faqItem = ['faq', 'FAQ'];
 
 export const apiItems = [
   ['api-records', 'API Records'],

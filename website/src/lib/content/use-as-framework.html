@@ -26,19 +26,119 @@ impl Plugin for AuditLog {
 let mut app = App::new(config);
 app.use_plugin(AuditLog);
 app.bootstrap().await?;</code></pre>
-<p><code>register</code> runs before the bootstrap hook, so a plugin can bind
-handlers, inspect the configuration and prepare state. Plugins live in your own
-crate and are linked into the <code>ferrobase</code> binary at build time.</p>
+<p>Plugins are ordinary Rust crates linked into the binary.
+<code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code>; during
+<code>bootstrap</code>, after collections and settings are loaded, each
+<code>register</code> runs, and then the <code>on_bootstrap</code> hook
+fires. <code>register</code> receives <code>&amp;mut App</code>, so it can bind
+handlers, read configuration and prepare state. Because the method takes
+<code>&amp;self</code> and handlers are <code>Fn</code>, mutable plugin state
+needs interior mutability (<code>Arc&lt;Mutex&lt;T&gt;&gt;</code>,
+atomics, channels).</p>
+<h2 id="hook-abi">Hook ABI</h2>
+<p>A hook is a typed handler list. The handler signature is
+<code>Fn(&amp;mut E) -&gt; ferrobase_core::Result&lt;()&gt;</code>; the event type
+<code>E</code> is the payload, and returning an error aborts the chain. Handlers
+bind with <code>bind</code> or <code>bind_tagged(tag, priority, func)</code>, and
+run through <code>trigger</code> or <code>trigger_tagged</code>. The same types
+work for your events:</p>
+<pre><code>use ferrobase_core::Hook;
+
+struct MyEvent { value: i32 }
+
+let mut hook: Hook&lt;MyEvent&gt; = Hook::new();
+hook.bind_tagged(&quot;tenant-a&quot;, -10, |event| { event.value += 1; Ok(()) });
+
+let mut event = MyEvent { value: 0 };
+hook.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
+<p>Lower priorities run first; equal ones keep registration order. A tag
+limits a handler to matching triggers (plus untagged handlers), which is the
+typed equivalent of PocketBase's collection-scoped hooks. The first error stops
+the chain, matching the ordering semantics of PocketBase's <code>e.Next()</code>
+while making the chain explicit.</p>
+<p><code>ferrobase-plugin-api</code> owns the stable boundary:
+<code>ABI_VERSION</code> is <code>1</code> and is bumped only for breaking
+changes to the expression type or hook payloads. Its non-exhaustive
+<code>HookKind</code> enum declares <code>Bootstrap</code>,
+<code>Terminate</code>, <code>RecordCreate</code>, <code>RecordUpdate</code>,
+<code>RecordDelete</code> and <code>RecordsListQuery</code>. Only the first two
+are wired into <code>AppHooks</code> today; the record and query variants document
+the intended surface and do not fire yet.</p>
 <h2 id="mapping">PocketBase concepts mapped to Rust</h2>
-<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods)</td><td>Grouped <code>App</code> methods: config, db, collections, storage, cron, mailer, realtime</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> trait</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods, 88 hooks)</td><td>Grouped <code>App</code> accessors and a small typed hook set</td></tr><tr><td><code>e.Next()</code> handler chain</td><td>Ordered handlers, priority ascending, first error stops</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> trait</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
 <h2 id="app-api">App API at a glance</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Bind and trigger typed hooks</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td><code>&amp;BackupManager</code></td><td>Create, list and restore archives</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Bind and trigger typed hooks</td></tr></tbody></table></div>
+<p>The API is capability-grouped, not a transcription of Go's 199-method
+interface. Collections and settings are replaced atomically on reload, so a
+handler can hold an <code>Arc</code> without locking the request path.
+<code>db()</code> panics before bootstrap; use <code>try_db()</code> earlier.</p>
 <h2 id="limits">Extension limits</h2>
 <ul>
-  <li>No JavaScript evaluation anywhere in the server.</li>
-  <li>No dynamic/native plugin loading; the boundary is prepared for a future WASM or out-of-process host, not enabled.</li>
-  <li>Plugins cannot add HTTP routes yet; API routes are fixed to the PocketBase contract.</li>
-  <li>Record/query hook kinds are declared in <code>ferrobase-plugin-api</code>; the app currently exposes bootstrap and terminate handlers.</li>
+  <li>No JavaScript evaluation anywhere in the server; <code>pb_hooks</code> and
+      <code>pb_migrations/*.js</code> are rejected, not interpreted.</li>
+  <li>No dynamic, native or WASM plugin loading. The boundary is prepared for a
+      future out-of-process host, not enabled.</li>
+  <li>Plugins cannot add HTTP routes yet; API routes are fixed to the
+      PocketBase contract.</li>
+  <li>Only the bootstrap and terminate hooks are wired. Record, query, mail,
+      backup and realtime hook kinds are not exposed.</li>
+  <li>Migrations are compile-time functions. <code>migrate create</code> writes a
+      stub, but it stays inert until registered in the CLI and rebuilt;
+      <code>migrate down</code> can only revert migrations the binary knows.</li>
+  <li>No plugin isolation or unload step; a panicking plugin aborts the process
+      (the release profile uses <code>panic = "abort"</code>).</li>
 </ul>
+<h2 id="build">Build and compile</h2>
+<p>Keep the extension in its own crate and depend on the core:</p>
+<pre><code>[package]
+name = &quot;ferrobase-ext&quot;
+version = &quot;0.1.0&quot;
+edition = &quot;2024&quot;
+
+[dependencies]
+ferrobase-core = { path = &quot;../ferrobase/crates/ferrobase-core&quot; }
+tracing = &quot;0.1&quot;</code></pre>
+<p>To ship it inside the standard CLI, add the crate as a dependency of
+<code>ferrobase-cli</code> and register it in the <code>serve</code> path,
+immediately after <code>App::new</code> and before <code>bootstrap</code>:</p>
+<pre><code>let mut app = App::new(config);
+app.use_plugin(ferrobase_ext::AuditLog);
+app.bootstrap().await?;</code></pre>
+<pre><code>cargo build --release -p ferrobase-cli
+./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data</code></pre>
+<p>Alternatively build your own binary on <code>ferrobase-core</code> and
+<code>ferrobase-api</code>:</p>
+<pre><code>use std::sync::Arc;
+use ferrobase_api::router;
+use ferrobase_core::{App, Config, Result};
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;()&gt; {
+    let config = Config::new(&quot;pb_data&quot;, &quot;127.0.0.1:8090&quot;.parse().unwrap(), false);
+    let mut app = App::new(config);
+    app.use_plugin(ferrobase_ext::AuditLog);
+    app.bootstrap().await?;
+    app.start_cron()?;
+
+    let listener = tokio::net::TcpListener::bind(&quot;127.0.0.1:8090&quot;).await?;
+    axum::serve(listener, router(Arc::new(app))).await?;
+    Ok(())
+}</code></pre>
+<p>The CLI path also handles the installer superuser, TLS and domain defaults,
+graceful shutdown and request-log flushing; prefer it for production.</p>
+<p>Register a Rust migration in <code>crates/ferrobase-cli/src/migrations.rs</code>:</p>
+<pre><code>runner.register(ferrobase_db::Migration {
+    file: &quot;1796034486_add_widgets.rs&quot;,
+    up: |conn| {
+        conn.execute_batch(&quot;CREATE TABLE widgets (id TEXT PRIMARY KEY)&quot;)?;
+        Ok(())
+    },
+    down: |conn| {
+        conn.execute_batch(&quot;DROP TABLE widgets&quot;)?;
+        Ok(())
+    },
+});</code></pre>
+<p>Then apply it with <code>ferrobase migrate up --dir pb_data</code> before
+starting the new binary, and keep the previous binary for rollback.</p>
 <p>Continue with the <a href="/ferrobase/docs/rust-overview/">Rust extension guide</a>
-for code-level details.</p>
+for details.</p>

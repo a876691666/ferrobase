@@ -1,32 +1,193 @@
 <h1>API Settings</h1>
-<p class="lede">Settings live as one JSON row in <code>_params</code>. The API
-merges partial patches and redacts secrets on read.</p>
-<h2 id="read">Read settings</h2>
+<p class="lede">Application settings are one JSON row in <code>_params</code>,
+exposed to superusers as <code>/api/settings</code>. Reads are redacted, updates
+are partial merges, and validation runs on the merged result.</p>
+<h2 id="read">List settings</h2>
 <pre><code>GET /api/settings
-Authorization: &lt;superuser token&gt;</code></pre>
-<p>The response contains the nine top-level sections: <code>meta</code>,
-<code>smtp</code>, <code>s3</code>, <code>backups</code>,
-<code>rateLimits</code>, <code>trustedProxy</code>, <code>batch</code>,
-<code>logs</code> and <code>superuserIPs</code>. Secrets are returned as empty
-strings (redacted), matching PocketBase.</p>
-<h2 id="patch">Patch settings</h2>
+Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...</code></pre>
+<p>Only a superuser may read the settings; a guest gets
+<code>401 The request requires valid record authorization token.</code> and an
+authenticated non-superuser record gets
+<code>403 The authorized record is not allowed to perform this action.</code> A
+superuser whose IP is outside <code>superuserIPs</code> is rejected before the
+handler runs. The response is the whole object &mdash; there is no field
+projection &mdash; with nine top-level keys:</p>
+<pre><code>{
+  &quot;superuserIPs&quot;: [],
+  &quot;smtp&quot;: { &quot;enabled&quot;: false, &quot;port&quot;: 587, &quot;host&quot;: &quot;smtp.example.com&quot;,
+            &quot;username&quot;: &quot;&quot;, &quot;authMethod&quot;: &quot;&quot;, &quot;tls&quot;: false, &quot;localName&quot;: &quot;&quot; },
+  &quot;backups&quot;: { &quot;cron&quot;: &quot;&quot;, &quot;cronMaxKeep&quot;: 3, &quot;s3&quot;: { ... } },
+  &quot;s3&quot;: { &quot;enabled&quot;: false, &quot;bucket&quot;: &quot;&quot;, &quot;region&quot;: &quot;&quot;, &quot;endpoint&quot;: &quot;&quot;,
+          &quot;accessKey&quot;: &quot;&quot;, &quot;forcePathStyle&quot;: false },
+  &quot;meta&quot;: { &quot;appName&quot;: &quot;Acme&quot;, &quot;appURL&quot;: &quot;http://localhost:8090&quot;,
+            &quot;senderName&quot;: &quot;Support&quot;, &quot;senderAddress&quot;: &quot;support@example.com&quot;,
+            &quot;hideControls&quot;: false, &quot;accentColor&quot;: &quot;#1055c9&quot; },
+  &quot;rateLimits&quot;: { &quot;enabled&quot;: false, &quot;rules&quot;: [ ... ], &quot;excludedIPs&quot;: [] },
+  &quot;trustedProxy&quot;: { &quot;headers&quot;: [], &quot;useLeftmostIP&quot;: false },
+  &quot;batch&quot;: { &quot;enabled&quot;: false, &quot;maxRequests&quot;: 50, &quot;timeout&quot;: 3, &quot;maxBodySize&quot;: 0 },
+  &quot;logs&quot;: { &quot;maxDataSize&quot;: 0, &quot;maxDays&quot;: 5, &quot;minLevel&quot;: 0,
+            &quot;logIP&quot;: true, &quot;logAuthId&quot;: false }
+}</code></pre>
+<p>The defaults above are what a fresh data directory writes. Three secrets are
+removed from the response rather than masked: <code>smtp.password</code>,
+<code>s3.secret</code> and <code>backups.s3.secret</code>. Their keys are simply
+absent, so neither <code>password</code> nor <code>secret</code> shows up, and a
+client cannot tell a configured secret from an unset one &mdash; which means a
+read-modify-write cycle must never send those keys back as empty strings.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Auth token lifetimes are <em>not</em> settings keys in this version. <code>authToken</code>, <code>verificationToken</code>, <code>passwordResetToken</code>, <code>emailChangeToken</code> and <code>fileToken</code> live on each auth collection and are edited through <code>/api/collections</code>. They were only folded into <code>meta</code> in a later PocketBase release, so a settings payload copied from a newer instance will have its <code>meta.authToken</code> ignored.</p></div></div>
+<h2 id="keys">Settings keys</h2>
+<h3 id="key-meta">meta</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>appName</code> <em>required</em></td><td>String</td><td>Application name, 1&ndash;255 characters. Used in mail templates and the dashboard title.</td></tr><tr><td><code>appURL</code> <em>required</em></td><td>String</td><td>Absolute public URL of the app. Mail links and OAuth2 redirects are built from it.</td></tr><tr><td><code>senderName</code> <em>required</em></td><td>String</td><td>Default sender display name for transactional mail.</td></tr><tr><td><code>senderAddress</code> <em>required</em></td><td>String</td><td>Default sender address. Must parse as an email address.</td></tr><tr><td><code>hideControls</code></td><td>Bool</td><td>Hides the collection create/update controls in the dashboard, so a production schema cannot be edited by accident.</td></tr><tr><td><code>accentColor</code></td><td>String</td><td>UI accent colour: exactly seven characters of hex, e.g. <code>#1055c9</code>.</td></tr></tbody></table></div>
+<h3 id="key-logs">logs</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>maxDays</code></td><td>Number</td><td>Retention in days. <code>0</code> keeps no log rows at all.</td></tr><tr><td><code>maxDataSize</code></td><td>Number</td><td>Maximum serialized size of a request log's <code>data</code> field. <code>0</code> uses the built-in default of about 16&nbsp;KB.</td></tr><tr><td><code>minLevel</code></td><td>Number</td><td>Lowest persisted level: <code>-4</code> debug, <code>0</code> info, <code>4</code> warning, <code>8</code> error.</td></tr><tr><td><code>logIP</code></td><td>Bool</td><td>Store the client IP on request logs.</td></tr><tr><td><code>logAuthId</code></td><td>Bool</td><td>Store the authenticated record id on request logs. Off by default, which keeps logs less identifying.</td></tr></tbody></table></div>
+<h3 id="key-smtp">smtp</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>Bool</td><td>Use the SMTP relay for outbound mail. When off, the local <code>sendmail</code> transport is used instead.</td></tr><tr><td><code>host</code></td><td>String</td><td>Relay host. Required when enabled; must be an IP address or a DNS name.</td></tr><tr><td><code>port</code></td><td>Number</td><td>Relay port, 587 by default. Required when enabled, and must be non-negative.</td></tr><tr><td><code>username</code>, <code>password</code></td><td>String</td><td>AUTH credentials. The password is redacted on read.</td></tr><tr><td><code>authMethod</code></td><td>String</td><td><code>PLAIN</code> (the default when empty) or <code>LOGIN</code>, which some providers such as Microsoft require.</td></tr><tr><td><code>tls</code></td><td>Bool</td><td>Force implicit TLS. When false, <code>STARTTLS</code> is offered and the relay decides.</td></tr><tr><td><code>localName</code></td><td>String</td><td>Domain or IP used for the EHLO/HELO greeting. Providers such as Gmail's relay reject <code>localhost</code>, so set a real domain.</td></tr></tbody></table></div>
+<h3 id="key-s3">s3</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>Bool</td><td>Store record files in S3 instead of the local data directory.</td></tr><tr><td><code>bucket</code>, <code>region</code>, <code>accessKey</code>, <code>secret</code></td><td>String</td><td>Connection details. All required when enabled; <code>secret</code> is redacted on read.</td></tr><tr><td><code>endpoint</code></td><td>String</td><td>Custom endpoint for S3-compatible providers. Empty means AWS; a non-empty value must be a URL even while disabled.</td></tr><tr><td><code>forcePathStyle</code></td><td>Bool</td><td>Use <code>https://host/bucket/key</code> instead of <code>https://bucket.host/key</code>, as most non-AWS providers need.</td></tr></tbody></table></div>
+<p><code>backups.s3</code> is the same object with the same rules, applied to the
+backup destination instead of record files. It is validated independently:
+enabling one does not enable or validate the other.</p>
+<h3 id="key-backups">backups</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>cron</code></td><td>String</td><td>Five-field cron expression (or a macro) for automatic backups. An empty string disables them.</td></tr><tr><td><code>cronMaxKeep</code></td><td>Number</td><td>How many cron-generated backups to keep before the oldest are removed. Defaults to 3 and must be at least 1.</td></tr><tr><td><code>s3</code></td><td>Object</td><td>Optional backup destination; the local data directory is used when it is disabled.</td></tr></tbody></table></div>
+<h3 id="key-batch">batch</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>Bool</td><td>Expose <code>POST /api/batch</code>. Disabled by default.</td></tr><tr><td><code>maxRequests</code></td><td>Number</td><td>Maximum sub-requests per batch. Required when enabled, defaults to 50.</td></tr><tr><td><code>timeout</code></td><td>Number</td><td>Seconds before the batch transaction is cancelled. Required when enabled, defaults to 3.</td></tr><tr><td><code>maxBodySize</code></td><td>Number</td><td>Maximum batch body in bytes. <code>0</code> falls back to roughly 128&nbsp;MB.</td></tr></tbody></table></div>
+<h3 id="key-rate-limits">rateLimits</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>Bool</td><td>Enable the built-in limiter. Off by default.</td></tr><tr><td><code>rules</code></td><td>Array</td><td>Rules evaluated in order. At least one is required when enabled.</td></tr><tr><td><code>rules[].label</code></td><td>String</td><td>A tag (<code>*:auth</code>, <code>*:create</code>) or a path / path prefix (<code>/api/</code>).</td></tr><tr><td><code>rules[].audience</code></td><td>String</td><td><code>&quot;&quot;</code> for everyone, <code>@guest</code> for unauthenticated traffic, <code>@auth</code> for authenticated records.</td></tr><tr><td><code>rules[].duration</code></td><td>Number</td><td>Fixed window length in seconds. Must be at least 1.</td></tr><tr><td><code>rules[].maxRequests</code></td><td>Number</td><td>Requests allowed per window per client IP. Must be at least 1.</td></tr><tr><td><code>excludedIPs</code></td><td>Array&lt;String&gt;</td><td>IPs or CIDR subnets that skip limiting entirely, e.g. a load balancer.</td></tr></tbody></table></div>
+<p>The default rule set covers auth attempts, record creation, the batch endpoint
+and a general <code>/api/</code> budget. Two rules conflict when one's
+<code>label@@audience</code> key is a prefix of another's, so
+<code>/api/</code> cannot coexist with <code>/api/collections/</code> for the same
+audience &mdash; the conflict is reported as a validation error rather than being
+silently resolved.</p>
+<h3 id="key-trusted-proxy">trustedProxy</h3>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>headers</code></td><td>Array&lt;String&gt;</td><td>Explicit headers trusted for the client IP, e.g. <code>X-Forwarded-For</code> or <code>X-Real-IP</code>. Empty means no header is trusted.</td></tr><tr><td><code>useLeftmostIP</code></td><td>Bool</td><td>Take the left-most address from the trusted header chain instead of the right-most. Only trustworthy when every proxy appends to the header rather than forwarding a client-supplied value.</td></tr></tbody></table></div>
+<p>An IP taken from an untrusted header would let a client spoof its address, so
+rate limiting, logs and <code>superuserIPs</code> all fall back to the socket
+address until a header is listed here. Behind a proxy, populate this first; every
+other IP-dependent setting depends on it.</p>
+<h3 id="key-superuser-ips">superuserIPs</h3>
+<p>An allowlist of IPs and CIDR subnets for superuser authentication. An empty
+array allows every address; a non-empty list rejects superuser requests from
+anywhere else with <code>403</code> and the detail
+<code>superuser IP is not whitelisted</code>. Each entry must be a bare IP or
+<code>address/bits</code>, and an empty entry is rejected at its index rather
+than skipped.</p>
+<h2 id="patch">Update settings</h2>
 <pre><code>curl -s -X PATCH http://127.0.0.1:8090/api/settings \
   -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
   -H &#x27;Content-Type: application/json&#x27; \
-  -d &#x27;{&quot;meta&quot;:{&quot;appName&quot;:&quot;My Box&quot;}}&#x27; </code></pre>
-<p>Only the supplied keys are merged. Invalid values answer a
-<code>400 validation_*</code> envelope. Changes that affect runtime behavior
-(rate limits, backups cron, S3) take effect on the next request; the settings
-snapshot is replaced atomically.</p>
+  -d &#x27;{&quot;meta&quot;:{&quot;appName&quot;:&quot;My Box&quot;},&quot;batch&quot;:{&quot;enabled&quot;:true}}&#x27;</code></pre>
+<p>The body is merged into the current settings and the merged object is then
+validated and saved; the response is the full redacted settings, not just the
+patched keys. Merge rules:</p>
+<div class="table-wrap"><table><thead><tr><th>Patch value</th><th>Result</th></tr></thead><tbody><tr><td>Missing key</td><td>Left untouched.</td></tr><tr><td>Unknown key</td><td>Ignored, not rejected.</td></tr><tr><td>Object</td><td>Merged recursively, so <code>{&quot;meta&quot;:{&quot;appName&quot;:...}}</code> keeps the other meta keys.</td></tr><tr><td><code>null</code></td><td>Resets the target to its Go zero value: objects to all-empty, arrays to <code>[]</code>, strings to <code>&quot;&quot;</code>, numbers to <code>0</code>, bools to <code>false</code>.</td></tr><tr><td>Array</td><td>Replaces the array element-wise; a <code>null</code> element zeroes that index.</td></tr><tr><td>Scalar</td><td>Replaces the old value.</td></tr></tbody></table></div>
+<p>Sending <code>{&quot;meta&quot;:null}</code> therefore wipes the whole meta
+block, and the save then fails validation on the required fields &mdash; a useful
+way to see the full rule surface. Because validation runs after the merge, a
+partial patch can fail because of a value that was already stored, and no partial
+write happens: either the whole merged object is valid and persisted, or nothing
+changes.</p>
+<p>A body must be JSON. An empty body (any content type, including
+<code>text/plain</code>) is a successful no-op returning the current settings,
+while a non-empty body with a non-JSON content type fails the binder. The stored
+row is replaced atomically in <code>_params</code>.</p>
+<h2 id="validation">Validation</h2>
+<p>Validation uses <code>ozzo-validation</code> semantics, so a blank string
+passes value rules and only trips <code>required</code>, zero numbers skip
+<code>min</code>/<code>max</code>, and every invalid field is reported at once.
+Errors nest like the object:</p>
+<pre><code>{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;An error occurred while saving the new settings.&quot;,
+  &quot;data&quot;: {
+    &quot;backups&quot;: {
+      &quot;cron&quot;: {
+        &quot;code&quot;: &quot;validation_invalid_cron&quot;,
+        &quot;message&quot;: &quot;Invalid cron expression - must be a valid macro or to have exactly 5 space separated segments.&quot;
+      }
+    }
+  }
+}</code></pre>
+<p>Array entries are keyed by their index, so a bad second rate limit rule is
+reported at <code>data.rateLimits.rules.1.label</code>. A rule that carries a
+threshold or a length also gets a <code>params</code> object next to
+<code>code</code> and <code>message</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Code</th><th>Trigger</th></tr></thead><tbody><tr><td><code>validation_required</code></td><td>A required field is empty, or an array entry is empty.</td></tr><tr><td><code>validation_is_url</code></td><td><code>meta.appURL</code> or an S3 <code>endpoint</code> is not a URL.</td></tr><tr><td><code>validation_is_email</code></td><td><code>meta.senderAddress</code> is not an address.</td></tr><tr><td><code>validation_is_host</code></td><td><code>smtp.host</code> or <code>smtp.localName</code> is neither an IP nor a DNS name.</td></tr><tr><td><code>validation_is_hex_color</code></td><td><code>meta.accentColor</code> is not a hex colour.</td></tr><tr><td><code>validation_invlaid_ip_or_subnet</code></td><td>An entry of <code>superuserIPs</code> or <code>rateLimits.excludedIPs</code> is not an IP or CIDR. The misspelling is PocketBase's and part of the contract.</td></tr><tr><td><code>validation_in_invalid</code></td><td><code>smtp.authMethod</code> or a rule <code>audience</code> is outside its allowed set.</td></tr><tr><td><code>validation_match_invalid</code></td><td>A rate limit <code>label</code> has an invalid format.</td></tr><tr><td><code>validation_min_greater_equal_than_required</code></td><td><code>cronMaxKeep</code> &lt; 1, a rule <code>duration</code>/<code>maxRequests</code> &lt; 1, a negative SMTP port.</td></tr><tr><td><code>validation_max_less_equal_than_required</code></td><td>A logs integer exceeds the safe JSON integer range.</td></tr><tr><td><code>validation_length_out_of_range</code></td><td><code>meta.appName</code>/<code>senderName</code> outside 1&ndash;255, or <code>accentColor</code> not exactly 7 characters.</td></tr><tr><td><code>validation_invalid_cron</code></td><td><code>backups.cron</code> does not parse as five fields or a known macro.</td></tr><tr><td><code>validation_conflicting_rate_limit_rule</code></td><td>Two rules share or prefix each other's label and audience.</td></tr></tbody></table></div>
+<p>Bounds are deliberately loose where the storage is loose: <code>smtp.port</code>
+is an integer with only a minimum, so <code>70000</code> stores successfully and
+fails later at connect time.</p>
 <h2 id="tests">Integration tests</h2>
-<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody><tr><td><code>POST /api/settings/test/email</code></td><td>Send a test email through the configured SMTP</td></tr><tr><td><code>POST /api/settings/test/s3</code></td><td>Probe the S3 bucket (signed PUT/LIST/DELETE)</td></tr><tr><td><code>POST /api/settings/apple/generate-client-secret</code></td><td>Build the Apple OAuth2 client secret</td></tr></tbody></table></div>
-<p>SMTP failures return PocketBase's messages, including
-<code>unencrypted connection.</code> for a non-localhost relay without
-STARTTLS. S3 probe errors carry the failing object key.</p>
+<p>Three endpoints exercise the stored configuration. All require a superuser; the
+two probes answer <code>204</code>, the Apple endpoint <code>200</code> with the
+secret in the body.</p>
+<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Body</th><th>Purpose</th></tr></thead><tbody><tr><td><code>POST /api/settings/test/email</code></td><td><code>email</code>, <code>template</code>, optional <code>collection</code></td><td>Render and send one template through the configured SMTP relay.</td></tr><tr><td><code>POST /api/settings/test/s3</code></td><td><code>filesystem</code>: <code>storage</code> or <code>backups</code></td><td>Probe the bucket with a signed upload and a prefix delete.</td></tr><tr><td><code>POST /api/settings/apple/generate-client-secret</code></td><td><code>clientId</code>, <code>teamId</code>, <code>keyId</code>, <code>privateKey</code>, <code>duration</code></td><td>Sign an Apple OAuth2 client secret and return it as <code>{&quot;secret&quot;:&quot;...&quot;}</code>.</td></tr></tbody></table></div>
+<p><strong>Test email.</strong> <code>template</code> is one of
+<code>verification</code>, <code>password-reset</code>, <code>email-change</code>,
+<code>otp</code> or <code>login-alert</code>. <code>collection</code> defaults to
+<code>_superusers</code> and must name an auth collection, otherwise the response
+is <code>400 Failed to send the test email.</code> with
+<code>data.collection.code</code> set to
+<code>validation_invalid_auth_collection</code>. The rendered mail embeds a real
+action token, so clicking it in a test message works. A delivery failure keeps the
+same status and appends the transport error after <code>Raw error:</code> on a new
+line &mdash; for example <code>unencrypted connection.</code> when the relay
+refuses to authenticate over plaintext and is not a localhost host.</p>
+<p><strong>Test S3.</strong> <code>filesystem</code> selects
+<code>settings.s3</code> or <code>settings.backups.s3</code>; a missing value is
+<code>validation_required</code>, an unknown one <code>validation_in</code>, and a
+disabled config answers <code>Failed to test the S3 filesystem.</code> with the raw
+error <code>S3 storage filesystem is not enabled</code>. The probe signs a
+<code>PUT</code> of <code>pb_settings_test_&lt;random&gt;/test.txt</code> and then
+deletes the whole prefix, which exercises write and list/delete permission in one
+call. Upload failures surface the object key, e.g.
+<code>failed to upload a test file: [key: ...]</code>.</p>
+<p><strong>Apple secret.</strong> <code>duration</code> is in seconds, must be at
+least 1 and at most <code>15777000</code> (about six months); exceeding it is a
+<code>validation_max_less_equal_than_required</code> error on
+<code>data.duration</code>. Every field is required, and a private key that cannot
+be parsed answers <code>Failed to generate client secret.</code> plus the raw
+error rather than a partial success.</p>
 <h2 id="encryption">Settings encryption</h2>
-<p>When <code>--encryptionEnv NAME</code> is set and <code>NAME</code> holds a
-16, 24 or 32 character key, the settings row is stored as Go-compatible
-AES-GCM (<code>base64(nonce || ciphertext || tag)</code>). Plain JSON is tried
-first on load, so enabling encryption on an existing data directory keeps
-working. Settings written by PocketBase with any of the three key sizes decrypt
-in Ferrobase, and vice versa.</p>
+<p>Starting the server with <code>--encryptionEnv NAME</code> makes settings
+storage read the AES key from environment variable <code>NAME</code>. The key
+length selects the algorithm, exactly like Go's <code>aes.NewCipher</code>:
+16 bytes for AES-128-GCM, 24 for AES-192, 32 for AES-256.</p>
+<p>With a key present, the <code>_params</code> value is stored as
+<code>base64(nonce || ciphertext || tag)</code> using standard padded base64.
+The value is re-read from the environment on every load and save, so rotating the
+key means restarting with a new variable &mdash; and rotating it without
+re-encrypting the row makes the settings unreadable.</p>
+<p>Loading always tries plain JSON first. Enabling encryption on an existing data
+directory therefore keeps working: the old plaintext row is read normally and the
+next save rewrites it encrypted. Settings written by PocketBase decrypt here and
+vice versa, for all three key sizes. If a row is encrypted but the variable is
+unset or empty, loading fails with
+<code>invalid settings db data or missing encryption key &quot;NAME&quot;</code>
+(the quoted name is empty when the flag was never passed); a wrong key fails
+authentication of the GCM tag.</p>
+<h2 id="javascript">JavaScript SDK</h2>
+<pre><code>import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+await pb.collection(&#x27;_superusers&#x27;).authWithPassword(&#x27;admin@example.com&#x27;, &#x27;1234567890&#x27;);
+
+const settings = await pb.settings.getAll();
+
+// update() is the PATCH merge: only the keys you pass change.
+await pb.settings.update({ meta: { appName: &#x27;My Box&#x27; }, batch: { enabled: true } });
+
+await pb.settings.testEmail(&#x27;test@example.com&#x27;, &#x27;verification&#x27;);
+await pb.settings.testS3(&#x27;backups&#x27;);
+const { secret } = await pb.settings.generateAppleClientSecret(
+  clientId, teamId, keyId, privateKey, 3600,
+);</code></pre>
+<p><code>getAll()</code> returns the redacted object, so feeding it straight back
+into <code>update()</code> would send <code>&quot;&quot;</code> for the absent
+secret keys and clear them. Treat <code>update()</code> as a patch of the keys you
+actually changed, and omit the secrets unless you are setting them.</p>
+<h2 id="errors">Errors</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td>200</td><td><em>settings object</em></td><td>Read, or patch applied.</td></tr><tr><td>400</td><td><code>An error occurred while loading the submitted data.</code></td><td>The body could not be bound: non-JSON content type, an array or scalar, or malformed JSON.</td></tr><tr><td>400</td><td><code>An error occurred while saving the new settings.</code></td><td>The merged object failed validation; <code>data</code> holds the nested field errors.</td></tr><tr><td>400</td><td><code>Failed to send the test email.</code> / <code>Failed to test the S3 filesystem.</code></td><td>Test endpoint validation or transport failure, with the raw error appended.</td></tr><tr><td>401</td><td><code>The request requires valid record authorization token.</code></td><td>No valid superuser token.</td></tr><tr><td>403</td><td><code>The authorized record is not allowed to perform this action.</code></td><td>A valid record that is not a superuser.</td></tr><tr><td>403</td><td><code>You are not allowed to perform this request.</code></td><td>A superuser request from an address outside <code>superuserIPs</code>; the log detail is <code>superuser IP is not whitelisted</code>.</td></tr><tr><td>404</td><td><code>The requested resource wasn't found.</code></td><td>Any method other than <code>GET</code>, <code>PATCH</code> or <code>OPTIONS</code> on <code>/api/settings</code>.</td></tr><tr><td>500</td><td><code>Something went wrong while processing your request.</code></td><td>A JSON <code>null</code> body, which makes the underlying save fail on a nil settings value.</td></tr></tbody></table></div>
+<p>Every response is the standard envelope
+<code>{&quot;status&quot;:...,&quot;message&quot;:...,&quot;data&quot;:{...}}</code>,
+so a client can branch on <code>status</code> and read field errors from
+<code>data</code> without parsing the message text.</p>

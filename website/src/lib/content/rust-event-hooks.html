@@ -1,44 +1,144 @@
 <h1>Rust Event hooks</h1>
-<p class="lede">Hooks are typed, ordered and explicit: handlers run in priority
-order and the first error stops the chain.</p>
-<h2 id="bind">Bind and trigger</h2>
-<pre><code>// Runs for every trigger, in registration order.
-app.hooks_mut().on_bootstrap.bind(|event| {
-    tracing::info!(at = %event.at, &quot;bootstrap finished&quot;);
-    Ok(())
-});
+<p class="lede">Hooks are typed and ordered: handlers run by ascending priority,
+the first error stops the chain, and nothing hides behind a JavaScript-style
+<code>e.Next()</code>.</p>
+<h2 id="bind">Bind</h2>
+<p>A <code>Hook&lt;E&gt;</code> owns a list of <code>Handler&lt;E&gt;</code>
+values: an optional tag, an <code>i32</code> priority and a body typed as
+<code>Arc&lt;dyn Fn(&amp;mut E) -&gt; Result&lt;()&gt; + Send + Sync&gt;</code>.
+Two registration methods exist:</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Tag</th><th>Priority</th></tr></thead><tbody><tr><td><code>bind(func)</code></td><td><code>None</code> (runs for every trigger)</td><td><code>0</code></td></tr><tr><td><code>bind_tagged(tag, priority, func)</code></td><td><code>Some(tag)</code></td><td>the supplied value</td></tr></tbody></table></div>
+<pre><code>use ferrobase_core::{App, Plugin, Result};
 
-// trigger_tagged(tag, ..) selects this handler (plus untagged ones).
-app.hooks_mut().on_terminate.bind_tagged(&quot;audit&quot;, -10, |_event| {
-    tracing::info!(&quot;audit cleanup&quot;);
-    Ok(())
-});
+pub struct AuditPlugin;
 
-// A failing handler stops the chain; the error is returned to the caller.
-app.hooks_mut().on_bootstrap.bind(|_| {
-    Err(ferrobase_core::Error::Hook(&quot;bootstrap rejected&quot;.into()))
-});</code></pre>
-<p><code>Hook::bind</code> registers an untagged handler at priority
-<code>0</code>. <code>bind_tagged(tag, priority, handler)</code> attaches a
-scope to the handler: <code>trigger</code> runs every handler, while
-<code>trigger_tagged(tag, ..)</code> runs the untagged handlers plus only the
-matching tag. Priorities sort ascending; equal priorities keep registration
-order.</p>
+impl Plugin for AuditPlugin {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;audit&quot;
+    }
+
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        // Untagged and default priority: runs on every trigger.
+        app.hooks_mut().on_bootstrap.bind(|event| {
+            tracing::info!(at = %event.at, &quot;bootstrap observed&quot;);
+            Ok(())
+        });
+
+        // A tag is metadata: plain trigger() still runs this handler.
+        // Only trigger_tagged(&quot;audit&quot;, ..) filters on it.
+        app.hooks_mut()
+            .on_terminate
+            .bind_tagged(&quot;audit&quot;, -10, |event| {
+                tracing::info!(at = %event.at, &quot;audit shutdown&quot;);
+                Ok(())
+            });
+        Ok(())
+    }
+}</code></pre>
+<p>There is no unbind, clear or &quot;bind once&quot; method, and
+<code>Hook::len()</code> / <code>is_empty()</code> are the only inspection
+helpers. Because registration needs <code>&amp;mut App</code>, handlers are
+practically bound from <code>Plugin::register</code>; binding from inside a
+handler would need a separately owned <code>Hook</code>, which core never
+triggers. Handler bodies are shared through an <code>Arc</code>, so registration
+is cheap, but a bound <code>Hook</code> is neither <code>Clone</code> nor
+removable from <code>AppHooks</code>.</p>
+<h2 id="trigger">Trigger</h2>
+<p><code>trigger</code> copies the handler references, sorts them stably by
+priority and calls each body with the same <code>&amp;mut E</code>.
+<code>trigger_tagged</code> first drops handlers whose tag is set and differs
+from the requested tag, then sorts and calls the rest:</p>
+<pre><code>// Every handler, tagged or not, in (priority, registration) order.
+app.hooks().on_bootstrap.trigger(&amp;mut event)?;
+
+// Untagged handlers plus only the ones tagged &quot;tenant-a&quot;.
+app.hooks().on_bootstrap.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
+<p>Both take <code>&amp;self</code>, so triggering does not lock the registry
+and a handler cannot add another handler mid-chain. The event is mutated in
+place: a later handler observes every change an earlier one made.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Tags are inert during the normal lifecycle.</strong> <code>App::bootstrap</code> and <code>App::shutdown</code> call <code>trigger</code>, which ignores tags entirely. A <code>bind_tagged</code> handler on <code>on_bootstrap</code> therefore also runs at startup; the tag only filters when code explicitly calls <code>trigger_tagged</code>.</p></div></div>
+<h2 id="tags">Tag semantics</h2>
+<p>A tag is an opaque <code>String</code>. Ferrobase does not validate it,
+register it, or dispatch by collection name automatically: no hook kind is
+tagged by the core, and the record kinds are not wired at all. The intended use
+is topic- or tenant-scoped selection from code you control (a batch routine,
+a test, a future host), where the same <code>Hook</code> is triggered with a
+known tag:</p>
+<pre><code>use chrono::Utc;
+use ferrobase_core::app::BootstrapEvent;
+
+let mut event = BootstrapEvent { at: Utc::now() };
+app.hooks().on_bootstrap.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
+<p>Untagged handlers always participate, which makes them suitable for
+mandatory work, while tagged handlers stay reusable per scope.</p>
 <h2 id="apphooks">AppHooks</h2>
 <pre><code>pub struct AppHooks {
     pub on_bootstrap: Hook&lt;BootstrapEvent&gt;,
     pub on_terminate: Hook&lt;TerminateEvent&gt;,
 }</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Hook</th><th>Event</th><th>When</th></tr></thead><tbody><tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td>After schema, settings and plugins are ready</td></tr><tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td>During graceful shutdown</td></tr></tbody></table></div>
-<p><code>App::bootstrap()</code> and <code>App::shutdown()</code> call
-<code>trigger</code>, so every handler runs. Tagged selection is opt-in via
-<code>trigger_tagged</code> and is intended for collection-scoped or
-topic-scoped extensions once record hooks are exposed.</p>
-<h2 id="errors">Errors and ordering</h2>
+<div class="table-wrap"><table><thead><tr><th>Hook</th><th>Payload</th><th>Triggered by</th><th>When</th></tr></thead><tbody><tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td><code>App::bootstrap</code></td><td>After schema, settings, cron jobs and plugin registration</td></tr><tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td><code>App::shutdown</code></td><td>After the cron ticker stops, before the database handle is dropped</td></tr></tbody></table></div>
+<h2 id="payloads">Event payloads</h2>
+<pre><code>// ferrobase_core::app
+pub struct BootstrapEvent {
+    pub at: chrono::DateTime&lt;chrono::Utc&gt;,
+}
+
+pub struct TerminateEvent {
+    pub at: chrono::DateTime&lt;chrono::Utc&gt;,
+}</code></pre>
+<p>The payload is deliberately small: a UTC timestamp, derived
+<code>Debug</code> and <code>Clone</code>, no request, record or
+<code>App</code> reference. A handler therefore cannot look up a collection or
+query the database through the event. Capture what you need while registering,
+where the app is available and the schema is already loaded:</p>
+<pre><code>fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+    // Point-in-time snapshot; the cache is not live-updating.
+    let collections = app.collections();
+    app.hooks_mut().on_bootstrap.bind(move |_event| {
+        let posts = collections
+            .iter()
+            .find(|collection| collection.name == &quot;posts&quot;)
+            .ok_or_else(|| ferrobase_core::hooks::hook_error(&quot;posts collection is missing&quot;))?;
+        tracing::info!(fields = posts.fields.len(), &quot;posts schema ready&quot;);
+        Ok(())
+    });
+    Ok(())
+}</code></pre>
+<p><code>Database</code> is <code>Clone</code> and settings are an
+<code>Arc</code> snapshot, so both can be captured the same way. The collection
+list is a snapshot too: it does not observe a collection saved later by another
+plugin.</p>
+<h2 id="order">Order and lifecycle effects</h2>
 <ul>
-  <li>A handler returning <code>Err</code> stops the remaining handlers.</li>
-  <li>Bootstrap errors abort startup; terminate errors are logged and shutdown continues.</li>
-  <li>Handlers are synchronous; use <code>tokio::spawn</code> for background work.</li>
-  <li>Handlers are shared (<code>Arc</code>) and must be <code>Send + Sync</code>.</li>
+  <li>Handlers run in ascending priority; equal priorities keep registration order because the sort is stable.</li>
+  <li>All <code>on_bootstrap</code> handlers run once per bootstrap, after every plugin registered; all <code>on_terminate</code> handlers run once per shutdown.</li>
+  <li>An <code>Err</code> from <code>on_bootstrap</code> stops the remaining handlers and fails <code>bootstrap</code>, so the server does not start.</li>
+  <li>An <code>Err</code> from <code>on_terminate</code> stops the remaining handlers; <code>shutdown</code> logs a warning and continues closing the app.</li>
+  <li>Handlers are synchronous <code>Fn</code> closures. Use <code>tokio::spawn</code> for I/O so a slow handler does not delay startup or shutdown.</li>
+  <li>There is no <code>e.Next()</code> and no default handler to skip: returning <code>Ok(())</code> continues, returning <code>Err</code> stops.</li>
 </ul>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>There is no JavaScript <code>e.Next()</code>: the chain is a normal Rust loop. Return <code>Ok(())</code> to continue, or an error to stop.</p></div></div>
+<p>Concretely, handlers registered at priority <code>10</code>, then
+<code>-5</code>, then <code>0</code> through <code>bind</code> execute as
+<code>-5</code>, <code>0</code>, <code>10</code>; two handlers with the same
+priority keep the order in which they were added, which is what the hook unit
+tests assert.</p>
+<h2 id="errors">Errors</h2>
+<p>Hook bodies return <code>ferrobase_core::Result&lt;()&gt;</code>. For a
+message-only failure use <code>ferrobase_core::hooks::hook_error(msg)</code>,
+which builds <code>Error::Hook(msg)</code>; the error value is returned
+unchanged to whoever triggered the hook.</p>
+<pre><code>app.hooks_mut().on_bootstrap.bind(|_event| {
+    Err(ferrobase_core::hooks::hook_error(&quot;bootstrap rejected&quot;))
+});</code></pre>
+<p>Ferrobase does not wrap, retry or aggregate handler errors, and it does not
+catch panics: a panicking handler unwinds through <code>bootstrap</code> or
+<code>shutdown</code>. Keep handlers total and convert fallible work into
+explicit <code>Err</code> values.</p>
+<h2 id="limits">Unsupported PocketBase hook surface</h2>
+<ul>
+  <li><strong>Record hooks:</strong> <code>HookKind::RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code> and <code>RecordsListQuery</code> are declared in <code>ferrobase-plugin-api</code>, but no payload types, <code>AppHooks</code> fields or trigger sites exist. They cannot be bound.</li>
+  <li><strong>Request hooks:</strong> no <code>OnServe</code>, no per-request handler, no route registration, no middleware hook.</li>
+  <li><strong>System hooks:</strong> no settings-reload, mailer, realtime-connect, cron or collection-save hook.</li>
+  <li><strong>Async handlers:</strong> no async <code>Fn</code> variant and no timeout; a blocking handler blocks bootstrap or shutdown.</li>
+  <li><strong>Registry operations:</strong> no unbind, no once-only binding, no named priority constants, no tag registry.</li>
+</ul>

@@ -1,33 +1,116 @@
 <h1>API Files</h1>
 <p class="lede">Files are uploaded through record requests and downloaded from
-<code>/api/files/...</code>, with optional short-lived tokens and thumbnails.</p>
+<code>/api/files/...</code>, with short-lived tokens, thumbnails and byte-range
+streaming.</p>
 <h2 id="endpoints">Endpoints</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>POST</td><td><code>/api/files/token</code></td><td>Mint a short-lived file token</td></tr><tr><td>GET</td><td><code>/api/files/{collection}/{recordId}/{filename}</code></td><td>Download a file</td></tr></tbody></table></div>
-<h2 id="download">Download</h2>
-<pre><code>GET /api/files/posts/rec1/cover.jpg
-GET /api/files/posts/rec1/cover.jpg?download=1
-GET /api/files/posts/rec1/cover.jpg?thumb=100x300</code></pre>
-<p>Responses include the detected content type, <code>Accept-Ranges</code>,
-<code>ETag</code>/<code>Last-Modified</code> and conditional request handling.
-<code>?download=1</code> sets <code>Content-Disposition: attachment</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>POST</td><td><code>/api/files/token</code></td><td>Mint a short-lived file token for the caller</td></tr><tr><td>GET</td><td><code>/api/files/{collection}/{recordId}/{filename}</code></td><td>Download or stream one stored file</td></tr></tbody></table></div>
+<p><code>{collection}</code> accepts a name or an id; <code>{filename}</code> is
+the <em>stored</em> name, not the uploaded one. Only <code>GET</code> and
+<code>HEAD</code> are bound; anything else is a <code>404</code>.</p>
 <h2 id="tokens">File tokens</h2>
 <pre><code>POST /api/files/token
-Authorization: &lt;auth token&gt;
+Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 
-{ &quot;token&quot;: &quot;&lt;file JWT&gt;&quot; }</code></pre>
-<p>Protected downloads append <code>?token=&lt;file JWT&gt;</code>. The token is
-scoped to the record and expires quickly. The same mechanism powers protected
-thumbnails.</p>
+{ &quot;token&quot;: &quot;eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&quot; }</code></pre>
+<p>An auth-collection record (superusers included) exchanges its token for a
+<code>type=file</code> JWT. The lifetime is the collection's
+<code>fileToken.duration</code>, 180 seconds when unset, and the signature chains
+the record's <code>tokenKey</code> with the collection's
+<code>fileToken.secret</code>, so rotating either invalidates issued tokens. Without
+valid record authorization the endpoint answers
+<code>401 The request requires valid record authorization token.</code></p>
+<p>The token identifies the <em>auth record</em>, not a file: it carries
+<code>id</code>, <code>collectionId</code> and <code>exp</code> but no filename,
+so one token opens any protected file its record may view; the file's rule is
+re-evaluated per download.</p>
+<h2 id="download">Download</h2>
+<pre><code>GET /api/files/posts/rec1/cover_8f2k1m9q3x.jpg
+GET /api/files/posts/rec1/cover_8f2k1m9q3x.jpg?download=1
+GET /api/files/posts/rec1/cover_8f2k1m9q3x.jpg?thumb=100x300</code></pre>
+<p>The response carries the stored content type &mdash; with a small extension
+override for <code>.svg</code>, <code>.css</code>, <code>.js</code>,
+<code>.mjs</code> and the Office types &mdash; plus caching and security
+headers:</p>
+<pre><code>Content-Type: image/jpeg
+Content-Disposition: inline; filename=&quot;cover_8f2k1m9q3x.jpg&quot;
+Last-Modified: Tue, 01 Dec 2026 08:00:00 GMT
+Accept-Ranges: bytes
+Cache-Control: max-age=2592000, stale-while-revalidate=86400
+Content-Security-Policy: default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox</code></pre>
+<p>No <code>ETag</code> is emitted, for local and S3 storage. The
+disposition is <code>inline</code> for the image, video, audio and PDF types
+browsers can render and <code>attachment</code> otherwise; <code>?download</code>
+forces <code>attachment</code> using Go's <code>strconv.ParseBool</code>
+(<code>1</code>, <code>t</code>, <code>true</code>; empty counts as false). The
+filename is Go-escaped rather than RFC 5987, and the
+<code>X-Frame-Options</code> other responses get is removed here since the CSP
+sandbox covers it. <code>Last-Modified</code> is the mtime of the bytes
+served, so a thumbnail revalidates against its own timestamp.</p>
+<h2 id="rules">Access rules and protected files</h2>
+<p>A file whose field is not marked <code>protected</code> is public: anyone
+holding the URL can read it and no collection rule is evaluated; the generated
+random suffix keeps the URL unguessable. For a view collection the request
+resolves through <code>FindRecordByViewFile</code> to the base record that owns
+the bytes.</p>
+<p>A <code>protected</code> field is stricter: the request's
+<code>Authorization</code> header is ignored and the only credential is
+<code>?token=</code>, whose record becomes <code>@request.auth</code> for the
+target record's <code>viewRule</code>. A missing, expired or foreign token and a
+failing rule all answer the same
+<code>404 The requested resource wasn't found.</code> &mdash; protected files are
+hidden, never <code>403</code>. Superusers pass the rule, but their token is
+rejected when the request IP is outside the superuser allowlist.</p>
 <h2 id="thumbnails">Thumbnails</h2>
-<p>Thumbnails are requested with <code>?thumb=WxH</code> (or <code>WxHcrop</code>).
-They are generated once and cached. PNG, JPEG, GIF and alpha thumbnails are
-byte-identical to Go's output in the test suite.</p>
-<h2 id="rules">Access rules</h2>
-<p>File access follows the record's <code>viewRule</code>. A record that the
-requester cannot view answers the same protected behavior as PocketBase.
-View-collection files resolve through the underlying record
-(<code>FindRecordByViewFile</code>).</p>
-<h2 id="range">Ranges and streaming</h2>
-<p><code>HEAD</code>, <code>Range</code>, <code>If-Range</code>,
-<code>416</code> and <code>304</code> are supported for local and S3 files.
-Large S3 objects stream without buffering the whole body in memory.</p>
+<p><code>?thumb=WxH</code> requests a resized representation. An optional anchor
+suffix chooses the crop &mdash; <code>t</code> top, <code>b</code> bottom,
+<code>f</code> fit inside, none for centre &mdash; and either dimension may be
+<code>0</code> to derive it from the other. Only sizes configured on the field,
+plus the implicit default <code>100x100</code>, are honoured; anything else is
+ignored and the original is served.</p>
+<p>Thumbnails are generated on first request, cached beside the original, and
+served with their own type and mtime. Only images are thumbnailed.
+Concurrent decodes are bounded by CPU count plus two
+(<code>PB_THUMBS_MAX_WORKERS</code> overrides it), and a decode that cannot finish
+falls back to the original.</p>
+<h2 id="range">Range and conditional requests</h2>
+<p>Downloads behave like Go's <code>http.ServeContent</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Request</th><th>Response</th></tr></thead><tbody><tr><td><code>Range: bytes=0-9</code></td><td><code>206</code> with <code>Content-Range</code> and a shortened <code>Content-Length</code></td></tr><tr><td>Several ranges</td><td><code>206</code> with a <code>multipart/byteranges</code> body</td></tr><tr><td>Unsatisfiable range</td><td><code>416</code>, <code>Content-Range: bytes */&lt;size&gt;</code></td></tr><tr><td><code>If-Modified-Since</code>, <code>If-None-Match</code></td><td>Bodyless <code>304</code></td></tr><tr><td><code>If-Match</code>, <code>If-Unmodified-Since</code></td><td><code>412</code></td></tr><tr><td><code>If-Range</code></td><td>Range honoured only while the validator matches, else <code>200</code></td></tr><tr><td><code>HEAD</code></td><td>Full metadata, no body</td></tr></tbody></table></div>
+<p>A <code>304</code> keeps <code>Last-Modified</code>,
+<code>Cache-Control</code>, <code>Content-Disposition</code> and the CSP but drops
+<code>Content-Type</code> and <code>Content-Length</code>, like Go's
+<code>writeNotModified</code>. A range whose combined size exceeds the file is
+ignored and the whole representation is served; a zero-byte file ignores
+<code>Range</code> and answers <code>200</code>.</p>
+<h2 id="encoding">Filenames and URL encoding</h2>
+<p>The URL carries the generated name, not the uploaded one. On upload the file
+name is reduced to its base name, the stem is rewritten as snake_case over
+<code>[a-z0-9_]</code> (at most 100 bytes), a 10-character random suffix is
+appended, and the extension is filtered to <code>[A-Za-z0-9_.*+=#-]</code>. Read
+it from the record's file field.</p>
+<p>Percent-encode the <code>{filename}</code> segment with
+<code>encodeURIComponent</code>. In a path segment <code>+</code> is a literal
+plus, never a space, while <code>#</code> would start a fragment and
+<code>?</code> a query string &mdash; both survive the extension filter, so send
+them as <code>%23</code> and <code>%3F</code>. Query <em>values</em> flip the
+rule: <code>url.ParseQuery</code> semantics apply, so <code>+</code> there decodes
+to a space and must be <code>%2B</code>.</p>
+<h2 id="errors">Errors</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td>404</td><td><code>Missing or invalid collection context.</code></td><td>The collection segment matches no collection.</td></tr><tr><td>404</td><td><code>The requested resource wasn't found.</code></td><td>Unknown record, a filename outside the record's file fields, or a protected file failing its rule.</td></tr><tr><td>404</td><td><code>File not found.</code></td><td><code>GET /api/files/token</code>, served by the static handler.</td></tr><tr><td>412</td><td><em>empty body</em></td><td><code>If-Match</code> or <code>If-Unmodified-Since</code> failed. Sent with <code>Content-Length: 0</code>, not JSON.</td></tr><tr><td>416</td><td><code>invalid range</code> / <code>invalid range: failed to overlap</code></td><td>Malformed or unsatisfiable <code>Range</code>; plain text, like Go.</td></tr><tr><td>500</td><td><code>Filesystem initialization failure.</code></td><td>The storage backend could not open.</td></tr></tbody></table></div>
+<h2 id="javascript">JavaScript SDK</h2>
+<pre><code>import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+const record = await pb.collection(&#x27;posts&#x27;).getOne(&#x27;rec1&#x27;);
+
+const thumb = pb.files.getURL(record, record.cover, { thumb: &#x27;100x300&#x27; });
+const saved = pb.files.getURL(record, record.cover, { download: true });
+
+// Protected file: fetch a token, append it, then read the bytes.
+const token = await pb.files.getToken();
+const bytes = await fetch(
+  `${pb.baseURL}/api/files/posts/${record.id}/${record.cover}?token=${token}`,
+);</code></pre>
+<p><code>pb.files.getURL()</code> percent-encodes the path and applies
+<code>thumb</code>, <code>download</code> and <code>token</code> as query
+parameters, so build links through it. Nothing in a file URL is signed by
+default, and <code>?download=1</code> changes only the disposition.</p>

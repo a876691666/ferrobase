@@ -1,39 +1,226 @@
 <h1>API rules and filters</h1>
-<p class="lede">Rules and filters use the same PocketBase expression language:
-a single parser powers collection rules, <code>?filter=</code> and realtime
-subscription filters.</p>
+<p class="lede">Rules and filters use the same PocketBase expression language: a
+single parser powers collection rules, <code>?filter=</code>, sort resolution and
+realtime subscription filters.</p>
+<p>A rule is a boolean filter expression evaluated per request against a record.
+Because the expression is also a filter, a <code>listRule</code> such as
+<code>status = "active"</code> both grants access and limits the rows returned.
+Superusers bypass rules entirely, which is why the five collection rules are
+locked by default.</p>
+
 <h2 id="rules">Rule semantics</h2>
-<p>Collection rules decide who can list, view, create, update or delete records.
-Each rule is either <code>null</code> (only superusers), an empty string
-(anyone) or a filter expression evaluated for the current request.</p>
-<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Applied to</th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List/search; rows that do not match are omitted</td></tr><tr><td><code>viewRule</code></td><td>Single-record view and protected file access</td></tr><tr><td><code>createRule</code></td><td>Create; <code>@request.body</code> is available</td></tr><tr><td><code>updateRule</code></td><td>Update; the existing record fields are available</td></tr><tr><td><code>deleteRule</code></td><td>Delete</td></tr></tbody></table></div>
-<p>Superusers bypass collection rules. Auth collections additionally support
-<code>authRule</code> and <code>manageRule</code> inside their options.</p>
+<p>Every collection has five rules. Each is either <code>null</code>, an empty
+string, or a filter expression:</p>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Applied to</th><th>Denied request</th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List and search; non-matching rows are omitted, and the rule is AND-ed with <code>?filter=</code></td><td><code>403</code> when locked, <code>200</code> with an empty list when the filter matches nothing</td></tr><tr><td><code>viewRule</code></td><td>Single-record view, protected file downloads and expanded relations</td><td><code>404</code></td></tr><tr><td><code>createRule</code></td><td>Create, evaluated against the submitted data</td><td><code>400 Failed to create record.</code></td></tr><tr><td><code>updateRule</code></td><td>Update and patch</td><td><code>404</code></td></tr><tr><td><code>deleteRule</code></td><td>Delete</td><td><code>404</code></td></tr></tbody></table></div>
+<p>A locked rule (<code>null</code>) means "superusers only" and answers
+<code>403 Only superusers can perform this action.</code> to everyone else. An
+empty string is public: guests, authenticated users and superusers all pass. A
+non-empty expression is compiled to SQL and evaluated with the request macros
+described below.</p>
+<p>Two evaluation details matter when writing rules. A <strong>create rule</strong>
+runs against a synthetic one-row record containing the submitted values and
+<code>NULL</code> for fields that were not submitted; <code>verified</code> is
+forced to <code>false</code> and a temporary id is used, so a create rule cannot
+be satisfied by manager flags. An <strong>update rule</strong> runs against the
+existing stored row, not the merged result — the patch is visible only through
+<code>@request.body.*</code>:</p>
+<pre><code>// Deny a self-service status escalation: the old row has status "draft",
+// the patch asks for "approved".
+updateRule: "@request.body.status != \"approved\" || status = \"approved\""</code></pre>
+<p>Auth collections add <code>authRule</code> and <code>manageRule</code> inside
+their options; both are covered in
+<a href="/ferrobase/docs/authentication/#rules">Authentication</a>.
+Superusers ignore all rules, including these. A rule that fails to compile fails
+the request rather than granting access.</p>
+
 <h2 id="syntax">Filter syntax</h2>
-<div class="table-wrap"><table><thead><tr><th>Operator</th><th>Meaning</th></tr></thead><tbody><tr><td><code>=</code>, <code>!=</code></td><td>Equality / inequality</td></tr><tr><td><code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code></td><td>Comparison (numbers and dates)</td></tr><tr><td><code>~</code>, <code>!~</code></td><td>Contains / does not contain (case-insensitive)</td></tr><tr><td><code>?=</code>, <code>?!=</code></td><td>Any-of / none-of for multiple values</td></tr><tr><td><code>&amp;&amp;</code>, <code>||</code></td><td>Logical and / or</td></tr><tr><td><code>( )</code></td><td>Grouping</td></tr></tbody></table></div>
-<pre><code>published = true &amp;&amp; created &gt; &quot;2026-01-01&quot;
-@request.auth.id != &quot;&quot; &amp;&amp; owner = @request.auth.id
-title ~ &quot;iron&quot; || tags ?= &quot;rust&quot;
+<p>Operands are field paths, literals, <code>@request.*</code>/<code>@collection.*</code>
+macros, time macros and function calls. Strings use single or double quotes with
+backslash escapes, numbers are integer or float literals (no exponent), and
+<code>true</code>, <code>false</code> and <code>null</code> are keywords.
+<code>//</code> starts a line comment.</p>
+<div class="table-wrap"><table><thead><tr><th>Operator</th><th>Meaning</th></tr></thead><tbody><tr><td><code>=</code>, <code>!=</code></td><td>Equality and inequality. A missing/empty regular field compares equal to <code>""</code>, so <code>field = null</code> behaves like <code>field = ""</code></td></tr><tr><td><code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code></td><td>Ordering, used with numbers and date strings</td></tr><tr><td><code>~</code>, <code>!~</code></td><td>Contains / does not contain (SQL <code>LIKE</code>)</td></tr><tr><td><code>?=</code>, <code>?!=</code>, <code>?&gt;</code>, <code>?&gt;=</code>, <code>?&lt;</code>, <code>?&lt;=</code>, <code>?~</code>, <code>?!~</code></td><td>"Any of": true when at least one value of a multi-value field or multi-relation satisfies the operator — for <code>?!=</code> that means at least one value differs</td></tr><tr><td><code>&amp;&amp;</code></td><td>Logical AND (higher precedence)</td></tr><tr><td><code>||</code></td><td>Logical OR (lower precedence)</td></tr><tr><td><code>( )</code></td><td>Grouping</td></tr></tbody></table></div>
+<pre><code>published = true &amp;&amp; created &gt; "2026-01-01"
+@request.auth.id != "" &amp;&amp; owner = @request.auth.id
+title ~ "iron" || tags ?= "rust"
 (price &gt;= 10 &amp;&amp; price &lt;= 100) || featured = true</code></pre>
+<p><code>~</code> wraps the value in <code>%</code> wildcards. An unescaped
+<code>%</code> in the pattern is preserved, so <code>title ~ "Lorem%"</code>
+matches prefixes, while <code>_</code> is escaped and matched literally. SQLite's
+<code>LIKE</code> is case-insensitive for ASCII only, so accented letters need
+<code>:lower</code> on the field plus a lowercase literal, or a normalized copy of
+the field. There is no <code>in (...)</code>, arithmetic or unary
+<code>!</code> operator; use explicit comparisons and parentheses instead.</p>
+
+<h2 id="modifiers">Field modifiers</h2>
+<div class="table-wrap"><table><thead><tr><th>Modifier</th><th>Effect</th></tr></thead><tbody><tr><td><code>:lower</code>, <code>:upper</code></td><td>Case-folds the operand before comparison. <code>:upper</code> is a Ferrobase extension</td></tr><tr><td><code>:length</code></td><td>Element count of a multi-value relation, select or file field; ignored on scalars</td></tr><tr><td><code>:each</code></td><td>"All values match": at least one value matches and none violates the comparison</td></tr><tr><td><code>:isset</code></td><td>True when the value is not <code>NULL</code>; mainly useful on <code>@request.body.*</code> to test whether a field was submitted</td></tr></tbody></table></div>
+<p>Modifiers apply to the last path segment: <code>title:lower</code>,
+<code>@request.body.status:isset = true</code>,
+<code>tags:length &gt; 2</code>, <code>tags:each ~ "rust"</code>. Note that
+<code>:isset</code> is ignored on regular record columns, whose missing value is
+already normalized; <code>:changed</code> is accepted by the parser but Ferrobase
+does not implement PocketBase's body-diff semantics for it, so do not rely on it
+in update rules.</p>
+
 <h2 id="macros">Request macros</h2>
-<div class="table-wrap"><table><thead><tr><th>Macro</th><th>Value</th></tr></thead><tbody><tr><td><code>@request.auth.id</code></td><td>Authenticated record id, or empty</td></tr><tr><td><code>@request.auth.collectionName</code></td><td>Auth collection name</td></tr><tr><td><code>@request.body.*</code></td><td>Submitted body fields (create/update)</td></tr><tr><td><code>@request.query.*</code></td><td>Query string values</td></tr><tr><td><code>@request.headers.*</code></td><td>Request headers</td></tr><tr><td><code>@request.context</code></td><td>Request context, e.g. <code>list</code>, <code>view</code>, <code>realtime</code></td></tr><tr><td><code>@collection.*</code></td><td>Lookup another collection (joined filter)</td></tr><tr><td><code>@now</code>, <code>@todayStart</code>, <code>@todayEnd</code></td><td>Current date/time helpers</td></tr><tr><td><code>@monthStart</code>, <code>@monthEnd</code>, <code>@yearStart</code>, <code>@yearEnd</code></td><td>Period boundaries</td></tr><tr><td><code>@second</code>, <code>@minute</code>, <code>@hour</code>, <code>@day</code>, <code>@month</code>, <code>@weekday</code>, <code>@year</code></td><td>Date-part helpers</td></tr><tr><td><code>@random</code></td><td>Random order helper</td></tr></tbody></table></div>
+<p>Macros expose the current request to a rule. They resolve to <code>NULL</code>
+when absent, so a guest request makes every <code>@request.auth.*</code>
+expression <code>NULL</code> and therefore false.</p>
+<div class="table-wrap"><table><thead><tr><th>Macro</th><th>Value</th></tr></thead><tbody><tr><td><code>@request.auth.id</code></td><td>Authenticated record id, or <code>NULL</code> for guests</td></tr><tr><td><code>@request.auth.collectionId</code>, <code>@request.auth.collectionName</code></td><td>Auth collection identity</td></tr><tr><td><code>@request.auth.&lt;field&gt;</code></td><td>Any field of the auth record; dotted paths traverse its relations. <code>@request.auth.email</code> is not subject to <code>emailVisibility</code></td></tr><tr><td><code>@request.body.*</code></td><td>Submitted request body (create/update/OAuth2/MFA/batch), including nested objects and relation ids</td></tr><tr><td><code>@request.query.*</code></td><td>First value of a query-string parameter</td></tr><tr><td><code>@request.headers.*</code></td><td>Request headers, lowercased with <code>-</code> replaced by <code>_</code></td></tr><tr><td><code>@request.method</code></td><td>HTTP method (<code>GET</code>, <code>POST</code>, <code>PATCH</code>, <code>DELETE</code>)</td></tr><tr><td><code>@request.context</code></td><td>The operation being authorized</td></tr></tbody></table></div>
+<p><code>@request.context</code> is one of <code>default</code>,
+<code>password</code>, <code>otp</code>, <code>oauth2</code>,
+<code>realtime</code>, <code>protectedFile</code>, <code>expand</code> or
+<code>batch</code>. Use it to make one rule stricter in one path only, for
+example allowing a record to be read when expanding a relation but not directly:</p>
+<pre><code>viewRule: "@request.context = \"expand\" || published = true"</code></pre>
+<p><code>@request.body.*</code> sees the payload as submitted (arrays and nested
+objects compare as their JSON text) and is available to create, update, OAuth2,
+MFA and batch rules; on update it contains only the patch, not the merged
+record. For relation fields, <code>@request.body.author.name</code> joins the
+referenced collection and compares against the submitted relation ids, so a
+payload cannot smuggle a mismatched id. Missing request keys resolve to
+<code>NULL</code>, not a compile error, which keeps rules working for requests
+that do not send the field.</p>
+
+<h2 id="collection-macro">Cross-collection lookups</h2>
+<p><code>@collection.&lt;name-or-id&gt;[:alias].&lt;field&gt;</code> joins another
+collection into the rule without needing a relation field:</p>
+<pre><code>@request.auth.id != "" &amp;&amp; @collection.settings.key = "maintenance" &amp;&amp;
+  @collection.settings.value = "off"</code></pre>
+<pre><code>@collection.team_members:tm.user = @request.auth.id &amp;&amp; tm.role = "admin"</code></pre>
+<p>The path after the collection name is mandatory, and the optional alias
+disambiguates two lookups of the same collection. The join is unconditional
+(<code>ON 1</code>), so the expression is true when <em>any</em> row of the
+joined collection satisfies it; keep such collections small (a settings row, a
+membership table) or add a selective field comparison. Non-superuser client
+filters cannot use <code>@collection.*</code> at all — see the restrictions below.</p>
+
+<h2 id="special-identifiers">Time macros and functions</h2>
+<p>Time macros are evaluated in UTC and rendered as
+<code>YYYY-MM-DD HH:MM:SS.sssZ</code>, the same format stored in date fields, so
+string comparisons are chronological.</p>
+<div class="table-wrap"><table><thead><tr><th>Macro</th><th>Value</th></tr></thead><tbody><tr><td><code>@now</code></td><td>Current UTC timestamp</td></tr><tr><td><code>@yesterday</code>, <code>@tomorrow</code></td><td><code>@now</code> shifted by 24 hours</td></tr><tr><td><code>@todayStart</code>, <code>@todayEnd</code></td><td>Start/end of the current UTC day</td></tr><tr><td><code>@monthStart</code>, <code>@monthEnd</code></td><td>Start/end of the current UTC month</td></tr><tr><td><code>@yearStart</code>, <code>@yearEnd</code></td><td>Start/end of the current UTC year</td></tr><tr><td><code>@second</code>, <code>@minute</code>, <code>@hour</code>, <code>@day</code>, <code>@month</code>, <code>@weekday</code>, <code>@year</code></td><td>Integer date parts; <code>@weekday</code> is Sunday = 0 … Saturday = 6</td></tr></tbody></table></div>
+<p>There are no <code>@weekStart</code>/<code>@weekEnd</code> or
+<code>@dayStart</code>/<code>@dayEnd</code> macros, and no bare
+<code>@week</code>; use <code>@weekday</code> plus grouping, or a stored date
+field. Two SQL functions are available in filters:
+<code>strftime(format, time [, modifiers...])</code> and
+<code>geoDistance(lonA, latA, lonB, latB)</code> (kilometres). Both accept
+relation paths as arguments:</p>
+<pre><code>strftime('%Y', created) = "2026"
+geoDistance(location.lon, location.lat, 23.32, 42.69) &lt; 50</code></pre>
+<p><code>@random</code> and <code>@rowid</code> are special sort keys, not filter
+identifiers, and no other functions are available in expressions.</p>
+
+<h2 id="relations">Relation traversal</h2>
+<p>A dotted path follows relation fields: <code>author.name</code>,
+<code>author.company.city</code>, <code>@request.auth.team.id</code>. For a
+single-value relation the comparison applies to the related record. For a
+multi-value relation (or a back relation) the semantics are PocketBase's:</p>
+<ul>
+  <li>a <code>?</code> operator is true when at least one related value matches:
+  <code>reviewers.name ?= "Alice"</code>;</li>
+  <li>every other operator requires <em>all</em> related values to match, and an
+  empty relation is compared through a <code>NULL</code>-extended row. So
+  <code>reviewers.name != "Alice"</code> is true only when the record has
+  reviewers and none is Alice: it is false both for an empty relation and when
+  Alice is among the reviewers. Select empty relations with
+  <code>reviewers.id = ""</code>, and use <code>?!=</code> for "any related value
+  differs".</li>
+</ul>
+<p>Reverse relations use the generated <code>&lt;collection&gt;_via_&lt;field&gt;</code>
+name: <code>comments_via_post.text</code> queries the <code>comments</code>
+collection through its <code>post</code> field. JSON and geoPoint fields accept
+sub-paths (<code>data.a.b</code>, <code>data.items.0.title</code>,
+<code>point.lat</code>) and compare with JSON extraction rules, where
+<code>NULL</code> is not treated as an empty string.</p>
+<p>Two gates apply to client filters, not to rules. A non-superuser
+<code>?filter=</code> may not reference hidden fields, and every traversed
+relation — forward, back, <code>@request.auth.*</code> or
+<code>@collection.*</code> — must have a non-<code>null</code>
+<code>listRule</code>. Collection rules keep full access to hidden fields and
+restricted collections.</p>
+
+<h2 id="contexts">Where rules run</h2>
+<p>The same expression is reused outside plain CRUD, and the context tells those
+paths apart. A list or view rule is evaluated for each batch of records a
+realtime subscription asks about, using a mock GET request whose headers and
+query come from the subscription and whose context is <code>realtime</code>;
+subscriptions whose filter references hidden fields or a joined collection
+without a <code>listRule</code> are denied. Record expansion evaluates the target
+collection's <code>viewRule</code> with context <code>expand</code> and the
+caller's identity, so a user cannot read through a relation what they cannot read
+directly. Protected file downloads use <code>viewRule</code> with context
+<code>protectedFile</code>, or accept a short-lived file token instead. Each item
+in a <code>POST /api/batch</code> request runs its normal rules under context
+<code>batch</code>, with the item's own method and payload, so batching never
+bypasses access control.</p>
+
 <h2 id="query-parameters">Query parameters</h2>
-<div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Applies to</th><th>Meaning</th></tr></thead><tbody><tr><td><code>page</code>, <code>perPage</code></td><td>List</td><td>Pagination (default 1 / 30, max 500)</td></tr><tr><td><code>sort</code></td><td>List</td><td>Comma-separated fields, <code>-</code> prefix for descending</td></tr><tr><td><code>filter</code></td><td>List</td><td>Filter expression, combined with the collection rule</td></tr><tr><td><code>expand</code></td><td>List/view</td><td>Comma-separated relation paths to expand</td></tr><tr><td><code>fields</code></td><td>List/view</td><td>Comma-separated response projection</td></tr><tr><td><code>skipTotal</code></td><td>List</td><td>Skip the total-items count for faster responses</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Applies to</th><th>Meaning</th></tr></thead><tbody><tr><td><code>page</code>, <code>perPage</code></td><td>List</td><td>Pagination. Defaults 1 / 30; values below 1 fall back to the defaults and <code>perPage</code> is capped at 1000. Non-numeric values are <code>400</code></td></tr><tr><td><code>filter</code></td><td>List</td><td>Filter expression AND-ed with <code>listRule</code>; at most 3,500 characters</td></tr><tr><td><code>sort</code></td><td>List</td><td>Comma-separated fields, <code>-</code> for descending, <code>@random</code>/<code>@rowid</code> for unordered picks</td></tr><tr><td><code>expand</code></td><td>List/view</td><td>Comma-separated relation paths, nested up to 6 levels</td></tr><tr><td><code>fields</code></td><td>List/view</td><td>Response projection: <code>*</code>, nested <code>author.name</code>, <code>:excerpt(n)</code></td></tr><tr><td><code>skipTotal</code></td><td>List</td><td>Skip the count query; <code>totalItems</code> and <code>totalPages</code> come back as <code>-1</code></td></tr></tbody></table></div>
 <pre><code>GET /api/collections/posts/records?page=2&amp;perPage=20
-  &amp;filter=published=true&amp;&amp;title~&quot;rust&quot;
+  &amp;filter=published=true&amp;&amp;title~"rust"
   &amp;sort=-created,title
   &amp;expand=author
   &amp;fields=id,title,author.name</code></pre>
+<p>Client filters are restricted for non-superusers: a <code>filter</code> or
+<code>sort</code> value containing <code>@request.</code> or
+<code>@collection.</code> is rejected with
+<code>403 Only superusers can filter by @request.</code> (the message names the
+macro that was used), and an unknown or hidden field returns the generic
+<code>400 {"status":400,"message":"Something went wrong while processing your
+request.","data":{}}</code>. Expansion enforces the target collection's
+<code>viewRule</code> for the caller; a path that cannot be resolved is dropped
+from <code>expand</code> instead of failing the request.</p>
+
 <h2 id="common-recipes">Common recipes</h2>
 <h3 id="owner-only">Owner-only records</h3>
-<pre><code>@request.auth.id != &quot;&quot; &amp;&amp; owner = @request.auth.id</code></pre>
+<pre><code>@request.auth.id != "" &amp;&amp; owner = @request.auth.id</code></pre>
 <h3 id="published">Public read, authenticated write</h3>
-<pre><code>listRule:   &quot;published = true&quot;
-viewRule:   &quot;published = true&quot;
-createRule: &#x27;@request.auth.id != &quot;&quot;&#x27;
-updateRule: &quot;owner = @request.auth.id&quot;</code></pre>
+<pre><code>listRule:   "published = true"
+viewRule:   "published = true"
+createRule: '@request.auth.id != ""'
+updateRule: "owner = @request.auth.id &amp;&amp; published = false"
+deleteRule: "owner = @request.auth.id"</code></pre>
 <h3 id="date-window">Upcoming events</h3>
 <pre><code>startsAt &gt;= @now &amp;&amp; startsAt &lt;= @todayEnd</code></pre>
-<p>Filter, sort and expand behavior is covered by the semantic query fuzz suite
-(10,900/10,900). One edge is documented: multi-relation sorts can change page
-boundaries; add <code>id</code> to the sort for stable pagination.</p>
+<h3 id="role-based">Role-based access</h3>
+<pre><code>@request.auth.id != "" &amp;&amp; @request.auth.role = "admin"</code></pre>
+<p>Roles stored as a multi-select need any-match:
+<code>@request.auth.roles ?= "editor"</code>. A membership collection is joined
+with <code>@collection.team_members:tm.user = @request.auth.id &amp;&amp; tm.role =
+"admin"</code>, and a shared document can be exposed to its collaborators with
+<code>members.id ?= @request.auth.id || owner = @request.auth.id</code>.</p>
+<h3 id="guest-and-verified">The <code>verified</code> gate</h3>
+<pre><code>@request.auth.id != "" &amp;&amp; @request.auth.verified = true</code></pre>
+<p>Guests fail the first clause because <code>@request.auth.id</code> is
+<code>NULL</code>, so this single expression covers both "must be logged in" and
+"must have confirmed the email".</p>
+
+<h2 id="performance">Performance and indexes</h2>
+<p>Rules run as SQL predicates on every row a request touches, so they are worth
+indexing for. A few guidelines:</p>
+<ul>
+  <li>Index every field used in a hot rule or <code>?filter=</code> — owner ids,
+  status columns, date windows. A multi-field rule benefits from a composite
+  index in the same order as the equality predicates.</li>
+  <li>Relation paths compile to <code>EXISTS</code>/<code>NOT EXISTS</code>
+  subqueries over the related table; the related id column is already indexed,
+  but a filter on <code>author.name</code> benefits from an index on
+  <code>name</code>.</li>
+  <li>Multi-value relations are expanded with <code>json_each</code>, which cannot
+  use an index. Frequently queried values belong in a scalar column or a join
+  collection rather than a multi-relation.</li>
+  <li><code>@collection.*</code> is an unconditional join: keep the target
+  collection small or scope it with a selective predicate.</li>
+  <li>Prefer equality and range comparisons to leading-wildcard
+  <code>~</code>; <code>LIKE "%term%"</code> cannot use an index.</li>
+  <li>Use <code>skipTotal=true</code> for infinite-scroll lists, and add
+  <code>id</code> as the last sort key so pagination is stable when sort values
+  tie or relations change page boundaries.</li>
+</ul>
+<p>Because a list rule is also a filter, a restrictive rule can make an otherwise
+indexed query slow. Check the query plan with <code>EXPLAIN QUERY PLAN</code> on
+the compiled statement when a rule combines several relation paths.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules are compiled with hidden-field access for collection rules and with it disabled for non-superuser client filters. A rule that references a hidden field still works; the same expression pasted into <code>?filter=</code> returns the generic <code>400</code>.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>A locked rule is not an error state you can debug from the client. If a request unexpectedly returns <code>403</code> for a list or <code>404</code> for a record, check the rule on the collection first, then whether the record matches it. Rules never fall back to "allow" on a compile error.</p></div></div>

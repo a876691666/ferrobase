@@ -194,6 +194,7 @@ docs/
   compat-matrix.md      What “1:1” means and the current checklist
   branding.md           Dashboard palette, logo, scope and upgrade workflow
   generated/            Go-derived inventories (methods, hooks, routes, fields)
+  DOCS_PARITY.md        Page-by-page map against the PocketBase documentation
 tools/ + website/
   npm run compat:matrix   Rebuild docs/generated from the Go tree
   npm run compat:oracle   Start Go PocketBase + Ferrobase and diff them
