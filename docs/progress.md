@@ -1632,3 +1632,20 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   Pages deploys, the URL returns 404. The `ferrobase` SDK package name remains
   a placeholder; the docs tell users to use the upstream `pocketbase` package
   until it is published.
+
+## 2026-12-01 — license and attribution pass
+
+- **Root license**: added MIT `LICENSE` for Ferrobase's own code (the
+  workspace already declared `license = "MIT"` but shipped no root text).
+- **Upstream notice**: added `THIRD_PARTY_NOTICES.md` with the PocketBase MIT
+  text (© 2022-present Gani Georgiev), the dashboard/`types.d.ts` derivation
+  inventory, the bundled browser-library/font table, a Rust dependency note,
+  and a trademark disclaimer.
+- **Distribution**: release tarballs now copy `LICENSE` and
+  `THIRD_PARTY_NOTICES.md`; the Docker runtime image installs them under
+  `/usr/share/licenses/ferrobase/`.
+- **Extension guidance**: added `docs/licensing.md` covering MIT obligations,
+  Rust plugins, forks/rebrands, relicensing, the release checklist and the
+  no-trademark-grant rule.
+- **Static site**: footer links to the MIT text and third-party notices; docs
+  sidebar links the licensing guide.

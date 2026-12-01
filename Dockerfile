@@ -56,6 +56,7 @@ RUN apt-get update \
     && chown ferrobase:ferrobase /pb_data
 
 COPY --from=builder /build/ferrobase /usr/local/bin/ferrobase
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/ferrobase/
 
 # The data directory is the only writable path. Named volumes inherit this
 # ownership on first use; bind mounts must be chowned to uid/gid 1000.

@@ -73,7 +73,7 @@ jobs:
           STAGING="staging/${NAME}"
           mkdir -p "${STAGING}" dist
           cp "target/${{ matrix.target }}/release/ferrobase" "${STAGING}/ferrobase"
-          cp README.md "${STAGING}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "${STAGING}/"
           cp docs/production.md "${STAGING}/"
           tar -C "${STAGING}" -czf "dist/${NAME}.tar.gz" .
           if command -v sha256sum >/dev/null 2>&1; then

@@ -311,3 +311,21 @@ impl Plugin for DeptScope {
 Plugins are compiled into the binary. `ferrobase-plugin-api` isolates the event
 and `Expr` types so a future out-of-process/WASM host can be added without
 changing core semantics.
+
+## License and attribution
+
+Ferrobase is released under the **MIT License**; see [`LICENSE`](LICENSE).
+
+It is an independent, PocketBase-compatible implementation and is **not**
+affiliated with or endorsed by PocketBase. The Go-to-Rust port follows
+PocketBase v0.42.3's behavior and data layout; the embedded dashboard is derived
+from PocketBase's `ui/dist`, and `types.d.ts` is copied verbatim. Those portions
+retain Gani Georgiev's MIT copyright and are listed with their bundled browser
+libraries in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Binary release
+archives and the Docker image include both license/notice files. See
+[`docs/licensing.md`](docs/licensing.md) for extension, fork and release
+guidance.
+
+The MIT license does not grant trademark rights. Ferrobase uses its own name and
+iron-box “F” logo; “PocketBase-compatible” is a descriptive compatibility
+statement, not an official distribution claim.
