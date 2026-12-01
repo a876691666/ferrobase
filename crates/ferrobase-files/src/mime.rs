@@ -2684,6 +2684,13 @@ fn mimetype_text(bytes: &[u8]) -> bool {
 }
 
 /// The `mimetype` text subtree, in the same order as `tree.go`.
+///
+/// The order is load-bearing: `mimetype`'s `text` node lists `svg, html, xml,
+/// php, js, lua, perl, python, ruby, json, ndJSON, rtf, srt, tcl, csv, tsv,
+/// vCard, iCalendar, warc, vtt, shell, netpbm, netpgm, netppm, netpam, rfc822,
+/// gedcom`, so a shell shebang that would also parse as CSV is reported as CSV
+/// (the `#!` line is a CSV comment) and a Tcl shebang is checked after SRT but
+/// before CSV.
 fn pocketbase_text_subtype(bytes: &[u8]) -> &'static str {
     let prefix = sniff(bytes);
     if is_svg(prefix) {
@@ -2701,14 +2708,26 @@ fn pocketbase_text_subtype(bytes: &[u8]) -> &'static str {
         }
         return "text/xml";
     }
-    if is_php_page(prefix) {
+    if is_php(prefix) {
         return "text/x-php";
     }
-    if let Some(script) = shebang_content_type(prefix) {
-        return script;
+    if shebang_matches(prefix, JS_SHEBANGS) {
+        return "text/javascript";
+    }
+    if shebang_matches(prefix, LUA_SHEBANGS) {
+        return "text/x-lua";
+    }
+    if shebang_matches(prefix, PERL_SHEBANGS) {
+        return "text/x-perl";
+    }
+    if shebang_matches(prefix, PYTHON_SHEBANGS) {
+        return "text/x-python";
+    }
+    if shebang_matches(prefix, RUBY_SHEBANGS) {
+        return "text/x-ruby";
     }
     if is_json(prefix) {
-        if let Some(subtype) = json_subtype(bytes) {
+        if let Some(subtype) = json_subtype(prefix) {
             return subtype;
         }
         return "application/json";
@@ -2721,6 +2740,9 @@ fn pocketbase_text_subtype(bytes: &[u8]) -> &'static str {
     }
     if is_srt(prefix) {
         return "application/x-subrip";
+    }
+    if shebang_matches(prefix, TCL_SHEBANGS) {
+        return "text/x-tcl";
     }
     if is_csv(prefix, b',') {
         return "text/csv";
@@ -2739,6 +2761,9 @@ fn pocketbase_text_subtype(bytes: &[u8]) -> &'static str {
     }
     if is_vtt(prefix) {
         return "text/vtt";
+    }
+    if shebang_matches(prefix, SHELL_SHEBANGS) {
+        return "text/x-shellscript";
     }
     if let Some(netpbm) = netpbm_content_type(prefix) {
         return netpbm;
@@ -2931,306 +2956,741 @@ fn is_svg(bytes: &[u8]) -> bool {
 }
 
 fn svg_without_xml_declaration(bytes: &[u8]) -> bool {
-    let mut rest = trim_start_ws(bytes);
-    // Go skips leading whitespace and any number of leading HTML comments.
-    loop {
-        rest = trim_start_ws(rest);
-        if let Some(comment) = rest.strip_prefix(b"<!--")
-            && let Some(end) = find_subslice(comment, b"-->")
-        {
-            rest = &comment[end + 3..];
-            continue;
-        }
-        break;
+    let mut cursor = MarkupCursor::new(bytes);
+    while is_ascii_ws(cursor.peek()) {
+        cursor.advance(1);
     }
-    if !rest.starts_with(b"<svg") {
+    // Go skips leading whitespace and any number of leading HTML comments.
+    while cursor.skip_a_comment() {}
+    if !cursor.s.starts_with(b"<svg") {
         return false;
     }
-    parse_tag_attributes(rest, b"<svg".len())
-        .into_iter()
-        .any(|(name, value)| name == b"xmlns" && value == b"http://www.w3.org/2000/svg")
+    loop {
+        let (name, value, has_more) = get_an_attribute(&mut cursor);
+        if name == b"xmlns" && value == b"http://www.w3.org/2000/svg" {
+            return true;
+        }
+        if !has_more {
+            return false;
+        }
+    }
 }
 
 fn svg_with_xml_declaration(bytes: &[u8]) -> bool {
-    let rest = trim_start_ws(bytes);
-    if !rest.starts_with(b"<?xml") {
+    let mut cursor = MarkupCursor::new(trim_start_ws(bytes));
+    if !cursor.s.starts_with(b"<?xml") {
         return false;
     }
-    let attributes = parse_tag_attributes(rest, b"<?xml".len());
-    if !attributes.iter().any(|(name, _)| *name == b"version") {
-        return false;
+    // Go does not advance past `<?xml` here: the first "attribute" it sees is
+    // the `<?xml` token itself, then `version`.
+    let mut has_version = false;
+    loop {
+        let (name, _, has_more) = get_an_attribute(&mut cursor);
+        if name == b"version" {
+            has_version = true;
+            break;
+        }
+        if !has_more {
+            break;
+        }
     }
-    find_subslice(&rest[..rest.len().min(DETECTION_SNIFF_LEN)], b"<svg").is_some()
+    if cursor.s.len() > DETECTION_SNIFF_LEN {
+        cursor.s = &cursor.s[..DETECTION_SNIFF_LEN];
+    }
+    has_version && find_subslice(cursor.s, b"<svg").is_some()
 }
 
-/// Ported `magic.JSON`: a JSON object or array that parses as far as the
-/// detection window allows (`mimetype` accepts a clean prefix when the input
-/// was truncated at 4096 bytes).
-fn is_json(bytes: &[u8]) -> bool {
-    let trimmed = trim_start_ws(bytes);
-    let Some(&first) = trimmed.first() else {
-        return false;
-    };
-    if first != b'{' && first != b'[' {
-        return false;
-    }
-    if serde_json::from_slice::<serde_json::Value>(trimmed).is_ok() {
-        return true;
-    }
-    // Go's tolerant parser accepts a document that was cut by the 4096-byte
-    // window when it consumed the whole window; reparsing the window with the
-    // missing closers is the equivalent structural check.
-    bytes.len() >= DETECTION_SNIFF_LEN && json_repairable(trimmed)
-}
-
-/// The `mimetype` JSON sub-tree (`geoJSON`, `har`, `gltf`, `cdxJSON`).
+/// Ported `magic.JSON`: a byte-level port of `mimetype/internal/json.Parse`.
 ///
-/// A HAR file reports `application/json`, the same as its parent, so only the
-/// three distinct types are returned here. The queries follow
-/// `mimetype/internal/json`: GeoJSON needs a matching `type` string, glTF an
-/// `asset.version` of `"1.0"`/`"2.0"` and CycloneDX a `bomFormat` of
-/// `"CycloneDX"`.
+/// `mimetype`'s JSON detectors do not use `encoding/json`: they run a small
+/// tolerant parser that reports how many bytes it consumed (`parsed`) and how
+/// many it inspected before failing (`inspected`). An input smaller than the
+/// 4096-byte read limit is JSON only when the parser consumed every byte; an
+/// input cut at the read limit is JSON when the parser inspected every byte
+/// (the truncated tail is expected to be invalid). Porting the parser instead
+/// of using `serde_json` also keeps the byte semantics: invalid UTF-8 inside a
+/// string is not a parse error in Go, so e.g. a CycloneDX document with a
+/// mutated high byte still reports `application/vnd.cyclonedx+json`.
+fn is_json(bytes: &[u8]) -> bool {
+    json_matches(bytes, JsonQueryKind::None, true, true)
+}
+
+/// Ported `jsonHelper` + the `json` node's children from `tree.go`.
 fn json_subtype(bytes: &[u8]) -> Option<&'static str> {
-    let value = parse_json_window(bytes)?;
-    let object = value.as_object()?;
-    if object
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|geometry| {
-            matches!(
-                geometry,
-                "Feature"
-                    | "FeatureCollection"
-                    | "Point"
-                    | "LineString"
-                    | "Polygon"
-                    | "MultiPoint"
-                    | "MultiLineString"
-                    | "MultiPolygon"
-                    | "GeometryCollection"
-            )
-        })
-    {
+    if json_matches(bytes, JsonQueryKind::Geo, true, false) {
         return Some("application/geo+json");
     }
-    if object
-        .get("asset")
-        .and_then(|asset| asset.get("version"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|version| version == "1.0" || version == "2.0")
-    {
+    if json_matches(bytes, JsonQueryKind::Har, true, false) {
+        return Some("application/json");
+    }
+    if json_matches(bytes, JsonQueryKind::Gltf, true, false) {
         return Some("model/gltf+json");
     }
-    if object.get("bomFormat").and_then(serde_json::Value::as_str) == Some("CycloneDX") {
+    if json_matches(bytes, JsonQueryKind::Cdx, true, false) {
         return Some("application/vnd.cyclonedx+json");
     }
     None
 }
 
-/// Parses the detection window as JSON, repairing the final 4096-byte cut the
-/// way `mimetype`'s tolerant parser does.
-///
-/// `mimetype` only reports a JSON sub-type for a truncated document when its
-/// parser consumed the whole 4096-byte window, so the closers are appended when
-/// the window was cut inside a string/array/object.
-fn parse_json_window(bytes: &[u8]) -> Option<serde_json::Value> {
-    let window = sniff(bytes);
-    if let Ok(value) = serde_json::from_slice(window) {
-        return Some(value);
-    }
-    if bytes.len() < DETECTION_SNIFF_LEN {
-        return None;
-    }
-    parse_json_tolerant(window)
-}
-
-/// `true` when the JSON document can be completed by appending the missing
-/// closers (Go accepts a document whose parser consumed the whole window).
-fn json_repairable(bytes: &[u8]) -> bool {
-    parse_json_tolerant(bytes).is_some()
-}
-
-/// Parses a possibly truncated JSON prefix the way `mimetype`'s tolerant
-/// parser accepts it.
-fn parse_json_tolerant(bytes: &[u8]) -> Option<serde_json::Value> {
-    if let Ok(value) = serde_json::from_slice(bytes) {
-        return Some(value);
-    }
-    let repaired = close_truncated_json(bytes);
-    if let Ok(value) = serde_json::from_slice(&repaired) {
-        return Some(value);
-    }
-    // A number cut by the 4096-byte window can be too long for serde_json's
-    // numeric range; Go's parser only validates the digit syntax, so collapse
-    // the trailing number to a small literal before closing the document.
-    let end = bytes.len();
-    let start = bytes
+/// Ported `jsonHelper`: first run the query parser, then check that it saw the
+/// whole input (or the whole read-limit window when the input was truncated).
+fn json_matches(bytes: &[u8], kind: JsonQueryKind, want_object: bool, want_array: bool) -> bool {
+    let first_non_ws = bytes
         .iter()
-        .rposition(|byte| !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
-        .map_or(0, |index| index + 1);
-    if start >= end {
-        return None;
+        .copied()
+        .find(|byte| !is_ascii_ws(*byte))
+        .unwrap_or(0);
+    let has_target_token =
+        (want_object && first_non_ws == b'{') || (want_array && first_non_ws == b'[');
+    if !has_target_token {
+        return false;
     }
-    let mut collapsed = bytes[..start].to_vec();
-    collapsed.push(b'0');
-    serde_json::from_slice(&close_truncated_json(&collapsed)).ok()
+
+    let parsed = json_parse(kind, bytes);
+    if !parsed.query_satisfied {
+        return false;
+    }
+
+    // `jsonHelper` compares against `limit` (4096): an input shorter than the
+    // limit must be fully parsed; an input equal to the limit was cut and only
+    // has to be fully inspected.
+    if parsed.len < DETECTION_SNIFF_LEN {
+        parsed.parsed == parsed.len
+    } else {
+        parsed.inspected == parsed.len && parsed.len > 0
+    }
 }
 
-/// Appends the closers missing from a 4096-byte-truncated JSON document.
-///
-/// A cut inside an object key is repaired as `"key":null`; a cut inside a
-/// value only needs its closing quote. This mirrors the tolerant parser of
-/// `mimetype/internal/json`, which counts every consumed byte (including a
-/// partially read string) before falling back to the parent type.
-fn close_truncated_json(window: &[u8]) -> Vec<u8> {
-    let mut stack: Vec<u8> = Vec::new();
-    let mut in_string = false;
-    let mut string_is_key = false;
-    let mut escaped = false;
-    // Last structural byte seen outside a string: `{`/`,` mean the next string
-    // is an object key, `:` means it is a value.
-    let mut last_significant = None;
-    for &byte in window {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
+/// The `mimetype/internal/json` query kinds used by the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonQueryKind {
+    None,
+    Geo,
+    Har,
+    Gltf,
+    Cdx,
+}
+
+/// One `json.query`: a key path and the raw literal values accepted at it.
+struct JsonQuery {
+    path: &'static [&'static [u8]],
+    values: &'static [&'static [u8]],
+}
+
+const GEO_PATH: &[&[u8]] = &[b"type"];
+const GEO_VALUES: &[&[u8]] = &[
+    b"\"Feature\"",
+    b"\"FeatureCollection\"",
+    b"\"Point\"",
+    b"\"LineString\"",
+    b"\"Polygon\"",
+    b"\"MultiPoint\"",
+    b"\"MultiLineString\"",
+    b"\"MultiPolygon\"",
+    b"\"GeometryCollection\"",
+];
+const HAR_VERSION_PATH: &[&[u8]] = &[b"log", b"version"];
+const HAR_CREATOR_PATH: &[&[u8]] = &[b"log", b"creator"];
+const HAR_ENTRIES_PATH: &[&[u8]] = &[b"log", b"entries"];
+const GLTF_PATH: &[&[u8]] = &[b"asset", b"version"];
+const GLTF_VALUES: &[&[u8]] = &[b"\"1.0\"", b"\"2.0\""];
+const CDX_PATH: &[&[u8]] = &[b"bomFormat"];
+const CDX_VALUES: &[&[u8]] = &[b"\"CycloneDX\""];
+
+static GEO_QUERY: [JsonQuery; 1] = [JsonQuery {
+    path: GEO_PATH,
+    values: GEO_VALUES,
+}];
+static HAR_QUERIES: [JsonQuery; 3] = [
+    JsonQuery {
+        path: HAR_VERSION_PATH,
+        values: &[],
+    },
+    JsonQuery {
+        path: HAR_CREATOR_PATH,
+        values: &[],
+    },
+    JsonQuery {
+        path: HAR_ENTRIES_PATH,
+        values: &[],
+    },
+];
+static GLTF_QUERY: [JsonQuery; 1] = [JsonQuery {
+    path: GLTF_PATH,
+    values: GLTF_VALUES,
+}];
+static CDX_QUERY: [JsonQuery; 1] = [JsonQuery {
+    path: CDX_PATH,
+    values: CDX_VALUES,
+}];
+
+fn json_queries(kind: JsonQueryKind) -> &'static [JsonQuery] {
+    match kind {
+        JsonQueryKind::None => &[],
+        JsonQueryKind::Geo => &GEO_QUERY,
+        JsonQueryKind::Har => &HAR_QUERIES,
+        JsonQueryKind::Gltf => &GLTF_QUERY,
+        JsonQueryKind::Cdx => &CDX_QUERY,
+    }
+}
+
+const JSON_TOK_NULL: u16 = 1;
+const JSON_TOK_TRUE: u16 = 1 << 1;
+const JSON_TOK_FALSE: u16 = 1 << 2;
+const JSON_TOK_NUMBER: u16 = 1 << 3;
+const JSON_TOK_STRING: u16 = 1 << 4;
+const JSON_TOK_ARRAY: u16 = 1 << 5;
+const JSON_TOK_OBJECT: u16 = 1 << 6;
+
+/// The parser result `mimetype/internal/json.Parse` exposes.
+struct JsonParseResult {
+    /// Bytes consumed by the top-level `consumeAny`.
+    parsed: usize,
+    /// Bytes inspected (`parserState.ib`, including partial tokens).
+    inspected: usize,
+    /// Total input length the parser was run on.
+    len: usize,
+    /// First token of the document (`JSON_TOK_*`).
+    first_token: u16,
+    /// Whether every query path was satisfied.
+    query_satisfied: bool,
+}
+
+/// Ported `parserState` from `mimetype/internal/json`.
+struct JsonParser<'q> {
+    queries: &'q [JsonQuery],
+    inspected: usize,
+    max_recursion: usize,
+    curr_path: Vec<Vec<u8>>,
+    first_token: u16,
+    query_satisfied: bool,
+}
+
+fn json_parse(kind: JsonQueryKind, raw: &[u8]) -> JsonParseResult {
+    let queries = json_queries(kind);
+    let mut parser = JsonParser {
+        queries,
+        inspected: 0,
+        max_recursion: 4096,
+        curr_path: Vec::new(),
+        first_token: 0,
+        query_satisfied: false,
+    };
+    let parsed = parser.consume_any(raw, 0);
+    JsonParseResult {
+        parsed,
+        inspected: parser.inspected,
+        first_token: parser.first_token,
+        query_satisfied: parser.query_satisfied,
+        len: raw.len(),
+    }
+}
+
+impl JsonParser<'_> {
+    fn consume_space(&mut self, bytes: &[u8]) -> usize {
+        let mut n = 0;
+        while n < bytes.len() && is_json_space(bytes[n]) {
+            n += 1;
+            self.inspected += 1;
         }
-        match byte {
-            b'"' => {
-                in_string = true;
-                string_is_key = matches!(last_significant, Some(b'{' | b','));
+        n
+    }
+
+    fn consume_const(&mut self, bytes: &[u8], constant: &[u8]) -> usize {
+        let len = bytes.len();
+        for (index, expected) in constant.iter().enumerate() {
+            if len > index && bytes[index] == *expected {
+                self.inspected += 1;
+            } else {
+                return 0;
             }
-            b'{' => {
-                stack.push(b'}');
-                last_significant = Some(byte);
+        }
+        constant.len()
+    }
+
+    fn consume_string(&mut self, bytes: &[u8]) -> usize {
+        let mut n = 0;
+        while n < bytes.len() {
+            let byte = bytes[n];
+            n += 1;
+            self.inspected += 1;
+            match byte {
+                b'\\' => {
+                    if n >= bytes.len() {
+                        return 0;
+                    }
+                    match bytes[n] {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            n += 1;
+                            self.inspected += 1;
+                        }
+                        b'u' => {
+                            n += 1;
+                            self.inspected += 1;
+                            let mut digit = 0;
+                            while digit < 4 && n < bytes.len() {
+                                if !bytes[n].is_ascii_hexdigit() {
+                                    return 0;
+                                }
+                                n += 1;
+                                self.inspected += 1;
+                                digit += 1;
+                            }
+                        }
+                        _ => return 0,
+                    }
+                }
+                b'"' => return n,
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn consume_number(&mut self, bytes: &[u8]) -> usize {
+        let mut got = false;
+        let mut index = 0;
+        let mut rest = bytes;
+
+        if rest.is_empty() {
+            return 0;
+        }
+        if rest[0] == b'-' {
+            rest = &rest[1..];
+            index += 1;
+            self.inspected += 1;
+        }
+        while !rest.is_empty() && rest[0].is_ascii_digit() {
+            got = true;
+            rest = &rest[1..];
+            index += 1;
+            self.inspected += 1;
+        }
+        if rest.is_empty() {
+            return if got { index } else { 0 };
+        }
+        if rest[0] == b'.' {
+            rest = &rest[1..];
+            index += 1;
+            self.inspected += 1;
+        }
+        while !rest.is_empty() && rest[0].is_ascii_digit() {
+            got = true;
+            rest = &rest[1..];
+            index += 1;
+            self.inspected += 1;
+        }
+        if rest.is_empty() {
+            return if got { index } else { 0 };
+        }
+        if got && (rest[0] == b'e' || rest[0] == b'E') {
+            rest = &rest[1..];
+            index += 1;
+            self.inspected += 1;
+            got = false;
+            if rest.is_empty() {
+                return 0;
+            }
+            if rest[0] == b'+' || rest[0] == b'-' {
+                rest = &rest[1..];
+                index += 1;
+                self.inspected += 1;
+            }
+            while !rest.is_empty() && rest[0].is_ascii_digit() {
+                got = true;
+                rest = &rest[1..];
+                index += 1;
+                self.inspected += 1;
+            }
+        }
+        if got { index } else { 0 }
+    }
+
+    fn append_path(&mut self, path: &[u8]) {
+        if !self.queries.is_empty() {
+            self.curr_path.push(path.to_vec());
+        }
+    }
+
+    fn pop_last_path(&mut self) {
+        if !self.queries.is_empty() {
+            self.curr_path.pop();
+        }
+    }
+
+    fn query_path_match(&self) -> Option<usize> {
+        self.queries.iter().position(|query| {
+            query.path.len() == self.curr_path.len()
+                && query
+                    .path
+                    .iter()
+                    .zip(&self.curr_path)
+                    .all(|(expected, actual)| *expected == actual.as_slice())
+        })
+    }
+
+    fn consume_array(&mut self, bytes: &[u8], level: usize) -> usize {
+        self.append_path(b"[");
+        if bytes.is_empty() {
+            return 0;
+        }
+
+        let mut n = 0;
+        while n < bytes.len() {
+            n += self.consume_space(&bytes[n..]);
+            if n >= bytes.len() {
+                return 0;
+            }
+            if bytes[n] == b']' {
+                self.inspected += 1;
+                self.pop_last_path();
+                return n + 1;
+            }
+            let inner = self.consume_any(&bytes[n..], level);
+            if inner == 0 {
+                return 0;
+            }
+            n += inner;
+            if n >= bytes.len() {
+                return 0;
+            }
+            match bytes[n] {
+                b',' => {
+                    n += 1;
+                    self.inspected += 1;
+                }
+                b']' => {
+                    self.inspected += 1;
+                    return n + 1;
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+
+    fn consume_object(&mut self, bytes: &[u8], level: usize) -> usize {
+        let mut n = 0;
+        while n < bytes.len() {
+            n += self.consume_space(&bytes[n..]);
+            if n >= bytes.len() {
+                return 0;
+            }
+            if bytes[n] == b'}' {
+                self.inspected += 1;
+                return n + 1;
+            }
+            if bytes[n] != b'"' {
+                return 0;
+            }
+            n += 1;
+            self.inspected += 1;
+
+            let mut query_matched = None;
+            let key_len = self.consume_string(&bytes[n..]);
+            if key_len == 0 {
+                return 0;
+            }
+            self.curr_path.push(bytes[n..n + key_len - 1].to_vec());
+            if !self.query_satisfied {
+                query_matched = self.query_path_match();
+            }
+            n += key_len;
+
+            n += self.consume_space(&bytes[n..]);
+            if n >= bytes.len() {
+                return 0;
+            }
+            if bytes[n] != b':' {
+                return 0;
+            }
+            n += 1;
+            self.inspected += 1;
+            n += self.consume_space(&bytes[n..]);
+            if n >= bytes.len() {
+                return 0;
+            }
+
+            let value_len = self.consume_any(&bytes[n..], level);
+            if value_len == 0 {
+                return 0;
+            }
+            if let Some(matched) = query_matched {
+                let query = &self.queries[matched];
+                if query.values.is_empty() {
+                    self.query_satisfied = true;
+                }
+                let value = trim_go_space(&bytes[n..n + value_len]);
+                if query.values.contains(&value) {
+                    self.query_satisfied = true;
+                }
+            }
+            n += value_len;
+
+            if n >= bytes.len() {
+                return 0;
+            }
+            match bytes[n] {
+                b',' => {
+                    self.pop_last_path();
+                    n += 1;
+                    self.inspected += 1;
+                }
+                b'}' => {
+                    self.pop_last_path();
+                    self.inspected += 1;
+                    return n + 1;
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+
+    fn consume_any(&mut self, bytes: &[u8], level: usize) -> usize {
+        if self.max_recursion != 0 && level > self.max_recursion {
+            return 0;
+        }
+        if self.queries.is_empty() {
+            self.query_satisfied = true;
+        }
+        let mut n = self.consume_space(bytes);
+        if n >= bytes.len() {
+            return 0;
+        }
+
+        let value_len;
+        let token;
+        match bytes[n] {
+            b'"' => {
+                n += 1;
+                self.inspected += 1;
+                value_len = self.consume_string(&bytes[n..]);
+                token = JSON_TOK_STRING;
             }
             b'[' => {
-                stack.push(b']');
-                last_significant = Some(byte);
+                n += 1;
+                self.inspected += 1;
+                value_len = self.consume_array(&bytes[n..], level + 1);
+                token = JSON_TOK_ARRAY;
             }
-            b'}' | b']' => {
-                stack.pop();
-                last_significant = Some(byte);
+            b'{' => {
+                n += 1;
+                self.inspected += 1;
+                value_len = self.consume_object(&bytes[n..], level + 1);
+                token = JSON_TOK_OBJECT;
             }
-            b',' | b':' => last_significant = Some(byte),
-            byte if !is_ascii_ws(byte) => last_significant = Some(byte),
-            _ => {}
+            b't' => {
+                value_len = self.consume_const(&bytes[n..], b"true");
+                token = JSON_TOK_TRUE;
+            }
+            b'f' => {
+                value_len = self.consume_const(&bytes[n..], b"false");
+                token = JSON_TOK_FALSE;
+            }
+            b'n' => {
+                value_len = self.consume_const(&bytes[n..], b"null");
+                token = JSON_TOK_NULL;
+            }
+            _ => {
+                value_len = self.consume_number(&bytes[n..]);
+                token = JSON_TOK_NUMBER;
+            }
         }
-    }
-    let mut repaired = window.to_vec();
-    if in_string {
-        repaired.push(b'"');
-        if string_is_key {
-            repaired.extend_from_slice(b":null");
+        if level == 0 {
+            self.first_token = token;
         }
+        if value_len == 0 {
+            return n;
+        }
+        n += value_len;
+        n += self.consume_space(&bytes[n..]);
+        n
     }
-    while let Some(close) = stack.pop() {
-        repaired.push(close);
-    }
-    repaired
 }
 
-/// Ported `magic.NdJSON`: more than one line, every complete line a valid JSON
-/// document, and at least one object/array line.
+fn is_json_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+/// Ported `magic.NdJSON`: every complete line must be a valid JSON document and
+/// only the very last line may be cut by the 4096-byte read limit (for it,
+/// inspecting the whole line is enough). At least one line must start with an
+/// object or array, and there must be more than one line. The parser is
+/// byte-based, like Go's, so invalid UTF-8 inside a string is not a failure.
 fn is_ndjson(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() < 2 {
-        return false;
-    }
-    let truncated = bytes.len() >= DETECTION_SNIFF_LEN;
-    let mut objects = 0;
-    for (index, line) in lines.iter().enumerate() {
-        let line = line.trim_start();
-        if line.is_empty() {
-            continue;
-        }
-        let is_last = index + 1 == lines.len();
-        match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(_) => {
-                if line.starts_with('{') || line.starts_with('[') {
-                    objects += 1;
-                }
-            }
-            Err(error) => {
-                // Only the final line may be cut by the detection window.
-                if is_last && truncated && (error.is_eof() || json_repairable(line.as_bytes())) {
-                    continue;
-                }
+    let mut remaining = bytes;
+    let mut lines = 0usize;
+    let mut objects_or_arrays = 0usize;
+    while !remaining.is_empty() {
+        let line = take_line(&mut remaining);
+        let parsed = json_parse(JsonQueryKind::None, line);
+        if remaining.is_empty() {
+            if parsed.inspected != line.len() {
                 return false;
             }
+        } else if parsed.parsed != line.len() {
+            return false;
         }
+        if parsed.first_token == JSON_TOK_ARRAY || parsed.first_token == JSON_TOK_OBJECT {
+            objects_or_arrays += 1;
+        }
+        lines += 1;
     }
-    objects > 0
+    lines > 1 && objects_or_arrays > 0
 }
 
-/// Ported `magic.CSV`/`magic.TSV` field-count check (without multi-line quoted
-/// fields, which `mimetype` supports but which no `/api/files` fixture needs).
-fn is_csv(bytes: &[u8], separator: u8) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
+/// Mirrors `scan.Bytes.Line`: take the bytes before the first `\n` (or the
+/// whole input), strip one trailing `\r`, and advance past the newline.
+fn take_line<'a>(remaining: &mut &'a [u8]) -> &'a [u8] {
+    let (mut line, rest) = match find_subslice(remaining, b"\n") {
+        Some(index) => (&remaining[..index], &remaining[index + 1..]),
+        None => (*remaining, &[][..]),
     };
-    let truncated = bytes.len() >= DETECTION_SNIFF_LEN;
-    let mut records: Vec<usize> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        records.push(count_csv_fields(line.as_bytes(), separator));
+    *remaining = rest;
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
     }
-    if records.len() < 2 || records[0] < 2 {
-        return false;
-    }
-    let header = records[0];
-    for (index, &fields) in records.iter().enumerate().skip(1) {
-        if fields == header {
-            continue;
-        }
-        // `mimetype` tolerates a short final row only when the input was cut
-        // at the read limit.
-        if truncated && index + 1 == records.len() && fields < header {
-            continue;
-        }
-        return false;
-    }
-    true
+    line
 }
 
-/// Counts comma/tab separated fields on a single CSV line, honouring quotes.
-fn count_csv_fields(line: &[u8], separator: u8) -> usize {
-    let mut fields = 1;
-    let mut index = 0;
-    while index < line.len() {
-        if line[index] == b'"' {
-            index += 1;
-            while index < line.len() {
-                if line[index] == b'"' {
-                    index += 1;
-                    if index < line.len() && line[index] == b'"' {
-                        index += 1;
-                        continue;
-                    }
-                    break;
-                }
-                index += 1;
-            }
-            continue;
-        }
-        if line[index] == separator {
-            fields += 1;
-        }
-        index += 1;
+/// Ported `magic.CSV`/`magic.TSV` (`magic.sv`) and `internal/csv.Parser`.
+///
+/// The parser works on bytes, not `str`: Go never validates UTF-8 here, so a
+/// Latin-1/mutated byte inside a field does not stop CSV detection. It also
+/// counts quoted fields that span multiple lines, which the previous
+/// line-by-line implementation could not do.
+fn is_csv(bytes: &[u8], comma: u8) -> bool {
+    let mut parser = CsvParser {
+        s: bytes,
+        comma,
+        comment: b'#',
+    };
+
+    let (header_fields, has_more) = parser.count_fields();
+    if header_fields < 2 || !has_more {
+        return false;
     }
-    fields
+    let mut csv_lines = 1;
+    loop {
+        let (fields, has_more) = parser.count_fields();
+        if !has_more && fields == 0 {
+            break;
+        }
+        if fields == header_fields {
+            csv_lines += 1;
+        } else {
+            // `maybeTruncated` signals the input was cut at the read limit, so
+            // the last line may be an incomplete CSV record.
+            let maybe_truncated = bytes.len() >= DETECTION_SNIFF_LEN;
+            if maybe_truncated && fields < header_fields && parser.s.is_empty() {
+                break;
+            }
+            return false;
+        }
+        if csv_lines >= 10 {
+            return true;
+        }
+    }
+    csv_lines >= 2
+}
+
+/// Ported `internal/csv.Parser` (count-fields only).
+struct CsvParser<'a> {
+    s: &'a [u8],
+    comma: u8,
+    comment: u8,
+}
+
+impl<'a> CsvParser<'a> {
+    fn read_line(&mut self) -> (&'a [u8], bool) {
+        let (line, rest) = match find_subslice(self.s, b"\n") {
+            Some(index) => (&self.s[..index + 1], &self.s[index + 1..]),
+            None => (self.s, &[][..]),
+        };
+        self.s = rest;
+
+        let n = line.len();
+        if n > 0 && line[n - 1] == b'\r' {
+            return (&line[..n - 1], false);
+        }
+        if n >= 2 && line[n - 2] == b'\r' && line[n - 1] == b'\n' {
+            return (&line[..n - 2], true);
+        }
+        (line, false)
+    }
+
+    fn count_fields(&mut self) -> (usize, bool) {
+        let mut finished = false;
+        let mut line;
+        let mut cut_short;
+        loop {
+            let (next, next_cut_short) = self.read_line();
+            if finished {
+                return (0, false);
+            }
+            finished = self.s.is_empty() && next.is_empty();
+            if next.len() == length_nl(next) {
+                continue; // Skip empty lines.
+            }
+            if next.first() == Some(&self.comment) {
+                continue; // Skip comment lines.
+            }
+            line = next;
+            cut_short = next_cut_short;
+            break;
+        }
+
+        let mut fields = 0usize;
+        'parse_field: loop {
+            if line.is_empty() || line[0] != b'"' {
+                fields += 1;
+                match find_subslice(line, &[self.comma]) {
+                    Some(index) => {
+                        line = &line[index + 1..];
+                        continue 'parse_field;
+                    }
+                    None => break 'parse_field,
+                }
+            } else {
+                line = &line[1..];
+                loop {
+                    match find_subslice(line, b"\"") {
+                        Some(index) => {
+                            line = &line[index + 1..];
+                            match line.first().copied() {
+                                Some(b'"') => line = &line[1..],
+                                Some(byte) if byte == self.comma => {
+                                    line = &line[1..];
+                                    fields += 1;
+                                    continue 'parse_field;
+                                }
+                                _ if length_nl(line) == line.len() => {
+                                    fields += 1;
+                                    break 'parse_field;
+                                }
+                                _ => {}
+                            }
+                        }
+                        None => {
+                            if !line.is_empty() || cut_short {
+                                let (next, next_cut_short) = self.read_line();
+                                line = next;
+                                cut_short = next_cut_short;
+                            } else {
+                                fields += 1;
+                                break 'parse_field;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (fields, fields != 0)
+    }
+}
+
+fn length_nl(bytes: &[u8]) -> usize {
+    if bytes.last() == Some(&b'\n') { 1 } else { 0 }
 }
 
 /// Ported `magic.Srt` (number, timestamp range, non-empty text line).
@@ -3465,7 +3925,9 @@ fn next_line(bytes: &[u8]) -> (&[u8], &[u8]) {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             (line, &bytes[index + 1..])
         }
-        None => (bytes, &[]),
+        // `scan.Bytes.Line` strips one trailing `\r` even when the input has
+        // no final newline, which matters for a truncated GEDCOM header.
+        None => (bytes.strip_suffix(b"\r").unwrap_or(bytes), &[]),
     }
 }
 
@@ -3485,107 +3947,146 @@ fn is_warc(bytes: &[u8]) -> bool {
     bytes.starts_with(b"WARC/1.0") || bytes.starts_with(b"WARC/1.1")
 }
 
-/// Ported `magic.Php` page form (`<?php` and the short-tag openings).
-fn is_php_page(bytes: &[u8]) -> bool {
+/// Ported `magic.Php`: the page form (`<?php` and the short-tag openings) or
+/// the PHP shebang. Every `ciPrefix` signature requires at least one byte
+/// after it, so a payload that is exactly `<?\n` is not PHP.
+fn is_php(bytes: &[u8]) -> bool {
     ci_prefix_with_extra(bytes, b"<?PHP")
-        || bytes.starts_with(b"<?\n")
-        || bytes.starts_with(b"<?\r")
-        || bytes.starts_with(b"<? ")
+        || ci_prefix_with_extra(bytes, b"<?\n")
+        || ci_prefix_with_extra(bytes, b"<?\r")
+        || ci_prefix_with_extra(bytes, b"<? ")
+        || shebang_matches(bytes, PHP_SHEBANGS)
 }
 
-/// Ported `mimetype` shebang detectors (PHP, JS, Lua, Perl, Python, Ruby, Tcl
-/// and shell), collapsed into one lookup because no two interpreters overlap.
-fn shebang_content_type(bytes: &[u8]) -> Option<&'static str> {
-    let line = bytes.split(|byte| *byte == b'\n').next()?;
+/// One `mimetype` shebang signature: the interpreter path, whether
+/// `scan.CompactWS` is set and whether `scan.FullWord` is set.
+type ShebangSig = (&'static [u8], bool, bool);
+
+const PHP_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/local/bin/php", false, false),
+    (b"/usr/bin/php", false, false),
+    (b"/usr/bin/env php", true, false),
+    (b"/usr/bin/env -S php", true, false),
+];
+
+const JS_SHEBANGS: &[ShebangSig] = &[
+    (b"/bin/node", false, false),
+    (b"/usr/bin/node", false, false),
+    (b"/bin/nodejs", false, false),
+    (b"/usr/bin/nodejs", false, false),
+    (b"/usr/bin/env node", true, false),
+    (b"/usr/bin/env -S node", true, false),
+    (b"/usr/bin/env nodejs", true, false),
+    (b"/usr/bin/env -S nodejs", true, false),
+];
+
+const LUA_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/bin/lua", false, true),
+    (b"/usr/local/bin/lua", false, true),
+    (b"/usr/bin/env lua", true, true),
+    (b"/usr/bin/env -S lua", true, true),
+];
+
+const PERL_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/bin/perl", false, true),
+    (b"/usr/bin/env perl", true, true),
+    (b"/usr/bin/env -S perl", true, true),
+];
+
+const PYTHON_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/bin/python", false, false),
+    (b"/usr/local/bin/python", false, false),
+    (b"/usr/bin/env python", true, false),
+    (b"/usr/bin/env -S python", true, false),
+    (b"/usr/bin/python2", false, false),
+    (b"/usr/local/bin/python2", false, false),
+    (b"/usr/bin/env python2", true, false),
+    (b"/usr/bin/env -S python2", true, false),
+    (b"/usr/bin/python3", false, false),
+    (b"/usr/local/bin/python3", false, false),
+    (b"/usr/bin/env python3", true, false),
+    (b"/usr/bin/env -S python3", true, false),
+];
+
+const RUBY_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/bin/ruby", false, false),
+    (b"/usr/local/bin/ruby", false, false),
+    (b"/usr/bin/env ruby", true, false),
+    (b"/usr/bin/env -S ruby", true, false),
+];
+
+const TCL_SHEBANGS: &[ShebangSig] = &[
+    (b"/usr/bin/tcl", false, false),
+    (b"/usr/local/bin/tcl", false, false),
+    (b"/usr/bin/env tcl", true, false),
+    (b"/usr/bin/env -S tcl", true, false),
+    (b"/usr/bin/tclsh", false, false),
+    (b"/usr/local/bin/tclsh", false, false),
+    (b"/usr/bin/env tclsh", true, false),
+    (b"/usr/bin/env -S tclsh", true, false),
+    (b"/usr/bin/wish", false, false),
+    (b"/usr/local/bin/wish", false, false),
+    (b"/usr/bin/env wish", true, false),
+    (b"/usr/bin/env -S wish", true, false),
+];
+
+const SHELL_SHEBANGS: &[ShebangSig] = &[
+    (b"/bin/sh", false, true),
+    (b"/bin/bash", false, true),
+    (b"/usr/local/bin/bash", false, true),
+    (b"/usr/bin/env bash", true, true),
+    (b"/usr/bin/env -S bash", true, true),
+    (b"/bin/csh", false, true),
+    (b"/usr/local/bin/csh", false, true),
+    (b"/usr/bin/env csh", true, true),
+    (b"/usr/bin/env -S csh", true, true),
+    (b"/bin/dash", false, true),
+    (b"/usr/local/bin/dash", false, true),
+    (b"/usr/bin/env dash", true, true),
+    (b"/usr/bin/env -S dash", true, true),
+    (b"/bin/ksh", false, true),
+    (b"/usr/local/bin/ksh", false, true),
+    (b"/usr/bin/env ksh", true, true),
+    (b"/usr/bin/env -S ksh", true, true),
+    (b"/bin/tcsh", false, true),
+    (b"/usr/local/bin/tcsh", false, true),
+    (b"/usr/bin/env tcsh", true, true),
+    (b"/usr/bin/env -S tcsh", true, true),
+    (b"/bin/zsh", false, true),
+    (b"/usr/local/bin/zsh", false, true),
+    (b"/usr/bin/env zsh", true, true),
+    (b"/usr/bin/env -S zsh", true, true),
+];
+
+/// Ported `magic.shebang` + `scan.Bytes.Match`.
+///
+/// A valid shebang is `#!`, any leading whitespace, the interpreter path and
+/// optional arguments. `CompactWS` lets one space in the signature match a run
+/// of input whitespace (`/usr/bin/env  python`); `FullWord` requires the
+/// interpreter name to end at a whitespace byte (`#!/bin/sh5` is not a shell
+/// script). Note that only Lua/Perl/Shell use `FullWord`; `env python` and
+/// `env node` deliberately do not, so `#!/usr/bin/env python\xcc` is Python.
+fn shebang_matches(bytes: &[u8], signatures: &[ShebangSig]) -> bool {
+    let line = bytes.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if !line.starts_with(b"#!") {
-        return None;
+    if line.len() < 2 || line[0] != b'#' || line[1] != b'!' {
+        return false;
     }
-    // `mimetype`'s CompactWS flag lets `env  -S  interpreter` use any run of
-    // whitespace; collapsing it makes the signature table flat.
-    let line = collapse_ascii_ws(trim_start_ws(&line[2..]));
-    let signatures: &[(&[u8], bool, &str)] = &[
-        (b"/usr/local/bin/php", false, "text/x-php"),
-        (b"/usr/bin/php", false, "text/x-php"),
-        (b"/usr/bin/env php", true, "text/x-php"),
-        (b"/usr/bin/env -S php", true, "text/x-php"),
-        (b"/bin/node", false, "text/javascript"),
-        (b"/usr/bin/node", false, "text/javascript"),
-        (b"/bin/nodejs", false, "text/javascript"),
-        (b"/usr/bin/nodejs", false, "text/javascript"),
-        (b"/usr/bin/env node", true, "text/javascript"),
-        (b"/usr/bin/env -S node", true, "text/javascript"),
-        (b"/usr/bin/env nodejs", true, "text/javascript"),
-        (b"/usr/bin/env -S nodejs", true, "text/javascript"),
-        (b"/usr/bin/lua", true, "text/x-lua"),
-        (b"/usr/local/bin/lua", true, "text/x-lua"),
-        (b"/usr/bin/env lua", true, "text/x-lua"),
-        (b"/usr/bin/env -S lua", true, "text/x-lua"),
-        (b"/usr/bin/perl", true, "text/x-perl"),
-        (b"/usr/bin/env perl", true, "text/x-perl"),
-        (b"/usr/bin/env -S perl", true, "text/x-perl"),
-        (b"/usr/bin/python", false, "text/x-python"),
-        (b"/usr/local/bin/python", false, "text/x-python"),
-        (b"/usr/bin/env python", true, "text/x-python"),
-        (b"/usr/bin/env -S python", true, "text/x-python"),
-        (b"/usr/bin/python2", false, "text/x-python"),
-        (b"/usr/local/bin/python2", false, "text/x-python"),
-        (b"/usr/bin/env python2", true, "text/x-python"),
-        (b"/usr/bin/env -S python2", true, "text/x-python"),
-        (b"/usr/bin/python3", false, "text/x-python"),
-        (b"/usr/local/bin/python3", false, "text/x-python"),
-        (b"/usr/bin/env python3", true, "text/x-python"),
-        (b"/usr/bin/env -S python3", true, "text/x-python"),
-        (b"/usr/bin/ruby", false, "text/x-ruby"),
-        (b"/usr/local/bin/ruby", false, "text/x-ruby"),
-        (b"/usr/bin/env ruby", true, "text/x-ruby"),
-        (b"/usr/bin/env -S ruby", true, "text/x-ruby"),
-        (b"/usr/bin/tcl", false, "text/x-tcl"),
-        (b"/usr/local/bin/tcl", false, "text/x-tcl"),
-        (b"/usr/bin/env tcl", true, "text/x-tcl"),
-        (b"/usr/bin/env -S tcl", true, "text/x-tcl"),
-        (b"/usr/bin/tclsh", false, "text/x-tcl"),
-        (b"/usr/local/bin/tclsh", false, "text/x-tcl"),
-        (b"/usr/bin/env tclsh", true, "text/x-tcl"),
-        (b"/usr/bin/env -S tclsh", true, "text/x-tcl"),
-        (b"/usr/bin/wish", false, "text/x-tcl"),
-        (b"/usr/local/bin/wish", false, "text/x-tcl"),
-        (b"/usr/bin/env wish", true, "text/x-tcl"),
-        (b"/usr/bin/env -S wish", true, "text/x-tcl"),
-        (b"/bin/sh", true, "text/x-shellscript"),
-        (b"/bin/bash", true, "text/x-shellscript"),
-        (b"/usr/local/bin/bash", true, "text/x-shellscript"),
-        (b"/usr/bin/env bash", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S bash", true, "text/x-shellscript"),
-        (b"/bin/csh", true, "text/x-shellscript"),
-        (b"/usr/local/bin/csh", true, "text/x-shellscript"),
-        (b"/usr/bin/env csh", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S csh", true, "text/x-shellscript"),
-        (b"/bin/dash", true, "text/x-shellscript"),
-        (b"/usr/local/bin/dash", true, "text/x-shellscript"),
-        (b"/usr/bin/env dash", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S dash", true, "text/x-shellscript"),
-        (b"/bin/ksh", true, "text/x-shellscript"),
-        (b"/usr/local/bin/ksh", true, "text/x-shellscript"),
-        (b"/usr/bin/env ksh", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S ksh", true, "text/x-shellscript"),
-        (b"/bin/tcsh", true, "text/x-shellscript"),
-        (b"/usr/local/bin/tcsh", true, "text/x-shellscript"),
-        (b"/usr/bin/env tcsh", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S tcsh", true, "text/x-shellscript"),
-        (b"/bin/zsh", true, "text/x-shellscript"),
-        (b"/usr/local/bin/zsh", true, "text/x-shellscript"),
-        (b"/usr/bin/env zsh", true, "text/x-shellscript"),
-        (b"/usr/bin/env -S zsh", true, "text/x-shellscript"),
-    ];
-    signatures.iter().find_map(|(signature, full_word, mime)| {
-        if !line.starts_with(signature) {
-            return None;
+    // `line = line[2:]; line.TrimLWS()`.
+    let line = trim_start_ws(&line[2..]);
+    // Collapsing the input is equivalent to `scan.CompactWS` for the flat
+    // signature table above (every signature contains at most one space runs).
+    let collapsed = collapse_ascii_ws(line);
+    signatures.iter().any(|(signature, compact_ws, full_word)| {
+        let haystack: &[u8] = if *compact_ws { &collapsed } else { line };
+        if !haystack.starts_with(signature) {
+            return false;
         }
-        if *full_word && line.len() > signature.len() && line[signature.len()] != b' ' {
-            return None;
+        if *full_word && haystack.len() > signature.len() && !is_ascii_ws(haystack[signature.len()])
+        {
+            return false;
         }
-        Some(*mime)
+        true
     })
 }
 
@@ -3620,164 +4121,350 @@ fn xml_charset(bytes: &[u8]) -> Option<String> {
     plain_charset(bytes).map(str::to_string)
 }
 
+/// Ported `charset.fromXML`.
 fn xml_declared_charset(window: &[u8]) -> Option<String> {
-    let mut search = 0;
-    while let Some(relative) = find_subslice(&window[search..], b"<?xml") {
-        let start = search + relative + b"<?xml".len();
-        for (name, value) in parse_tag_attributes(window, start) {
-            if name == b"encoding" && !value.is_empty() {
+    let mut cursor = MarkupCursor::new(window);
+    loop {
+        cursor.trim_lws();
+        if cursor.s.len() <= b"<?xml".len() {
+            return None;
+        }
+        let index = find_subslice(cursor.s, b"<?xml")?;
+        cursor.advance(index + b"<?xml".len());
+        loop {
+            let (name, value, has_more) = get_an_attribute(&mut cursor);
+            // Go compares the attribute name with `scan.Bytes.Match(name, 0)`,
+            // i.e. a prefix match (`encodingfoo` also matches).
+            if name.starts_with(b"encoding") && !value.is_empty() {
                 return Some(String::from_utf8_lossy(value).into_owned());
             }
+            if !has_more {
+                break;
+            }
         }
-        search = start;
     }
-    None
 }
 
+/// Ported `charset.fromHTML` (the HTML prescan that finds `<meta charset>`).
 fn html_meta_charset(window: &[u8]) -> Option<String> {
-    let lowered = window.to_ascii_lowercase();
-    let body = find_subslice(&lowered, b"<body").unwrap_or(lowered.len());
-    let mut search = 0;
-    while let Some(relative) = find_subslice(&lowered[search..body], b"<meta") {
-        let start = search + relative + b"<meta".len();
-        if start >= window.len() {
+    const META: &[u8] = b"<META";
+    const BODY: &[u8] = b"<BODY";
+    let mut cursor = MarkupCursor::new(window);
+    loop {
+        if cursor.skip_a_comment() {
+            continue;
+        }
+        if cursor.s.len() <= META.len() {
             return None;
         }
-        let next = window[start];
-        if !is_ascii_ws(next) && next != b'/' {
+        // Abort when <body is reached.
+        if cursor.starts_with_ignore_case(BODY) {
             return None;
         }
-        let mut pragma = false;
+        if !cursor.starts_with_ignore_case(META) {
+            cursor.advance(1);
+            continue;
+        }
+        cursor.advance(META.len());
+        let next = cursor.pop();
+        if next == 0 || (!is_ascii_ws(next) && next != b'/') {
+            return None;
+        }
+
+        let mut attr_list: Vec<Vec<u8>> = Vec::new();
+        let mut got_pragma = false;
+        // 0 = dontKnow, 1 = doNeedPragma, 2 = doNotNeedPragma.
+        let mut need_pragma = 0u8;
         let mut charset: Option<String> = None;
-        let mut needs_pragma: Option<bool> = None;
-        for (name, value) in parse_tag_attributes(window, start) {
-            match name.to_ascii_lowercase().as_slice() {
-                b"http-equiv" if value.eq_ignore_ascii_case(b"content-type") => pragma = true,
+
+        loop {
+            let (name, value, has_more) = get_an_attribute(&mut cursor);
+            let lowered = name.to_ascii_lowercase();
+            if attr_list.contains(&lowered) {
+                if !has_more {
+                    break;
+                }
+                continue;
+            }
+            // Processing step: the pseudo-attribute returned for a malformed
+            // tag is only kept when an earlier attribute asked for a pragma.
+            if name.is_empty()
+                && value.is_empty()
+                && (need_pragma == 0 || (need_pragma == 1 && !got_pragma))
+            {
+                if !has_more {
+                    break;
+                }
+                continue;
+            }
+            attr_list.push(lowered.clone());
+            match lowered.as_slice() {
+                b"http-equiv" => {
+                    if prefix_ignore_case(value, b"CONTENT-TYPE") {
+                        got_pragma = true;
+                    }
+                }
                 b"content" => {
-                    if let Some(found) = charset_from_meta_content(value) {
+                    if let Some(found) = extract_charset_from_meta(value) {
                         charset = Some(found);
-                        needs_pragma = Some(true);
+                        need_pragma = 1;
                     }
                 }
                 b"charset" => {
                     charset = Some(String::from_utf8_lossy(value).into_owned());
-                    needs_pragma = Some(false);
+                    need_pragma = 2;
                 }
                 _ => {}
             }
+            if !has_more {
+                break;
+            }
         }
-        match needs_pragma {
-            Some(false) => return charset,
-            Some(true) if pragma => return charset,
-            _ => {}
-        }
-        search = start;
-    }
-    None
-}
 
-/// Extracts the `charset=` token from a `<meta content="...">` value.
-fn charset_from_meta_content(value: &[u8]) -> Option<String> {
-    let mut search = 0;
-    while let Some(relative) = find_subslice(&value[search..], b"charset") {
-        let mut index = search + relative + b"charset".len();
-        while index < value.len() && is_ascii_ws(value[index]) {
-            index += 1;
-        }
-        if index >= value.len() || value[index] != b'=' {
-            search = index;
+        if need_pragma == 0 || (need_pragma == 1 && !got_pragma) {
             continue;
         }
-        index += 1;
-        while index < value.len() && is_ascii_ws(value[index]) {
-            index += 1;
+        return charset.filter(|charset| !charset.is_empty());
+    }
+}
+
+/// Ported `charset.extractCharsetFromMeta`.
+fn extract_charset_from_meta(value: &[u8]) -> Option<String> {
+    let mut cursor = MarkupCursor::new(value);
+    loop {
+        let index = find_subslice(cursor.s, b"charset")?;
+        cursor.advance(index + b"charset".len());
+        cursor.trim_lws();
+        if cursor.pop() != b'=' {
+            continue;
         }
-        if index >= value.len() {
+        cursor.trim_lws();
+        let quote = cursor.peek();
+        if quote == 0 {
             return None;
         }
-        let quote = value[index];
         if quote == b'"' || quote == b'\'' {
-            index += 1;
-            let start = index;
-            while index < value.len() && value[index] != quote {
-                index += 1;
-            }
-            return Some(String::from_utf8_lossy(&value[start..index]).into_owned());
+            cursor.advance(1);
+            let raw = pop_until_byte(&mut cursor, quote);
+            return Some(String::from_utf8_lossy(trim_go_space(raw)).into_owned());
         }
-        let start = index;
-        while index < value.len()
-            && !matches!(value[index], b';' | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
-        {
-            index += 1;
-        }
-        return Some(String::from_utf8_lossy(&value[start..index]).into_owned());
+        let raw = pop_until_any(&mut cursor, &[b';', b'\t', b'\n', 0x0c, b'\r', b' ']);
+        return Some(String::from_utf8_lossy(trim_go_space(raw)).into_owned());
     }
-    None
 }
 
-/// Parses the attributes of an SGML tag starting at `start` (after the tag
-/// name). Returns `(name, value)` pairs; a value-less attribute yields an empty
-/// value. Mirrors `mimetype/internal/markup.GetAnAttribute` closely enough for
-/// the SVG/HTML/XML charset checks.
-fn parse_tag_attributes(bytes: &[u8], start: usize) -> Vec<(&[u8], &[u8])> {
-    let mut attributes = Vec::new();
-    let mut position = start;
-    loop {
-        while position < bytes.len() && (is_ascii_ws(bytes[position]) || bytes[position] == b'/') {
-            position += 1;
-        }
-        if position >= bytes.len() || bytes[position] == b'>' {
-            break;
-        }
-        let name_start = position;
-        while position < bytes.len()
-            && !is_ascii_ws(bytes[position])
-            && !matches!(bytes[position], b'=' | b'>' | b'/')
-        {
-            position += 1;
-        }
-        let name = &bytes[name_start..position];
-        while position < bytes.len() && is_ascii_ws(bytes[position]) {
-            position += 1;
-        }
-        if position >= bytes.len() || bytes[position] != b'=' {
-            if !name.is_empty() {
-                attributes.push((name, &b""[..]));
+/// A cursor over the bytes `mimetype/internal/scan` and `internal/markup` walk.
+struct MarkupCursor<'a> {
+    s: &'a [u8],
+}
+
+impl<'a> MarkupCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { s: bytes }
+    }
+
+    fn peek(&self) -> u8 {
+        self.s.first().copied().unwrap_or(0)
+    }
+
+    fn pop(&mut self) -> u8 {
+        match self.s.split_first() {
+            Some((&byte, rest)) => {
+                self.s = rest;
+                byte
             }
-            if position < bytes.len() && !is_ascii_ws(bytes[position]) {
-                position += 1;
-            }
-            continue;
-        }
-        position += 1;
-        while position < bytes.len() && is_ascii_ws(bytes[position]) {
-            position += 1;
-        }
-        let value = if position < bytes.len() && matches!(bytes[position], b'"' | b'\'') {
-            let quote = bytes[position];
-            position += 1;
-            let value_start = position;
-            while position < bytes.len() && bytes[position] != quote {
-                position += 1;
-            }
-            let value = &bytes[value_start..position];
-            if position < bytes.len() {
-                position += 1;
-            }
-            value
-        } else {
-            let value_start = position;
-            while position < bytes.len() && !is_ascii_ws(bytes[position]) && bytes[position] != b'>'
-            {
-                position += 1;
-            }
-            &bytes[value_start..position]
-        };
-        if !name.is_empty() {
-            attributes.push((name, value));
+            None => 0,
         }
     }
-    attributes
+
+    fn advance(&mut self, n: usize) {
+        if n <= self.s.len() {
+            self.s = &self.s[n..];
+        }
+    }
+
+    fn trim_lws(&mut self) {
+        while let Some((&first, rest)) = self.s.split_first() {
+            if !is_ascii_ws(first) {
+                break;
+            }
+            self.s = rest;
+        }
+    }
+
+    fn starts_with_ignore_case(&self, prefix: &[u8]) -> bool {
+        self.s.len() >= prefix.len() && self.s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    }
+
+    /// Ported `markup.SkipAComment`.
+    ///
+    /// The search starts at `s[2:]` (not after the full `<!--`), so a comment
+    /// whose opening and closing `--` overlap is handled the same way as Go.
+    fn skip_a_comment(&mut self) -> bool {
+        if self.s.starts_with(b"<!--")
+            && let Some(index) = find_subslice(&self.s[2..], b"-->")
+        {
+            self.advance(2 + index + 3);
+            return true;
+        }
+        false
+    }
+}
+
+/// Ported `markup.GetAnAttribute`.
+///
+/// One important detail is the unterminated-value case: Go's `getAValue`
+/// returns a nil value (and `hasMore = false`) when a quoted value runs past
+/// the end of the input. That is why a truncated `<meta content="...charset=`
+/// does not declare a charset — and why `<svg xmlns="http://...` is not SVG.
+fn get_an_attribute<'a>(cursor: &mut MarkupCursor<'a>) -> (&'a [u8], &'a [u8], bool) {
+    while is_ascii_ws(cursor.peek()) || cursor.peek() == b'/' {
+        cursor.advance(1);
+    }
+    if cursor.peek() == b'>' {
+        return (&[], &[], false);
+    }
+
+    let original = cursor.s;
+    let mut end = 0usize;
+    loop {
+        let byte = cursor.pop();
+        if byte == 0 {
+            return (&[], &[], false);
+        }
+        if byte == b'=' && end > 0 {
+            let (value, has_more) = get_a_value(cursor);
+            return (&original[..end], value, has_more);
+        } else if is_ascii_ws(byte) {
+            while is_ascii_ws(cursor.peek()) {
+                cursor.advance(1);
+            }
+            if cursor.peek() != b'=' {
+                return (&original[..end], &[], true);
+            }
+            cursor.advance(1);
+            while is_ascii_ws(cursor.peek()) {
+                cursor.advance(1);
+            }
+            let (value, has_more) = get_a_value(cursor);
+            return (&original[..end], value, has_more);
+        } else if byte == b'/' || byte == b'>' {
+            return (&original[..end], &[], false);
+        }
+        end += 1;
+    }
+}
+
+/// Ported `markup.getAValue`.
+fn get_a_value<'a>(cursor: &mut MarkupCursor<'a>) -> (&'a [u8], bool) {
+    while is_ascii_ws(cursor.peek()) {
+        cursor.advance(1);
+    }
+    let original = cursor.s;
+    let first = cursor.pop();
+    if first == 0 {
+        return (&[], false);
+    }
+    let mut end = 1usize;
+    match first {
+        b'"' | b'\'' => {
+            let value = pop_until_byte(cursor, first);
+            if cursor.pop() != first {
+                return (&[], false);
+            }
+            (value, cursor.peek() != 0 && cursor.peek() != b'>')
+        }
+        b'>' => (&[], false),
+        _ => loop {
+            let byte = cursor.pop();
+            if byte == 0 {
+                return (&[], false);
+            }
+            if is_ascii_ws(byte) {
+                return (&original[..end], true);
+            }
+            if byte == b'>' {
+                return (&original[..end], false);
+            }
+            end += 1;
+        },
+    }
+}
+
+/// `scan.Bytes.PopUntil`: consume up to, but not including, `stop`.
+fn pop_until_byte<'a>(cursor: &mut MarkupCursor<'a>, stop: u8) -> &'a [u8] {
+    match cursor.s.iter().position(|byte| *byte == stop) {
+        Some(index) => {
+            let prefix = &cursor.s[..index];
+            cursor.s = &cursor.s[index..];
+            prefix
+        }
+        None => {
+            let prefix = cursor.s;
+            cursor.s = &[];
+            prefix
+        }
+    }
+}
+
+/// `scan.Bytes.PopUntil` with a set of stop bytes.
+fn pop_until_any<'a>(cursor: &mut MarkupCursor<'a>, stop: &[u8]) -> &'a [u8] {
+    match cursor.s.iter().position(|byte| stop.contains(byte)) {
+        Some(index) => {
+            let prefix = &cursor.s[..index];
+            cursor.s = &cursor.s[index..];
+            prefix
+        }
+        None => {
+            let prefix = cursor.s;
+            cursor.s = &[];
+            prefix
+        }
+    }
+}
+
+fn prefix_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Ported `bytes.TrimSpace`: trims the whitespace runes at both ends, leaving
+/// invalid UTF-8 bytes untouched (Go decodes them as `RuneError`).
+fn trim_go_space(bytes: &[u8]) -> &[u8] {
+    let mut start = None;
+    let mut end = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let (is_space, width) = match decode_utf8_char(&bytes[index..]) {
+            Some((character, width)) => (character.is_whitespace(), width),
+            None => (false, 1),
+        };
+        if !is_space {
+            if start.is_none() {
+                start = Some(index);
+            }
+            end = index + width;
+        }
+        index += width;
+    }
+    match start {
+        Some(start) => &bytes[start..end],
+        None => &[],
+    }
+}
+
+fn decode_utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
+    let width = match bytes.first()? {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    if bytes.len() < width {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes[..width]).ok()?;
+    Some((text.chars().next()?, width))
 }
 
 fn is_ascii_ws(byte: u8) -> bool {
@@ -4172,6 +4859,66 @@ mod tests {
             detect_content_type_with_name(&[0x00, 0xFF, 0x01, 0x02], "fake_ab12cd34ef.txt"),
             "application/octet-stream"
         );
+    }
+
+    /// Edge cases from the W20 text-subtree differential run (labels captured
+    /// from the Go oracle). These pin the byte-level JSON/NDJSON/CSV parsers,
+    /// the Go attribute parser (unterminated values), the shebang `FullWord`
+    /// flags and the `text` child order.
+    #[test]
+    fn detects_go_mimetype_text_edges() {
+        let cases: &[(&[u8], &str)] = &[
+            // A lone `{` is JSON in Go: `consumeAny` consumes the brace and
+            // the parser reports it parsed the whole input.
+            (b"{", "application/json"),
+            (b"{\"a\":1}", "application/json"),
+            // Go's JSON parser is byte-based: invalid UTF-8 in strings is fine.
+            (b"{\"a\":\"\x9c\"}", "application/json"),
+            (
+                b"{\"bomFormat\": \"CycloneDX\", \"\x8cpecVersion\": \"1.2\"}",
+                "application/vnd.cyclonedx+json",
+            ),
+            // Only the last NDJSON line may be cut by the read limit.
+            (
+                b"{\"key\":\"val\"}\n{\"key\":\"val\"",
+                "application/x-ndjson",
+            ),
+            // CSV works on bytes, not `str`.
+            (b"1,2\n\xddabc\",\"def\"\na,\"b", "text/csv"),
+            // A shell shebang line is a CSV comment, and CSV is checked before
+            // the shell child in `tree.go`.
+            (b"#!/bin/sh\na,b\n1,2\n", "text/csv"),
+            // An unterminated SVG attribute value is not an attribute.
+            (
+                b"<svg xmlns=\"http://www.w3.org/2000/svg",
+                "text/plain; charset=utf-8",
+            ),
+            // Truncated XML/HTML charset declarations fall back to plain text.
+            (
+                b"<?xml version=\"1.0\" encoding=\"U",
+                "text/xml; charset=utf-8",
+            ),
+            (
+                b"<Html><Head><metA Http-EquiV=\"Content-Type\" Content=\"text/html; charset=iso-8859",
+                "text/html; charset=utf-8",
+            ),
+            // `env python` is not a FullWord signature: a mutated suffix is
+            // still Python. Lua's direct path is FullWord.
+            (b"#!/usr/bin/env python\xcc", "text/x-python"),
+            (b"#!/usr/bin/lua5.4\n", "text/plain; charset=utf-8"),
+            // A PHP short tag needs one byte after it.
+            (b"<?\n", "text/plain; charset=utf-8"),
+            // GEDCOM's `Line()` strips a trailing `\r` even without `\n`.
+            (b"0 HEAD\r\n1 GEDC\r", "text/vnd.familysearch.gedcom"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                detect_content_type(input),
+                *expected,
+                "input {:?}",
+                String::from_utf8_lossy(&input[..input.len().min(48)])
+            );
+        }
     }
 
     fn padded(prefix: &[u8], length: usize) -> Vec<u8> {

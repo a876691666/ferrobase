@@ -1,14 +1,16 @@
-//! W20 — differential binary signature corpus.
+//! W20 differential signature corpus (binary and text subtrees).
 //!
 //! `tests/fixtures/mime-signatures/corpus.jsonl.gz` pins the exact
 //! `mimetype.Detect(bytes).String()` result for every binary MIME type in
 //! `mimetype v1.4.16`'s tree, including truncated and mutated magic prefixes.
-//! The corpus is replayed on every test run, so a future change to a signature
-//! matcher that only Ferrobase (or only Go) accepts fails here instead of
-//! silently changing the stored upload type.
+//! `text-corpus.jsonl.gz` does the same for the text subtree (JSON/NDJSON,
+//! CSV/TSV, HTML/XML charset declarations, shebang interpreters, ...). Both are
+//! replayed on every test run, so a future change to a matcher that only
+//! Ferrobase (or only Go) accepts fails here instead of silently changing the
+//! stored upload type.
 //!
 //! See `tests/fixtures/mime-signatures/README.md` for the generation recipe.
-//! When `MIMETYPE_ORACLE_BIN` is set, the same corpus is replayed through the
+//! When `MIMETYPE_ORACLE_BIN` is set, the same corpora are replayed through the
 //! Go oracle as a gated differential check.
 
 use std::collections::BTreeSet;
@@ -22,8 +24,10 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use serde_json::Value;
 
-fn corpus_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mime-signatures/corpus.jsonl.gz")
+fn corpus_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mime-signatures")
+        .join(name)
 }
 
 struct Case {
@@ -32,8 +36,10 @@ struct Case {
     expected: String,
 }
 
-fn cases() -> Vec<Case> {
-    let file = File::open(corpus_path()).expect("mime-signatures/corpus.jsonl.gz must exist");
+fn cases(name: &str) -> Vec<Case> {
+    let file = File::open(corpus_path(name)).unwrap_or_else(|err| {
+        panic!("mime-signatures/{name} must exist: {err}");
+    });
     let reader = BufReader::new(GzDecoder::new(file));
     reader
         .lines()
@@ -53,15 +59,13 @@ fn cases() -> Vec<Case> {
         .collect()
 }
 
-/// Every corpus case detects exactly what `mimetype v1.4.16` reports.
-#[test]
-fn binary_signature_corpus_matches_go() {
-    let cases = cases();
-    assert!(!cases.is_empty(), "the signature corpus must not be empty");
+/// Replays one committed corpus through [`ferrobase_files::mime::detect_content_type`].
+fn assert_corpus_matches<'a>(name: &str, cases: &'a [Case]) -> BTreeSet<&'a str> {
+    assert!(!cases.is_empty(), "{name} must not be empty");
 
     let mut expected_types = BTreeSet::new();
     let mut failures = Vec::new();
-    for case in &cases {
+    for case in cases {
         let got = ferrobase_files::mime::detect_content_type(&case.bytes);
         if got != case.expected {
             failures.push(format!(
@@ -74,11 +78,19 @@ fn binary_signature_corpus_matches_go() {
 
     assert!(
         failures.is_empty(),
-        "{} of {} signature cases diverged from mimetype v1.4.16:\n{}",
+        "{} of {} {name} cases diverged from mimetype v1.4.16:\n{}",
         failures.len(),
         cases.len(),
         failures.join("\n")
     );
+    expected_types
+}
+
+/// Every binary corpus case detects exactly what `mimetype v1.4.16` reports.
+#[test]
+fn binary_signature_corpus_matches_go() {
+    let cases = cases("corpus.jsonl.gz");
+    let expected_types = assert_corpus_matches("binary", &cases);
     assert_eq!(
         cases.len(),
         6240,
@@ -91,16 +103,38 @@ fn binary_signature_corpus_matches_go() {
     );
 }
 
+/// Every text-subtree corpus case (truncated JSON/NDJSON/CSV/TSV, HTML/XML
+/// charset declarations, shebang edge cases) detects exactly what Go reports.
+#[test]
+fn text_signature_corpus_matches_go() {
+    let cases = cases("text-corpus.jsonl.gz");
+    let expected_types = assert_corpus_matches("text", &cases);
+    assert_eq!(
+        cases.len(),
+        3148,
+        "the corpus changed; regenerate it instead of editing the expectation"
+    );
+    assert_eq!(
+        expected_types.len(),
+        58,
+        "the text corpus should exercise all text-subtree types"
+    );
+}
+
 /// Gated differential replay: set `MIMETYPE_ORACLE_BIN` to the Go oracle
 /// binary (see the fixture README) to compare the whole corpus against Go.
 #[test]
-fn binary_signature_corpus_matches_go_oracle_when_configured() {
+fn signature_corpora_match_go_oracle_when_configured() {
     let Ok(oracle) = std::env::var("MIMETYPE_ORACLE_BIN") else {
         return;
     };
-    let cases = cases();
+    for name in ["corpus.jsonl.gz", "text-corpus.jsonl.gz"] {
+        replay_oracle(&oracle, name, &cases(name));
+    }
+}
 
-    let mut child = Command::new(&oracle)
+fn replay_oracle(oracle: &str, corpus: &str, cases: &[Case]) {
+    let mut child = Command::new(oracle)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -129,12 +163,16 @@ fn binary_signature_corpus_matches_go_oracle_when_configured() {
     writer.join().expect("oracle writer thread");
     assert!(
         output.status.success(),
-        "mimetype oracle failed: {}",
+        "mimetype oracle failed for {corpus}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let lines = String::from_utf8(output.stdout).expect("oracle output is UTF-8");
     let oracle_lines: Vec<&str> = lines.lines().collect();
-    assert_eq!(oracle_lines.len(), cases.len(), "oracle output length");
+    assert_eq!(
+        oracle_lines.len(),
+        cases.len(),
+        "oracle output length for {corpus}"
+    );
 
     let mut failures = Vec::new();
     for (case, line) in cases.iter().zip(oracle_lines) {
@@ -149,7 +187,7 @@ fn binary_signature_corpus_matches_go_oracle_when_configured() {
     }
     assert!(
         failures.is_empty(),
-        "{} of {} corpus labels no longer match the Go oracle:\n{}",
+        "{} of {} {corpus} labels no longer match the Go oracle:\n{}",
         failures.len(),
         cases.len(),
         failures.join("\n")
