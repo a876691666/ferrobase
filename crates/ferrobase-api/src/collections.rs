@@ -9,10 +9,14 @@ use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_dbx::{
+    And, Builder, Executable, NewExp, RawExpr, SqlExpr, SqliteBuilder, is_in, params,
+};
 use ferrobase_filter::{FilterError, MacroKind, MacroRef, ResolvedField, Resolver, TimeMacro};
 use ferrobase_schema::{Collection, CollectionType, ValidationError};
 use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
 use crate::auth::require_superuser;
@@ -29,6 +33,29 @@ const MAX_FILTER_LENGTH: usize = 3500;
 const MAX_SORT_FIELDS: usize = 8;
 /// PocketBase's `search.MaxSortFieldLength`.
 const MAX_SORT_FIELD_LENGTH: usize = 255;
+
+/// Renders a dbx statement for execution on the endpoint's `rusqlite`
+/// connection.
+///
+/// The collection endpoints build their SQL through `ferrobase-dbx` but keep
+/// executing it on the surrounding connection: the API forwards raw SQLite
+/// error text (and transaction scopes) unchanged, and a build failure is mapped
+/// into `rusqlite`'s conversion-error channel so the existing envelopes stay
+/// identical.
+fn sqlite_sql(query: &impl Executable) -> rusqlite::Result<SqlExpr> {
+    query
+        .sql_expr()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// SQLite values for a rendered dbx statement, in placeholder order.
+fn sqlite_params(expression: &SqlExpr) -> impl Iterator<Item = SqlValue> + '_ {
+    expression
+        .params
+        .iter()
+        .cloned()
+        .map(crate::records::json_to_sql)
+}
 
 /// `/api/collections`
 pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -144,49 +171,56 @@ async fn list(app: &App, query: &str) -> Response {
         .map(|(index, collection)| (collection.id.as_str(), index))
         .collect();
 
-    let mut collections: Vec<Collection> =
-        if let Some(filter) = param(query, "filter").filter(|value| !value.is_empty()) {
-            // `search.Provider.Exec` rejects overlong filters before parsing.
-            if filter.len() > MAX_FILTER_LENGTH {
-                return list_bad_request("max filter length limit reached".to_owned());
-            }
-            let (sql, values) = match compile_collection_filter(&filter) {
-                Ok(compiled) => compiled,
-                Err(error) => return list_bad_request(error.go_message()),
-            };
-            let sql = format!("SELECT `id` FROM `_collections` WHERE {sql} ORDER BY rowid");
-            let values: Vec<rusqlite::types::Value> = values
-                .into_iter()
-                .map(crate::records::json_to_sql)
-                .collect();
-            let ids = match app
-                .db()
-                .with_conn(move |conn| {
-                    let mut statement = conn.prepare(&sql)?;
-                    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
-                        row.get::<_, String>(0)
-                    })?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .await
-            {
-                Ok(ids) => ids,
-                Err(error) => return list_bad_request(error.to_string()),
-            };
-            let by_id: HashMap<&str, &Collection> = all_collections
-                .iter()
-                .map(|collection| (collection.id.as_str(), collection))
-                .collect();
-            ids.iter()
-                .filter_map(|id| {
-                    by_id
-                        .get(id.as_str())
-                        .map(|collection| (*collection).clone())
-                })
-                .collect()
-        } else {
-            all_collections.as_ref().clone()
+    let mut collections: Vec<Collection> = if let Some(filter) =
+        param(query, "filter").filter(|value| !value.is_empty())
+    {
+        // `search.Provider.Exec` rejects overlong filters before parsing.
+        if filter.len() > MAX_FILTER_LENGTH {
+            return list_bad_request("max filter length limit reached".to_owned());
+        }
+        let (filter_sql, values) = match compile_collection_filter(&filter) {
+            Ok(compiled) => compiled,
+            Err(error) => return list_bad_request(error.go_message()),
         };
+        // The filter renderer produces anonymous `?` predicates, which is
+        // exactly what `RawExpr` rebases into the SELECT's bind order.
+        let query = SqliteBuilder
+            .select(&["id"])
+            .from_table("_collections")
+            .where_(RawExpr::new(filter_sql, values))
+            .order_by("rowid");
+        let sql = match sqlite_sql(&query) {
+            Ok(sql) => sql,
+            Err(error) => return list_bad_request(error.to_string()),
+        };
+        let ids = match app
+            .db()
+            .with_conn(move |conn| {
+                let mut statement = conn.prepare(&sql.sql)?;
+                let rows = statement.query_map(params_from_iter(sqlite_params(&sql)), |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+        {
+            Ok(ids) => ids,
+            Err(error) => return list_bad_request(error.to_string()),
+        };
+        let by_id: HashMap<&str, &Collection> = all_collections
+            .iter()
+            .map(|collection| (collection.id.as_str(), collection))
+            .collect();
+        ids.iter()
+            .filter_map(|id| {
+                by_id
+                    .get(id.as_str())
+                    .map(|collection| (*collection).clone())
+            })
+            .collect()
+    } else {
+        all_collections.as_ref().clone()
+    };
 
     apply_collection_sort(&mut collections, &params.sort, &rowid);
 
@@ -792,14 +826,16 @@ fn auth_token_secret(collection: &Collection) -> &str {
 /// Returns `Ok(true)` for a missing row, `Ok(false)` when it exists, and the
 /// database error otherwise so unrelated failures keep their 500.
 async fn collection_row_missing(app: &App, id: &str) -> Result<bool, ferrobase_db::Error> {
-    let id = id.to_owned();
+    let query = SqliteBuilder
+        .select(&["*"])
+        .from_table("_collections")
+        .where_(NewExp::new("id = {:id}", params([("id", json!(id))])));
     app.db()
         .with_conn(move |conn| {
-            conn.query_row("SELECT 1 FROM `_collections` WHERE id = ?1", [&id], |_| {
-                Ok(())
-            })
-            .optional()
-            .map(|row| row.is_none())
+            let sql = sqlite_sql(&query)?;
+            conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |_| Ok(()))
+                .optional()
+                .map(|row| row.is_none())
         })
         .await
 }
@@ -1118,18 +1154,27 @@ async fn internal_table_name_error(
         return None;
     }
     let name = collection.name.clone();
+    let query = SqliteBuilder
+        .select(&["*"])
+        .from_table("sqlite_schema")
+        .where_(And::new(vec![
+            Box::new(is_in("type", vec![json!("table"), json!("view")])),
+            Box::new(NewExp::new(
+                "LOWER(name) = LOWER({:name})",
+                params([("name", json!(&name))]),
+            )),
+        ]))
+        .limit(1);
     let exists = app
         .db()
         .with_conn(move |conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema                  WHERE type IN ('table', 'view') AND LOWER(name) = LOWER(?1))",
-                [name],
-                |row| row.get::<_, i64>(0),
-            )
+            let sql = sqlite_sql(&query)?;
+            conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |_| Ok(()))
+                .optional()
+                .map(|row| row.is_some())
         })
         .await
-        .unwrap_or(0)
-        > 0;
+        .unwrap_or(false);
     exists.then(|| {
         ValidationError::new(
             "validation_collection_name_invalid",
@@ -1268,16 +1313,32 @@ async fn existing_index_name_errors(
         let name = parsed.index_name.clone();
         let old_name = original_name.to_owned();
         let new_name = collection.name.clone();
+        let query = SqliteBuilder
+            .select(&["tbl_name"])
+            .from_table("sqlite_master")
+            .where_(And::new(vec![
+                Box::new(RawExpr::new("type = 'index'", Vec::new())),
+                Box::new(NewExp::new(
+                    "LOWER(tbl_name) != LOWER({:old})",
+                    params([("old", json!(&old_name))]),
+                )),
+                Box::new(NewExp::new(
+                    "LOWER(tbl_name) != LOWER({:new})",
+                    params([("new", json!(&new_name))]),
+                )),
+                Box::new(NewExp::new(
+                    "LOWER(name) = LOWER({:index})",
+                    params([("index", json!(&name))]),
+                )),
+            ]))
+            .limit(1);
         let used = app
             .db()
             .with_conn(move |conn| {
-                conn.query_row(
-                    "SELECT tbl_name FROM sqlite_master WHERE type = 'index' \
-                     AND LOWER(tbl_name) != LOWER(?1) AND LOWER(tbl_name) != LOWER(?2) \
-                     AND LOWER(name) = LOWER(?3) LIMIT 1",
-                    [old_name, new_name, name],
-                    |row| row.get::<_, String>(0),
-                )
+                let sql = sqlite_sql(&query)?;
+                conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |row| {
+                    row.get::<_, String>(0)
+                })
             })
             .await
             .ok();
@@ -1835,12 +1896,18 @@ async fn plan_import(
     // Tables/views that don't belong to a collection (`_migrations`, etc.).
     // `SaveNoValidate` fails when a new collection tries to create one of
     // these tables, so it must be part of the simulation.
+    let query = SqliteBuilder
+        .select(&["name"])
+        .from_table("sqlite_schema")
+        .where_(is_in("type", vec![json!("table"), json!("view")]));
     let internal_tables: Vec<String> = app
         .db()
-        .with_conn(|conn| {
-            let mut statement =
-                conn.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        .with_conn(move |conn| {
+            let sql = sqlite_sql(&query)?;
+            let mut statement = conn.prepare(&sql.sql)?;
+            let rows = statement.query_map(params_from_iter(sqlite_params(&sql)), |row| {
+                row.get::<_, String>(0)
+            })?;
             rows.collect::<Result<Vec<_>, _>>()
         })
         .await
@@ -6168,6 +6235,26 @@ mod list_contract_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["totalItems"], 6, "{body}");
+
+        // Consecutive predicates are rebound in order through `RawExpr`, and
+        // value text is never re-scanned as a placeholder.
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=type%3D%22base%22%26%26name%21%3D%22_mfas%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 3, "{body}");
+
+        let (status, body) = get(
+            &router,
+            Some(token),
+            "/api/collections?filter=name%3D%22users%3F%22",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalItems"], 0, "{body}");
 
         // Filtering composes with sorting and pagination.
         let (status, body) = get(

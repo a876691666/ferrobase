@@ -11,12 +11,32 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use ferrobase_db::Database;
+use ferrobase_dbx::{Builder, SqliteBuilder};
 use ferrobase_schema::sync_table;
 use ferrobase_schema::{Collection, CollectionOptions};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params_from_iter};
 use serde_json::Value;
 
+use crate::collections::{collection_params, rendered_sql, sqlite_values};
 use crate::error::{Error, Result};
+
+/// The `_collections` columns, in the order [`row_to_collection`] reads them.
+const COLLECTION_COLUMNS: [&str; 14] = [
+    "id",
+    "system",
+    "type",
+    "name",
+    "fields",
+    "indexes",
+    "listRule",
+    "viewRule",
+    "createRule",
+    "updateRule",
+    "deleteRule",
+    "options",
+    "created",
+    "updated",
+];
 
 /// JSON array of the six bootstrap collections.
 const SYSTEM_COLLECTIONS_JSON: &str = include_str!("system_collections.json");
@@ -48,8 +68,15 @@ pub async fn bootstrap(db: &Database) -> Result<()> {
     let collections = system_collections()?;
 
     db.with_write(|conn| {
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM _collections", [], |row| row.get(0))?;
+        // The aggregate has no `SelectQuery` form for this synchronous
+        // transaction block, so it stays a `Query` with no interpolated input.
+        let count_query = SqliteBuilder.new_query("SELECT COUNT(*) FROM _collections");
+        let count_sql = rendered_sql(&count_query)?;
+        let count: i64 = conn.query_row(
+            &count_sql.sql,
+            params_from_iter(sqlite_values(&count_sql)),
+            |row| row.get(0),
+        )?;
         if count == 0 {
             let tx = conn.unchecked_transaction()?;
             for collection in &collections {
@@ -93,13 +120,13 @@ pub async fn load(db: &Database) -> Result<Vec<Collection>> {
 }
 
 fn select_collections(conn: &Connection) -> rusqlite::Result<Vec<Collection>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, system, type, name, fields, indexes,
-                listRule, viewRule, createRule, updateRule, deleteRule,
-                options, created, updated
-         FROM _collections ORDER BY rowid",
-    )?;
-    let rows = stmt.query_map([], row_to_collection)?;
+    let query = SqliteBuilder
+        .select(&COLLECTION_COLUMNS)
+        .from_table("_collections")
+        .order_by("rowid");
+    let sql = rendered_sql(&query)?;
+    let mut stmt = conn.prepare(&sql.sql)?;
+    let rows = stmt.query_map(params_from_iter(sqlite_values(&sql)), row_to_collection)?;
     let mut collections = Vec::new();
     for row in rows {
         collections.push(row?);
@@ -167,43 +194,9 @@ impl CollectionsCache {
 }
 
 fn insert_collection(conn: &Connection, collection: &Collection) -> rusqlite::Result<()> {
-    let value = collection.to_db_value();
-    let fields = value
-        .get("fields")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let indexes = value
-        .get("indexes")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    let options = value
-        .get("options")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Default::default()));
-
-    conn.execute(
-        "INSERT INTO _collections
-            (id, system, type, name, fields, indexes,
-             listRule, viewRule, createRule, updateRule, deleteRule,
-             options, created, updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            collection.id,
-            collection.system,
-            collection.collection_type.as_str(),
-            collection.name,
-            serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_owned()),
-            serde_json::to_string(&indexes).unwrap_or_else(|_| "[]".to_owned()),
-            collection.list_rule,
-            collection.view_rule,
-            collection.create_rule,
-            collection.update_rule,
-            collection.delete_rule,
-            serde_json::to_string(&options).unwrap_or_else(|_| "{}".to_owned()),
-            collection.created,
-            collection.updated,
-        ],
-    )?;
+    let insert = SqliteBuilder.insert("_collections", collection_params(collection));
+    let sql = rendered_sql(&insert)?;
+    conn.execute(&sql.sql, params_from_iter(sqlite_values(&sql)))?;
     Ok(())
 }
 

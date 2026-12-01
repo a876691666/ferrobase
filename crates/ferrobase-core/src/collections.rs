@@ -1,10 +1,101 @@
 //! Collection persistence: `_collections` rows plus physical table sync.
 
 use ferrobase_db::Database;
+use ferrobase_dbx::{Builder, Executable, HashExp, SqlExpr, SqliteBuilder, params};
 use ferrobase_schema::{Collection, CollectionType, delete_table, sync_table, truncate_table};
-use rusqlite::{Connection, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, params_from_iter};
+use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+
+/// Converts a dbx/JSON parameter into the SQLite value type `rusqlite` binds.
+///
+/// dbx renders values as [`serde_json::Value`]; the collection paths keep
+/// executing on the surrounding `rusqlite` connection so raw SQLite errors
+/// (unique constraints, missing tables, ...) stay exactly what the compat
+/// tests assert.
+pub(crate) fn json_to_sql(value: &Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                SqlValue::Integer(integer)
+            } else {
+                SqlValue::Real(number.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(value) => SqlValue::Text(value.clone()),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
+    }
+}
+
+/// SQLite values for a rendered dbx statement, in placeholder order.
+pub(crate) fn sqlite_values(expression: &SqlExpr) -> impl Iterator<Item = SqlValue> + '_ {
+    expression.params.iter().map(json_to_sql)
+}
+
+/// Renders a dbx statement for execution on a `rusqlite` connection.
+///
+/// Rendering happens through the T02 `Builder`; only the execution stays on
+/// `rusqlite` because `save` must keep its existing `with_write` transaction
+/// closure (an upsert plus table sync) and the API forwards raw SQLite error
+/// text. A build failure is mapped into `rusqlite`'s conversion-error channel
+/// so callers keep the pre-migration error type.
+pub(crate) fn rendered_sql(query: &impl Executable) -> rusqlite::Result<SqlExpr> {
+    query
+        .sql_expr()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// The `_collections` row payload shared by the insert and upsert paths.
+pub(crate) fn collection_params(collection: &Collection) -> ferrobase_dbx::Params {
+    let value = collection.to_db_value();
+    let fields = value
+        .get("fields")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let indexes = value
+        .get("indexes")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let options = value
+        .get("options")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Default::default()));
+
+    params([
+        ("id", json!(&collection.id)),
+        ("system", json!(collection.system)),
+        ("type", json!(collection.collection_type.as_str())),
+        ("name", json!(&collection.name)),
+        (
+            "fields",
+            json!(serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_owned())),
+        ),
+        (
+            "indexes",
+            json!(serde_json::to_string(&indexes).unwrap_or_else(|_| "[]".to_owned())),
+        ),
+        ("listRule", json!(&collection.list_rule)),
+        ("viewRule", json!(&collection.view_rule)),
+        ("createRule", json!(&collection.create_rule)),
+        ("updateRule", json!(&collection.update_rule)),
+        ("deleteRule", json!(&collection.delete_rule)),
+        (
+            "options",
+            json!(serde_json::to_string(&options).unwrap_or_else(|_| "{}".to_owned())),
+        ),
+        ("created", json!(&collection.created)),
+        ("updated", json!(&collection.updated)),
+    ])
+}
+
+/// `INSERT INTO _collections ... ON CONFLICT(id) DO UPDATE`.
+fn upsert_query(collection: &Collection) -> ferrobase_dbx::Query {
+    SqliteBuilder.upsert("_collections", collection_params(collection), &["id"])
+}
 
 /// Inserts or updates a collection and synchronizes its physical table.
 ///
@@ -173,11 +264,23 @@ pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
         ));
     }
 
+    let delete = SqliteBuilder.delete(
+        "_collections",
+        Some(Box::new(HashExp::new(params([(
+            "id",
+            json!(&collection.id),
+        )])))),
+    );
+    let delete_sql = rendered_sql(&delete).map_err(ferrobase_db::Error::Sqlite)?;
+
     let collection = collection.clone();
     db.with_write(move |conn| {
         // `delete_table` drops a view when the collection is a view.
         delete_table(conn, &collection.name).map_err(schema_to_sqlite)?;
-        conn.execute("DELETE FROM _collections WHERE id = ?1", [&collection.id])?;
+        conn.execute(
+            &delete_sql.sql,
+            params_from_iter(sqlite_values(&delete_sql)),
+        )?;
         Ok(())
     })
     .await
@@ -199,59 +302,117 @@ pub async fn truncate(db: &Database, collection: &Collection) -> Result<usize> {
 }
 
 fn upsert(conn: &Connection, collection: &Collection) -> rusqlite::Result<()> {
-    let value = collection.to_db_value();
-    let fields = value
-        .get("fields")
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-    let indexes = value
-        .get("indexes")
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-    let options = value
-        .get("options")
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-
-    conn.execute(
-        "INSERT INTO _collections
-            (id, system, type, name, fields, indexes,
-             listRule, viewRule, createRule, updateRule, deleteRule,
-             options, created, updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(id) DO UPDATE SET
-            system = excluded.system,
-            type = excluded.type,
-            name = excluded.name,
-            fields = excluded.fields,
-            indexes = excluded.indexes,
-            listRule = excluded.listRule,
-            viewRule = excluded.viewRule,
-            createRule = excluded.createRule,
-            updateRule = excluded.updateRule,
-            deleteRule = excluded.deleteRule,
-            options = excluded.options,
-            updated = excluded.updated",
-        params![
-            collection.id,
-            collection.system,
-            collection.collection_type.as_str(),
-            collection.name,
-            serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_owned()),
-            serde_json::to_string(&indexes).unwrap_or_else(|_| "[]".to_owned()),
-            collection.list_rule,
-            collection.view_rule,
-            collection.create_rule,
-            collection.update_rule,
-            collection.delete_rule,
-            serde_json::to_string(&options).unwrap_or_else(|_| "{}".to_owned()),
-            collection.created,
-            collection.updated,
-        ],
-    )?;
+    let sql = rendered_sql(&upsert_query(collection))?;
+    conn.execute(&sql.sql, params_from_iter(sqlite_values(&sql)))?;
     Ok(())
 }
 
 fn schema_to_sqlite(err: ferrobase_schema::SchemaError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ferrobase-collections-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn users_collection() -> Collection {
+        crate::system::system_collections()
+            .unwrap()
+            .into_iter()
+            .find(|collection| collection.name == "users")
+            .expect("users collection fixture")
+    }
+
+    /// The `_collections` write is rendered by the T02 `Builder`: one INSERT
+    /// with the conflict target that excludes `id` from the update set.
+    #[test]
+    fn collection_upsert_is_rendered_by_the_dbx_builder() {
+        let collection = users_collection();
+        let sql = upsert_query(&collection).to_sql().expect("render upsert");
+
+        assert!(
+            sql.sql.starts_with(r#"INSERT INTO "_collections" ("#),
+            "{}",
+            sql.sql
+        );
+        assert!(
+            sql.sql.contains(r#"ON CONFLICT ("id") DO UPDATE SET"#),
+            "{}",
+            sql.sql
+        );
+        assert!(
+            sql.sql.contains(r#""name" = excluded."name""#),
+            "{}",
+            sql.sql
+        );
+        assert!(!sql.sql.contains(r#""id" = excluded."id""#), "{}", sql.sql);
+        assert_eq!(sql.params.len(), 14);
+        assert!(sql.params.contains(&json!(&collection.id)));
+        assert!(sql.params.contains(&json!(&collection.name)));
+    }
+
+    /// An upsert against an existing id updates the row in place; `_collections`
+    /// is reloaded through the dbx `SelectQuery` in `system::load`.
+    #[tokio::test]
+    async fn upsert_and_select_roundtrip_through_dbx() {
+        let dir = temp_dir("upsert-update");
+        let db = Database::open(dir.join("data.db")).await.unwrap();
+
+        let collection = users_collection();
+        db.with_write(|conn| upsert(conn, &collection))
+            .await
+            .unwrap();
+        db.with_write(|conn| upsert(conn, &collection))
+            .await
+            .unwrap();
+
+        let loaded = crate::system::load(&db).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, collection.id);
+        assert_eq!(loaded[0].name, collection.name);
+        assert_eq!(loaded[0].collection_type, collection.collection_type);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// SQLite's raw unique-constraint text must still reach the caller: the
+    /// collections import response embeds it verbatim.
+    #[tokio::test]
+    async fn upsert_preserves_raw_sqlite_constraint_error_text() {
+        let dir = temp_dir("upsert-unique");
+        let db = Database::open(dir.join("data.db")).await.unwrap();
+
+        let collection = users_collection();
+        db.with_write(|conn| upsert(conn, &collection))
+            .await
+            .unwrap();
+
+        let mut duplicate = collection.clone();
+        duplicate.id = "rduplicatetest1".to_owned();
+        let error = db
+            .with_write(move |conn| upsert(conn, &duplicate))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("sqlite error: "), "{message}");
+        assert!(
+            message.contains("UNIQUE constraint failed: _collections.name"),
+            "{message}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

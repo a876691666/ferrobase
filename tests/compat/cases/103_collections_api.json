@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "description": "Collections API parity for the dbx-migrated paths (T06b): filtered list (compound predicates), view, rename, truncate, duplicate-name validation and delete.",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_t06b_api",
+      "method": "DELETE",
+      "path": "/api/collections/compat_t06b_api",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "cleanup_compat_t06b_renamed",
+      "method": "DELETE",
+      "path": "/api/collections/compat_t06b_renamed",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "expect_status": [
+        204,
+        400,
+        404
+      ]
+    },
+    {
+      "name": "create_compat_t06b_api",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "name": "compat_t06b_api",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "extract": {
+        "t06b_collection_id": "id"
+      }
+    },
+    {
+      "name": "seed_compat_t06b_record",
+      "method": "POST",
+      "path": "/api/collections/compat_t06b_api/records",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "title": "keep"
+      },
+      "expect_status": 200,
+      "extract": {
+        "t06b_record_id": "id"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "collections_api.list_filter_name",
+      "description": "The filter predicate is rendered by dbx RawExpr against _collections.",
+      "method": "GET",
+      "path": "/api/collections?filter=name%3D%22compat_t06b_api%22",
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.list_filter_compound",
+      "description": "Compound predicates rebind consecutively through RawExpr.",
+      "method": "GET",
+      "path": "/api/collections?filter=type%3D%22base%22%26%26name%7E%22compat_t06b_api%22",
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.view",
+      "method": "GET",
+      "path": "/api/collections/compat_t06b_api",
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.rename",
+      "description": "PATCH renames the collection and its physical table through the dbx save path.",
+      "method": "PATCH",
+      "path": "/api/collections/compat_t06b_api",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "compat_t06b_renamed"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.view_after_rename",
+      "method": "GET",
+      "path": "/api/collections/compat_t06b_renamed",
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.create_duplicate_name",
+      "description": "A duplicate name is a validation error (the dbx upsert/UPSERT path is not reached).",
+      "method": "POST",
+      "path": "/api/collections",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "name": "compat_t06b_renamed",
+        "type": "base"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "collections_api.truncate",
+      "description": "Truncate runs the T05 dbx DELETE FROM helper for the collection table.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_t06b_renamed/truncate",
+      "compare_body": "none",
+      "expected_status": 204
+    },
+    {
+      "name": "collections_api.records_after_truncate",
+      "method": "GET",
+      "path": "/api/collections/compat_t06b_renamed/records",
+      "expected_status": 200
+    },
+    {
+      "name": "collections_api.delete",
+      "method": "DELETE",
+      "path": "/api/collections/compat_t06b_renamed",
+      "compare_body": "none",
+      "expected_status": 204
+    },
+    {
+      "name": "collections_api.view_after_delete",
+      "method": "GET",
+      "path": "/api/collections/compat_t06b_renamed",
+      "expected_status": 404
+    },
+    {
+      "name": "collections_api.delete_missing",
+      "method": "DELETE",
+      "path": "/api/collections/compat_t06b_renamed",
+      "expected_status": 404
+    }
+  ]
+}
