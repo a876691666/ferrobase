@@ -20,15 +20,48 @@ use ferrobase_files::thumbs::{ThumbOptions, ThumbSize, generate_thumbnail};
 
 #[cfg(target_arch = "aarch64")]
 macro_rules! golden {
-    ($name:literal) => {
+    ($name:expr) => {
         include_bytes!(concat!("fixtures/golden/", $name))
     };
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 macro_rules! golden {
-    ($name:literal) => {
+    ($name:expr) => {
         include_bytes!(concat!("fixtures/golden-x86_64/", $name))
+    };
+}
+
+/// The six EXIF orientation test sizes: both crop anchors, fit, and the two
+/// aspect-only forms (`0xH`, `Wx0`).
+macro_rules! exif_png_cases {
+    ($orientation:literal) => {
+        [
+            (
+                "100x75",
+                golden!(concat!("exif-orientation-", $orientation, "-100x75.png")),
+            ),
+            (
+                "100x75t",
+                golden!(concat!("exif-orientation-", $orientation, "-100x75t.png")),
+            ),
+            (
+                "100x75b",
+                golden!(concat!("exif-orientation-", $orientation, "-100x75b.png")),
+            ),
+            (
+                "100x75f",
+                golden!(concat!("exif-orientation-", $orientation, "-100x75f.png")),
+            ),
+            (
+                "0x48",
+                golden!(concat!("exif-orientation-", $orientation, "-0x48.png")),
+            ),
+            (
+                "64x0",
+                golden!(concat!("exif-orientation-", $orientation, "-64x0.png")),
+            ),
+        ]
     };
 }
 
@@ -392,5 +425,173 @@ fn jpeg_source_audit_matrix_is_byte_identical_to_go() {
     ] {
         let data = thumb(source, "image/jpeg", spec);
         assert_bytes_identical(&data, expected, spec);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EXIF orientation
+//
+// `exif-orientation-N.jpg` fixtures are the same 96x72 4:2:0 JPEG with only
+// an APP1/Exif segment (Orientation = N, little-endian) inserted after APP0,
+// so they decode to identical pixels and differ solely in metadata. The
+// goldens come from `imaging.Decode(..., imaging.AutoOrientation(true))` at
+// the same sizes, i.e. the orientation transform runs before Fill/Resize/Fit.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exif_orientations_1_to_8_are_byte_identical_to_go() {
+    type Case = (&'static [u8], [(&'static str, &'static [u8]); 6]);
+    let cases: [Case; 8] = [
+        (
+            include_bytes!("fixtures/sources/exif-orientation-1.jpg"),
+            exif_png_cases!("1"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-2.jpg"),
+            exif_png_cases!("2"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-3.jpg"),
+            exif_png_cases!("3"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-4.jpg"),
+            exif_png_cases!("4"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-5.jpg"),
+            exif_png_cases!("5"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-6.jpg"),
+            exif_png_cases!("6"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-7.jpg"),
+            exif_png_cases!("7"),
+        ),
+        (
+            include_bytes!("fixtures/sources/exif-orientation-8.jpg"),
+            exif_png_cases!("8"),
+        ),
+    ];
+    for (index, (source, sizes)) in cases.into_iter().enumerate() {
+        let orientation = index + 1;
+        for (spec, expected) in sizes {
+            // PNG output is lossless, so byte equality proves the transformed
+            // pixels (not just the resized geometry) match Go.
+            let data = thumb(source, "image/png", spec);
+            assert_bytes_identical(
+                &data,
+                expected,
+                &format!("orientation {orientation} {spec}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn exif_orientation_6_on_a_large_photo_is_byte_identical_to_go() {
+    // A 400x300 source crosses imaging.Fill's `>= 100x100` crop-first path, so
+    // this covers orientation-then-crop rather than orientation-then-resize.
+    let source = include_bytes!("fixtures/sources/exif-orientation-6-large.jpg");
+    for (spec, expected) in [
+        (
+            "100x75",
+            golden!("exif-orientation-6-large-100x75.png") as &[u8],
+        ),
+        (
+            "100x75t",
+            golden!("exif-orientation-6-large-100x75t.png") as &[u8],
+        ),
+        (
+            "100x75b",
+            golden!("exif-orientation-6-large-100x75b.png") as &[u8],
+        ),
+        (
+            "100x75f",
+            golden!("exif-orientation-6-large-100x75f.png") as &[u8],
+        ),
+        (
+            "0x48",
+            golden!("exif-orientation-6-large-0x48.png") as &[u8],
+        ),
+        (
+            "64x0",
+            golden!("exif-orientation-6-large-64x0.png") as &[u8],
+        ),
+    ] {
+        let data = thumb(source, "image/png", spec);
+        // Orientation 6 swaps the 400x300 source to 300x400 before resizing.
+        assert_bytes_identical(&data, expected, spec);
+    }
+    // `0x48` on the rotated 300x400 image is 36x48.
+    assert_eq!(dimensions(&thumb(source, "image/png", "0x48")), (36, 48));
+}
+
+#[test]
+fn exif_oriented_jpeg_output_is_byte_identical_to_go() {
+    let goldens: [&[u8]; 8] = [
+        golden!("exif-orientation-1-100x75.jpg"),
+        golden!("exif-orientation-2-100x75.jpg"),
+        golden!("exif-orientation-3-100x75.jpg"),
+        golden!("exif-orientation-4-100x75.jpg"),
+        golden!("exif-orientation-5-100x75.jpg"),
+        golden!("exif-orientation-6-100x75.jpg"),
+        golden!("exif-orientation-7-100x75.jpg"),
+        golden!("exif-orientation-8-100x75.jpg"),
+    ];
+    let sources: [&[u8]; 8] = [
+        include_bytes!("fixtures/sources/exif-orientation-1.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-2.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-3.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-4.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-5.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-6.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-7.jpg"),
+        include_bytes!("fixtures/sources/exif-orientation-8.jpg"),
+    ];
+    for (index, (source, expected)) in sources.into_iter().zip(goldens).enumerate() {
+        // The PocketBase path: `image/jpeg` stays JPEG.
+        let data = thumb(source, "image/jpeg", "100x75");
+        assert_eq!(&data[..2], &[0xff, 0xd8], "JPEG SOI");
+        assert_bytes_identical(&data, expected, &format!("orientation {} jpeg", index + 1));
+    }
+}
+
+#[test]
+fn exif_metadata_edge_cases_match_go() {
+    // Big-endian EXIF produces the same thumbnail as the little-endian file.
+    let big_endian = thumb(
+        include_bytes!("fixtures/sources/exif-orientation-6-be.jpg"),
+        "image/png",
+        "100x75",
+    );
+    assert_bytes_identical(
+        &big_endian,
+        golden!("exif-orientation-6-100x75.png"),
+        "big-endian orientation 6",
+    );
+
+    // Go's readOrientation treats all of these as "unspecified": an
+    // out-of-range value, a non-EXIF (XMP) APP1 before the EXIF one, and an
+    // EXIF block without an Orientation tag. All must be pixel-identical to
+    // orientation 1.
+    for (name, source) in [
+        (
+            "orientation 9",
+            include_bytes!("fixtures/sources/exif-orientation-invalid-9.jpg") as &[u8],
+        ),
+        (
+            "XMP APP1 first",
+            include_bytes!("fixtures/sources/exif-xmp-first.jpg"),
+        ),
+        (
+            "no orientation tag",
+            include_bytes!("fixtures/sources/exif-missing-tag.jpg"),
+        ),
+    ] {
+        let data = thumb(source, "image/png", "100x75");
+        assert_bytes_identical(&data, golden!("exif-orientation-1-100x75.png"), name);
     }
 }

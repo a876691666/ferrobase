@@ -51,9 +51,12 @@
 //! both architectures, and `tests/thumbnails_parity.rs` compares encoded bytes
 //! rather than decoded pixels.
 //!
-//! One input-side difference remains: EXIF auto-orientation
-//! (`imaging.AutoOrientation(true)`) is not applied, so a JPEG carrying a
-//! non-identity `Orientation` tag is not rotated before resizing.
+//! Input-side metadata is handled like Go as well: a JPEG's EXIF
+//! `Orientation` tag (values 1-8) is applied **before** resizing, mirroring
+//! `imaging.Decode(..., imaging.AutoOrientation(true))`. The reader is a port
+//! of `imaging.readOrientation` (see `crate::exif`), so only the first JPEG
+//! APP1 segment is inspected, non-EXIF APP1 segments are ignored, and
+//! malformed/tag-less EXIF counts as "no orientation" exactly like Go.
 
 use std::io::Cursor;
 
@@ -286,21 +289,38 @@ pub fn output_format(source_content_type: &str) -> (ImageFormat, &'static str) {
 /// `image` crate, which already matches Go for the formats PocketBase can
 /// thumbnail. If the port ever rejects a JPEG the `image` crate is used as a
 /// best-effort fallback instead of failing the request.
+///
+/// A JPEG's EXIF `Orientation` tag is applied here, before any resizing, which
+/// is where `imaging.Decode(..., imaging.AutoOrientation(true))` applies it in
+/// PocketBase. Orientation is sniffed from the JPEG bytes rather than from the
+/// stored content type, so a JPEG uploaded as `image/png` is still rotated the
+/// way Go's `image.Decode` would rotate it.
 fn decode_source(original: &[u8]) -> Result<Nrgba> {
-    if original.starts_with(&[0xff, 0xd8]) {
-        if let Ok(decoded) = jpeg_decoder::decode(original) {
-            return Ok(Nrgba::from_rgba8(
-                decoded.width,
-                decoded.height,
-                decoded.rgba,
-            ));
-        }
+    let orientation = crate::exif::jpeg_orientation(original);
+    if original.starts_with(&[0xff, 0xd8])
+        && let Ok(decoded) = jpeg_decoder::decode(original)
+    {
+        return Ok(apply_orientation(
+            Nrgba::from_rgba8(decoded.width, decoded.height, decoded.rgba),
+            orientation,
+        ));
     }
     let decoded = image::load_from_memory(original)
         .map_err(|err| StorageError::Thumbnail(format!("image decoding failed: {err}")))?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    Ok(Nrgba::from_rgba8(width, height, rgba.into_raw()))
+    Ok(apply_orientation(
+        Nrgba::from_rgba8(width, height, rgba.into_raw()),
+        orientation,
+    ))
+}
+
+/// Applies Go's `fixOrientation` for EXIF values 2-8; 1/0/unset are identity.
+fn apply_orientation(source: Nrgba, orientation: Option<u8>) -> Nrgba {
+    match orientation {
+        Some(value) if value > 1 => resample::fix_orientation(&source, value),
+        _ => source,
+    }
 }
 
 fn transform(source: &Nrgba, size: &ThumbSize, options: &ThumbOptions) -> Nrgba {

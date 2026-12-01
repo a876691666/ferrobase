@@ -98,8 +98,6 @@
 //!   [`Storage`] facade stores, serves, thumbnails and deletes objects in the
 //!   bucket, otherwise it stays local. Payloads at or above Go's 6 MiB
 //!   threshold use a multipart upload (init/parts/complete/abort).
-//! - EXIF auto-orientation is not applied to thumbnails (Go applies it); see
-//!   [`ThumbOptions`].
 //! - Local `.attrs` sidecars are byte-compatible with Go's `fileblob.xattrs`
 //!   (all `user.*` keys, `{}` metadata and the base64 MD5 digest).
 //! - [`ObjectStore::open`] hands out a seekable [`ObjectBody`]: the local
@@ -118,6 +116,7 @@
 pub mod async_storage;
 pub mod deflate;
 pub mod error;
+mod exif;
 mod gif_encoder;
 pub mod jpeg_decoder;
 mod jpeg_encoder;
