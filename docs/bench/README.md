@@ -13,11 +13,184 @@ npm run bench:compare -- --rounds 3 --concurrency 1,8,32 --out docs/bench/compar
 npm run bench:compare -- --only delete --rounds 3 --concurrency 1,8,32
 ```
 
+The committed `compare.*` files were produced with the pre-W25 harness
+(500 read records, six workloads, schema 1). The harness snapshot is schema 2:
+the default workload set now also contains the multipart `upload` workload, the
+data seed is embedded in every seeded record, and the report has per-round
+RSS/WAL columns. To regenerate the original six-workload table:
+
+```bash
+npm run bench:compare -- --only health,list,filter_sort,create,update,delete \
+  --rounds 3 --concurrency 1,8,32 --out docs/bench/compare
+```
+
+## Workloads
+
+| `--only` id | Request | Notes |
+|---|---|---|
+| `health` | `GET /api/health` | unauthenticated |
+| `list` | `GET /api/collections/bench_read/records?perPage=50` | immutable read collection |
+| `filter_sort` | `GET ...?perPage=50&filter=(category='alpha')&sort=-score` | full filter + sort |
+| `create` | `POST /api/collections/bench_write/records` | JSON body |
+| `update` | `PATCH /api/collections/bench_update/records/{id}` | rotating seeded ids |
+| `upload` | `POST /api/collections/bench_upload/records` | multipart, small binary file |
+| `delete` | `DELETE /api/collections/bench_write/records/{id}` | fixed count (+20 warmup); use `--only list,delete` for a clean baseline — a preceding `upload` cell changes its cost (see smoke evidence) |
+
+`--only` accepts a comma-separated subset. When it is used, the harness also
+skips seeding (and even creating) the collections that the selected workloads do
+not touch: `--only upload` does not seed 10k read records, and `--only
+health,delete` only creates the write collection. The raw JSON records the
+generated collection definitions under `config.collections`, and the
+Configuration table shows which workloads ran.
+
+## Large datasets (10k / 100k)
+
+```bash
+# 10k read records, one concurrency level, one round: fast enough for a laptop
+node tools/bench/compare.mjs --seed-records 10000 --patch-pool 1000 \
+  --rounds 1 --concurrency 1 --duration-ms 500 --out /tmp/bench-10k
+
+# 100k: only run it when you can afford the seeding time (see table below)
+node tools/bench/compare.mjs --seed-records 100000 --patch-pool 5000 \
+  --rounds 1 --concurrency 1 --duration-ms 1000 --out /tmp/bench-100k
+```
+
+How it stays bounded and honest:
+
+- **Timestamp seed.** `--seed` defaults to the current Unix time (seconds) and
+  is recorded in the report. Seeded records are named
+  `seed-<seed>-<index>`/`patch-<seed>-<index>` and carry the seed in `note`, so
+  two runs are distinguishable while both servers still receive identical data.
+- **Bounded-memory seeding.** Records are seeded in `--seed-batch` batches
+  (default 2000) with `--seed-concurrency` in-flight requests (default 16). Only
+  one batch's index array is alive at a time; read-record ids are **not**
+  retained (only the update pool's ids are, because `PATCH` needs them). A
+  progress line is logged every 10% so a 100k run is observable.
+- **Seeding is setup, not measured.** Seeding time is excluded from every cell
+  but included in `run.durationSec`. `round.hosts.{go,rust}.seed` records the
+  measured records/s and batch settings per round.
+- **Each round reseeds.** Rounds use fresh data dirs, so a 3-round 100k run pays
+  the seed cost three times.
+
+Measured rates and expected runtime (Apple M5 Max, macOS, 1-min load average
+~11 when measured; seed rate varies with host and DB size — treat these as
+order-of-magnitude):
+
+| Scenario | Records/round | Seed time/round (both servers in parallel) | Measured/extrapolated total |
+|---|---:|---:|---:|
+| smoke | 10 000 | ~2.4–2.8 s (Go ~3.5k rec/s, Rust ~4.2k rec/s) | **12.5 s** measured, 1 round, c=1, 7 workloads, 400 ms cells |
+| 10k, 3 rounds, c=1,8,32 | 10 000 | ~3 s | ~1–2 min |
+| 100k, 1 round, c=1 | 100 000 | **~25 s** measured (Go 4.0k rec/s, Rust 4.5k rec/s) | **29.7 s** measured, 2 workloads |
+| 100k, 1 round, c=1, 7 workloads | 100 000 | ~25 s | ~35–50 s |
+| 100k, 3 rounds, c=1,8,32 | 100 000 | ~25 s × 3 rounds | ~3–6 min (fresh dirs each round) |
+
+If seeding is the bottleneck, raise `--seed-concurrency 32`; it changes seed
+time only, never measured cells (both servers get the same treatment). Do not
+lower `--seed-batch` hoping for speed — it only reduces peak memory.
+
+## File-upload workload
+
+`upload` creates one base record per request via
+`multipart/form-data`: a text field plus a deterministic binary file
+(`--upload-bytes`, default 1024, capped at the field's 1 MiB `maxSize`). The
+multipart body is built once per run and reused byte-for-byte, so both servers
+get identical payloads and the measured cost is the request, not client-side
+encoding.
+
+```bash
+# upload only (skips the read seed on purpose)
+node tools/bench/compare.mjs --only upload --rounds 3 --concurrency 1,8,32 \
+  --out /tmp/bench-upload
+
+# upload alongside the read workloads
+node tools/bench/compare.mjs --only list,filter_sort,upload \
+  --seed-records 10000 --rounds 1 --concurrency 8 --out /tmp/bench-upload-list
+```
+
+The upload collection has a single file field (`maxSelect: 1`,
+`maxSize: 1 MiB`) and is separate from the read/write collections. Every upload
+request leaves a record **and a file** behind, so the data dir, WAL and RSS grow
+during upload cells; the report's data-dir/WAL columns include that growth. The
+file bytes and filename are derived from the run seed, so repeated runs stay
+comparable and files can be identified.
+
+## Remote / TLS endpoints
+
+Both servers can be supplied externally instead of being spawned and seeded
+locally:
+
+```bash
+# flags (http or https; self-signed TLS needs --insecure)
+node tools/bench/compare.mjs --go-url http://10.0.0.5:8090 \
+  --rust-url https://10.0.0.6:8443 --insecure --rounds 3 --concurrency 1,8,32
+
+# same thing via environment
+BENCH_GO_URL=http://10.0.0.5:8090 BENCH_RUST_URL=https://10.0.0.6:8443 \
+BENCH_TLS_INSECURE=1 npm run bench:compare
+```
+
+What this does and does not do:
+
+- The harness authenticates with `BENCH_SU_EMAIL`/`BENCH_SU_PASSWORD` (both
+  endpoints must already have that superuser; it does **not** run
+  `superuser upsert` against them), then deletes/recreates the bench collections
+  and seeds the same data over the network. Point it at a **disposable** server
+  and expect those collections to be replaced.
+- No binary is required for an external endpoint, so a multi-host run can mix
+  one local and one remote server. Local endpoints are still spawned on a fresh
+  temp data dir.
+- The TLS/network hop is part of every measurement. RSS/WAL columns are `null`
+  for external endpoints because the harness cannot inspect another host (use
+  the report's `external` markers instead of guessing).
+- `--go-url`/`--rust-url` accept the scheme, host and port only (no path
+  prefix). `--insecure`/`BENCH_TLS_INSECURE=1` skips certificate verification
+  for self-signed test certs; never use it against a production endpoint.
+
+A quick local proof that the path works (both endpoints on one host, one over
+TLS) is to start each server by hand, seed a superuser in each, and run:
+
+```bash
+node tools/bench/compare.mjs --go-url http://127.0.0.1:18390 \
+  --rust-url https://127.0.0.1:18291 --insecure --only health,list \
+  --seed-records 20 --rounds 1 --concurrency 1 --duration-ms 300 --out /tmp/bench-remote
+```
+
+## Sustained soak and resource growth
+
+```bash
+# 10-minute soak, two workloads, one concurrency level (sampling every second)
+node tools/bench/compare.mjs --soak-seconds 600 --only list,upload \
+  --concurrency 8 --out /tmp/bench-soak
+
+# long window without --soak-seconds is treated as a soak as well
+node tools/bench/compare.mjs --duration-ms 300000 --only list,upload \
+  --rounds 1 --concurrency 8 --out /tmp/bench-soak
+```
+
+- `--soak-seconds N` sets the measured window to `N * 1000` ms, defaults to one
+  round (an explicit `--rounds` still repeats the soak), and enables resource
+  sampling with `--sample-ms` (default 1000).
+- Any measured window `>= 60 s` (or `--soak-seconds`) enables sampling; a
+  window `>= 30 s` also switches latency collection to fixed histogram buckets.
+  This is what makes multi-hour runs safe: memory does not grow with the number
+  of requests or samples.
+- Reported per round and server: RSS start / after seed / peak / end
+  (`ps -o rss=`), WAL size start / after seed / peak / end (sum of `*-wal` files
+  in the data dir), data-dir size after seed and final.
+- Histogram percentiles are bucket upper bounds and flagged
+  `percentilesApproximate: true` in JSON (`(histogram p95)` in the console);
+  `min`/`max`/`mean` stay exact. Sampling `ps`/`stat` once per second costs a
+  few milliseconds of client CPU per second, so it is off for short runs.
+- Peak values are sampled at `--sample-ms`, so a transient spike shorter than
+  the interval can be missed. External endpoints have no local process and are
+  reported as `external`/`null`.
+
 ## Method (why the numbers are comparable)
 
 - Both servers run on **separate fresh temporary data dirs**, bound to
-  `127.0.0.1`, with the same superuser, the same three collections and the same
-  500 read / 200 update records, all created through the public REST API.
+  `127.0.0.1` (unless `--go-url`/`--rust-url` is used), with the same
+  superuser, the same collections and the same number of read/update records,
+  all created through the public REST API with the same data seed.
 - HTTP/1.1 keep-alive with the same client (`node:http`), same payloads, same
   auth token, default server settings on both sides, no OS tuning.
 - Warmup then a fixed measurement window; **3 rounds**, alternating which server
@@ -25,7 +198,8 @@ npm run bench:compare -- --only delete --rounds 3 --concurrency 1,8,32
   spread, not a single-run winner.
 - Delete is fixed-count (300 deletes, +20 warmup); its req/s is
   `deletes / elapsed`.
-- No request errors were recorded in the checked-in run.
+- Seeding is batched but otherwise identical for both servers, and it never
+  counts toward a measured cell.
 
 ## Headline result (median paired ratio, Rust/Go)
 
@@ -42,6 +216,53 @@ The machine was busy during the run (load average ~9 → 11); absolute req/s is
 therefore lower than an idle machine. The per-round ratios were consistent in
 all three rounds for every row above except health at c=8/c=32, which is why
 the table reports medians and spread rather than a single number.
+
+## Smoke evidence for the new scenarios (not committed results)
+
+A single-round, c=1 smoke on the machine above (1-min load average ~11,
+10 000 read records, 1 000 update records, 400 ms cells) produced:
+
+| Workload | Go req/s | Rust req/s | Rust/Go |
+|---|---:|---:|---:|
+| health | 6 019 | 6 776 | 1.13× |
+| list | 462 | 1 092 | 2.37× |
+| filter + sort | 167 | 310 | 1.86× |
+| create | 1 572 | 1 616 | 1.03× |
+| update | 1 807 | 1 317 | 0.73× |
+| upload | 499 | 870 | 1.74× |
+| delete | 2 260 | 67 | 0.03× |
+
+Wall clock: 12.5 s including seeding; zero request errors. This is **one round
+on a busy machine** (1-min load average ~11), so it is evidence that the
+scenarios run, not a ranking.
+
+The DELETE row above is taken *after* the upload cell, and that matters. A
+controlled check that varies only the upload window (same 10k dataset and order,
+`--only upload,delete`) shows Rust's standalone delete slowing roughly linearly
+with the number of files the upload cell left on disk:
+
+| Upload files left by the cell | Rust delete p50 | Rust delete | Go delete p50 | Go delete |
+|---:|---:|---:|---:|---:|
+| 0 (`--only list,delete` baseline) | 0.45 ms | ~2 070 req/s | 0.23 ms | ~3 640 req/s |
+| 31 | 4.16 ms | ~112 req/s | 0.50 ms | ~1 680 req/s |
+| 312 | 17.33 ms | ~38 req/s | 0.83 ms | ~1 010 req/s |
+
+So the per-delete extra work (rules/cascade/file effects) gets much more
+expensive once file storage is non-empty, while Go stays sub-millisecond. That
+is a real Ferrobase performance issue surfaced by the new upload workload; it is
+**not fixed here** and it must not be read as "DELETE got slower" — clean-dataset
+delete numbers come from `--only list,delete`. Until it is fixed, avoid mixing
+`upload` and `delete` in one run when the delete ratio matters.
+
+The DELETE gap described below is the structural, file-free difference.
+
+A 100k run also completed: `--seed-records 100000 --seed-concurrency 32
+--only list,filter_sort --rounds 1 --concurrency 1` finished in **29.7 s**
+(about 25 s of it seeding at 4.0k rec/s on Go and 4.5k rec/s on Rust) with zero
+request errors. `list` measured 169 (Go) vs 400 (Rust) req/s and the
+filtered+sorted list 32 vs 46 req/s at that dataset size, i.e. 2.37× and 1.43×
+in Rust's favour. The harness process stayed small because seeding is batched
+and no ids are retained.
 
 ## The DELETE gap (honest status)
 
@@ -65,8 +286,16 @@ Reads and creates/updates are already faster in this workload.
 
 ## Limits
 
-- Loopback, one host, one Node client; not a multi-host or TLS benchmark.
+- Loopback by default, one host, one Node client; not a multi-host or TLS
+  benchmark unless `--go-url`/`--rust-url` point at remote endpoints.
 - Default settings, default SQLite profiles, no tuning of either server.
 - The Go oracle is the repo's v0.42.3 binary; the Rust version is the current
   release build. Results are machine-specific and should be re-run on the
   target host.
+- Reported RSS/WAL values are process/file snapshots, not allocator or
+  checkpoint internals; they show growth, not a memory profile.
+- Large-dataset and soak runs are intentionally **not** committed here: the
+  checked-in results stay at the 500-record baseline. A 100k single-round run
+  takes ~30 s (mostly seeding), but each additional round reseeds, and
+  `1,8,32` concurrency multiplies the measured cells; budget minutes, not
+  seconds, for a full matrix. A 10k run is the practical smoke test.

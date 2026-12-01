@@ -10,10 +10,13 @@
  *  2. seeds the same superuser, the same collections and the same number of
  *     records over the public HTTP API,
  *  3. warms up and then measures identical HTTP workloads with HTTP/1.1
- *     keep-alive: health, warm list, filtered+sorted list, create, update and
- *     (optionally) delete,
+ *     keep-alive: health, warm list, filtered+sorted list, create, update,
+ *     multipart file upload and (optionally) delete,
  *  4. repeats every cell for several rounds while alternating which server
- *     runs first, and reports per-round raw numbers, medians and spread.
+ *     runs first, and reports per-round raw numbers, medians and spread,
+ *  5. optionally measures peak RSS / WAL size over a sustained soak and, when
+ *     `--go-url`/`--rust-url` are given, runs the same workloads against
+ *     already-running (remote or TLS) servers instead of spawning binaries.
  *
  * Setup problems (missing binary, failed seed, unhealthy server, crashed
  * process) are fatal (non-zero exit). Per-request noise (a 5xx, a timeout under
@@ -24,14 +27,18 @@
  *
  *   npm run bench:compare
  *   npm run bench:compare -- --rounds 3 --concurrency 1,8,32
- *   node tools/bench/compare.mjs --duration-ms 1500 --warmup-ms 400 --out /tmp/bench
+ *   npm run bench:compare -- --seed-records 10000 --rounds 1 --out /tmp/bench-10k
+ *   node tools/bench/compare.mjs --soak-seconds 600 --only list,upload
+ *   node tools/bench/compare.mjs --go-url http://10.0.0.5:8090 --rust-url https://10.0.0.6:8443 --insecure
  *
  * Environment:
  *   GO_BIN, RUST_BIN, PB_ROOT, SKIP_BUILD,
  *   BENCH_ROUNDS, BENCH_CONCURRENCY, BENCH_DURATION_MS, BENCH_WARMUP_MS,
- *   BENCH_SEED_RECORDS, BENCH_PATCH_POOL, BENCH_DELETE_COUNT, BENCH_DELETE,
- *   BENCH_OUT, BENCH_GO_PORT, BENCH_RUST_PORT, BENCH_SU_EMAIL,
- *   BENCH_SU_PASSWORD, KEEP.
+ *   BENCH_SEED_RECORDS, BENCH_SEED, BENCH_SEED_BATCH, BENCH_SEED_CONCURRENCY,
+ *   BENCH_PATCH_POOL, BENCH_DELETE_COUNT, BENCH_DELETE, BENCH_ONLY,
+ *   BENCH_UPLOAD_BYTES, BENCH_SOAK_SECONDS, BENCH_SAMPLE_MS,
+ *   BENCH_OUT, BENCH_GO_PORT, BENCH_RUST_PORT, BENCH_GO_URL, BENCH_RUST_URL,
+ *   BENCH_TLS_INSECURE, BENCH_SU_EMAIL, BENCH_SU_PASSWORD, KEEP.
  *
  * The harness never touches production Rust code and never downloads anything.
  */
@@ -39,6 +46,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,9 +66,23 @@ const SU_PASSWORD = env.BENCH_SU_PASSWORD || 'bench-pass-123';
 const READ_COLLECTION = 'bench_read';
 const WRITE_COLLECTION = 'bench_write';
 const UPDATE_COLLECTION = 'bench_update';
-const COLLECTIONS = [READ_COLLECTION, WRITE_COLLECTION, UPDATE_COLLECTION];
+const UPLOAD_COLLECTION = 'bench_upload';
+const COLLECTIONS = [READ_COLLECTION, WRITE_COLLECTION, UPDATE_COLLECTION, UPLOAD_COLLECTION];
 
 const CATEGORIES = ['alpha', 'beta', 'gamma'];
+const UPLOAD_MAX_BYTES = 1_048_576;
+
+/**
+ * Latency histogram used instead of an unbounded per-request array when the
+ * run is long enough that retaining every sample could exhaust memory (soak
+ * mode). Values are milliseconds; the last bucket is open-ended. Mirrors the
+ * bucket list in tools/soak/soak.mjs, scaled to milliseconds.
+ */
+const LATENCY_BUCKETS_MS = [
+  0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15, 20, 30, 40, 50, 75, 100, 150, 200,
+  300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, 15000,
+  30000, 60000, 120000
+];
 
 class FatalError extends Error {}
 
@@ -138,18 +160,69 @@ function parseConcurrencies(raw) {
   return [...new Set(values)].sort((a, b) => a - b);
 }
 
+const WORKLOAD_IDS = ['health', 'list', 'filter_sort', 'create', 'update', 'upload', 'delete'];
+
+function parseOnly(raw) {
+  const values = String(raw)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const unknown = values.filter((value) => !WORKLOAD_IDS.includes(value));
+  if (unknown.length > 0) {
+    fatal(`unknown --only workload(s): ${unknown.join(', ')} (known: ${WORKLOAD_IDS.join(', ')})`);
+  }
+  return [...new Set(values)];
+}
+
+/**
+ * An externally managed server endpoint. Trailing slashes and a path prefix
+ * are rejected so that the workload paths stay authoritative; the scheme
+ * selects node:http or node:https.
+ */
+function parseBaseUrl(raw, label) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    fatal(`${label} must be an absolute http(s) URL (got ${JSON.stringify(raw)})`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    fatal(`${label} must use http:// or https:// (got ${url.protocol})`);
+  }
+  if (url.pathname && url.pathname !== '/' && url.pathname !== '') {
+    fatal(`${label} must not contain a path prefix (got ${url.pathname})`);
+  }
+  if (url.search || url.hash) fatal(`${label} must not contain a query or fragment`);
+  const port = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
+  return {
+    baseUrl: `${url.protocol}//${url.hostname}:${port}`,
+    hostname: url.hostname.replace(/^\[|\]$/g, ''),
+    port,
+    tls: url.protocol === 'https:'
+  };
+}
+
 function parseArgs(argv) {
   const cfg = {
     rounds: positiveInt('BENCH_ROUNDS', env.BENCH_ROUNDS || 3),
+    roundsExplicit: Boolean(env.BENCH_ROUNDS),
     concurrencies: parseConcurrencies(env.BENCH_CONCURRENCY || '1,8,32'),
     durationMs: positiveInt('BENCH_DURATION_MS', env.BENCH_DURATION_MS || 1200),
     warmupMs: positiveInt('BENCH_WARMUP_MS', env.BENCH_WARMUP_MS || 500, 0),
     seedRecords: positiveInt('BENCH_SEED_RECORDS', env.BENCH_SEED_RECORDS || 500),
+    seed: env.BENCH_SEED === undefined || env.BENCH_SEED === '' ? null : String(env.BENCH_SEED),
+    seedBatch: positiveInt('BENCH_SEED_BATCH', env.BENCH_SEED_BATCH || 2000),
+    seedConcurrency: positiveInt('BENCH_SEED_CONCURRENCY', env.BENCH_SEED_CONCURRENCY || 16),
     patchPool: positiveInt('BENCH_PATCH_POOL', env.BENCH_PATCH_POOL || 200),
     deleteCount: positiveInt('BENCH_DELETE_COUNT', env.BENCH_DELETE_COUNT || 300),
     deleteWarmup: 20,
     deleteEnabled: env.BENCH_DELETE !== '0',
-    only: env.BENCH_ONLY ? env.BENCH_ONLY.split(',').map((value) => value.trim()).filter(Boolean) : null,
+    uploadBytes: positiveInt('BENCH_UPLOAD_BYTES', env.BENCH_UPLOAD_BYTES || 1024),
+    only: env.BENCH_ONLY ? parseOnly(env.BENCH_ONLY) : null,
+    soakSeconds: env.BENCH_SOAK_SECONDS
+      ? positiveInt('BENCH_SOAK_SECONDS', env.BENCH_SOAK_SECONDS)
+      : null,
+    sampleMs: env.BENCH_SAMPLE_MS ? positiveInt('BENCH_SAMPLE_MS', env.BENCH_SAMPLE_MS) : null,
     out: path.resolve(ROOT, env.BENCH_OUT || DEFAULT_OUT),
     keep: env.KEEP === '1',
     strict: false,
@@ -157,6 +230,9 @@ function parseArgs(argv) {
     requestTimeoutMs: positiveInt('BENCH_REQUEST_TIMEOUT_MS', env.BENCH_REQUEST_TIMEOUT_MS || 3000),
     goPort: positiveInt('BENCH_GO_PORT', env.BENCH_GO_PORT || 18090, 0),
     rustPort: positiveInt('BENCH_RUST_PORT', env.BENCH_RUST_PORT || 18091, 0),
+    goUrl: env.BENCH_GO_URL ? parseBaseUrl(env.BENCH_GO_URL, 'BENCH_GO_URL') : null,
+    rustUrl: env.BENCH_RUST_URL ? parseBaseUrl(env.BENCH_RUST_URL, 'BENCH_RUST_URL') : null,
+    tlsInsecure: env.BENCH_TLS_INSECURE === '1',
     skipBuild: env.SKIP_BUILD === '1'
   };
 
@@ -175,6 +251,7 @@ function parseArgs(argv) {
         break;
       case '--rounds':
         cfg.rounds = positiveInt('--rounds', next());
+        cfg.roundsExplicit = true;
         break;
       case '--concurrency':
         cfg.concurrencies = parseConcurrencies(next());
@@ -188,6 +265,15 @@ function parseArgs(argv) {
       case '--seed-records':
         cfg.seedRecords = positiveInt('--seed-records', next());
         break;
+      case '--seed':
+        cfg.seed = next();
+        break;
+      case '--seed-batch':
+        cfg.seedBatch = positiveInt('--seed-batch', next());
+        break;
+      case '--seed-concurrency':
+        cfg.seedConcurrency = positiveInt('--seed-concurrency', next());
+        break;
       case '--patch-pool':
         cfg.patchPool = positiveInt('--patch-pool', next());
         break;
@@ -197,8 +283,17 @@ function parseArgs(argv) {
       case '--no-delete':
         cfg.deleteEnabled = false;
         break;
+      case '--upload-bytes':
+        cfg.uploadBytes = positiveInt('--upload-bytes', next());
+        break;
       case '--only':
-        cfg.only = next().split(',').map((value) => value.trim()).filter(Boolean);
+        cfg.only = parseOnly(next());
+        break;
+      case '--soak-seconds':
+        cfg.soakSeconds = positiveInt('--soak-seconds', next());
+        break;
+      case '--sample-ms':
+        cfg.sampleMs = positiveInt('--sample-ms', next());
         break;
       case '--out':
         cfg.out = path.resolve(ROOT, next());
@@ -215,9 +310,42 @@ function parseArgs(argv) {
       case '--rust-port':
         cfg.rustPort = positiveInt('--rust-port', next(), 0);
         break;
+      case '--go-url':
+        cfg.goUrl = parseBaseUrl(next(), '--go-url');
+        break;
+      case '--rust-url':
+        cfg.rustUrl = parseBaseUrl(next(), '--rust-url');
+        break;
+      case '--insecure':
+        cfg.tlsInsecure = true;
+        break;
       default:
         fatal(`unknown argument: ${arg} (try --help)`);
     }
+  }
+
+  // A soak is a single long measurement per cell, not a repeated short one:
+  // `--soak-seconds` therefore pins the measured window and defaults to one
+  // round (an explicit --rounds still wins, which just repeats the soak).
+  if (cfg.soakSeconds !== null) {
+    cfg.durationMs = cfg.soakSeconds * 1000;
+    if (!cfg.roundsExplicit) cfg.rounds = 1;
+  }
+  if (cfg.uploadBytes > UPLOAD_MAX_BYTES) {
+    fatal(
+      `--upload-bytes must be <= ${UPLOAD_MAX_BYTES} (the bench upload file field's maxSize)`
+    );
+  }
+  // A long measured window (>= 60 s) is treated as a soak for memory bounding
+  // and resource sampling even without --soak-seconds.
+  cfg.resourceSampling = cfg.soakSeconds !== null || cfg.durationMs >= 60_000;
+  cfg.boundedLatency = cfg.resourceSampling || cfg.durationMs >= 30_000;
+  if (cfg.sampleMs === null) cfg.sampleMs = cfg.resourceSampling ? 1000 : 0;
+  if (cfg.boundedLatency && cfg.durationMs >= 30_000) {
+    log(
+      `long measured window (${cfg.durationMs} ms): using bounded latency histograms ` +
+        `and resource sampling every ${cfg.sampleMs} ms`
+    );
   }
 
   if (cfg.rounds < 3) {
@@ -235,9 +363,20 @@ Options:
   --duration-ms N     measured duration per timed cell (default 1200)
   --warmup-ms N       warmup duration per timed cell (default 300)
   --seed-records N    immutable records in the read collection (default 500)
+  --seed VALUE        data seed embedded in record names/notes (default: unix seconds)
+  --seed-batch N      records per bounded seeding batch (default 2000)
+  --seed-concurrency N concurrent seeding requests per server (default 16)
   --patch-pool N      records rotated through by the update workload (default 200)
   --delete-count N    records deleted by the delete workload (default 300)
+  --upload-bytes N    size of the multipart upload file (default 1024)
   --no-delete         skip the delete workload (enabled by default)
+  --only LIST         run only these workloads: ${WORKLOAD_IDS.join(',')}
+  --soak-seconds N    sustained single-round soak; sets --duration-ms and
+                      samples RSS/WAL (implies bounded latency histograms)
+  --sample-ms N       resource sampling interval (default 1000 in soak mode)
+  --go-url URL        use an already-running Go PocketBase at URL (http/https)
+  --rust-url URL      use an already-running Ferrobase at URL (http/https)
+  --insecure          accept self-signed TLS certificates
   --out PATH          output base path without extension (default docs/bench/compare)
   --keep              keep per-round data dirs and server logs
   --strict            exit non-zero when any measured request fails
@@ -245,7 +384,9 @@ Options:
   --rust-port N       preferred Rust port (default 18091, shifted if busy)
 
 Environment: GO_BIN, RUST_BIN, PB_ROOT, SKIP_BUILD, KEEP, HEALTH_TIMEOUT,
-BENCH_* equivalents of the options above.`);
+BENCH_* equivalents of the options above (BENCH_GO_URL / BENCH_RUST_URL,
+BENCH_TLS_INSECURE, BENCH_SEED, BENCH_SOAK_SECONDS, BENCH_SAMPLE_MS,
+BENCH_SEED_BATCH, BENCH_SEED_CONCURRENCY, BENCH_UPLOAD_BYTES).`);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +412,22 @@ function pbRootPath() {
 const GO_BIN = goBinPath();
 const RUST_BIN = rustBinPath();
 
+/** A server is managed locally unless its URL was supplied externally. */
+function localServerNeeded(cfg) {
+  return {
+    go: !cfg.goUrl,
+    rust: !cfg.rustUrl
+  };
+}
+
 function ensureBinaries(cfg) {
-  if (!isExecutable(GO_BIN)) {
+  const local = localServerNeeded(cfg);
+  if (!local.go && !local.rust) {
+    log('both endpoints are external (--go-url/--rust-url); no local binaries needed');
+    return;
+  }
+
+  if (local.go && !isExecutable(GO_BIN)) {
     const pbRoot = pbRootPath();
     if (pbRoot && fs.existsSync(path.join(pbRoot, 'examples/base'))) {
       requireCmd('go', 'Go oracle is missing and the Go toolchain is not available');
@@ -292,7 +447,7 @@ function ensureBinaries(cfg) {
     }
   }
 
-  if (!isExecutable(RUST_BIN)) {
+  if (local.rust && !isExecutable(RUST_BIN)) {
     if (cfg.skipBuild) fatal(`Rust binary not found at ${RUST_BIN} and SKIP_BUILD=1`);
     requireCmd('cargo', `Rust binary not found at ${RUST_BIN} and cargo is not available`);
     log('Rust binary missing; running cargo build --release -p ferrobase-cli');
@@ -303,8 +458,8 @@ function ensureBinaries(cfg) {
     if (build.status !== 0) fatal('cargo build --release -p ferrobase-cli failed');
     if (!isExecutable(RUST_BIN)) fatal(`release build did not produce ${RUST_BIN}`);
   }
-  log(`Go oracle:  ${GO_BIN}`);
-  log(`Ferrobase:  ${RUST_BIN}`);
+  if (local.go) log(`Go oracle:  ${GO_BIN}`);
+  if (local.rust) log(`Ferrobase:  ${RUST_BIN}`);
 }
 
 async function sha256File(file) {
@@ -373,10 +528,11 @@ function environmentInfo() {
   };
 }
 
-function probeServerVersions() {
-  const goBinaryVersion = runCapture(GO_BIN, ['--version']);
-  const rustBinaryVersion = runCapture(RUST_BIN, ['--version']);
-  const pbRoot = pbRootPath();
+function probeServerVersions(cfg) {
+  const local = localServerNeeded(cfg);
+  const goBinaryVersion = local.go ? runCapture(GO_BIN, ['--version']) : { status: 1, stdout: '' };
+  const rustBinaryVersion = local.rust ? runCapture(RUST_BIN, ['--version']) : { status: 1, stdout: '' };
+  const pbRoot = local.go ? pbRootPath() : null;
   let goSource = null;
   if (pbRoot) {
     const describe = runCapture('git', ['-C', pbRoot, 'describe', '--tags', '--always']);
@@ -488,12 +644,18 @@ function dirSize(dir) {
 // Minimal HTTP client (keep-alive agents for measurement)
 // ---------------------------------------------------------------------------
 
-function makeAgent(concurrency) {
-  return new http.Agent({
+function serverModule(server) {
+  return server.tls ? https : http;
+}
+
+function makeAgent(server, concurrency) {
+  const Agent = serverModule(server).Agent;
+  return new Agent({
     keepAlive: true,
     keepAliveMsecs: 1000,
     maxSockets: concurrency,
-    maxFreeSockets: concurrency
+    maxFreeSockets: concurrency,
+    ...(server.tls ? { rejectUnauthorized: !server.insecure } : {})
   });
 }
 
@@ -501,6 +663,10 @@ function makeAgent(concurrency) {
  * One HTTP request. Response bodies are drained (not parsed), so the measured
  * latency covers the complete response. `agent: false` opens a one-shot
  * connection, which is what setup/health requests use.
+ *
+ * `options.body` is JSON-encoded; `options.rawBody` (Buffer) is sent verbatim
+ * with `options.contentType`, which is how the multipart upload workload is
+ * measured without re-encoding per request.
  */
 function httpCall(server, method, pathName, options = {}) {
   return new Promise((resolve) => {
@@ -508,7 +674,11 @@ function httpCall(server, method, pathName, options = {}) {
     const headers = {};
     let payload = null;
     if (options.token) headers.Authorization = `Bearer ${options.token}`;
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      payload = options.rawBody;
+      headers['Content-Type'] = options.contentType || 'application/octet-stream';
+      headers['Content-Length'] = String(payload.length);
+    } else if (options.body !== undefined) {
       payload = Buffer.from(JSON.stringify(options.body));
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = String(payload.length);
@@ -525,14 +695,15 @@ function httpCall(server, method, pathName, options = {}) {
         ok: !error && status >= 200 && status < 300
       });
     };
-    const request = http.request(
+    const request = serverModule(server).request(
       {
         hostname: server.hostname,
         port: server.port,
         method,
         path: pathName,
         headers,
-        agent: options.agent === undefined ? false : options.agent
+        agent: options.agent === undefined ? false : options.agent,
+        ...(server.tls ? { rejectUnauthorized: !server.insecure } : {})
       },
       (response) => {
         response.resume();
@@ -556,7 +727,11 @@ function httpJson(server, method, pathName, options = {}) {
     const headers = {};
     let payload = null;
     if (options.token) headers.Authorization = `Bearer ${options.token}`;
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      payload = options.rawBody;
+      headers['Content-Type'] = options.contentType || 'application/octet-stream';
+      headers['Content-Length'] = String(payload.length);
+    } else if (options.body !== undefined) {
       payload = Buffer.from(JSON.stringify(options.body));
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = String(payload.length);
@@ -582,14 +757,15 @@ function httpJson(server, method, pathName, options = {}) {
         ok: !error && status >= 200 && status < 300
       });
     };
-    const request = http.request(
+    const request = serverModule(server).request(
       {
         hostname: server.hostname,
         port: server.port,
         method,
         path: pathName,
         headers,
-        agent: options.agent === undefined ? false : options.agent
+        agent: options.agent === undefined ? false : options.agent,
+        ...(server.tls ? { rejectUnauthorized: !server.insecure } : {})
       },
       (response) => {
         const chunks = [];
@@ -614,7 +790,7 @@ function httpJson(server, method, pathName, options = {}) {
 async function waitForHealth(label, server, child, cfg) {
   const deadline = Date.now() + cfg.healthTimeoutSec * 1000;
   while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
       fatal(`${label} exited before becoming healthy`);
     }
     try {
@@ -625,7 +801,10 @@ async function waitForHealth(label, server, child, cfg) {
     }
     await sleep(100);
   }
-  fatal(`${label} did not become healthy within ${cfg.healthTimeoutSec}s`);
+  fatal(
+    `${label} did not become healthy within ${cfg.healthTimeoutSec}s ` +
+      `(${server.baseUrl}/api/health)`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -645,17 +824,31 @@ async function poolMap(items, concurrency, fn) {
   await Promise.all(workers);
 }
 
-function recordBody(name, score) {
+function recordBody(name, score, seed) {
   return {
     name,
     category: CATEGORIES[score % CATEGORIES.length],
     score,
     active: score % 2 === 0,
-    note: `seed record ${name}`
+    note: seed === undefined ? `seed record ${name}` : `seed ${seed} record ${name}`
   };
 }
 
+function uploadFieldName() {
+  return 'doc';
+}
+
 function collectionDefinition(name) {
+  if (name === UPLOAD_COLLECTION) {
+    return {
+      name,
+      type: 'base',
+      fields: [
+        { name: 'name', type: 'text' },
+        { name: uploadFieldName(), type: 'file', maxSelect: 1, maxSize: UPLOAD_MAX_BYTES }
+      ]
+    };
+  }
   return {
     name,
     type: 'base',
@@ -666,6 +859,57 @@ function collectionDefinition(name) {
       { name: 'active', type: 'bool' },
       { name: 'note', type: 'text' }
     ]
+  };
+}
+
+/**
+ * Workload -> collection dependency. `--only` uses this to skip seeding (and
+ * even creating) collections the run will not touch, which is what makes a
+ * 100k-record run practical when only the upload path is under test.
+ */
+function requiredCollections(cfg) {
+  const needed = new Set();
+  for (const workload of activeWorkloads(cfg)) {
+    if (workload.id === 'list' || workload.id === 'filter_sort') needed.add(READ_COLLECTION);
+    if (workload.id === 'create' || workload.id === 'delete') needed.add(WRITE_COLLECTION);
+    if (workload.id === 'update') needed.add(UPDATE_COLLECTION);
+    if (workload.id === 'upload') needed.add(UPLOAD_COLLECTION);
+  }
+  return COLLECTIONS.filter((name) => needed.has(name));
+}
+
+/**
+ * Deterministic multipart body for the upload workload: a fixed small binary
+ * file plus a constant text field, built once per run so the measured request
+ * is a single Buffer write. Both servers receive byte-identical payloads.
+ */
+function buildUploadPayload(cfg) {
+  // The seed may come from --seed and is interpolated into multipart headers,
+  // so keep only filename-safe characters (the JSON record payloads still use
+  // the raw seed value).
+  const token = String(cfg.seed).replace(/[^A-Za-z0-9_.-]/g, '_');
+  const boundary = `----ferrobase-bench-${token}-${cfg.uploadBytes}`;
+  const digest = crypto.createHash('sha256').update(`ferrobase-bench-${cfg.seed}`).digest();
+  const file = Buffer.alloc(cfg.uploadBytes);
+  for (let index = 0; index < cfg.uploadBytes; index += 1) {
+    file[index] = digest[index % digest.length];
+  }
+  const filename = `bench-${token}.bin`;
+  const head = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="name"\r\n\r\n` +
+      `upload-${token}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="${uploadFieldName()}"; filename="${filename}"\r\n` +
+      'Content-Type: application/octet-stream\r\n\r\n'
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  return {
+    body: Buffer.concat([head, file, tail]),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    fileBytes: cfg.uploadBytes,
+    filename,
+    boundary
   };
 }
 
@@ -682,24 +926,10 @@ function seedSuperuser(label, bin, isGo, dataDir) {
   }
 }
 
-async function setupServer(server, cfg) {
-  const agent = makeAgent(16);
+async function createCollections(server, cfg, collections) {
+  const agent = makeAgent(server, 16);
   try {
-    const auth = await httpJson(
-      server,
-      'POST',
-      '/api/collections/_superusers/auth-with-password',
-      { body: { identity: SU_EMAIL, password: SU_PASSWORD }, agent }
-    );
-    if (!auth.ok || !auth.json || typeof auth.json.token !== 'string') {
-      fatal(
-        `${server.label} superuser authentication failed: ${auth.error ? auth.error.message : `HTTP ${auth.status}`} ` +
-          `${(auth.text || '').slice(0, 300)}`
-      );
-    }
-    server.token = auth.json.token;
-
-    for (const name of COLLECTIONS) {
+    for (const name of collections) {
       const removed = await httpJson(server, 'DELETE', `/api/collections/${name}`, {
         token: server.token,
         agent
@@ -723,13 +953,30 @@ async function setupServer(server, cfg) {
         );
       }
     }
+  } finally {
+    agent.destroy();
+  }
+}
 
-    const seedIndices = Array.from({ length: cfg.seedRecords }, (_, index) => index);
-    await poolMap(seedIndices, 16, async (index) => {
+/**
+ * Seeds the read collection in fixed-size batches with bounded memory: only
+ * one batch's index array is alive at a time and record ids are not retained
+ * (100k seeds must not need 100k JS objects). Progress is logged every 10%.
+ */
+async function seedReadRecords(server, cfg, agent) {
+  const startedAt = performance.now();
+  const totalBatches = Math.ceil(cfg.seedRecords / cfg.seedBatch);
+  const progressStep = Math.max(cfg.seedBatch, Math.ceil(cfg.seedRecords / 10));
+  let nextProgress = progressStep;
+  for (let batch = 0; batch < totalBatches; batch += 1) {
+    const base = batch * cfg.seedBatch;
+    const count = Math.min(cfg.seedBatch, cfg.seedRecords - base);
+    const indices = Array.from({ length: count }, (_, offset) => base + offset);
+    await poolMap(indices, cfg.seedConcurrency, async (index) => {
       const response = await httpJson(server, 'POST', `/api/collections/${READ_COLLECTION}/records`, {
         token: server.token,
         agent,
-        body: recordBody(`seed-${index}`, index)
+        body: recordBody(`seed-${cfg.seed}-${index}`, index, cfg.seed)
       });
       if (!response.ok || !response.json || typeof response.json.id !== 'string') {
         fatal(
@@ -739,33 +986,88 @@ async function setupServer(server, cfg) {
         );
       }
     });
-
-    const patchIds = new Array(cfg.patchPool);
-    const patchIndices = Array.from({ length: cfg.patchPool }, (_, index) => index);
-    await poolMap(patchIndices, 16, async (index) => {
-      const response = await httpJson(
-        server,
-        'POST',
-        `/api/collections/${UPDATE_COLLECTION}/records`,
-        {
-          token: server.token,
-          agent,
-          body: recordBody(`patch-${index}`, index)
-        }
+    const done = base + count;
+    if (cfg.seedRecords >= 2000 && (done >= nextProgress || done === cfg.seedRecords)) {
+      const elapsed = performance.now() - startedAt;
+      log(
+        `${server.label}: seeded ${done}/${cfg.seedRecords} read records ` +
+          `(${(done / (elapsed / 1000)).toFixed(0)} records/s)`
       );
-      if (!response.ok || !response.json || typeof response.json.id !== 'string') {
-        fatal(
-          `${server.label}: seeding update record ${index} failed: ` +
-            `${response.error ? response.error.message : `HTTP ${response.status}`} ` +
-            `${(response.text || '').slice(0, 300)}`
-        );
-      }
-      patchIds[index] = response.json.id;
-    });
+      while (nextProgress <= done) nextProgress += progressStep;
+    }
+  }
+  const elapsedMs = performance.now() - startedAt;
+  return {
+    count: cfg.seedRecords,
+    elapsedMs: roundTo(elapsedMs, 1),
+    recordsPerSec: roundTo(cfg.seedRecords / (elapsedMs / 1000), 1),
+    batchSize: cfg.seedBatch,
+    concurrency: cfg.seedConcurrency
+  };
+}
 
-    server.patchIds = patchIds;
-    server.seededReadRecords = cfg.seedRecords;
-    server.seededUpdateRecords = cfg.patchPool;
+async function seedPatchPool(server, cfg, agent) {
+  const patchIds = new Array(cfg.patchPool);
+  const indices = Array.from({ length: cfg.patchPool }, (_, index) => index);
+  await poolMap(indices, Math.min(cfg.seedConcurrency, 16), async (index) => {
+    const response = await httpJson(
+      server,
+      'POST',
+      `/api/collections/${UPDATE_COLLECTION}/records`,
+      {
+        token: server.token,
+        agent,
+        body: recordBody(`patch-${cfg.seed}-${index}`, index, cfg.seed)
+      }
+    );
+    if (!response.ok || !response.json || typeof response.json.id !== 'string') {
+      fatal(
+        `${server.label}: seeding update record ${index} failed: ` +
+          `${response.error ? response.error.message : `HTTP ${response.status}`} ` +
+          `${(response.text || '').slice(0, 300)}`
+      );
+    }
+    patchIds[index] = response.json.id;
+  });
+  return patchIds;
+}
+
+async function setupServer(server, cfg) {
+  const agent = makeAgent(server, Math.max(16, cfg.seedConcurrency));
+  try {
+    const auth = await httpJson(
+      server,
+      'POST',
+      '/api/collections/_superusers/auth-with-password',
+      { body: { identity: SU_EMAIL, password: SU_PASSWORD }, agent }
+    );
+    if (!auth.ok || !auth.json || typeof auth.json.token !== 'string') {
+      const hint = server.managed
+        ? ''
+        : ' (external server: it must already have a superuser matching BENCH_SU_EMAIL/BENCH_SU_PASSWORD)';
+      fatal(
+        `${server.label} superuser authentication failed${hint}: ` +
+          `${auth.error ? auth.error.message : `HTTP ${auth.status}`} ` +
+          `${(auth.text || '').slice(0, 300)}`
+      );
+    }
+    server.token = auth.json.token;
+
+    const collections = requiredCollections(cfg);
+    await createCollections(server, cfg, collections);
+
+    server.seededReadRecords = 0;
+    server.seededUpdateRecords = 0;
+    server.seedStats = { read: null, update: null };
+
+    if (collections.includes(READ_COLLECTION)) {
+      server.seedStats.read = await seedReadRecords(server, cfg, agent);
+      server.seededReadRecords = cfg.seedRecords;
+    }
+    if (collections.includes(UPDATE_COLLECTION)) {
+      server.patchIds = await seedPatchPool(server, cfg, agent);
+      server.seededUpdateRecords = cfg.patchPool;
+    }
   } finally {
     agent.destroy();
   }
@@ -774,6 +1076,10 @@ async function setupServer(server, cfg) {
 // ---------------------------------------------------------------------------
 // Workloads and load generation
 // ---------------------------------------------------------------------------
+
+function uploadWorkloadLabel(cfg) {
+  return `POST /api/collections/${UPLOAD_COLLECTION}/records (multipart, ${cfg.uploadBytes} B file)`;
+}
 
 const WORKLOADS = [
   {
@@ -818,6 +1124,14 @@ const WORKLOADS = [
     timed: true
   },
   {
+    id: 'upload',
+    label: `POST /api/collections/${UPLOAD_COLLECTION}/records (multipart)`,
+    method: 'POST',
+    auth: true,
+    path: `/api/collections/${UPLOAD_COLLECTION}/records`,
+    timed: true
+  },
+  {
     id: 'delete',
     label: `DELETE /api/collections/${WRITE_COLLECTION}/records/{id}`,
     method: 'DELETE',
@@ -831,6 +1145,10 @@ function activeWorkloads(cfg) {
     (workload) =>
       (cfg.deleteEnabled || workload.id !== 'delete') &&
       (!cfg.only || cfg.only.includes(workload.id))
+  ).map((workload) =>
+    workload.id === 'upload'
+      ? { ...workload, label: uploadWorkloadLabel(cfg), upload: cfg.upload }
+      : workload
   );
 }
 
@@ -839,7 +1157,7 @@ function deletePoolKey(round, concurrency) {
 }
 
 async function createDeletePool(server, round, concurrency, count) {
-  const agent = makeAgent(16);
+  const agent = makeAgent(server, 16);
   const ids = new Array(count);
   try {
     const indices = Array.from({ length: count }, (_, index) => index);
@@ -905,6 +1223,16 @@ function issueRequest(server, workload, seq, concurrency, round, agent, queue) {
     });
   }
 
+  if (workload.id === 'upload') {
+    return httpCall(server, 'POST', `/api/collections/${UPLOAD_COLLECTION}/records`, {
+      token: server.token,
+      rawBody: workload.upload.body,
+      contentType: workload.upload.contentType,
+      agent,
+      timeoutMs: requestTimeoutMs
+    });
+  }
+
   if (workload.id === 'delete') {
     const id = queue.shift();
     if (!id) return Promise.resolve(null);
@@ -935,10 +1263,91 @@ function roundTo(value, digits) {
   return Number(value.toFixed(digits));
 }
 
-function buildMetrics({ latencies, requests, httpErrors, networkErrors, elapsedMs }) {
-  const sorted = latencies.slice().sort((a, b) => a - b);
+/**
+ * Latency sample store. Short cells keep every sample (exact nearest-rank
+ * percentiles, unchanged from the original harness). Long/soak cells switch to
+ * fixed-size histogram buckets so a multi-hour run cannot grow the process
+ * memory without bound. Histogram percentiles are reported as bucket upper
+ * bounds and flagged with `percentilesApproximate`.
+ */
+class LatencyRecorder {
+  constructor(bounded) {
+    this.bounded = bounded;
+    this.buckets = bounded ? new Array(LATENCY_BUCKETS_MS.length + 1).fill(0) : null;
+    this.values = bounded ? null : [];
+    this.count = 0;
+    this.sum = 0;
+    this.min = Infinity;
+    this.max = 0;
+  }
+
+  add(ms) {
+    this.count += 1;
+    this.sum += ms;
+    if (ms < this.min) this.min = ms;
+    if (ms > this.max) this.max = ms;
+    if (this.bounded) {
+      let bucket = LATENCY_BUCKETS_MS.length;
+      for (let index = 0; index < LATENCY_BUCKETS_MS.length; index += 1) {
+        if (ms <= LATENCY_BUCKETS_MS[index]) {
+          bucket = index;
+          break;
+        }
+      }
+      this.buckets[bucket] += 1;
+    } else {
+      this.values.push(ms);
+    }
+  }
+
+  histogramPercentile(p) {
+    if (this.count === 0) return null;
+    const rank = Math.ceil((p / 100) * this.count);
+    let seen = 0;
+    for (let index = 0; index < this.buckets.length; index += 1) {
+      seen += this.buckets[index];
+      if (seen >= rank) {
+        return index < LATENCY_BUCKETS_MS.length
+          ? LATENCY_BUCKETS_MS[index]
+          : Math.max(this.max, LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1]);
+      }
+    }
+    return this.max;
+  }
+
+  summary() {
+    if (this.count === 0) {
+      return {
+        samples: 0,
+        p50Ms: null,
+        p95Ms: null,
+        p99Ms: null,
+        minMs: null,
+        maxMs: null,
+        meanMs: null,
+        percentilesApproximate: this.bounded
+      };
+    }
+    const percentileOf = this.bounded
+      ? (p) => this.histogramPercentile(p)
+      : (p) => percentile(this.values.slice().sort((a, b) => a - b), p);
+    return {
+      samples: this.count,
+      p50Ms: roundTo(percentileOf(50), 4),
+      p95Ms: roundTo(percentileOf(95), 4),
+      p99Ms: roundTo(percentileOf(99), 4),
+      minMs: roundTo(this.min, 4),
+      maxMs: roundTo(this.max, 4),
+      meanMs: roundTo(this.sum / this.count, 4),
+      percentilesApproximate: this.bounded
+    };
+  }
+}
+
+function buildMetrics({ recorder, requests, httpErrors, networkErrors, elapsedMs }) {
   const errors = httpErrors + networkErrors;
   const attempts = requests + networkErrors;
+  const latency = recorder.summary();
   return {
     requests,
     httpErrors,
@@ -947,21 +1356,21 @@ function buildMetrics({ latencies, requests, httpErrors, networkErrors, elapsedM
     errorRate: attempts > 0 ? roundTo(errors / attempts, 6) : 0,
     elapsedMs: roundTo(elapsedMs, 3),
     rps: elapsedMs > 0 ? roundTo(requests / (elapsedMs / 1000), 2) : 0,
-    p50Ms: roundTo(percentile(sorted, 50), 4),
-    p95Ms: roundTo(percentile(sorted, 95), 4),
-    p99Ms: roundTo(percentile(sorted, 99), 4),
-    minMs: sorted.length > 0 ? roundTo(sorted[0], 4) : null,
-    maxMs: sorted.length > 0 ? roundTo(sorted[sorted.length - 1], 4) : null,
-    meanMs:
-      sorted.length > 0 ? roundTo(sorted.reduce((sum, value) => sum + value, 0) / sorted.length, 4) : null,
-    samples: sorted.length
+    p50Ms: latency.p50Ms,
+    p95Ms: latency.p95Ms,
+    p99Ms: latency.p99Ms,
+    minMs: latency.minMs,
+    maxMs: latency.maxMs,
+    meanMs: latency.meanMs,
+    samples: latency.samples,
+    percentilesApproximate: latency.percentilesApproximate
   };
 }
 
-async function loadTimed({ server, workload, concurrency, round, agent, durationMs }) {
+async function loadTimed({ server, workload, concurrency, round, agent, durationMs, boundedLatency }) {
   const startedAt = performance.now();
   const deadline = startedAt + durationMs;
-  const latencies = [];
+  const recorder = new LatencyRecorder(boundedLatency);
   let requests = 0;
   let httpErrors = 0;
   let networkErrors = 0;
@@ -974,7 +1383,7 @@ async function loadTimed({ server, workload, concurrency, round, agent, duration
       seq += 1;
       const result = await issueRequest(server, workload, current, concurrency, round, agent, null);
       if (!result) continue;
-      latencies.push(result.latencyMs);
+      recorder.add(result.latencyMs);
       if (result.error) networkErrors += 1;
       else {
         requests += 1;
@@ -985,7 +1394,7 @@ async function loadTimed({ server, workload, concurrency, round, agent, duration
 
   await Promise.all(Array.from({ length: concurrency }, worker));
   return buildMetrics({
-    latencies,
+    recorder,
     requests,
     httpErrors,
     networkErrors,
@@ -993,9 +1402,9 @@ async function loadTimed({ server, workload, concurrency, round, agent, duration
   });
 }
 
-async function loadFixed({ server, workload, concurrency, round, agent, count, queue }) {
+async function loadFixed({ server, workload, concurrency, round, agent, count, queue, boundedLatency }) {
   const startedAt = performance.now();
-  const latencies = [];
+  const recorder = new LatencyRecorder(boundedLatency);
   let requests = 0;
   let httpErrors = 0;
   let networkErrors = 0;
@@ -1018,7 +1427,7 @@ async function loadFixed({ server, workload, concurrency, round, agent, count, q
         queue
       );
       if (!result) continue;
-      latencies.push(result.latencyMs);
+      recorder.add(result.latencyMs);
       if (result.error) networkErrors += 1;
       else {
         requests += 1;
@@ -1029,7 +1438,7 @@ async function loadFixed({ server, workload, concurrency, round, agent, count, q
 
   await Promise.all(Array.from({ length: concurrency }, worker));
   return buildMetrics({
-    latencies,
+    recorder,
     requests,
     httpErrors,
     networkErrors,
@@ -1038,7 +1447,8 @@ async function loadFixed({ server, workload, concurrency, round, agent, count, q
 }
 
 async function runCell({ server, workload, concurrency, round, cfg }) {
-  const agent = makeAgent(concurrency);
+  const agent = makeAgent(server, concurrency);
+  const boundedLatency = cfg.boundedLatency;
   try {
     let queue = null;
     if (workload.id === 'delete') {
@@ -1057,7 +1467,8 @@ async function runCell({ server, workload, concurrency, round, cfg }) {
         concurrency,
         round,
         agent,
-        durationMs: cfg.warmupMs
+        durationMs: cfg.warmupMs,
+        boundedLatency
       });
     } else {
       warmup = await loadFixed({
@@ -1067,7 +1478,8 @@ async function runCell({ server, workload, concurrency, round, cfg }) {
         round,
         agent,
         count: Math.min(cfg.deleteWarmup, queue.length),
-        queue
+        queue,
+        boundedLatency
       });
     }
 
@@ -1078,7 +1490,8 @@ async function runCell({ server, workload, concurrency, round, cfg }) {
           concurrency,
           round,
           agent,
-          durationMs: cfg.durationMs
+          durationMs: cfg.durationMs,
+          boundedLatency
         })
       : await loadFixed({
           server,
@@ -1087,7 +1500,8 @@ async function runCell({ server, workload, concurrency, round, cfg }) {
           round,
           agent,
           count: Math.min(cfg.deleteCount, queue.length),
-          queue
+          queue,
+          boundedLatency
         });
 
     return {
@@ -1105,83 +1519,234 @@ async function runCell({ server, workload, concurrency, round, cfg }) {
 }
 
 // ---------------------------------------------------------------------------
+// Resource sampling (peak RSS / WAL size; locally managed servers only)
+// ---------------------------------------------------------------------------
+
+/** Peak/current RSS in KiB via `ps` (works on macOS and Linux). */
+function processRssKb(pid) {
+  if (!pid) return null;
+  const result = spawnSync('ps', ['-o', 'rss=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: 2000
+  });
+  if (result.status !== 0) return null;
+  const text = String(result.stdout || '').trim();
+  return /^\d+$/.test(text) ? Number(text) : null;
+}
+
+/** Sum of `*-wal` files in the data dir; 0 when checkpointed, null when unreadable. */
+function walBytes(dataDir) {
+  if (!dataDir) return null;
+  let total = 0;
+  let found = false;
+  try {
+    for (const entry of fs.readdirSync(dataDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('-wal')) continue;
+      try {
+        total += fs.statSync(path.join(dataDir, entry.name)).size;
+        found = true;
+      } catch {
+        // rotated/removed while sampling
+      }
+    }
+  } catch {
+    return null;
+  }
+  return found ? total : 0;
+}
+
+/**
+ * Samples a managed server process once per interval: RSS via `ps` and the
+ * SQLite WAL file size via `fs.stat`. Both are cheap; samples are bounded in
+ * number (a fixed set of start/after-setup/peak/end values is retained).
+ * External servers have no local pid/data dir, so their resource fields are
+ * null instead of guessed.
+ */
+class ResourceSampler {
+  constructor(server, sampleMs) {
+    this.server = server;
+    this.sampleMs = sampleMs;
+    this.timer = null;
+    this.stats = {
+      rssKbStart: null,
+      rssKbAfterSetup: null,
+      rssKbPeak: null,
+      rssKbEnd: null,
+      walBytesStart: null,
+      walBytesAfterSetup: null,
+      walBytesPeak: null,
+      walBytesEnd: null,
+      samples: 0,
+      sampleMs
+    };
+  }
+
+  snapshot() {
+    return {
+      rssKb: this.server.pid ? processRssKb(this.server.pid) : null,
+      walBytes: this.server.dataDir ? walBytes(this.server.dataDir) : null
+    };
+  }
+
+  record(phase) {
+    if (!this.server.managed) return;
+    const snap = this.snapshot();
+    const stats = this.stats;
+    stats.samples += 1;
+    if (snap.rssKb !== null) {
+      if (stats.rssKbStart === null) stats.rssKbStart = snap.rssKb;
+      if (phase === 'afterSetup' && stats.rssKbAfterSetup === null) stats.rssKbAfterSetup = snap.rssKb;
+      stats.rssKbPeak = stats.rssKbPeak === null ? snap.rssKb : Math.max(stats.rssKbPeak, snap.rssKb);
+      stats.rssKbEnd = snap.rssKb;
+    }
+    if (snap.walBytes !== null) {
+      if (stats.walBytesStart === null) stats.walBytesStart = snap.walBytes;
+      if (phase === 'afterSetup' && stats.walBytesAfterSetup === null) {
+        stats.walBytesAfterSetup = snap.walBytes;
+      }
+      stats.walBytesPeak =
+        stats.walBytesPeak === null ? snap.walBytes : Math.max(stats.walBytesPeak, snap.walBytes);
+      stats.walBytesEnd = snap.walBytes;
+    }
+  }
+
+  start() {
+    if (!this.server.managed) return;
+    this.record('start');
+    if (this.sampleMs > 0) {
+      this.timer = setInterval(() => this.record('during'), this.sampleMs);
+      if (typeof this.timer.unref === 'function') this.timer.unref();
+    }
+  }
+
+  mark(phase) {
+    this.record(phase);
+  }
+
+  stop() {
+    if (this.stopped) return this.stats;
+    this.stopped = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.record('end');
+    return this.stats;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Rounds
 // ---------------------------------------------------------------------------
 
-async function runRound(roundIndex, cfg, ports, versions) {
+async function runRound(roundIndex, cfg, endpoints, versions) {
   const round = roundIndex + 1;
   const roundDir = path.join(tempRoot, `round-${round}`);
-  const dirs = {
-    go: {
-      data: path.join(roundDir, 'go/data'),
-      cwd: path.join(roundDir, 'go/cwd'),
-      log: path.join(roundDir, 'go/server.log')
-    },
-    rust: {
-      data: path.join(roundDir, 'rust/data'),
-      cwd: path.join(roundDir, 'rust/cwd'),
-      log: path.join(roundDir, 'rust/server.log')
-    }
-  };
-  for (const dir of Object.values(dirs)) {
-    fs.mkdirSync(dir.data, { recursive: true });
-    fs.mkdirSync(dir.cwd, { recursive: true });
+  const dirs = {};
+  for (const id of ['go', 'rust']) {
+    if (!endpoints[id].managed) continue;
+    dirs[id] = {
+      data: path.join(roundDir, id, 'data'),
+      cwd: path.join(roundDir, id, 'cwd'),
+      log: path.join(roundDir, id, 'server.log')
+    };
+    fs.mkdirSync(dirs[id].data, { recursive: true });
+    fs.mkdirSync(dirs[id].cwd, { recursive: true });
   }
 
-  const goServer = {
-    id: 'go',
-    label: 'Go PocketBase',
-    hostname: '127.0.0.1',
-    port: ports.go,
-    token: null,
-    patchIds: [],
-    deleteQueues: new Map()
+  const makeServer = (id, label) => {
+    const endpoint = endpoints[id];
+    return {
+      id,
+      label,
+      managed: endpoint.managed,
+      baseUrl: endpoint.baseUrl,
+      hostname: endpoint.hostname,
+      port: endpoint.port,
+      tls: endpoint.tls,
+      insecure: cfg.tlsInsecure,
+      dataDir: endpoint.managed ? dirs[id].data : null,
+      logFile: endpoint.managed ? dirs[id].log : null,
+      child: null,
+      pid: null,
+      token: null,
+      patchIds: [],
+      deleteQueues: new Map(),
+      seedStats: { read: null, update: null },
+      seededReadRecords: 0,
+      seededUpdateRecords: 0
+    };
   };
-  const rustServer = {
-    id: 'rust',
-    label: 'Ferrobase',
-    hostname: '127.0.0.1',
-    port: ports.rust,
-    token: null,
-    patchIds: [],
-    deleteQueues: new Map()
-  };
+  const goServer = makeServer('go', 'Go PocketBase');
+  const rustServer = makeServer('rust', 'Ferrobase');
   const servers = { go: goServer, rust: rustServer };
+  const samplers = { go: null, rust: null };
 
-  log(`round ${round}/${cfg.rounds}: fresh data dirs under ${roundDir}`);
-  seedSuperuser('Go PocketBase', GO_BIN, true, dirs.go.data);
-  seedSuperuser('Ferrobase', RUST_BIN, false, dirs.rust.data);
+  const localDirs = Object.keys(dirs).map((id) => `${id}: ${dirs[id].data}`);
+  log(
+    `round ${round}/${cfg.rounds}: ` +
+      (localDirs.length > 0 ? `fresh data dirs (${localDirs.join(', ')})` : 'external endpoints only')
+  );
+  for (const id of Object.keys(dirs)) {
+    seedSuperuser(servers[id].label, id === 'go' ? GO_BIN : RUST_BIN, id === 'go', dirs[id].data);
+  }
 
-  const goChild = startServer(
-    'Go PocketBase',
-    GO_BIN,
-    ['serve', `--http=127.0.0.1:${ports.go}`, `--dir=${dirs.go.data}`],
-    dirs.go.cwd,
-    dirs.go.log
-  );
-  const rustChild = startServer(
-    'Ferrobase',
-    RUST_BIN,
-    ['serve', '--http', `127.0.0.1:${ports.rust}`, '--dir', dirs.rust.data],
-    dirs.rust.cwd,
-    dirs.rust.log
-  );
+  const managedArgs = {
+    go: () => ['serve', `--http=127.0.0.1:${goServer.port}`, `--dir=${dirs.go.data}`],
+    rust: () => ['serve', '--http', `127.0.0.1:${rustServer.port}`, '--dir', dirs.rust.data]
+  };
+  for (const id of Object.keys(dirs)) {
+    const server = servers[id];
+    server.child = startServer(
+      server.label,
+      id === 'go' ? GO_BIN : RUST_BIN,
+      managedArgs[id](),
+      dirs[id].cwd,
+      dirs[id].log
+    );
+    server.pid = server.child.pid;
+  }
 
   const roundStartedAt = new Date().toISOString();
   try {
     await Promise.all([
-      waitForHealth('Go PocketBase', goServer, goChild, cfg),
-      waitForHealth('Ferrobase', rustServer, rustChild, cfg)
+      waitForHealth(goServer.label, goServer, goServer.child, cfg),
+      waitForHealth(rustServer.label, rustServer, rustServer.child, cfg)
     ]);
-    log(`round ${round}: both servers healthy at 127.0.0.1:${ports.go} / :${ports.rust}`);
-
-    await Promise.all([setupServer(goServer, cfg), setupServer(rustServer, cfg)]);
     log(
-      `round ${round}: seeded ${cfg.seedRecords} read records, ` +
-        `${cfg.patchPool} update records and 3 collections per server`
+      `round ${round}: both servers healthy (` +
+        [goServer, rustServer].map((server) => `${server.label} @ ${server.baseUrl}`).join(', ') +
+        ')'
     );
 
-    const sizesAfterSetup = { go: dirSize(dirs.go.data), rust: dirSize(dirs.rust.data) };
+    for (const id of Object.keys(servers)) {
+      const sampler = new ResourceSampler(servers[id], cfg.resourceSampling ? cfg.sampleMs : 0);
+      sampler.start();
+      samplers[id] = sampler;
+    }
+
+    await Promise.all([setupServer(goServer, cfg), setupServer(rustServer, cfg)]);
+    for (const sampler of Object.values(samplers)) if (sampler) sampler.mark('afterSetup');
+    const readSeed = [
+      goServer.seedStats.read ? `${goServer.seedStats.read.recordsPerSec} rec/s (Go)` : 'skipped (Go)',
+      rustServer.seedStats.read
+        ? `${rustServer.seedStats.read.recordsPerSec} rec/s (Rust)`
+        : 'skipped (Rust)'
+    ];
+    const seededCounts = [
+      goServer.seededReadRecords > 0 ? `${goServer.seededReadRecords} read` : null,
+      goServer.seededUpdateRecords > 0 ? `${goServer.seededUpdateRecords} update` : null
+    ].filter(Boolean);
+    log(
+      `round ${round}: seeded ${seededCounts.join(' + ') || 'no records'} per server; ` +
+        `collections: ${requiredCollections(cfg).join(', ') || 'none'}; ` +
+        `read seed rate: ${readSeed.join(', ')}`
+    );
+
+    const sizesAfterSetup = {
+      go: dirs.go ? dirSize(dirs.go.data) : null,
+      rust: dirs.rust ? dirSize(dirs.rust.data) : null
+    };
 
     const cells = [];
     let orderIndex = 0;
@@ -1192,8 +1757,10 @@ async function runRound(roundIndex, cfg, ports, versions) {
         for (const serverId of order) {
           const server = servers[serverId];
           const cell = await runCell({ server, workload, concurrency, round, cfg });
-          if (goChild.exitCode !== null || rustChild.exitCode !== null) {
-            fatal('a server process exited during benchmarking');
+          for (const candidate of [goServer, rustServer]) {
+            if (candidate.child && candidate.child.exitCode !== null) {
+              fatal(`${candidate.label} exited during benchmarking`);
+            }
           }
           cells.push({
             round,
@@ -1208,49 +1775,60 @@ async function runRound(roundIndex, cfg, ports, versions) {
           log(
             `round ${round} c=${concurrency} ${workload.id.padEnd(11)} ${serverId.padEnd(4)} ` +
               `${rate.padStart(8)} req/s  p95=${cell.metrics.p95Ms ?? 'n/a'}ms  ` +
-              `errors=${cell.metrics.errors}`
+              `errors=${cell.metrics.errors}` +
+              (cell.metrics.percentilesApproximate ? '  (histogram p95)' : '')
           );
         }
       }
     }
 
     const roundEndedAt = new Date().toISOString();
-    await Promise.all([stopServer(goChild), stopServer(rustChild)]);
+    const resources = {};
+    for (const id of Object.keys(servers)) {
+      resources[id] = samplers[id] ? samplers[id].stop() : null;
+    }
 
-    const sizesFinal = { go: dirSize(dirs.go.data), rust: dirSize(dirs.rust.data) };
+    await Promise.all([stopServer(goServer.child), stopServer(rustServer.child)]);
 
-    if (!cfg.keep) fs.rmSync(roundDir, { recursive: true, force: true });
+    const sizesFinal = {
+      go: dirs.go ? dirSize(dirs.go.data) : null,
+      rust: dirs.rust ? dirSize(dirs.rust.data) : null
+    };
+
+    if (!cfg.keep && fs.existsSync(roundDir)) fs.rmSync(roundDir, { recursive: true, force: true });
+
+    const hostInfo = (id) => {
+      const server = servers[id];
+      const version = id === 'go' ? versions.go.binaryVersion : versions.rust.binaryVersion;
+      return {
+        managed: server.managed,
+        url: server.baseUrl,
+        port: server.port,
+        baseUrl: server.baseUrl,
+        tls: server.tls,
+        dataDir: server.dataDir,
+        binaryVersion: version,
+        dataDirBytesAfterSetup: sizesAfterSetup[id],
+        dataDirBytesFinal: sizesFinal[id],
+        seed: server.seedStats.read,
+        resources: resources[id]
+      };
+    };
 
     return {
       round,
       startedAt: roundStartedAt,
       endedAt: roundEndedAt,
-      hosts: {
-        go: {
-          port: ports.go,
-          baseUrl: `http://127.0.0.1:${ports.go}`,
-          dataDir: dirs.go.data,
-          binaryVersion: versions.go.binaryVersion,
-          dataDirBytesAfterSetup: sizesAfterSetup.go,
-          dataDirBytesFinal: sizesFinal.go
-        },
-        rust: {
-          port: ports.rust,
-          baseUrl: `http://127.0.0.1:${ports.rust}`,
-          dataDir: dirs.rust.data,
-          binaryVersion: versions.rust.binaryVersion,
-          dataDirBytesAfterSetup: sizesAfterSetup.rust,
-          dataDirBytesFinal: sizesFinal.rust
-        }
-      },
+      hosts: { go: hostInfo('go'), rust: hostInfo('rust') },
       cells
     };
   } catch (error) {
-    tailLog('Go PocketBase', dirs.go.log);
-    tailLog('Ferrobase', dirs.rust.log);
+    if (dirs.go) tailLog('Go PocketBase', dirs.go.log);
+    if (dirs.rust) tailLog('Ferrobase', dirs.rust.log);
     throw error;
   } finally {
-    await Promise.all([stopServer(goChild), stopServer(rustChild)]);
+    for (const sampler of Object.values(samplers)) if (sampler) sampler.stop();
+    await Promise.all([stopServer(goServer.child), stopServer(rustServer.child)]);
   }
 }
 
@@ -1479,8 +2057,15 @@ function renderMarkdown(doc, jsonRelativePath) {
 
   lines.push('# Rust Ferrobase vs Go PocketBase benchmark');
   lines.push('');
+  const anyRemote = doc.rounds.some(
+    (round) => !round.hosts.go.managed || !round.hosts.rust.managed
+  );
+  const hostsText = anyRemote
+    ? 'Endpoints were supplied externally (`--go-url`/`--rust-url`); the harness seeded and ' +
+      'measured them over the network without starting them.'
+    : 'Both servers start on fresh temporary data dirs, loopback only.';
   lines.push(
-    'Identical HTTP workloads, keep-alive, separate fresh data dirs, loopback only. ' +
+    `Identical HTTP workloads, keep-alive. ${hostsText} ` +
       'The harness alternates which server runs first cell-by-cell and repeats every ' +
       `measurement for ${cfg.rounds} rounds.`
   );
@@ -1512,29 +2097,36 @@ function renderMarkdown(doc, jsonRelativePath) {
         .join(' / ')}`
     );
   }
-  lines.push(`- Ports: Go 127.0.0.1:${doc.ports.go}, Rust 127.0.0.1:${doc.ports.rust}`);
+  lines.push(`- Endpoints: Go \`${doc.endpoints.go}\`, Rust \`${doc.endpoints.rust}\``);
+  lines.push(`- Data seed: \`${cfg.seed}\``);
   lines.push('');
   lines.push('## Servers');
   lines.push('');
   lines.push(
     markdownTable(
-      ['Role', 'Binary', 'Self-reported version', 'Source / SHA-256'],
+      ['Role', 'Endpoint', 'Managed by harness', 'Self-reported version', 'Source / SHA-256'],
       [
         [
           'Go PocketBase (oracle)',
-          `\`${doc.binaries.go.path}\``,
+          `\`${doc.endpoints.go}\``,
+          doc.binaries.go.local ? 'yes (fresh data dir)' : 'no (external)',
           doc.binaries.go.binaryVersion ? `\`${doc.binaries.go.binaryVersion}\`` : 'n/a',
-          doc.binaries.go.sourceDescribe
-            ? `\`${doc.binaries.go.sourceDescribe}\` / \`${doc.binaries.go.sha256.slice(0, 16)}…\``
-            : `\`${doc.binaries.go.sha256.slice(0, 16)}…\``
+          doc.binaries.go.sha256
+            ? doc.binaries.go.sourceDescribe
+              ? `\`${doc.binaries.go.sourceDescribe}\` / \`${doc.binaries.go.sha256.slice(0, 16)}…\``
+              : `\`${doc.binaries.go.sha256.slice(0, 16)}…\``
+            : 'n/a (external)'
         ],
         [
           'Rust Ferrobase',
-          `\`${doc.binaries.rust.path}\``,
+          `\`${doc.endpoints.rust}\``,
+          doc.binaries.rust.local ? 'yes (fresh data dir)' : 'no (external)',
           doc.binaries.rust.binaryVersion ? `\`${doc.binaries.rust.binaryVersion}\`` : 'n/a',
-          doc.binaries.rust.sourceDescribe
-            ? `\`${doc.binaries.rust.sourceDescribe}\` / \`${doc.binaries.rust.sha256.slice(0, 16)}…\``
-            : `\`${doc.binaries.rust.sha256.slice(0, 16)}…\``
+          doc.binaries.rust.sha256
+            ? doc.binaries.rust.sourceDescribe
+              ? `\`${doc.binaries.rust.sourceDescribe}\` / \`${doc.binaries.rust.sha256.slice(0, 16)}…\``
+              : `\`${doc.binaries.rust.sha256.slice(0, 16)}…\``
+            : 'n/a (external)'
         ]
       ]
     )
@@ -1550,10 +2142,17 @@ function renderMarkdown(doc, jsonRelativePath) {
         ['Concurrency levels', cfg.concurrencies.join(', ')],
         ['Measured duration (timed cells)', `${cfg.durationMs} ms`],
         ['Warmup duration (timed cells)', `${cfg.warmupMs} ms`],
-        ['Read collection records', String(cfg.seedRecords)],
-        ['Update pool records', String(cfg.patchPool)],
+        ['Data seed (timestamp-based unless --seed)', `\`${cfg.seed}\``],
+        ['Read collection records', cfg.workloads.includes('list') || cfg.workloads.includes('filter_sort')
+          ? `${cfg.seedRecords} (batches of ${cfg.seedBatch}, ${cfg.seedConcurrency} concurrent)`
+          : 'not selected (0 seeded)'],
+        ['Update pool records', cfg.workloads.includes('update') ? String(cfg.patchPool) : 'not selected'],
+        ['Upload workload', cfg.workloads.includes('upload') ? `multipart, ${cfg.uploadBytes} B file` : 'not selected'],
         ['Delete workload', cfg.deleteEnabled ? `${cfg.deleteCount} deletes (+${cfg.deleteWarmup} warmup)` : 'disabled'],
-        ['HTTP keep-alive', 'yes (node:http Agent, maxSockets = concurrency)'],
+        ['Workloads', cfg.workloads.join(', ')],
+        ['Latency percentiles', cfg.boundedLatency ? 'bounded histogram (approximate)' : 'exact nearest-rank'],
+        ['Resource sampling', cfg.resourceSampling ? `every ${cfg.sampleMs} ms (RSS via ps, WAL via file size)` : 'start/after-seed/end snapshots only'],
+        ['HTTP keep-alive', 'yes (node Agent, maxSockets = concurrency)'],
         ['Authentication', `superuser ${doc.binaries.superuserEmail} (Bearer token, same for both)`],
         ['Request timeout', `${cfg.requestTimeoutMs} ms`],
         ['Raw JSON', `\`${jsonRelativePath}\``]
@@ -1563,18 +2162,28 @@ function renderMarkdown(doc, jsonRelativePath) {
   lines.push('');
   lines.push('## Method');
   lines.push('');
-  lines.push(
-    [
-      '- Each round starts both servers on brand-new temporary data dirs (one dir per server), binds them to `127.0.0.1`, and waits for `/api/health`.',
-      '- Both servers get the same superuser, the same three base collections, the same 500 read records and the same 200 update records, all created over the public REST API.',
-      '- The read collection is immutable during the run; create/update/delete use separate collections so read numbers are not polluted.',
-      '- Workloads: `GET /api/health`; `GET .../records?perPage=50`; `GET .../records?perPage=50&filter=(category=\'alpha\')&sort=-score`; `POST` create; `PATCH` update (rotating seeded ids); `DELETE` (fresh pool + 20 warmup deletes, 300 measured deletes).',
-      '- Every timed cell runs a warmup and then a fixed-duration measurement. Delete is fixed-count, so its req/s is `deletes / elapsed`.',
-      '- Server order alternates per cell (`(round + cellIndex) % 2`), so neither server always runs on the warmer machine/cache state.',
-      '- Reported `req/s` counts completed HTTP responses; `errors` counts non-2xx responses plus network/timeout errors. Percentiles use completed HTTP responses.',
-      `- Headline values are medians across ${cfg.rounds} rounds; spread is max−min of the per-round values. A single run is not evidence of a winner.`
-    ].join('\n')
-  );
+  const methodBullets = [
+    '- Both servers start on brand-new temporary data dirs (one dir per server), bind to `127.0.0.1`, and are polled for `/api/health` before any workload runs.',
+    `- Both servers get the same superuser, the same base collections and the same data seed (\`${cfg.seed}\`), all created over the public REST API.` +
+      (cfg.workloads.includes('list') || cfg.workloads.includes('filter_sort')
+        ? ` Each gets ${cfg.seedRecords} read records.`
+        : '') +
+      (cfg.workloads.includes('update') ? ` Each gets ${cfg.patchPool} update records.` : ''),
+    '- Seeding is batched and memory-bounded: one batch of indices is alive at a time, ids are not retained for the read collection, and progress is logged every 10% so 10k/100k runs are observable.',
+    '- The read collection is immutable during the run; create/update/delete use separate collections so read numbers are not polluted.',
+    `- Workloads run: ${cfg.workloads.join(', ')}.` +
+      (cfg.workloads.includes('upload')
+        ? ` Upload is a single multipart \`POST\` with a ${cfg.uploadBytes}-byte binary file plus a text field, plus a separate upload collection.`
+        : ''),
+    '- Every timed cell runs a warmup and then a fixed-duration measurement. Delete is fixed-count, so its req/s is `deletes / elapsed`.',
+    '- Server order alternates per cell (`(round + cellIndex) % 2`), so neither server always runs on the warmer machine/cache state.',
+    '- Reported `req/s` counts completed HTTP responses; `errors` counts non-2xx responses plus network/timeout errors. Percentiles use completed HTTP responses.',
+    cfg.boundedLatency
+      ? `- Long-window runs keep latency in fixed histogram buckets (no unbounded sample array) and sample server RSS/WAL size every ${cfg.sampleMs} ms; histogram percentiles are bucket upper bounds, so they are coarse but memory-bounded.`
+      : '- Latency samples are kept exactly (short measured windows), so percentiles are exact nearest-rank.',
+    `- Headline values are medians across ${cfg.rounds} rounds; spread is max−min of the per-round values. A single run is not evidence of a winner.`
+  ];
+  lines.push(methodBullets.join('\n'));
   lines.push('');
   lines.push('## Results');
   lines.push('');
@@ -1725,32 +2334,88 @@ function renderMarkdown(doc, jsonRelativePath) {
   lines.push('</details>');
   lines.push('');
 
-  lines.push('## Data directories');
+  lines.push('## Data directories and resources');
   lines.push('');
   const dataRows = [];
   for (const round of doc.rounds) {
     dataRows.push([
       String(round.round),
-      `Go: ${fmtBytes(round.hosts.go.dataDirBytesAfterSetup)} → ${fmtBytes(round.hosts.go.dataDirBytesFinal)}`,
-      `Rust: ${fmtBytes(round.hosts.rust.dataDirBytesAfterSetup)} → ${fmtBytes(round.hosts.rust.dataDirBytesFinal)}`
+      round.hosts.go.managed
+        ? `${fmtBytes(round.hosts.go.dataDirBytesAfterSetup)} → ${fmtBytes(round.hosts.go.dataDirBytesFinal)}`
+        : 'external',
+      round.hosts.rust.managed
+        ? `${fmtBytes(round.hosts.rust.dataDirBytesAfterSetup)} → ${fmtBytes(round.hosts.rust.dataDirBytesFinal)}`
+        : 'external'
     ]);
   }
-  lines.push(markdownTable(['Round', 'Go data dir (after seed → final)', 'Rust data dir (after seed → final)'], dataRows));
+  lines.push(
+    markdownTable(
+      ['Round', 'Go data dir (after seed → final)', 'Rust data dir (after seed → final)'],
+      dataRows
+    )
+  );
+  lines.push('');
+  const resourceRows = [];
+  for (const round of doc.rounds) {
+    for (const id of ['go', 'rust']) {
+      const host = round.hosts[id];
+      const res = host.resources;
+      if (!host.managed || !res) {
+        resourceRows.push([String(round.round), id === 'go' ? 'Go' : 'Rust', 'external', 'n/a', 'n/a', 'n/a', 'n/a']);
+        continue;
+      }
+      resourceRows.push([
+        String(round.round),
+        id === 'go' ? 'Go' : 'Rust',
+        res.samples,
+        res.rssKbAfterSetup === null ? 'n/a' : fmtBytes(res.rssKbAfterSetup * 1024),
+        res.rssKbPeak === null ? 'n/a' : fmtBytes(res.rssKbPeak * 1024),
+        res.walBytesAfterSetup === null ? 'n/a' : fmtBytes(res.walBytesAfterSetup),
+        res.walBytesPeak === null ? 'n/a' : fmtBytes(res.walBytesPeak)
+      ]);
+    }
+  }
+  lines.push(
+    markdownTable(
+      [
+        'Round',
+        'Server',
+        'Samples',
+        'RSS after seed',
+        'Peak RSS',
+        'WAL after seed',
+        'Peak WAL'
+      ],
+      resourceRows
+    )
+  );
+  lines.push('');
+  lines.push(
+    'RSS is sampled from `ps -o rss=` for the server process; WAL is the size of `*-wal` files in its data dir. ' +
+      'Values are null for external endpoints because the harness cannot inspect another host. ' +
+      'For very short runs the sampler has too few samples to catch a transient peak, so treat these as lower bounds.'
+  );
   lines.push('');
 
   lines.push('## Caveats');
   lines.push('');
-  lines.push(
-    [
-      '- Loopback HTTP only: no TLS, no reverse proxy, no network latency. Results measure server + local SQLite work, plus the Node.js client.',
-      '- Both servers run with their default request logging/settings. The harness does not tune either one.',
-      '- The Node.js client is a single process; at high concurrency it can become the bottleneck and compress differences.',
-      '- Rounds run sequentially on one machine, so thermal/frequency drift and background load remain possible. Alternating order and reporting spread mitigate, but do not eliminate, that bias.',
-      '- Percentiles are nearest-rank over the requests completed in the measured window; delete cells are fixed-count and therefore shorter at low latency.',
-      '- The collections intentionally omit `created`/`updated` autodate fields (PocketBase rejects `sort=-created` without them); sorting uses the numeric `score` field.',
-      '- Use at least three rounds before drawing conclusions. This file reports medians and spread rather than a single-run winner.'
-    ].join('\n')
-  );
+  const caveatBullets = [
+    anyRemote
+      ? '- Endpoints were external: TLS/remote latency, the proxy chain and the other host\'s load are part of the measurement, and the harness cannot report their RSS/WAL. Both endpoints must already have a matching superuser.'
+      : '- Loopback HTTP only: no TLS, no reverse proxy, no network latency. Results measure server + local SQLite work, plus the Node.js client. Use `--go-url`/`--rust-url` for a TLS/remote hop.',
+    '- Both servers run with their default request logging/settings. The harness does not tune either one.',
+    '- The Node.js client is a single process; at high concurrency it can become the bottleneck and compress differences.',
+    '- Rounds run sequentially on one machine, so thermal/frequency drift and background load remain possible. Alternating order and reporting spread mitigate, but do not eliminate, that bias.',
+    cfg.boundedLatency
+      ? '- This run used bounded latency histograms: percentiles are bucket upper bounds (coarse), not exact samples, because a long run cannot retain every latency.'
+      : '- Percentiles are nearest-rank over the requests completed in the measured window; delete cells are fixed-count and therefore shorter at low latency.',
+    '- The collections intentionally omit `created`/`updated` autodate fields (PocketBase rejects `sort=-created` without them); sorting uses the numeric `score` field.',
+    '- Large seeding is part of the wall-clock runtime, not of any measured cell: 10k records take minutes to seed over the public REST API, 100k proportionally longer. Warm-up is intentionally short so it does not hide cold-start behaviour.',
+    '- The upload workload creates one immutable record plus a small file per request, so the data dir and WAL grow during upload cells; that growth is included in the data-dir/resource columns.',
+    '- `--only` still authenticates and seeds the collections its workloads need, so `--only upload` skips the 10k read seed on purpose.',
+    '- Use at least three rounds before drawing conclusions. This file reports medians and spread rather than a single-run winner.'
+  ];
+  lines.push(caveatBullets.join('\n'));
   lines.push('');
 
   return `${lines.join('\n')}\n`;
@@ -1776,22 +2441,80 @@ async function main(cfg) {
   registerCleanup(cfg);
   requestTimeoutMs = cfg.requestTimeoutMs;
 
+  // A timestamp-based data seed keeps separate runs distinguishable in the
+  // record names/notes while remaining identical on both servers within a run.
+  if (cfg.seed === null) cfg.seed = String(Math.floor(Date.now() / 1000));
+  cfg.workloads = activeWorkloads(cfg).map((workload) => workload.id);
+  cfg.upload = cfg.workloads.includes('upload') ? buildUploadPayload(cfg) : null;
+
   log(
     `config: rounds=${cfg.rounds} concurrency=${cfg.concurrencies.join(',')} ` +
       `duration=${cfg.durationMs}ms warmup=${cfg.warmupMs}ms ` +
-      `records=${cfg.seedRecords} patchPool=${cfg.patchPool} ` +
-      `delete=${cfg.deleteEnabled ? cfg.deleteCount : 'off'}`
+      `records=${cfg.seedRecords} patchPool=${cfg.patchPool} seed=${cfg.seed} ` +
+      `workloads=${cfg.workloads.join(',')} ` +
+      `delete=${cfg.deleteEnabled ? cfg.deleteCount : 'off'}` +
+      (cfg.soakSeconds !== null ? ` soak=${cfg.soakSeconds}s` : '')
   );
 
   ensureBinaries(cfg);
-  const versions = probeServerVersions();
+  const versions = probeServerVersions(cfg);
 
-  const [goBinHash, rustBinHash] = await Promise.all([sha256File(GO_BIN), sha256File(RUST_BIN)]);
-  const [goPort, rustPort] = [
-    await resolveFreePort(cfg.goPort, 'Go', null),
-    await resolveFreePort(cfg.rustPort, 'Rust', null)
-  ];
-  const ports = { go: goPort, rust: rustPort };
+  for (const id of ['go', 'rust']) {
+    if (id === 'go' ? cfg.goUrl : cfg.rustUrl) {
+      warn(
+        `using an external ${id === 'go' ? 'Go PocketBase' : 'Ferrobase'} endpoint ` +
+          `(${id === 'go' ? cfg.goUrl.baseUrl : cfg.rustUrl.baseUrl}): the harness will DELETE and ` +
+          `recreate the bench collections and seed records there — use a disposable server only`
+      );
+    }
+  }
+  if (cfg.seedRecords >= 5000) {
+    warn(
+      `large seed: ${cfg.seedRecords} records per server over the public REST API. ` +
+        'Seeding time dominates wall clock (roughly 300-1500 records/s per server on a laptop); ' +
+        'see docs/bench/README.md for the expected-runtime table.'
+    );
+  }
+  if (cfg.workloads.includes('upload')) {
+    log(`upload workload: ${cfg.uploadBytes} B multipart file per create request`);
+  }
+
+  const localPorts = {};
+  for (const id of ['go', 'rust']) {
+    const external = id === 'go' ? cfg.goUrl : cfg.rustUrl;
+    if (external) continue;
+    localPorts[id] = await resolveFreePort(
+      id === 'go' ? cfg.goPort : cfg.rustPort,
+      id === 'go' ? 'Go' : 'Rust',
+      null
+    );
+  }
+
+  const endpoints = {};
+  for (const id of ['go', 'rust']) {
+    const external = id === 'go' ? cfg.goUrl : cfg.rustUrl;
+    if (external) {
+      endpoints[id] = { managed: false, ...external };
+    } else {
+      endpoints[id] = {
+        managed: true,
+        hostname: '127.0.0.1',
+        port: localPorts[id],
+        tls: false,
+        baseUrl: `http://127.0.0.1:${localPorts[id]}`
+      };
+    }
+  }
+  cfg.endpoints = endpoints;
+  log(
+    `endpoints: Go ${endpoints.go.baseUrl} (${endpoints.go.managed ? 'managed' : 'external'}), ` +
+      `Rust ${endpoints.rust.baseUrl} (${endpoints.rust.managed ? 'managed' : 'external'})`
+  );
+
+  const [goBinHash, rustBinHash] = await Promise.all([
+    endpoints.go.managed ? sha256File(GO_BIN) : Promise.resolve(null),
+    endpoints.rust.managed ? sha256File(RUST_BIN) : Promise.resolve(null)
+  ]);
 
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ferrobase-bench.'));
   log(`temporary data root: ${tempRoot}`);
@@ -1801,7 +2524,7 @@ async function main(cfg) {
   environment.loadavgStart = os.loadavg();
   const rounds = [];
   for (let index = 0; index < cfg.rounds; index += 1) {
-    rounds.push(await runRound(index, cfg, ports, versions));
+    rounds.push(await runRound(index, cfg, endpoints, versions));
   }
   const endedAt = new Date();
   environment.loadavgEnd = os.loadavg();
@@ -1809,7 +2532,7 @@ async function main(cfg) {
   const summary = buildSummary(rounds, cfg);
   const repo = gitInfo();
   const doc = {
-    schema: 1,
+    schema: 2,
     tool: 'tools/bench/compare.mjs',
     generatedAt: endedAt.toISOString(),
     run: {
@@ -1824,46 +2547,65 @@ async function main(cfg) {
     },
     git: repo,
     environment,
+    endpoints: { go: endpoints.go.baseUrl, rust: endpoints.rust.baseUrl },
+    ports: {
+      go: endpoints.go.managed ? endpoints.go.port : null,
+      rust: endpoints.rust.managed ? endpoints.rust.port : null
+    },
     config: {
       rounds: cfg.rounds,
       concurrencies: cfg.concurrencies,
       durationMs: cfg.durationMs,
       warmupMs: cfg.warmupMs,
+      seed: cfg.seed,
       seedRecords: cfg.seedRecords,
+      seedBatch: cfg.seedBatch,
+      seedConcurrency: cfg.seedConcurrency,
       patchPool: cfg.patchPool,
+      workloads: cfg.workloads,
+      uploadBytes: cfg.workloads.includes('upload') ? cfg.uploadBytes : null,
+      soakSeconds: cfg.soakSeconds,
+      boundedLatency: cfg.boundedLatency,
+      resourceSampling: cfg.resourceSampling,
+      sampleMs: cfg.resourceSampling ? cfg.sampleMs : 0,
       deleteEnabled: cfg.deleteEnabled,
       deleteCount: cfg.deleteEnabled ? cfg.deleteCount : 0,
       deleteWarmup: cfg.deleteWarmup,
       requestTimeoutMs: cfg.requestTimeoutMs,
       healthTimeoutSec: cfg.healthTimeoutSec,
+      collections: {},
       collectionSchema: collectionDefinition(READ_COLLECTION)
     },
     binaries: {
       go: {
-        path: fs.realpathSync(GO_BIN),
-        pathAsInvoked: GO_BIN,
+        local: endpoints.go.managed,
+        path: endpoints.go.managed ? fs.realpathSync(GO_BIN) : null,
+        pathAsInvoked: endpoints.go.managed ? GO_BIN : null,
         binaryVersion: versions.go.binaryVersion,
         sourceDescribe: versions.go.source ? versions.go.source.describe : null,
         sourceCommit: versions.go.source ? versions.go.source.commit : null,
         sourceRoot: versions.go.source ? versions.go.source.root : null,
-        sizeBytes: fs.statSync(GO_BIN).size,
+        sizeBytes: endpoints.go.managed ? fs.statSync(GO_BIN).size : null,
         sha256: goBinHash
       },
       rust: {
-        path: fs.realpathSync(RUST_BIN),
-        pathAsInvoked: RUST_BIN,
+        local: endpoints.rust.managed,
+        path: endpoints.rust.managed ? fs.realpathSync(RUST_BIN) : null,
+        pathAsInvoked: endpoints.rust.managed ? RUST_BIN : null,
         binaryVersion: versions.rust.binaryVersion,
         sourceDescribe: repo ? repo.describe : null,
         sourceCommit: repo ? repo.head : null,
-        sizeBytes: fs.statSync(RUST_BIN).size,
+        sizeBytes: endpoints.rust.managed ? fs.statSync(RUST_BIN).size : null,
         sha256: rustBinHash
       },
       superuserEmail: SU_EMAIL
     },
-    ports,
     rounds,
     summary
   };
+  for (const name of requiredCollections(cfg)) {
+    doc.config.collections[name] = collectionDefinition(name);
+  }
 
   const outDir = path.dirname(cfg.out);
   fs.mkdirSync(outDir, { recursive: true });
