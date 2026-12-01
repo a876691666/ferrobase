@@ -75,9 +75,11 @@ const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your re
 /// `recordFetchError`, which turns every non-`ApiError` (including an expired
 /// query context) into the generic 404 while the raw error goes to the request
 /// log as `details`. Ferrobase keeps its existing 500 for unrelated database
-/// failures and mirrors the 404 only for a `--queryTimeout` cancellation.
+/// failures and mirrors the 404 for the two states where Go's behavior is
+/// observable in the API: a `--queryTimeout` cancellation and a phantom-cache
+/// collection whose physical table is missing (SQLite's `no such table`).
 fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
-    if error.is_query_timeout() {
+    if error.is_query_timeout() || error.is_missing_table() {
         ApiError::not_found().with_raw_data(json!(error.to_string()))
     } else {
         ApiError::internal("Something went wrong while processing your request.")
@@ -465,9 +467,10 @@ async fn list(
         Err(error) => {
             tracing::warn!(%error, "list records failed");
             // Go's list handler wraps the provider error with
-            // `e.BadRequestError("", err)`: a query-timeout cancellation is a
-            // 400 with the generic message (the raw error goes to the log).
-            if error.is_query_timeout() {
+            // `e.BadRequestError("", err)`: a query-timeout cancellation and
+            // the phantom-cache collection's missing table are both 400 with
+            // the generic message (the raw error goes to the log).
+            if error.is_query_timeout() || error.is_missing_table() {
                 return ApiError::bad_request(GENERIC_BAD_REQUEST)
                     .with_raw_data(json!(error.to_string()))
                     .into_response();

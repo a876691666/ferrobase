@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_filter::{FilterError, MacroKind, MacroRef, ResolvedField, Resolver, TimeMacro};
 use ferrobase_schema::{Collection, CollectionType, ValidationError};
+use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
 use serde_json::{Value, json};
 
@@ -95,7 +96,10 @@ pub(crate) async fn truncate(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             tracing::warn!(%error, "truncate collection failed");
-            ApiError::bad_request("Failed to truncate collection.").into_response()
+            ApiError::bad_request(
+                "Failed to truncate collection (most likely due to required cascade delete record references).",
+            )
+            .into_response()
         }
     }
 }
@@ -618,6 +622,18 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
     let Some(old) = app.collection(&name) else {
         return ApiError::not_found_row().into_response();
     };
+    // Go's `collectionUpdate` loads the collection with the non-cached
+    // `FindCollectionByNameOrId`, so a phantom cache entry (whose `_collections`
+    // row was rolled back) is a 404 before the body is even parsed.
+    match collection_row_missing(&app, &old.id).await {
+        Ok(true) => return ApiError::not_found_row().into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "load collection row for update failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    }
     let Some(patch) = read_json(request).await else {
         return ApiError::bad_request(
             "Failed to load the submitted data due to invalid formatting.",
@@ -762,6 +778,32 @@ fn auth_token_secret(collection: &Collection) -> &str {
         .unwrap_or_default()
 }
 
+/// Re-reads the `_collections` row backing a cache entry.
+///
+/// PocketBase's bundled migratecmd plugin binds `automigrateOnCollectionChange`
+/// to every collection delete request. Before the handler's `e.Next()` runs,
+/// the hook calls `FindCollectionByNameOrId(e.Collection.Id)` against the
+/// database. A phantom cache entry (left by a failed first import save) has no
+/// `_collections` row, so that lookup returns `sql.ErrNoRows`, the request
+/// fails as a 404 before any delete runs, and the stale cache entry stays
+/// observable through `GET /api/collections/{name}`. `collectionUpdate` uses
+/// the same non-cached lookup directly, so both handlers share this probe.
+///
+/// Returns `Ok(true)` for a missing row, `Ok(false)` when it exists, and the
+/// database error otherwise so unrelated failures keep their 500.
+async fn collection_row_missing(app: &App, id: &str) -> Result<bool, ferrobase_db::Error> {
+    let id = id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row("SELECT 1 FROM `_collections` WHERE id = ?1", [&id], |_| {
+                Ok(())
+            })
+            .optional()
+            .map(|row| row.is_none())
+        })
+        .await
+}
+
 async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
     let Some(collection) = app.collection(name) else {
         return ApiError::not_found_row().into_response();
@@ -769,6 +811,19 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
 
     if collection.system {
         return ApiError::bad_request("Failed to delete collection").into_response();
+    }
+
+    // The automigrate hook's pre-delete lookup happens before `e.Next()`, so a
+    // cache-only phantom answers 404 and is neither dropped from the cache nor
+    // removed from the database.
+    match collection_row_missing(&app, &collection.id).await {
+        Ok(true) => return ApiError::not_found_row().into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "load collection row for delete failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
     }
 
     match app.delete_collection(&collection).await {
@@ -3790,6 +3845,246 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_cache_matches_database(&app).await;
+    }
+
+    /// A phantom cache entry is served by `GET /api/collections/{name}`, but
+    /// every endpoint that reaches the rolled-back row/table reproduces Go's
+    /// observable behavior. Probed live against PocketBase v0.42.3 after the
+    /// same failed first import save:
+    ///
+    /// | method                                  | Go                         |
+    /// |-----------------------------------------|----------------------------|
+    /// | `GET .../{name}/records`                | 400 generic               |
+    /// | `GET .../{name}/records/{id}`           | 404 generic               |
+    /// | `POST .../{name}/records`               | 400 Failed to create      |
+    /// | `PATCH .../{name}/records/{id}`         | 404 generic               |
+    /// | `DELETE .../{name}/records/{id}`        | 404 generic               |
+    /// | `PATCH /api/collections/{name}`         | 404 generic               |
+    /// | `DELETE /api/collections/{name}`        | 404 generic, cache kept   |
+    #[tokio::test]
+    async fn phantom_collection_endpoints_match_go_after_failed_first_import() {
+        let (router, app, token) = test_router().await;
+
+        let (status, _) = send(
+            &router,
+            Method::PUT,
+            "/api/collections/import",
+            Some(&token),
+            Some(json!({
+                "collections": [{
+                    "name": "phantom_idx",
+                    "type": "base",
+                    "fields": [{"name": "title", "type": "text"}],
+                    "indexes": ["CREATE INDEX `ibad` ON `phantom_idx` (`missing`)"]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The cache serves the collection while the database row and table are
+        // both rolled back.
+        assert!(app.collection("phantom_idx").is_some());
+        let (tables, rows) = app
+            .db()
+            .with_conn(|conn| {
+                let tables: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM _collections WHERE name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((tables, rows))
+            })
+            .await
+            .expect("phantom state");
+        assert_eq!((tables, rows), (0, 0));
+
+        let generic_400 = json!({
+            "status": 400,
+            "message": "Something went wrong while processing your request.",
+            "data": {},
+        });
+        let generic_404 = json!({
+            "status": 404,
+            "message": "The requested resource wasn't found.",
+            "data": {},
+        });
+
+        // GET records list: Go wraps the provider error as a generic 400
+        // (`e.BadRequestError("", err)`), not a 500.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx/records",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, generic_400);
+
+        // GET record view / PATCH / DELETE fetch through `recordFetchError`,
+        // which maps the missing table to the generic 404.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx/records/aaaaaaaaaaaaaaa",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/phantom_idx/records/aaaaaaaaaaaaaaa",
+            Some(&token),
+            Some(json!({"title": "patched"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        let (status, body) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/phantom_idx/records/aaaaaaaaaaaaaaa",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        // TRUNCATE reaches the missing table and keeps Go's full message.
+        let (status, body) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/phantom_idx/truncate",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Failed to truncate collection (most likely due to required cascade delete record references).",
+                "data": {},
+            })
+        );
+
+        // POST create reaches the actual INSERT, which Go reports as the
+        // record-create 400.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/phantom_idx/records",
+            Some(&token),
+            Some(json!({"title": "created"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({
+                "status": 400,
+                "message": "Failed to create record.",
+                "data": {},
+            })
+        );
+
+        // PATCH collection loads the row through the non-cached lookup in Go
+        // (`automigrateOnCollectionChange`'s old-row fetch), so it is a 404 and
+        // must not materialize the rolled-back row.
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            Some(json!({"indexes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        // DELETE collection re-reads the missing row in the bundled
+        // migratecmd automigrate hook before `e.Next()`: 404, cache kept.
+        let (status, body) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        // Go keeps serving the phantom from the cache and 404s every retry.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "phantom_idx");
+        assert!(app.collection("phantom_idx").is_some());
+
+        let (status, body) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/phantom_idx",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, generic_404);
+
+        // The records endpoint still observes the cache-only collection.
+        let (status, body) = send(
+            &router,
+            Method::GET,
+            "/api/collections/phantom_idx/records",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, generic_400);
+
+        // Nothing was written to the database by any of the probes.
+        let (tables, rows) = app
+            .db()
+            .with_conn(|conn| {
+                let tables: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM _collections WHERE name = 'phantom_idx'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((tables, rows))
+            })
+            .await
+            .expect("phantom state after probes");
+        assert_eq!((tables, rows), (0, 0));
+        assert!(app.collection("phantom_idx").is_some());
     }
 
     /// A failed save *after* an earlier successful one reloads the committed
