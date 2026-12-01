@@ -22,11 +22,12 @@
 > autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, the
 > model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 failed / 9
 > ignored**, the declarative host `RouteSpec` commit `dd2b313` passed
-> **2,053 / 0 failed / 9 ignored**, and the HTML attribute/script context commit
-> `efa77ed` passes **2,055 / 0 failed / 9 ignored**, and the API-level
-> `RoutePlugin` commit `2221f4d` passes **2,056 / 0 failed / 9 ignored**, all
-> with the curated oracle at **537/537 exact**. Those are reported/re-run
-> evidence, not a new certification.
+> **2,053 / 0 failed / 9 ignored**, the HTML attribute/script context commit
+> `efa77ed` passed **2,055 / 0 failed / 9 ignored**, the API-level
+> `RoutePlugin` commit `2221f4d` passed **2,056 / 0 failed / 9 ignored**, and the
+> CSS-context/URL-scheme commit `0df86e2` passes **2,057 / 0 failed / 9
+> ignored**, all with the curated oracle at **537/537 exact**. Those are
+> reported/re-run evidence, not a new certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -81,9 +82,17 @@
 > `background`, `data`, `srcset`) replace `javascript:`/`vbscript:` (after
 > removing ASCII whitespace/control chars) with exactly `#ZgotmplZ`, otherwise
 > HTML-escape. `Value::Html` stays verbatim and the `html` builtin stays
-> escaped-once. This is **not** Go's full analyzer: no CSS context parser, no
-> URL normalization/sanitization beyond the script-scheme rejection, and no
-> JS/CSS parser.
+> escaped-once.
+> A later commit (`0df86e2`) replaced the style/URL handling: `<style>` bodies
+> and `style` attributes now use a minimal `escape_css` — ASCII alphanumerics,
+> space/tab, `-`, `_`, `.`, `#` and `%` pass through; every other character is
+> emitted as a CSS hex escape (`\XX `), so `red;}</style><script>` cannot break
+> out into markup — and URL attributes use a scheme allowlist: relative values
+> (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`, `mailto`, `tel`, `ftp`
+> are HTML-escaped, while any other scheme (including `javascript:`,
+> `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`. This is **not** Go's full
+> analyzer: no CSS/JS parser, conservative URL normalization, and no contextual
+> URL-in-CSS handling.
 > A later commit (`2221f4d`) added the **API-level** `RoutePlugin` extension
 > trait: `ferrobase_api::server::RoutePlugin` (`Send + Sync + 'static`) declares
 > `name()`, `routes() -> Vec<RouteSpec>` (default empty) and
@@ -99,11 +108,12 @@
 > `/plugin/on-serve`; both `200`). This is **compile-time API-level** Rust, not
 > Go's dynamic plugin ABI and not JS; `ferrobase_core::Plugin` remains
 > registration-only (`name`/`register`), and a plugin may implement both.
-> **Not landed:** **full** `html/template` contextual analysis (CSS contexts,
-> nuanced URL normalization), a generic write pipeline beyond `_logs`, the
-> plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle,
-> a caller-supplied TLS configuration (mTLS, custom certificate sources), P0.3
-> real vendor certification, P0.4 72-hour soak and the manual P0.2 upload.
+> **Not landed:** **full** Go `html/template` contextual analysis (no CSS/JS
+> parser; conservative URL normalization; no contextual URL-in-CSS), a generic
+> write pipeline beyond `_logs`, the plugin-ABI `Record`/`RecordService`
+> re-export plus a transaction/batch handle, a caller-supplied TLS configuration
+> (mTLS, custom certificate sources), P0.3 real vendor certification, P0.4
+> 72-hour soak and the manual P0.2 upload.
 > OnServe callbacks run in registration order rather than PocketBase's priority
 > tiers. Event-hook `Hook`/`AsyncHook` priority ordering is implemented
 > (priority ascending, stable registration order); the CLI-command registry is
@@ -130,11 +140,11 @@ non-intentional architecture gap, plus the approved core-alignment work:
   `Hook`/`AsyncHook` priority ordering is implemented. Templates/CLI/migrations/
   data semantics (RFC 0004): template mail layout, basic HTML contextual
   escaping, startup migrations, delete pre-scan and truncate-via-cascade
-  landed; **full** `html/template` contextual analysis (CSS contexts, nuanced
-  URL normalization), a plugin template API and the plugin-ABI record re-export
-  with a transaction/batch handle remain, and the CLI-command registry is
-  **N/A / not a PocketBase contract**. P0.3, P0.4 and the manual P0.2 upload
-  also remain.
+  landed; **full** Go `html/template` contextual analysis (no CSS/JS parser;
+  conservative URL normalization; no contextual URL-in-CSS) and the plugin-ABI
+  record re-export with a transaction/batch handle remain, and the CLI-command
+  registry is **N/A / not a PocketBase contract**. P0.3, P0.4 and the manual
+  P0.2 upload also remain.
 
 Excluded as **product boundaries** (not bugs, not work items unless the
 product changes):
@@ -319,15 +329,14 @@ pre-scan and truncate-via-cascade are in place
 [RFC 0003](rfc/0003-record-service-and-proxy.md),
 [RFC 0004](rfc/0004-extension-surfaces.md)).
 
-Still open — do not overclaim: a generic write pipeline for arbitrary tables
-beyond `_logs` (the `OnModel*` slots cover records, collection writes and
-`_logs` request-activity rows), the plugin-ABI re-export of the record
-types/service and a transaction/batch handle, a caller-supplied TLS
-configuration (mTLS, custom certificate sources) and **full** Go
-`html/template` contextual analysis (CSS contexts, nuanced URL normalization;
-the landed basic version has no CSS parser and no URL sanitization beyond
-`javascript:`/`vbscript:` rejection). P0.3 real vendor certification, P0.4
-72-hour soak and the manual P0.2 upload also remain. Event-hook
+Still open — do not overclaim: **full** Go `html/template` contextual analysis
+(no CSS/JS parser; conservative URL normalization; no contextual URL-in-CSS), a
+generic write pipeline for arbitrary tables beyond `_logs` (the `OnModel*` slots
+cover records, collection writes and `_logs` request-activity rows), the
+plugin-ABI re-export of the record types/service and a transaction/batch handle,
+and a caller-supplied TLS configuration (mTLS, custom certificate sources). P0.3
+real vendor certification, P0.4 72-hour soak and the manual P0.2 upload also
+remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented (priority ascending, stable
 registration order); the CLI-command registry is **N/A / not a PocketBase
 contract**. The W23 `RecordProxy` derive macro, staged file uploads in `save`,
@@ -340,23 +349,22 @@ OnServe callbacks still run in registration order, not PocketBase's priority
 tiers.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. Current evidence at `2221f4d`: `cargo test --workspace`
-**2,056 passed / 0 failed / 9 ignored** and the curated oracle **537/537
-exact**; the new `route_plugin` test also passes when rerun directly in this
-worktree. Earlier figures stay historical: the integration branch reported
+merged-tree gates. Current evidence at `0df86e2`: `cargo test --workspace`
+**2,057 passed / 0 failed / 9 ignored** and the curated oracle **537/537
+exact**. Earlier figures stay historical: the integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
 worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
 staged-upload commit reported **2,045 / 0 / 9**, the staged-upload commit
 `6e6c39c` reported **2,047 / 0 / 9**, TLS `OnServe` at `ace4964` reported
 **2,048 / 0 / 9**, HTML autoescaping at `a121979` reported **2,051 / 0 / 9**,
 model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9**, the host
-`RouteSpec` at `dd2b313` reported **2,053 / 0 / 9** and HTML
-attribute/script context at `efa77ed` reported **2,055 / 0 / 9**. These are
-evidence, not a new
+`RouteSpec` at `dd2b313` reported **2,053 / 0 / 9**, HTML attribute/script
+context at `efa77ed` reported **2,055 / 0 / 9** and the API-level `RoutePlugin`
+at `2221f4d` reported **2,056 / 0 / 9**. These are evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`efa77ed` (P0.2; four-target verify after HTML attribute/script context
-escaping); a rebuild after `2221f4d` is pending and no newer build is claimed.
+`2221f4d` (P0.2; four-target verify after the API-level `RoutePlugin`); a
+rebuild after `0df86e2` is pending and no newer build is claimed.
 The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
@@ -380,9 +388,9 @@ remaining stages are not complete):
    OnServe callbacks run in registration order. Event-hook
    `Hook`/`AsyncHook` priority ordering is implemented.
 4. **RFC 0004** — template mail layout, basic HTML contextual escaping, startup
-   migrations, delete pre-scan and truncate-via-cascade are implemented; a
-   plugin template API and **full** contextual analysis (CSS contexts, nuanced
-   URL normalization) remain, while the
+   migrations, delete pre-scan and truncate-via-cascade are implemented; **full**
+   Go contextual analysis (no CSS/JS parser; conservative URL normalization; no
+   contextual URL-in-CSS) remains, while the
    CLI-command registry is **N/A / not a PocketBase contract**.
 5. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
 6. **P0.4** — 72-hour soak on a dedicated host (GA blocker).

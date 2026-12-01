@@ -87,15 +87,19 @@ Landed pieces and remaining work per RFC:
   through `ferrobase-template`, `TemplateKind::Html` basic contextual escaping
   (text and attribute values use the Go-compatible `& < > " '` set; `on*`
   event attributes and `<script>` bodies use the JS escaper; `<style>` bodies
-  are HTML-escaped; URL attributes replace `javascript:`/`vbscript:` with
-  exactly `#ZgotmplZ`, otherwise HTML-escape; `Value::Html` verbatim and `html`
-  escaped once), startup-applied Rust migrations, the collection-delete
-  reference pre-scan and truncate-via-cascade are implemented. **Full**
-  `html/template` contextual analysis remains a deliberate limit: no CSS
-  context parser, no URL normalization/sanitization beyond the script-scheme
-  rejection and no JS/CSS parser. The CLI-command registry is **N/A / not a
-  PocketBase contract** (v0.42.3 has no `OnConsole`); the fixed clap CLI covers
-  the supported commands and no dynamic registry exists.
+  and `style` attributes use a minimal `escape_css` — ASCII alphanumerics,
+  space/tab, `-`, `_`, `.`, `#` and `%` pass through and every other character
+  becomes a CSS hex escape (`\XX `); URL attributes use a scheme allowlist —
+  relative values (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`,
+  `mailto`, `tel`, `ftp` are HTML-escaped, every other scheme (including
+  `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`;
+  `Value::Html` verbatim and `html` escaped once), startup-applied Rust
+  migrations, the collection-delete reference pre-scan and truncate-via-cascade
+  are implemented. This is still **not** Go's full `html/template`: no CSS/JS
+  parser, conservative URL normalization, no contextual URL-in-CSS handling.
+  The CLI-command registry is **N/A / not a PocketBase contract** (v0.42.3 has
+  no `OnConsole`); the fixed clap CLI covers the supported commands and no
+  dynamic registry exists.
 
 Product boundaries (JS runtime/migrations, Go plugin ABI, self-update, Windows,
 hosted demo) and accepted non-byte-alignable residuals are listed in
@@ -116,9 +120,10 @@ staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
 commit `a121979` passed **2,051 / 0 / 9 ignored**; the model-hooks-for-`_logs`
 commit `122f1f8` passed **2,052 / 0 / 9 ignored**; the declarative host
 `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9 ignored**; the HTML
-attribute/script context commit `efa77ed` passed **2,055 / 0 / 9 ignored**, and
-the API-level `RoutePlugin` commit `2221f4d` passes **2,056 / 0 / 9 ignored**,
-all with the oracle at **537/537 exact**.
+attribute/script context commit `efa77ed` passed **2,055 / 0 / 9 ignored**; the
+API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0 / 9 ignored**; the
+CSS-context/URL-scheme commit `0df86e2` passes **2,057 / 0 / 9 ignored**, all
+with the oracle at **537/537 exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
@@ -131,15 +136,16 @@ all with the oracle at **537/537 exact**.
 | Workspace tests (model hooks for `_logs`) | `cargo test --workspace` at `122f1f8` | **2,052 passed / 0 failed / 9 ignored** — adds model hooks for `_logs` request-activity rows (`request_logs_fire_other_model_create_hooks`) |
 | Workspace tests (HTML contextual escaping) | `cargo test --workspace` at `efa77ed` | **2,055 passed / 0 failed / 9 ignored** — adds attribute/event/script-body context selection; `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`, `javascript:` URL, `onclick` JS) and `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes `\u003C/script\u003E…`) |
 | Workspace tests (API `RoutePlugin`) | `cargo test --workspace` at `2221f4d` | **2,056 passed / 0 failed / 9 ignored** — adds `route_plugin_installs_routes_and_runs_on_serve` (`crates/ferrobase-api/tests/route_plugin.rs`): a pre-bind `/plugin/ping` route returns `pong`, and `on_serve` asserts a bound local address, registers `/plugin/on-serve` and returns `200` |
-| Workspace tests (current) | `cargo test --workspace` at `2221f4d` | **2,056 passed / 0 failed / 9 ignored** — current tree at the API-level `RoutePlugin` commit; full `html/template` analysis is still absent |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): reported at `2221f4d` and re-run at `efa77ed`; also reported at `a121979`, `122f1f8` and `dd2b313` and at the request-hooks and TLS `OnServe` commits |
+| Workspace tests (CSS contexts/URL schemes) | `cargo test --workspace` at `0df86e2` | **2,057 passed / 0 failed / 9 ignored** — adds `html_kind_escapes_css_contexts_and_url_schemes`: a `red;}</style><script>` `style` attribute is CSS-escaped (no literal `</style>`), a `data:` URL becomes `#ZgotmplZ`, and `https://example.com/a?b=1` is preserved; `ferrobase-template` lib 25 + rendering 31 + doctests |
+| Workspace tests (current) | `cargo test --workspace` at `0df86e2` | **2,057 passed / 0 failed / 9 ignored** — current tree at the CSS-context/URL-scheme commit; full Go `html/template` contextual analysis (no CSS/JS parser, conservative URL normalization, no contextual URL-in-CSS) is still absent |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): reported at `0df86e2`; also reported at `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | 4/4 targets PASS at `2221f4d` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`) — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | 4/4 targets PASS at `2221f4d` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`); a rebuild after `0df86e2` is pending and no newer build is claimed — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: 40 HTML pages, build + link/anchor check PASS |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `2221f4d`; not re-run here |
-| Format | `cargo fmt --all -- --check` | reported clean at `2221f4d`; not re-run here |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `0df86e2` |
+| Format | `cargo fmt --all -- --check` | reported clean at `0df86e2` |
 
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).

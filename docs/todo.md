@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs14` (from `master` `2221f4d`)
+**HEAD at this pass:** `feat/docs15` (from `master` `0df86e2`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are 4/4 PASS at `efa77ed` (P0.2) and a
-rebuild after `2221f4d` is pending, the
+work is mostly done: release archives are 4/4 PASS at `2221f4d` (P0.2) and a
+rebuild after `0df86e2` is pending, the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -24,11 +24,12 @@ mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, basic HTML contextual escaping, startup migrations, delete/truncate
 semantics and the record-pipeline model hooks (`OnModel*`, covering records,
 collection writes and `_logs` request-activity rows). It is
-**not finished**: **full** `html/template` contextual analysis (CSS
-contexts, nuanced URL normalization), a generic write pipeline beyond `_logs`,
-the plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch
-handle, caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2
-upload remain. OnServe callbacks run in registration order. Event-hook
+**not finished**: **full** Go `html/template` contextual analysis (no CSS/JS
+parser; conservative URL normalization; no contextual URL-in-CSS), a generic
+write pipeline beyond `_logs`, the plugin-ABI `Record`/`RecordService` re-export
+plus a transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4
+and the manual P0.2 upload remain. OnServe callbacks run in registration order.
+Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -58,16 +59,16 @@ commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
 commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
 `122f1f8` passed **2,052 / 0 / 9**, the declarative host `RouteSpec` commit
 `dd2b313` passed **2,053 / 0 / 9**, the HTML attribute/script context commit
-`efa77ed` passed **2,055 / 0 / 9**, and the API-level `RoutePlugin` commit
-`2221f4d` passes **2,056 / 0 / 9** with the oracle at **537/537
-exact**):
+`efa77ed` passed **2,055 / 0 / 9**, the API-level `RoutePlugin` commit
+`2221f4d` passed **2,056 / 0 / 9**, and the CSS-context/URL-scheme commit
+`0df86e2` passes **2,057 / 0 / 9** with the oracle at **537/537 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `2221f4d` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `0df86e2` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,056 passing / 0 failed / 9 ignored** at `2221f4d` (adds `route_plugin_installs_routes_and_runs_on_serve`); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055 |
+| Workspace tests | **2,057 passing / 0 failed / 9 ignored** at `0df86e2` (adds `html_kind_escapes_css_contexts_and_url_schemes`); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055, API `RoutePlugin` 2,056 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -97,10 +98,10 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **4/4 PASS at `efa77ed`** — four targets packaged, checksummed and
-verified after the API-level `RoutePlugin` (`r5h`). That set
-predates `2221f4d`; a rebuild after the API-level `RoutePlugin` commit is
-**pending**, and no newer build is claimed. GitHub release upload remains the
+**Status:** **4/4 PASS at `2221f4d`** — four targets packaged, checksummed and
+verified after the API-level `RoutePlugin` (`r5h`). That set predates
+`0df86e2`; a rebuild after the CSS-context/URL-scheme commit is **pending**, and
+no newer build is claimed. GitHub release upload remains the
 only manual sub-item
 
 **Owner:** release
@@ -125,9 +126,11 @@ only manual sub-item
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
 - [x] Historical four-target clean-dir smoke passed (see
       [release-archives.md](release-archives.md)). For the current `r5h` set,
-      `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` were extracted into
-      an empty data/migrations directory and served: `/api/health` and `/_/`
-      both returned `200`; the other two targets pass extracted `--version`.
+      clean-dir smoke is **2/4**: `aarch64-apple-darwin` natively and
+      `x86_64-unknown-linux-gnu` in a `linux/amd64` container were extracted
+      into an empty data/migrations directory and served, with `/api/health` and
+      `/_/` both returning `200`; the other two targets pass extracted
+      `--version`.
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
       The `r5h` set in `/tmp/fb-release-r5h` was built at `2221f4d`. Archives live outside the repository
       and are **not** committed.
@@ -291,15 +294,19 @@ is tracked work, not a product boundary:
   layout rendered through `ferrobase-template` with byte-identical fixtures,
   `TemplateKind::Html` basic contextual escaping (text/attribute values use the
   Go-compatible `& < > " '` set; `on*` event attributes and `<script>` bodies
-  use the JS escaper; `<style>` bodies are HTML-escaped; URL attributes reject
-  `javascript:`/`vbscript:` with exactly `#ZgotmplZ`, otherwise HTML-escape;
+  use the JS escaper; `<style>` bodies and `style` attributes use a minimal
+  `escape_css` — ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`, `%` pass
+  through and every other character becomes a CSS hex escape `\XX `; URL
+  attributes use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`,
+  `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other
+  scheme including `javascript:`, `vbscript:`, `data:` becomes `#ZgotmplZ`;
   `Value::Html` verbatim and `html` escaped once), startup-applied compiled Rust
   migrations (per-migration `transaction_immediate`, JS still rejected),
-  collection-delete reference pre-scan and truncate-via-cascade. Remaining: a
-  plugin template API and **full** `html/template` contextual analysis (CSS
-  contexts, nuanced URL normalization), which stays a deliberate limit; the
-  landed version has no CSS parser and no URL sanitization beyond script-scheme
-  rejection. The CLI-command registry is **N/A / not a PocketBase contract**.
+  collection-delete reference pre-scan and truncate-via-cascade. Remaining:
+  **full** Go `html/template` contextual analysis (no CSS/JS parser;
+  conservative URL normalization; no contextual URL-in-CSS), which stays a
+  deliberate limit. The CLI-command registry is **N/A / not a PocketBase
+  contract**.
 - **Not landed anywhere:** a generic write pipeline for arbitrary tables
   beyond `_logs` (the `OnModel*` slots cover records, collection writes and
   `_logs` request-activity rows), the plugin-ABI `Record`/`RecordService`
@@ -315,8 +322,9 @@ text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
 the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
 the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
 ignored**; the HTML attribute/script context commit `efa77ed` passed **2,055 /
-0 / 9 ignored**, and the API-level `RoutePlugin` commit `2221f4d` passes
-**2,056 / 0 / 9 ignored**, with the curated oracle at **537/537 exact**.
+0 / 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
+/ 9 ignored**, and the CSS-context/URL-scheme commit `0df86e2` passes **2,057 /
+0 / 9 ignored**, with the curated oracle at **537/537 exact**.
 
 ---
 

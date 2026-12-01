@@ -2,6 +2,45 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — CSS context escaping and URL scheme allowlist
+
+- **Landed on master `0df86e2`:** `<style>` bodies and `style` attributes now
+  use a minimal `escape_css`: ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`
+  and `%` pass through; every other character is emitted as a CSS hex escape
+  (`\XX `). This prevents breaking out into markup but is **not** a CSS parser.
+- **URL attributes now use a scheme allowlist:** relative values (`""`, `/`,
+  `./`, `../`, `#`, `?`) and `http`, `https`, `mailto`, `tel`, `ftp` are
+  HTML-escaped; any other scheme (including `javascript:`, `vbscript:`,
+  `data:`) becomes exactly `#ZgotmplZ`. JS/event/script behavior from `efa77ed`
+  is unchanged.
+- **Test:** `html_kind_escapes_css_contexts_and_url_schemes` in
+  `crates/ferrobase-template/tests/rendering.rs` — a `red;}</style><script>`
+  `style` attribute is CSS-escaped (no literal `</style>`), a `data:` URL
+  becomes `#ZgotmplZ`, and `https://example.com/a?b=1` is preserved. The crate
+  is now lib **25** + rendering **31** + doctests.
+- **Still not Go's full `html/template`:** no CSS/JS parser, conservative URL
+  normalization and no contextual URL-in-CSS handling. Do not claim full
+  contextual parity.
+- **Evidence:** workspace **2,057 passed / 0 failed / 9 ignored** at `0df86e2`;
+  curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
+  `2221f4d`'s 2,056 is the one above.
+- **P0.2 archives:** the `r5h` four-target set is **4/4 PASS at `2221f4d`**
+  (built before this commit); current-set clean-dir smoke is **2/4**
+  (`aarch64-apple-darwin` native and `x86_64-unknown-linux-gnu` in a
+  `linux/amd64` container, both `/api/health` and `/_/` `200`). A rebuild after
+  `0df86e2` is **pending**; no newer build is claimed.
+- **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0004,
+  `release-archives` and the website `rust-templates`, `rust-sending-emails` and
+  `rust-overview` pages now describe
+  the precise CSS escaping, URL scheme allowlist, limits and current remaining
+  list.
+- **Remaining (current list):** full Go `html/template` contextual analyzer (no
+  CSS/JS parser; conservative URL normalization; no contextual URL-in-CSS), a
+  generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService`
+  re-export plus a transaction/batch handle, caller-supplied TLS configuration,
+  P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload.
+
 ## 2026-12-02 — API-level `RoutePlugin` route/OnServe extension trait
 
 - **Landed on master `2221f4d`:** `ferrobase_api::server::RoutePlugin`
@@ -38,7 +77,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   RFC 0003's evidence line), `release-archives` and the website `rust-routing`,
   `use-as-framework` and `rust-overview` pages now describe the API-level trait,
   its boundary and the current remaining list.
-- **Remaining (current list):** **full** `html/template` contextual analysis
+- **Remaining (list at `2221f4d`, superseded by the entry above):** **full**
+  `html/template` contextual analysis
   (CSS contexts, nuanced URL normalization), a generic write pipeline beyond
   `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a
   transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor

@@ -14,8 +14,9 @@ same screens and API contract, **without the JavaScript hook runtime**.
   reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
   request hooks, model hooks, typed `RecordProxy` derive, staged file uploads,
   TLS/HTTPS `OnServe`, the declarative host `RouteSpec`, the API-level
-  `RoutePlugin` extension trait and HTML contextual escaping the current
-  `master` suite is **2,056 passed / 0 failed / 9 ignored** at `2221f4d`, with
+  `RoutePlugin` extension trait and HTML contextual escaping (including CSS
+  contexts and URL schemes) the current `master` suite is **2,057 passed / 0
+  failed / 9 ignored** at `0df86e2`, with
   the differential oracle **537/537 exact** (historical merged-tree gate:
   1,790). See `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
@@ -234,7 +235,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with basic HTML contextual escaping (text/attribute values HTML-escaped, `on*`/`<script>` JS-escaped, `<style>` HTML-escaped, URL attributes reject `javascript:`/`vbscript:`; not Go's full analyzer), startup migrations | 🚧 partial — **full** `html/template` contextual analysis (CSS contexts, nuanced URL normalization), a generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload remain |
+| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with basic HTML contextual escaping (text/attribute values HTML-escaped, `on*`/`<script>` JS-escaped, `<style>`/`style` CSS-escaped with a minimal hex escaper, URL attributes limited to relative/`http`/`https`/`mailto`/`tel`/`ftp` with `#ZgotmplZ` otherwise; not Go's full analyzer), startup migrations | 🚧 partial — **full** Go `html/template` contextual analyzer (no CSS/JS parser; conservative URL normalization; no contextual URL-in-CSS), a generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload remain |
 
 ## Compatibility contract
 

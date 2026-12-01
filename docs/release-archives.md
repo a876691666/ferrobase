@@ -1,7 +1,8 @@
 # Release archives (P0.2)
 
-> **2026-12-02 update:** the four-target set is **4/4 PASS at `efa77ed`** in
-> `/tmp/fb-release-r5h`, built after the API-level `RoutePlugin` trait. A rebuild after `2221f4d` (the API-level `RoutePlugin` commit) is
+> **2026-12-02 update:** the four-target set is **4/4 PASS at `2221f4d`** in
+> `/tmp/fb-release-r5h` (checksum, exact members, payload, extracted
+> `--version`). A rebuild after `0df86e2` (the CSS-context/URL-scheme commit) is
 > **pending**; no newer build is claimed. The matrix below documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.

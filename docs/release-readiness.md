@@ -1,14 +1,14 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** `feat/docs14` (from `master` `2221f4d`)
+**Base:** `feat/docs15` (from `master` `0df86e2`)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
 ## Verdict
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,056 tests, 537/537 differential, clippy/fmt); the four release archives in `/tmp/fb-release-r5h` are rebuilt and 4/4 PASS at `2221f4d`. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,057 tests, 537/537 differential, clippy/fmt); the four release archives in `/tmp/fb-release-r5h` are rebuilt and 4/4 PASS at `2221f4d` (a rebuild after `0df86e2` is pending). The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
@@ -33,9 +33,10 @@ text-context autoescaping commit `a121979` passed **2,051 / 0 failed / 9
 ignored**, the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0
 failed / 9 ignored**; the declarative host `RouteSpec` commit `dd2b313` passed
 **2,053 / 0 failed / 9 ignored**, the HTML attribute/script context commit
-`efa77ed` passed **2,055 / 0 failed / 9 ignored**, and the API-level
-`RoutePlugin` commit `2221f4d` passes **2,056 / 0 failed / 9 ignored**, all
-with the oracle at **537/537 exact**.
+`efa77ed` passed **2,055 / 0 failed / 9 ignored**, the API-level `RoutePlugin`
+commit `2221f4d` passed **2,056 / 0 failed / 9 ignored**, and the
+CSS-context/URL-scheme commit `0df86e2` passes **2,057 / 0 failed / 9 ignored**,
+all with the oracle at **537/537 exact**.
 Those are current-tree evidence, not a re-certification of the older release
 archives.
 
@@ -43,12 +44,12 @@ archives.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,056 passed / 0 failed / 9 ignored** at `2221f4d` (the new `route_plugin` test also passes when rerun directly); historical RC baseline was 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,057 passed / 0 failed / 9 ignored** at `0df86e2` (adds `html_kind_escapes_css_contexts_and_url_schemes`); historical RC baseline was 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
 | 2 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **PASS** — 537/537 exact, 0 failed, 0 tracked xfail |
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | **PASS at `2221f4d`** — 4/4 targets rebuilt and verified after the API-level `RoutePlugin`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `0835fde0…`, `aarch64-unknown-linux-gnu` `224d3fd3…`, `aarch64-apple-darwin` `f3448bd0…`, `x86_64-apple-darwin` `d39b8248…`). |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | **PASS at `2221f4d`** — 4/4 targets rebuilt and verified after the API-level `RoutePlugin`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `0835fde0…`, `aarch64-unknown-linux-gnu` `224d3fd3…`, `aarch64-apple-darwin` `f3448bd0…`, `x86_64-apple-darwin` `d39b8248…`). A rebuild after `0df86e2` is pending; no newer build is claimed. |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (current, 2/4)** — the `r5h` `aarch64-apple-darwin` archive ran natively and the `x86_64-unknown-linux-gnu` archive ran in `debian:bookworm-slim` (`linux/amd64`); both `/api/health` and `/_/` returned `200` from a clean data/migrations dir. The other two targets pass extracted `--version`; historical four-target smoke remains in [release-archives.md](release-archives.md) |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
@@ -84,7 +85,10 @@ archives.
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
 - **P0.2 — publish.** The four archives in `/tmp/fb-release-r5h` are **4/4 PASS
-  at `2221f4d`** (checksum, exact members, payload, extracted `--version`).
+  at `2221f4d`** (checksum, exact members, payload, extracted `--version`); the
+  current-set clean-dir smoke is **2/4** (macOS arm native and Linux x64
+  container, health/dashboard `200`). A rebuild after `0df86e2` is pending and
+  no newer build is claimed.
   Attach them and their `.sha256` files to a `v0.1.0` GitHub release once a tag
   exists. Until then they are build artifacts, not a release.
 
@@ -148,13 +152,18 @@ archives.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), `TemplateKind::Html` basic contextual escaping
     (text/attribute values HTML-escaped with the Go-compatible `& < > " '` set;
-    `on*` and `<script>` bodies JS-escaped; `<style>` bodies HTML-escaped; URL
-    attributes reject `javascript:`/`vbscript:` with `#ZgotmplZ`; `Value::Html`
-    verbatim and `html` escaped once), startup-applied compiled Rust
-    migrations, collection-delete reference pre-scan and truncate-via-cascade
-    are implemented. A plugin template API and **full** `html/template`
-    contextual analysis (CSS contexts, nuanced URL normalization) remain; this
-    is a deliberate limit. The CLI-command registry is **N/A / not a PocketBase
+    `on*` and `<script>` bodies JS-escaped; `<style>` bodies and `style`
+    attributes CSS-escaped by a minimal `escape_css` (ASCII alphanumerics,
+    space/tab, `-`, `_`, `.`, `#`, `%` pass through; every other character
+    becomes a CSS hex escape `\XX `); URL attributes use a scheme allowlist —
+    relative (`""`, `/`, `./`, `../`, `#`, `?`) and
+    `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other scheme
+    becomes `#ZgotmplZ`; `Value::Html` verbatim and `html` escaped once),
+    startup-applied compiled Rust migrations, collection-delete reference
+    pre-scan and truncate-via-cascade are implemented. **Full** Go
+    `html/template` contextual analysis (no CSS/JS parser; conservative URL
+    normalization; no contextual URL-in-CSS) remains; this is a deliberate
+    limit. The CLI-command registry is **N/A / not a PocketBase
     contract**.
 
   These do not change the RC verdict for the shipped surface, and no new

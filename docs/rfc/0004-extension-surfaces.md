@@ -1,13 +1,14 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
 - **Status:** Accepted design (2026-12-02); template mail layout, basic HTML
-  contextual escaping (text/attribute/event/`<script>`/`<style>`/URL selection),
-  startup migrations and data semantics implemented; **full** `html/template`
-  contextual analysis (CSS contexts, nuanced URL normalization) not implemented;
+  contextual escaping (text/attribute/event/script, minimal CSS escaping and a
+  URL scheme allowlist), startup migrations and data semantics implemented;
+  **full** Go `html/template` contextual analysis (no CSS/JS parser; conservative
+  URL normalization; no contextual URL-in-CSS) not implemented;
   the CLI-command registry is N/A / not a PocketBase contract; the separate
   API-level `RoutePlugin` HTTP extension point is recorded in
   [RFC 0002](0002-core-server-lifecycle.md) (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/docs14` (from `master` `2221f4d`); PocketBase
+- **Baseline:** Ferrobase `feat/docs15` (from `master` `0df86e2`); PocketBase
   v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -42,15 +43,26 @@
   - text and attribute values → `html.EscapeString` (`& < > " '`);
   - `on*` event attributes and `<script>` bodies → the existing JS escaper
     (`escape_js`, e.g. `</script><b>` becomes `\u003C/script\u003E\u003Cb\u003E`);
-  - `<style>` bodies → HTML escaping (there is **no CSS parser**);
-  - URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`,
-    `background`, `data`, `srcset`) → basic `safe_url`: after removing ASCII
-    whitespace and control characters, `javascript:`/`vbscript:` become exactly
-    `#ZgotmplZ`; everything else is HTML-escaped. There is no URL
-    normalization/sanitization beyond this script-scheme rejection.
-  `Value::Html` remains verbatim; the `html` builtin remains escaped-once. This
-  is still **not** Go's full `html/template`: no CSS context parser and no
-  JS/CSS parser.
+  - `<style>` bodies initially used HTML escaping and URL attributes initially
+    rejected only `javascript:`/`vbscript:`; `0df86e2` supersedes both with the
+    CSS escaper and scheme allowlist below.
+  `Value::Html` remains verbatim; the `html` builtin remains escaped-once.
+- **Landed — CSS contexts and URL scheme allowlist (`0df86e2`):**
+  `<style>` bodies and `style` attributes use a minimal `escape_css`:
+  ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#` and `%` pass through; every
+  other character is emitted as a CSS hex escape (`\XX `). A value such as
+  `red;}</style><script>` therefore cannot break out into markup. This is
+  **not** a CSS parser. URL attributes (`href`, `src`, `action`, `formaction`,
+  `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist:
+  relative values (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`,
+  `mailto`, `tel`, `ftp` are HTML-escaped; any other scheme (including
+  `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`. Whitespace
+  and control characters are still stripped for the scheme check only.
+  Test: `html_kind_escapes_css_contexts_and_url_schemes` asserts the style
+  injection is escaped (no literal `</style>`), `data:` → `#ZgotmplZ`, and
+  `https://example.com/a?b=1` preserved. JS/event/script behavior from
+  `efa77ed` is unchanged. Still **not** Go's full `html/template`: no CSS/JS
+  parser, conservative URL normalization and no contextual URL-in-CSS.
 - **Landed — migrations:** `serve` applies the compiled Rust migration registry
   after `App::bootstrap()` and before binding, via
   `crates/ferrobase-cli/src/migrations_startup.rs`; migrations are applied one
@@ -64,22 +76,24 @@
   pre-scan names the referencing collections (`Failed to delete collection
   probably due to existing reference in …`) and truncate deletes through the
   record delete/cascade path inside one transaction.
-- **Not landed:** **full** `html/template` contextual analysis (CSS contexts,
-  nuanced URL normalization; there is no CSS parser and no JS/CSS parser); any
+- **Not landed:** **full** Go `html/template` contextual analysis (no CSS/JS
+  parser; conservative URL normalization; no contextual URL-in-CSS); any
   template API for plugins. The
   CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
   no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
   supported commands, and no dynamic registry exists. JavaScript migrations and
   the product boundaries below are unchanged.
 - **Evidence:** `crates/ferrobase-api/src/mail_templates.rs` (golden tests),
-  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 30 +
+  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 31 +
   doctests, including `html_kind_escapes_actions_but_not_safe_html`,
   `html_kind_html_builtin_is_not_double_escaped`,
   `text_kind_keeps_verbatim_interpolation`,
   `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
-  `javascript:` URL, `onclick` JS) and
+  `javascript:` URL, `onclick` JS),
   `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes
-  `\u003C/script\u003E\u003Cb\u003E`)),
+  `\u003C/script\u003E\u003Cb\u003E`) and
+  `html_kind_escapes_css_contexts_and_url_schemes` (style injection CSS-escaped,
+  `data:` → `#ZgotmplZ`, `https://example.com/a?b=1` preserved)),
   `crates/ferrobase-api/tests/collection_semantics.rs` (delete pre-scan,
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
@@ -89,10 +103,11 @@
   worktree re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the
   HTML text-context autoescaping commit `a121979` passed **2,051 / 0 / 9
   ignored**, the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 /
-  0 / 9 ignored** and the declarative host `RouteSpec` commit `dd2b313` passed
-  **2,053 / 0 / 9 ignored**; the HTML attribute/script context commit `efa77ed`
-  passed **2,055 / 0 / 9 ignored**, and the API-level `RoutePlugin` commit
-  `2221f4d` passes **2,056 / 0 / 9 ignored**, all with the curated oracle
+  0 / 9 ignored**, the declarative host `RouteSpec` commit `dd2b313` passed
+  **2,053 / 0 / 9 ignored**, the HTML attribute/script context commit `efa77ed`
+  passed **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit
+  `2221f4d` passed **2,056 / 0 / 9 ignored**, and the CSS-context/URL-scheme
+  commit `0df86e2` passes **2,057 / 0 / 9 ignored**, all with the curated oracle
   **537/537 exact**. There is **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
@@ -212,7 +227,7 @@ versioned extension surface.
   `html_kind_escapes_actions_but_not_safe_html`,
   `html_kind_html_builtin_is_not_double_escaped` and
   `text_kind_keeps_verbatim_interpolation`
-  (`crates/ferrobase-template/tests/rendering.rs`, 30 tests). No new dependency;
+  (`crates/ferrobase-template/tests/rendering.rs`, 31 tests). No new dependency;
   escaping reuses the existing Go-compatible `html.EscapeString` and JS escapers
   and adds only the minimal HTML state tracker, not Go's analyzer.
 
@@ -221,11 +236,12 @@ versioned extension surface.
 - Not a general template engine for plugins.
 - No loops, conditionals, pipelines, functions or nested data traversal.
 - Basic contextual escaping only: text/attribute values use HTML escaping,
-  `on*`/`<script>` use JS escaping, `<style>` uses HTML escaping, and URL
-  attributes reject `javascript:`/`vbscript:`. There is no CSS context parser,
-  no URL normalization/sanitization beyond the script-scheme rejection, and no
-  JS/CSS parser; use `js`/`urlquery` explicitly where nuanced handling is
-  needed. `raw` is an explicit opt-out for trusted markup.
+  `on*`/`<script>` use JS escaping, `<style>`/`style` use a minimal CSS hex
+  escaper, and URL attributes allow only relative values and
+  `http`/`https`/`mailto`/`tel`/`ftp` (other schemes become `#ZgotmplZ`). There
+  is no CSS/JS parser, URL normalization is conservative, and there is no
+  contextual URL-in-CSS handling; use `js`/`urlquery` explicitly where nuanced
+  handling is needed. `raw` is an explicit opt-out for trusted markup.
 - The layout source is fixed; user input never becomes a template.
 
 ## 2. CLI command registry
@@ -527,28 +543,30 @@ work and must not be re-opened as unexplained failures:
   text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**,
   `122f1f8` passed **2,052 / 0 / 9 ignored**, `dd2b313` passed **2,053 / 0 / 9
   ignored**, the HTML attribute/script context commit `efa77ed` passed
-  **2,055 / 0 / 9 ignored**, and the API-level `RoutePlugin` commit `2221f4d`
-  passes **2,056 / 0 / 9 ignored**.
+  **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit `2221f4d`
+  passed **2,056 / 0 / 9 ignored**, and the CSS-context/URL-scheme commit
+  `0df86e2` passes **2,057 / 0 / 9 ignored**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
-  `2221f4d` and `efa77ed`; also reported at `a121979`, `122f1f8`, `dd2b313`
-  and the request-hooks commit.
+  `0df86e2`; also reported at `2221f4d`, `efa77ed`, `a121979`, `122f1f8`,
+  `dd2b313` and the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
   (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering
-  (lib 25 + rendering 30 + doctests, including the HTML text-context and
-  attribute/script-context tests), delete pre-scan
+  (lib 25 + rendering 31 + doctests, including the HTML text-context,
+  attribute/script-context and CSS-context/URL-scheme tests), delete pre-scan
   (`collection_semantics.rs` reference
   messages) and truncate cascade/rollback
   (`truncate_pages_cascades_children_files_and_realtime`,
   `truncate_required_reference_rolls_back_everything`). The CLI `migrate` tests
   cover the shared registry, but **serve-startup migration
   ordering has no dedicated test**.
-- Still open: **full** `html/template` contextual analysis (CSS contexts,
-  nuanced URL normalization; deliberately out of scope), a plugin template API,
-  a generic write pipeline beyond `_logs`, the plugin-ABI record re-export plus
-  a transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4 and
-  the manual P0.2 upload. The API-level `RoutePlugin` HTTP extension point is
+- Still open: **full** Go `html/template` contextual analysis (no CSS/JS parser;
+  conservative URL normalization; no contextual URL-in-CSS; deliberately out of
+  scope), a generic write pipeline beyond `_logs`, the plugin-ABI record
+  re-export plus a transaction/batch handle, caller-supplied TLS configuration,
+  P0.3, P0.4 and the manual P0.2 upload. The API-level `RoutePlugin` HTTP
+  extension point is
   recorded in [RFC 0002](0002-core-server-lifecycle.md), and the CLI-command
   registry is **N/A / not a PocketBase contract**, so it is not on the remaining
   list.
