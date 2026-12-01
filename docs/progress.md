@@ -1435,3 +1435,64 @@ oracle.
   `-@rowid`); this was the last browser-suite regression.
 - See [audit/after.md](audit/after.md) for the full scoreboard, residuals and
   the honest production-readiness estimate (~93 %, audited non-JS parity ~98 %).
+
+## 2026-12-01 — schema residual validation details (41 → 3, 1 deterministic)
+
+Closes the remaining non-JS collection-schema fuzz families from the curated
+report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
+**19,946/19,947** (99.995 %).
+
+- **Failed-import state (R1).** Go's failed import *does* roll the database
+  back; the 4 state hits came from PocketBase's in-memory cache, not from
+  partial rows. `ImportCollections` defers a cache reload on the transaction
+  connection (so it sees the uncommitted rows), and the completion callback
+  that reloads the committed state only exists after a *successful* save. Net
+  rule, now mirrored exactly: a failed **first** save leaves a phantom visible
+  through the cache-backed `GET /api/collections/{name}` (list/records/delete
+  query the database and cannot see it), while a failure after an earlier
+  successful write reloads the committed cache (404). `apply_import` now
+  reports a real save failure (no more pre-simulated index errors), keeps the
+  uncommitted cache only for the first-write case, and `ImportAbort` carries
+  the decision. Covered by
+  `failed_first_import_save_leaves_go_cache_phantom` and
+  `failed_import_after_a_successful_save_has_no_phantom`.
+- **Save ordering (R8, R1b/c/d).** `core::collections::save` now runs inside
+  one transaction and upserts the `_collections` row *before* syncing the
+  record table for base/auth collections (views keep create-view-then-upsert),
+  so a failing import reports Go's ordering; an unknown collection type is
+  persisted and its table created, with the validator reporting
+  `validation_in_invalid` afterwards. Unknown-type creates keep Go's base
+  factory scaffold (`id` field) unless the payload sends `fields`.
+- **Raw SQLite text (R1c/d, R10).** Table names are quoted with Go's
+  `dbx.QuoteTableName` rules (`foo.` → `unknown database \`foo\``), SQLite
+  messages are normalised to the modernc wording, and
+  `Failed to create/update collection. Raw error: \n…` plus the import
+  `failed to save collection "<name>": …` wrapper now carry the driver text
+  (`create_collection_raw_error_matches_go_text`,
+  `import_raw_error_matches_go_text`).
+- **Import index failures (R1a, R6).** `data.indexes` now comes from the real
+  `createCollectionIndexes` call (both index errors collected), and a view with
+  indexes returns the single `validation_indexes_not_supported` error without
+  parsing any expression.
+- **Validation codes/messages (R2, R5, R7, R9).** A base→auth `PATCH` binds the
+  patch without auth defaults, reproducing Go's zeroed option block
+  (`authToken.secret`, templates, …) next to
+  `validation_collection_type_change`; the import validation report keeps ozzo's
+  raw lowercase wording (`cannot be blank`); file thumbs use
+  `validation_not_in_invalid` / `validation_match_invalid`; domain lists use
+  `validation_is_domain` / "Must be a valid domain.".
+- **Collection list** now reads `_collections` like Go's `CollectionQuery()`
+  instead of serving the cache (a stale entry never shows up there).
+- **Legacy field `options` (pre-0.23)** is discarded as a whole: Go v0.42 binds
+  the flat field struct, so `{"type":"file","options":{"maxSelect":1}}` stores
+  the factory defaults (`legacy_nested_options_are_ignored_like_go_v042`).
+- Residual: 1 deterministic hit — with several wrong-typed options on one field
+  object, Go's `encoding/json/v2` reports the first bad key in wire order while
+  Ferrobase reports Go struct order (`/max` vs `/min`). Two further run hits are
+  Go's per-process randomised json error verb (`cannot`/`unable to`,
+  Hyrum-proofing), and two phantom-only statuses differ by design (records list
+  500 vs Go's blanket 400; deleting a phantom 204 vs the migratecmd hook's 404).
+- Tests: `cargo test -p ferrobase-schema -p ferrobase-core -p ferrobase-api`
+  (512 + 28 schema parity + API suites), `cargo fmt --all --check`,
+  `cargo check --workspace --all-targets`, clippy clean for schema/core, full
+  differential **272/272**.

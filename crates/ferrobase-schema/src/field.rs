@@ -770,7 +770,7 @@ impl Field {
         } else if !only.is_empty() {
             if let Some(index) = only.iter().position(|domain| !is_domain(domain)) {
                 errors.push(
-                    ValidationError::new("validation_invalid_domain", "Invalid domain.")
+                    ValidationError::new("validation_is_domain", "Must be a valid domain.")
                         .at(format!("onlyDomains.{index}")),
                 );
             }
@@ -778,7 +778,7 @@ impl Field {
             && let Some(index) = except.iter().position(|domain| !is_domain(domain))
         {
             errors.push(
-                ValidationError::new("validation_invalid_domain", "Invalid domain.")
+                ValidationError::new("validation_is_domain", "Must be a valid domain.")
                     .at(format!("exceptDomains.{index}")),
             );
         }
@@ -849,9 +849,16 @@ impl Field {
             errors.push(max_threshold_error("maxSelect", MAX_SAFE_JSON_INT));
         }
         for (index, thumb) in options.thumbs.unwrap_or_default().iter().enumerate() {
-            if !is_valid_thumb(thumb) {
+            // Go: `Each(NotIn("0x0", "0x0t", "0x0b", "0x0f"), Match(ThumbSizeRegex))`.
+            // `Each` reports the first failing rule per element.
+            if is_reserved_thumb(thumb) {
                 errors.push(
-                    ValidationError::new("validation_match_invalid", "Invalid thumb size.")
+                    ValidationError::new("validation_not_in_invalid", "Must not be in list.")
+                        .at(format!("thumbs.{index}")),
+                );
+            } else if !is_valid_thumb(thumb) {
+                errors.push(
+                    ValidationError::new("validation_match_invalid", "Must be in a valid format.")
                         .at(format!("thumbs.{index}")),
                 );
             }
@@ -959,13 +966,12 @@ impl Field {
 
         let mut options = map;
         options.remove("type");
-        // Accept the nested `options` shape used by some clients and by older
-        // Ferrobase builds by flattening it onto the canonical flat field JSON.
-        if let Some(Value::Object(nested)) = options.remove("options") {
-            for (key, value) in nested {
-                options.entry(key).or_insert(value);
-            }
-        }
+        // Go v0.42 unmarshals each field into its flat type-specific struct, so
+        // an unknown key is silently dropped. The pre-0.23 nested `options`
+        // object is *not* read any more (it used to hold the settings); it must
+        // be discarded as a whole instead of being flattened, otherwise a
+        // legacy client would still be able to set `maxSelect`, `maxSize`, ...
+        options.remove("options");
         let id = take_string(&mut options, "id");
         let name = take_string(&mut options, "name");
         let system = take_bool(&mut options, "system");
@@ -1308,6 +1314,11 @@ fn is_domain(value: &str) -> bool {
         && value.contains('.')
 }
 
+/// Go's `validation.NotIn("0x0", "0x0t", "0x0b", "0x0f")` thumb blacklist.
+fn is_reserved_thumb(value: &str) -> bool {
+    matches!(value, "0x0" | "0x0t" | "0x0b" | "0x0f")
+}
+
 fn is_valid_thumb(value: &str) -> bool {
     let Some((width, rest)) = value.split_once('x') else {
         return false;
@@ -1415,6 +1426,36 @@ mod tests {
         assert!(!value.as_object().unwrap().contains_key("pattern"));
         assert!(!value.as_object().unwrap().contains_key("min"));
         assert_eq!(value["unique"], json!(true));
+    }
+
+    #[test]
+    fn legacy_nested_options_are_ignored_like_go_v042() {
+        // Pre-0.23 clients submitted the type settings inside an `options`
+        // object. Go v0.42 binds the field JSON into its flat struct, where
+        // `options` is an unknown key, so the settings fall back to the
+        // factory defaults instead of being applied.
+        let raw = json!({
+            "type": "file",
+            "id": "f_legacy_file1",
+            "name": "doc",
+            "options": { "maxSelect": 1, "maxSize": 20971520 }
+        });
+        let field: Field = serde_json::from_value(raw).unwrap();
+        let value = serde_json::to_value(&field).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("options"));
+        assert_eq!(value["maxSelect"], json!(0));
+        assert_eq!(value["maxSize"], json!(0));
+
+        // A flat key always wins; the ignored nested object cannot override it.
+        let flat = json!({
+            "type": "file",
+            "id": "f_legacy_file2",
+            "name": "doc2",
+            "maxSelect": 3,
+            "options": { "maxSelect": 9 }
+        });
+        let field: Field = serde_json::from_value(flat).unwrap();
+        assert_eq!(serde_json::to_value(&field).unwrap()["maxSelect"], json!(3));
     }
 
     #[test]
