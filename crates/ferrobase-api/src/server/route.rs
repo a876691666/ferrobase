@@ -28,16 +28,19 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::Method;
+use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
-use axum::routing::{MethodRouter, delete, get, head, options, patch, post, put};
+use axum::routing::{
+    MethodRouter, Route as AxumRoute, any, delete, get, head, options, patch, post, put,
+};
 use ferrobase_core::App;
 use thiserror::Error;
-use tower::{Service, ServiceExt};
+use tower::{Layer, Service, ServiceExt};
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
+use crate::server::context::{RouteBodyLimit, RouteWildcard, payload_too_large};
 use crate::server::manifest::RouteManifest;
 
 /// Authentication policy enforced by a route.
@@ -102,16 +105,48 @@ impl MethodSet {
     }
 
     /// Inserts `method`, returning `false` when it was already present.
+    ///
+    /// Registering `GET` also registers `HEAD`: axum's `get(...)` handler
+    /// serves `HEAD` (with the body stripped) and PocketBase's router does the
+    /// same, so the manifest reports both methods.
     pub fn insert(&mut self, method: &Method) -> bool {
         let bit = Self::for_method(method);
+        if bit.0 == 0 {
+            return false;
+        }
         let already = self.0 & bit.0 != 0;
         self.0 |= bit.0;
+        if *method == Method::GET {
+            self.0 |= Self::HEAD.0;
+        }
         !already
     }
 
+    /// Inserts every method of `methods`, applying the same `GET => HEAD` rule.
+    pub fn insert_set(&mut self, methods: Self) {
+        if methods.is_any() {
+            self.0 = Self::ANY.0;
+            return;
+        }
+        for method in methods.iter() {
+            self.insert(&method);
+        }
+    }
+
+    /// Returns the union of two method sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// Returns `true` when `method` is registered.
+    ///
+    /// [`Self::ANY`] matches every method, including non-standard ones.
     #[must_use]
     pub fn contains(self, method: &Method) -> bool {
+        if self.is_any() {
+            return true;
+        }
         self.0 & Self::for_method(method).0 != 0
     }
 
@@ -180,6 +215,51 @@ impl fmt::Display for MethodSet {
     }
 }
 
+/// Builds one `MethodRouter` serving every method in `methods`.
+///
+/// `MethodSet::ANY` uses axum's `any(...)`; otherwise the handler is cloned
+/// onto each concrete method. `HEAD` is skipped when `GET` is present because
+/// axum's `GET` endpoint already serves `HEAD`.
+fn method_router<H, T>(methods: MethodSet, handler: H) -> MethodRouter<Arc<App>>
+where
+    H: axum::handler::Handler<T, Arc<App>>,
+    T: 'static,
+{
+    if methods.is_any() {
+        return any(handler);
+    }
+
+    let mut router: MethodRouter<Arc<App>> = MethodRouter::new();
+    if methods.contains(&Method::GET) {
+        router = router.get(handler.clone());
+    }
+    if methods.contains(&Method::HEAD) && !methods.contains(&Method::GET) {
+        router = router.head(handler.clone());
+    }
+    if methods.contains(&Method::POST) {
+        router = router.post(handler.clone());
+    }
+    if methods.contains(&Method::PUT) {
+        router = router.put(handler.clone());
+    }
+    if methods.contains(&Method::PATCH) {
+        router = router.patch(handler.clone());
+    }
+    if methods.contains(&Method::DELETE) {
+        router = router.delete(handler.clone());
+    }
+    if methods.contains(&Method::OPTIONS) {
+        router = router.options(handler.clone());
+    }
+    if methods.contains(&Method::TRACE) {
+        router = router.trace(handler.clone());
+    }
+    if methods.contains(&Method::CONNECT) {
+        router = router.connect(handler);
+    }
+    router
+}
+
 /// Errors detected while validating or building a [`RouteTable`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum BuildError {
@@ -234,11 +314,17 @@ pub enum BuildError {
     /// More than one global fallback was registered.
     #[error("only one fallback route can be registered")]
     DuplicateFallback,
+    /// A route was registered without any HTTP method.
+    #[error("route `{path}` has no HTTP methods")]
+    EmptyMethodSet {
+        /// Route path.
+        path: String,
+    },
 }
 
 #[derive(Default)]
 struct RouteHandler {
-    method: Method,
+    methods: MethodSet,
     router: MethodRouter<Arc<App>>,
 }
 
@@ -252,6 +338,7 @@ pub struct Route {
     methods: MethodSet,
     auth: RouteAuth,
     name: Option<String>,
+    body_limit: Option<usize>,
     handlers: Vec<RouteHandler>,
 }
 
@@ -262,6 +349,7 @@ impl Route {
             methods: MethodSet::EMPTY,
             auth: RouteAuth::None,
             name: None,
+            body_limit: None,
             handlers: Vec::new(),
         }
     }
@@ -301,6 +389,50 @@ impl Route {
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
+
+    /// Sets a per-route request body limit in bytes.
+    ///
+    /// PocketBase binds lower limits for specific routes; embedders can do the
+    /// same. A declared oversized `Content-Length` is rejected with the 413
+    /// envelope before the handler runs, and the bind helpers stop streaming
+    /// at the limit as well. `0` removes the route limit (the global 32 MiB
+    /// middleware still applies).
+    pub fn body_limit(&mut self, limit: usize) -> &mut Self {
+        self.body_limit = (limit > 0).then_some(limit);
+        self
+    }
+
+    /// Configured per-route body limit, if any.
+    #[must_use]
+    pub fn max_body_bytes(&self) -> Option<usize> {
+        self.body_limit
+    }
+
+    /// Applies a tower layer to every handler registered on this route so far.
+    ///
+    /// The layer runs inside PocketBase's global middleware stack and inside
+    /// the route auth guard, before the handler. Because the routes are stored
+    /// as concrete `MethodRouter`s (no `Box<dyn Layer>`), call this after the
+    /// methods have been registered:
+    ///
+    /// ```ignore
+    /// table
+    ///     .get("/custom/protected", handler)
+    ///     .layer(TraceLayer::new_for_http());
+    /// ```
+    pub fn layer<L>(&mut self, layer: L) -> &mut Self
+    where
+        L: Layer<AxumRoute<Infallible>> + Clone + Send + Sync + 'static,
+        L::Service: Service<Request> + Clone + Send + Sync + 'static,
+        <L::Service as Service<Request>>::Response: IntoResponse + 'static,
+        <L::Service as Service<Request>>::Error: Into<Infallible> + 'static,
+        <L::Service as Service<Request>>::Future: Send + 'static,
+    {
+        for handler in &mut self.handlers {
+            handler.router = handler.router.clone().layer(layer.clone());
+        }
+        self
+    }
 }
 
 impl fmt::Debug for Route {
@@ -311,6 +443,7 @@ impl fmt::Debug for Route {
             .field("methods", &self.methods)
             .field("auth", &self.auth)
             .field("name", &self.name)
+            .field("body_limit", &self.body_limit)
             .finish_non_exhaustive()
     }
 }
@@ -353,7 +486,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::GET, path.into(), get(handler))
+        self.register(MethodSet::GET, path.into(), get(handler))
     }
 
     /// Registers a `POST` handler.
@@ -362,7 +495,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::POST, path.into(), post(handler))
+        self.register(MethodSet::POST, path.into(), post(handler))
     }
 
     /// Registers a `PUT` handler.
@@ -371,7 +504,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::PUT, path.into(), put(handler))
+        self.register(MethodSet::PUT, path.into(), put(handler))
     }
 
     /// Registers a `PATCH` handler.
@@ -380,7 +513,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::PATCH, path.into(), patch(handler))
+        self.register(MethodSet::PATCH, path.into(), patch(handler))
     }
 
     /// Registers a `DELETE` handler.
@@ -389,7 +522,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::DELETE, path.into(), delete(handler))
+        self.register(MethodSet::DELETE, path.into(), delete(handler))
     }
 
     /// Registers a `HEAD` handler.
@@ -398,7 +531,7 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::HEAD, path.into(), head(handler))
+        self.register(MethodSet::HEAD, path.into(), head(handler))
     }
 
     /// Registers an `OPTIONS` handler.
@@ -407,7 +540,43 @@ impl RouteTable {
         H: axum::handler::Handler<T, Arc<App>>,
         T: 'static,
     {
-        self.register(Method::OPTIONS, path.into(), options(handler))
+        self.register(MethodSet::OPTIONS, path.into(), options(handler))
+    }
+
+    /// Registers one handler for every HTTP method.
+    ///
+    /// The handler can inspect [`crate::server::RouteContext::method`] to
+    /// branch per method, matching PocketBase's `any(...)` dispatchers. An
+    /// `any(...)` route conflicts with an explicit method on the same path
+    /// during [`RouteTable::validate`] (`BuildError::DuplicateRoute`).
+    pub fn any<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(MethodSet::ANY, path.into(), any(handler))
+    }
+
+    /// Registers one handler for a set of HTTP methods.
+    ///
+    /// ```ignore
+    /// table.route(MethodSet::GET.union(MethodSet::POST), "/custom/echo", echo);
+    /// ```
+    ///
+    /// `GET` also serves `HEAD` (axum strips the response body), so a
+    /// `GET`-only entry covers both and the manifest reports both.
+    pub fn route<H, T>(
+        &mut self,
+        methods: MethodSet,
+        path: impl Into<String>,
+        handler: H,
+    ) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        let router = method_router(methods, handler);
+        self.register(methods, path.into(), router)
     }
 
     /// Registers a global fallback.
@@ -538,13 +707,34 @@ impl RouteTable {
                 });
             }
 
-            let mut methods = BTreeMap::new();
-            for handler in &route.handlers {
-                let count = methods.entry(handler.method.as_str()).or_insert(0usize);
-                *count += 1;
-                if *count > 1 {
+            if route.methods.is_empty() {
+                return Err(BuildError::EmptyMethodSet {
+                    path: route.path.clone(),
+                });
+            }
+
+            // Two handlers may cover overlapping method sets (`get` implies
+            // `HEAD`; `route(GET|POST, ...)` covers both). Report the first
+            // duplicated concrete method so the error stays actionable.
+            for method in [
+                Method::GET,
+                Method::HEAD,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+                Method::TRACE,
+                Method::CONNECT,
+            ] {
+                let count = route
+                    .handlers
+                    .iter()
+                    .filter(|handler| handler.methods.contains(&method))
+                    .count();
+                if count > 1 {
                     return Err(BuildError::DuplicateRoute {
-                        method: handler.method.as_str().to_owned(),
+                        method: method.as_str().to_owned(),
                         path: route.path.clone(),
                     });
                 }
@@ -576,7 +766,9 @@ impl RouteTable {
         for route in self.routes {
             let path = route.path;
             let auth = route.auth;
-            let handlers: Vec<(Method, MethodRouter<()>)> = route
+            let body_limit = route.body_limit;
+            let wildcard = wildcard_name(&path);
+            let handlers: Vec<(MethodSet, MethodRouter<()>)> = route
                 .handlers
                 .into_iter()
                 .map(|handler| {
@@ -585,10 +777,10 @@ impl RouteTable {
                         method_router = method_router
                             .layer(middleware::from_fn_with_state(auth, route_auth_guard));
                     }
-                    (handler.method, method_router.with_state(Arc::clone(&app)))
+                    (handler.methods, method_router.with_state(Arc::clone(&app)))
                 })
                 .collect();
-            router = router.route_service(&path, dispatch_service(handlers));
+            router = router.route_service(&path, dispatch_service(handlers, body_limit, wildcard));
         }
 
         let fallback = self.fallbacks.into_iter().next();
@@ -597,7 +789,7 @@ impl RouteTable {
 
     fn register(
         &mut self,
-        method: Method,
+        methods: MethodSet,
         path: String,
         router: MethodRouter<Arc<App>>,
     ) -> &mut Route {
@@ -610,8 +802,13 @@ impl RouteTable {
         };
 
         let route = &mut self.routes[index];
-        route.methods.insert(&method);
-        route.handlers.push(RouteHandler { method, router });
+        let mut effective = MethodSet::EMPTY;
+        effective.insert_set(methods);
+        route.methods.insert_set(effective);
+        route.handlers.push(RouteHandler {
+            methods: effective,
+            router,
+        });
         route
     }
 }
@@ -652,7 +849,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::GET, self.path(path), get(handler))
+            .register(MethodSet::GET, self.path(path), get(handler))
     }
 
     /// Registers a `POST` handler under this group.
@@ -662,7 +859,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::POST, self.path(path), post(handler))
+            .register(MethodSet::POST, self.path(path), post(handler))
     }
 
     /// Registers a `PUT` handler under this group.
@@ -672,7 +869,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::PUT, self.path(path), put(handler))
+            .register(MethodSet::PUT, self.path(path), put(handler))
     }
 
     /// Registers a `PATCH` handler under this group.
@@ -682,7 +879,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::PATCH, self.path(path), patch(handler))
+            .register(MethodSet::PATCH, self.path(path), patch(handler))
     }
 
     /// Registers a `DELETE` handler under this group.
@@ -692,7 +889,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::DELETE, self.path(path), delete(handler))
+            .register(MethodSet::DELETE, self.path(path), delete(handler))
     }
 
     /// Registers a `HEAD` handler under this group.
@@ -702,7 +899,7 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::HEAD, self.path(path), head(handler))
+            .register(MethodSet::HEAD, self.path(path), head(handler))
     }
 
     /// Registers an `OPTIONS` handler under this group.
@@ -712,7 +909,32 @@ impl<'a> RouteGroup<'a> {
         T: 'static,
     {
         self.table
-            .register(Method::OPTIONS, self.path(path), options(handler))
+            .register(MethodSet::OPTIONS, self.path(path), options(handler))
+    }
+
+    /// Registers one handler for every method under this group.
+    pub fn any<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(MethodSet::ANY, self.path(path), any(handler))
+    }
+
+    /// Registers one handler for a set of methods under this group.
+    pub fn route<H, T>(
+        &mut self,
+        methods: MethodSet,
+        path: impl Into<String>,
+        handler: H,
+    ) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        let router = method_router(methods, handler);
+        self.table.register(methods, self.path(path), router)
     }
 
     /// Reserves a built-in subtree below this group.
@@ -818,6 +1040,20 @@ fn parse_segment(raw: &str) -> Result<Segment, String> {
         name: inner.to_owned(),
         catch_all: false,
     })
+}
+
+/// Returns the catch-all parameter name of ``path``, if it has one.
+fn wildcard_name(path: &str) -> Option<String> {
+    parse_path(path)
+        .ok()?
+        .into_iter()
+        .find_map(|segment| match segment {
+            Segment::Param {
+                name,
+                catch_all: true,
+            } => Some(name),
+            _ => None,
+        })
 }
 
 fn reservation_matches(reservation: &Reservation, path: &str) -> bool {
@@ -933,17 +1169,38 @@ fn authorize(required: RouteAuth, auth: Option<&AuthContext>) -> Result<(), ApiE
 /// unsupported method falls through to PocketBase's 404 envelope, just like the
 /// built-in `any(...)` dispatchers.
 fn dispatch_service(
-    handlers: Vec<(Method, MethodRouter<()>)>,
+    handlers: Vec<(MethodSet, MethodRouter<()>)>,
+    body_limit: Option<usize>,
+    wildcard: Option<String>,
 ) -> impl Service<Request, Response = AxumResponse, Error = Infallible, Future: Send>
 + Clone
 + Send
 + Sync
 + 'static {
     let handlers = Arc::new(handlers);
+    let wildcard = Arc::new(RouteWildcard(wildcard));
 
-    tower::service_fn(move |request: Request| {
+    tower::service_fn(move |mut request: Request| {
         let handlers = Arc::clone(&handlers);
+        let wildcard = Arc::clone(&wildcard);
         async move {
+            request
+                .extensions_mut()
+                .insert(RouteWildcard(wildcard.0.clone()));
+            if let Some(limit) = body_limit {
+                request.extensions_mut().insert(RouteBodyLimit(limit));
+                // Reject a declared oversized body before the handler runs,
+                // mirroring PocketBase's body-limit middleware order.
+                let declared = request
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok());
+                if declared.is_some_and(|length| length > limit as u64) {
+                    return Ok(payload_too_large().into_response());
+                }
+            }
+
             let method = request.method().clone();
             match find_service(&handlers, &method) {
                 Some(service) => service.clone().oneshot(request).await,
@@ -954,21 +1211,22 @@ fn dispatch_service(
 }
 
 fn find_service<'a>(
-    handlers: &'a [(Method, MethodRouter<()>)],
+    handlers: &'a [(MethodSet, MethodRouter<()>)],
     method: &Method,
 ) -> Option<&'a MethodRouter<()>> {
     handlers
         .iter()
-        .find(|(registered, _)| registered == method)
+        .find(|(registered, _)| registered.contains(method))
         .map(|(_, service)| service)
         .or_else(|| {
-            // axum's `get` also serves `HEAD` (with the body stripped); the
-            // `MethodRouter` service itself performs that HEAD handling.
+            // `MethodSet` already expands `GET` to `HEAD`, but keep the
+            // explicit fallback for tables assembled by older callers: axum's
+            // `get` endpoint serves `HEAD` with the body stripped.
             (*method == Method::HEAD)
                 .then(|| {
                     handlers
                         .iter()
-                        .find(|(registered, _)| *registered == Method::GET)
+                        .find(|(registered, _)| registered.contains(&Method::GET))
                         .map(|(_, service)| service)
                 })
                 .flatten()
@@ -997,10 +1255,12 @@ mod tests {
         assert!(methods.insert(&Method::POST));
         assert!(!methods.insert(&Method::GET));
         assert!(methods.contains(&Method::GET));
+        assert!(methods.contains(&Method::HEAD));
         assert!(methods.contains(&Method::POST));
         assert!(!methods.contains(&Method::DELETE));
-        assert_eq!(methods.to_string(), "GET,POST");
-        assert_eq!(methods.len(), 2);
+        // `GET` implies `HEAD`, exactly like axum's `get(...)` endpoint.
+        assert_eq!(methods.to_string(), "GET,HEAD,POST");
+        assert_eq!(methods.len(), 3);
     }
 
     #[test]
