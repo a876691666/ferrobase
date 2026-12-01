@@ -16,7 +16,9 @@ use ferrobase_files::{AsyncStorage, S3ObjectStore, Storage};
 use ferrobase_jobs::backup::BackupManager;
 use ferrobase_jobs::cron::Scheduler;
 use ferrobase_jobs::logs::LogStore;
-use ferrobase_jobs::mailer::{Mailer, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer};
+use ferrobase_jobs::mailer::{
+    Mailer, Message, SendmailMailer, SmtpAuthMethod, SmtpConfig, SmtpMailer,
+};
 use ferrobase_realtime::Broker;
 use ferrobase_schema::{Collection, Field};
 
@@ -25,8 +27,8 @@ use crate::config::Config;
 use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::events::{
-    BackupAction, BackupEvent, CollectionAction, CollectionEvent, RecordErrorEvent, RecordEvent,
-    SettingsEvent, SettingsReloadSource,
+    BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, MailerEvent,
+    RecordErrorEvent, RecordEvent, SettingsEvent, SettingsReloadSource,
 };
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
@@ -183,6 +185,30 @@ pub struct AppHooks {
     /// Runs after a record delete failed (see
     /// [`AppHooks::on_record_create_error`]).
     pub on_record_delete_error: AsyncHook<RecordErrorEvent>,
+    /// Runs before an outgoing mail message is handed to the transport.
+    ///
+    /// Fired exactly once per [`App::send_mail`] call (PocketBase registers
+    /// this on the mailer's `SendInterceptor`, so every transport send passes
+    /// through it). The handler may replace [`MailerEvent::message`]; the
+    /// resulting message is what the transport sends. A handler error aborts
+    /// the send and is returned to the caller.
+    pub on_mailer_send: AsyncHook<MailerEvent>,
+    /// Runs after a file download resolved and authorized the record/file and
+    /// before any bytes are read or streamed.
+    ///
+    /// Fired once per `GET`/`HEAD /api/files/{collection}/{record}/{filename}`
+    /// after the collection, record, file field, protected-file authorization
+    /// and thumbnail fallback are resolved. A handler error aborts the
+    /// download; the API maps it to PocketBase's generic `500` error envelope.
+    pub on_file_download: AsyncHook<FileEvent>,
+    /// Runs after a short-lived file token was signed and before the
+    /// `{"token": ...}` response.
+    ///
+    /// Fired once per `POST /api/files/token`. The handler sees the addressed
+    /// record and may replace [`FileEvent::token`] (PocketBase's
+    /// `FileTokenRequestEvent.Token`). A handler error aborts the response;
+    /// the API maps it to PocketBase's generic `500` error envelope.
+    pub on_file_token: AsyncHook<FileEvent>,
 }
 
 /// Compile-time extension point.
@@ -1315,6 +1341,60 @@ impl App {
         }
     }
 
+    /// Sends a message through the configured transport, firing
+    /// [`AppHooks::on_mailer_send`] exactly once first.
+    ///
+    /// This is the single production send path (PocketBase's
+    /// `OnMailerSend` interceptor on `NewMailClient`): the hook sees the fully
+    /// rendered message and may replace it, and a hook error aborts the send
+    /// before any transport I/O happens. The no-hook fast path is one empty
+    /// check inside [`AsyncHook::trigger`], so existing callers keep the same
+    /// SMTP/MIME behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns the handler error unchanged when the hook aborts, or the
+    /// transport error wrapped in [`Error::Jobs`].
+    pub async fn send_mail(&self, message: Message) -> Result<()> {
+        let mut event = MailerEvent::new(message);
+        if let Err(error) = self.hooks.on_mailer_send.trigger(&mut event).await {
+            tracing::warn!(%error, "mailer send hook failed");
+            return Err(error);
+        }
+        self.mailer().send(&event.message).await?;
+        Ok(())
+    }
+
+    /// Fires [`AppHooks::on_file_download`] before streaming a file download.
+    ///
+    /// The API download handler calls this after it resolved and authorized
+    /// the record/file (and after the thumbnail fallback) but before reading
+    /// any bytes. A handler error aborts the download; the caller maps it to
+    /// PocketBase's generic `500` envelope. The event is mutable so a handler
+    /// can observe the full payload, but this implementation serves the
+    /// already-resolved representation (the storage abstraction has no
+    /// filesystem path to replace, unlike Go's `ServedPath`).
+    pub async fn trigger_file_download(&self, event: &mut FileEvent) -> Result<()> {
+        if let Err(error) = self.hooks.on_file_download.trigger(event).await {
+            tracing::warn!(%error, "file download hook failed");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Fires [`AppHooks::on_file_token`] after signing a file token.
+    ///
+    /// A handler may replace [`FileEvent::token`]; the API responds with the
+    /// value left in the event. A handler error aborts the response and is
+    /// mapped by the caller to PocketBase's generic `500` envelope.
+    pub async fn trigger_file_token(&self, event: &mut FileEvent) -> Result<()> {
+        if let Err(error) = self.hooks.on_file_token.trigger(event).await {
+            tracing::warn!(%error, "file token hook failed");
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Replaces the mail transport (tests, plugins and offline development).
     ///
     /// The override survives settings saves; call
@@ -1396,6 +1476,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use ferrobase_jobs::mailer::MemoryMailer;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingPlugin {
@@ -1977,5 +2058,102 @@ mod tests {
 
         app.shutdown();
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn mail_test_app() -> App {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-core-mail-hook-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true))
+    }
+
+    fn sample_mail() -> Message {
+        Message::new()
+            .with_from(("Support", "support@example.com"))
+            .with_to("user@example.com")
+            .with_subject("Original subject")
+            .with_html("<p>Hello</p>")
+    }
+
+    #[tokio::test]
+    async fn send_mail_fires_the_hook_once_and_sends_the_final_message() {
+        let mut app = mail_test_app();
+        let mailer = Arc::new(MemoryMailer::new());
+        app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn Mailer>);
+
+        type Seen = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let seen_hook = Arc::clone(&seen);
+        let calls_hook = Arc::clone(&calls);
+        app.hooks_mut().on_mailer_send.bind(move |event| {
+            let seen = Arc::clone(&seen_hook);
+            let calls = Arc::clone(&calls_hook);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().push((
+                    event.message.subject.clone(),
+                    event
+                        .message
+                        .to
+                        .iter()
+                        .map(|address| address.address.clone())
+                        .collect(),
+                ));
+                // PocketBase lets the handler replace the message.
+                event.message = event.message.clone().with_subject("Hooked subject");
+                Ok(())
+            })
+        });
+
+        app.send_mail(sample_mail()).await.expect("send mail");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "Original subject".to_owned(),
+                vec!["user@example.com".to_owned()]
+            )]
+        );
+        assert_eq!(mailer.count(), 1);
+        let sent = mailer.last().expect("sent message");
+        assert_eq!(sent.subject, "Hooked subject");
+        assert_eq!(sent.to[0].address, "user@example.com");
+    }
+
+    #[tokio::test]
+    async fn send_mail_hook_error_aborts_before_the_transport_send() {
+        let mut app = mail_test_app();
+        let mailer = Arc::new(MemoryMailer::new());
+        app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn Mailer>);
+        app.hooks_mut()
+            .on_mailer_send
+            .bind(|_| Box::pin(async { Err(crate::hooks::hook_error("blocked by plugin")) }));
+
+        let error = app.send_mail(sample_mail()).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Hook(ref message) if message == "blocked by plugin"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(mailer.count(), 0, "the transport must not run");
+    }
+
+    #[tokio::test]
+    async fn send_mail_without_a_hook_keeps_the_plain_fast_path() {
+        let app = mail_test_app();
+        let mailer = Arc::new(MemoryMailer::new());
+        app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn Mailer>);
+
+        assert!(app.hooks().on_mailer_send.is_empty());
+        app.send_mail(sample_mail()).await.expect("send mail");
+        assert_eq!(mailer.count(), 1);
+        assert_eq!(
+            mailer.last().expect("sent message").subject,
+            "Original subject"
+        );
     }
 }

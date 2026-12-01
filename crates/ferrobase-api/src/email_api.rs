@@ -1154,6 +1154,7 @@ mod tests {
     use ferrobase_schema::EmailTemplate;
     use http_body_util::BodyExt;
     use serde_json::json;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use tower::ServiceExt;
@@ -1175,6 +1176,13 @@ mod tests {
     }
 
     async fn test_server_with_mailer() -> (TestServer, Arc<MemoryMailer>) {
+        test_server_with_mailer_hooks(|_| {}).await
+    }
+
+    async fn test_server_with_mailer_hooks<F>(setup: F) -> (TestServer, Arc<MemoryMailer>)
+    where
+        F: FnOnce(&mut App),
+    {
         let id = next_id();
         let dir = std::env::temp_dir().join(format!(
             "ferrobase-email-test-{}-{}-{id}",
@@ -1187,6 +1195,7 @@ mod tests {
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
+        setup(&mut app);
         let app = Arc::new(app);
         let mailer = Arc::new(MemoryMailer::new());
         app.set_mailer_override(Arc::clone(&mailer) as Arc<dyn Mailer>);
@@ -1647,6 +1656,51 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(verified(&app, "users", &user_id).await);
+    }
+
+    #[tokio::test]
+    async fn record_auth_mail_fires_on_mailer_send_and_still_sends() {
+        type Seen = Arc<Mutex<Vec<(Vec<String>, String)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+
+        let (TestServer { app, router }, mailer) = test_server_with_mailer_hooks(move |app| {
+            app.hooks_mut().on_mailer_send.bind(move |event| {
+                let seen = Arc::clone(&seen_hook);
+                let recipients = event
+                    .message
+                    .to
+                    .iter()
+                    .map(|address| address.address.clone())
+                    .collect::<Vec<_>>();
+                let subject = event.message.subject.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push((recipients, subject));
+                    Ok(())
+                })
+            });
+        })
+        .await;
+
+        seed_auth_record(&app, "users", "hooked@example.com", false, "1234567890").await;
+        let (status, body, _) = post(
+            &router,
+            "/api/collections/users/request-verification",
+            r#"{"email":"hooked@example.com"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+
+        // The auth flow still delivers through the transport, and the hook saw
+        // the same rendered message exactly once.
+        assert_eq!(mailer.count(), 1);
+        let sent = mailer.last().expect("verification email");
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, vec!["hooked@example.com".to_owned()]);
+        assert_eq!(events[0].1, "Verify your Acme email");
+        assert_eq!(events[0].1, sent.subject);
     }
 
     #[tokio::test]

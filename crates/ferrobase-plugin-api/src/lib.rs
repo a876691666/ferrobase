@@ -19,8 +19,10 @@ pub use ferrobase_filter::Expr;
 /// against version 1 and matching those variants must be updated.
 ///
 /// Version 3 adds the settings/backup/collection/record event kinds that the
-/// core now actually triggers. The variants are additive, but the contract
-/// version is bumped because a plugin may want to assert the new events exist.
+/// core now actually triggers, plus the mailer/file kinds (`MailerSend`,
+/// `FileDownload`, `FileToken`) wired through the same lifecycle slots. The
+/// variants are additive, but the contract version is bumped because a plugin
+/// may want to assert the new events exist.
 pub const ABI_VERSION: u32 = 3;
 
 /// The lifecycle points a plugin can observe.
@@ -69,6 +71,16 @@ pub enum HookKind {
     /// Fired around a record delete through the Rust `RecordService`
     /// (`on_record_delete*`).
     RecordDelete,
+    /// Fired before an outgoing mail message reaches the transport
+    /// (`on_mailer_send`, PocketBase's `OnMailerSend`).
+    MailerSend,
+    /// Fired after a file download authorized its record/file and before any
+    /// bytes are streamed (`on_file_download`, PocketBase's
+    /// `OnFileDownloadRequest`).
+    FileDownload,
+    /// Fired after a file token was signed and before the response
+    /// (`on_file_token`, PocketBase's `OnFileTokenRequest`).
+    FileToken,
 }
 
 #[cfg(test)]
@@ -99,10 +111,15 @@ mod tests {
         assert_eq!(format!("{:?}", HookKind::RecordCreate), "RecordCreate");
         assert_eq!(format!("{:?}", HookKind::RecordUpdate), "RecordUpdate");
         assert_eq!(format!("{:?}", HookKind::RecordDelete), "RecordDelete");
+        assert_eq!(format!("{:?}", HookKind::MailerSend), "MailerSend");
+        assert_eq!(format!("{:?}", HookKind::FileDownload), "FileDownload");
+        assert_eq!(format!("{:?}", HookKind::FileToken), "FileToken");
     }
 
     #[test]
     fn abi_version_covers_the_triggered_hook_set() {
+        // ABI v3 is the settings/backup/collection/record/mailer/file aligned
+        // set. The new variants are additive, so the version stays 3.
         assert_eq!(ABI_VERSION, 3);
     }
 
@@ -132,6 +149,9 @@ mod tests {
             HookKind::RecordCreate,
             HookKind::RecordUpdate,
             HookKind::RecordDelete,
+            HookKind::MailerSend,
+            HookKind::FileDownload,
+            HookKind::FileToken,
         ] {
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(serde_json::from_str::<HookKind>(&json).unwrap(), kind);

@@ -21,7 +21,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_auth::jwt;
-use ferrobase_core::App;
+use ferrobase_core::{App, Error as CoreError};
 use ferrobase_files::{S3Client, S3Config, S3PutOptions};
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::mailer::Message;
@@ -166,7 +166,7 @@ async fn send_test_email(app: &App, object: Map<String, Value>) -> Response {
     };
 
     match render_test_email(app, &collection, &email, &template) {
-        Ok(message) => match app.mailer().send(&message).await {
+        Ok(message) => match app.send_mail(message).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(error) => raw_error(TEST_EMAIL_ERROR, mail_error_text(error)),
         },
@@ -407,10 +407,11 @@ fn optional_string(object: &Map<String, Value>, key: &str) -> Result<String, Api
     required_string(object, key)
 }
 
-/// Extracts the raw transport error text PocketBase appends after "Raw error".
-fn mail_error_text(error: JobsError) -> String {
+/// Extracts the raw transport/hook error text PocketBase appends after "Raw error".
+fn mail_error_text(error: CoreError) -> String {
     match error {
-        JobsError::Mail(message) => message,
+        CoreError::Jobs(JobsError::Mail(message)) => message,
+        CoreError::Hook(message) => message,
         other => other.to_string(),
     }
 }
@@ -451,6 +452,7 @@ mod tests {
     use axum::http::{Request as HttpRequest, header};
     use ferrobase_jobs::mailer::MemoryMailer;
     use http_body_util::BodyExt;
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     struct TestApp {
@@ -460,6 +462,13 @@ mod tests {
     }
 
     async fn test_app(mailer: Arc<MemoryMailer>) -> TestApp {
+        test_app_with(mailer, |_| {}).await
+    }
+
+    async fn test_app_with<F>(mailer: Arc<MemoryMailer>, setup: F) -> TestApp
+    where
+        F: FnOnce(&mut App),
+    {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -507,6 +516,7 @@ mod tests {
         )
         .unwrap();
 
+        setup(&mut app);
         app.set_mailer_override(mailer);
         let app = Arc::new(app);
         TestApp {
@@ -1544,5 +1554,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    // ------------------------------------------------------------------
+    // OnMailerSend (mailer lifecycle hook)
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_email_fires_on_mailer_send_once_with_the_rendered_message() {
+        let mailer = Arc::new(MemoryMailer::new());
+        type Seen = Arc<Mutex<Vec<(Vec<String>, String)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+
+        let test = test_app_with(Arc::clone(&mailer), move |app| {
+            app.hooks_mut().on_mailer_send.bind(move |event| {
+                let seen = Arc::clone(&seen_hook);
+                let recipients = event
+                    .message
+                    .to
+                    .iter()
+                    .map(|address| address.address.clone())
+                    .collect::<Vec<_>>();
+                let subject = event.message.subject.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push((recipients, subject));
+                    Ok(())
+                })
+            });
+        })
+        .await;
+
+        let (status, body) = post_test_email(&test).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(mailer.count(), 1);
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1, "the hook fires exactly once per send");
+        assert_eq!(events[0].0, vec!["user@example.com".to_owned()]);
+        assert_eq!(
+            events[0].1,
+            mailer.last().expect("sent message").subject,
+            "the hook sees the final rendered subject"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_email_hook_error_maps_to_pb_raw_error_and_skips_the_transport() {
+        let mailer = Arc::new(MemoryMailer::new());
+        let test = test_app_with(Arc::clone(&mailer), |app| {
+            app.hooks_mut().on_mailer_send.bind(|_| {
+                Box::pin(async { Err(ferrobase_core::hooks::hook_error("blocked by test hook")) })
+            });
+        })
+        .await;
+
+        let (status, body) = post_test_email(&test).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "Failed to send the test email. Raw error: \nblocked by test hook."
+        );
+        assert_eq!(body["data"], json!({}));
+        assert_eq!(mailer.count(), 0, "the transport must not run");
     }
 }

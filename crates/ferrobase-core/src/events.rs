@@ -10,6 +10,7 @@
 //! hook chain runs.
 
 use chrono::{DateTime, Utc};
+use ferrobase_jobs::mailer::Message;
 use ferrobase_record::{Actor, Record, RequestContext};
 use ferrobase_schema::Collection;
 
@@ -228,6 +229,164 @@ impl RecordErrorEvent {
     }
 }
 
+/// Event fired right before an outgoing mail message is handed to the
+/// configured transport.
+///
+/// Mirrors PocketBase's `OnMailerSend` (`core/base.go:NewMailClient`): the
+/// handler sees the fully rendered message and may replace it. The value left
+/// in [`MailerEvent::message`] is the one the transport sends. Returning an
+/// error aborts the send, and the error is returned to the caller (an auth
+/// mail then follows its normal failure path; the settings test endpoint maps
+/// it to PocketBase's `Failed to send the test email. Raw error: ...`
+/// envelope).
+#[derive(Debug, Clone)]
+pub struct MailerEvent {
+    /// Message about to be sent. Handlers may replace it.
+    pub message: Message,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl MailerEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(message: Message) -> Self {
+        Self {
+            message,
+            at: Utc::now(),
+        }
+    }
+}
+
+/// Reference to a stored record file.
+///
+/// The fields are the values PocketBase exposes through
+/// `FileDownloadRequestEvent.Record`/`FileField`: the collection and record the
+/// request addressed (for a view collection that is the view record, not the
+/// underlying base record) and the file field/filename being served. A file
+/// token event has no file field or filename, so those stay empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileRef {
+    /// Collection id the request addressed.
+    pub collection_id: String,
+    /// Collection name the request addressed.
+    pub collection_name: String,
+    /// Record id the request addressed.
+    pub record_id: String,
+    /// File field name (`""` for a file token event).
+    pub field: String,
+    /// Requested filename (`""` for a file token event).
+    pub filename: String,
+    /// Name of the representation actually served (`<thumb>_<filename>` when a
+    /// thumbnail was selected, the requested filename otherwise or `""` for a
+    /// file token event). PocketBase's `FileDownloadRequestEvent.ServedName`.
+    pub served_name: String,
+}
+
+impl FileRef {
+    /// Creates a reference for a record, without a file field/filename.
+    #[must_use]
+    pub fn for_record(
+        collection_id: impl Into<String>,
+        collection_name: impl Into<String>,
+        record_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            collection_id: collection_id.into(),
+            collection_name: collection_name.into(),
+            record_id: record_id.into(),
+            field: String::new(),
+            filename: String::new(),
+            served_name: String::new(),
+        }
+    }
+
+    /// Adds the file field and requested filename.
+    #[must_use]
+    pub fn with_file(mut self, field: impl Into<String>, filename: impl Into<String>) -> Self {
+        self.field = field.into();
+        self.filename = filename.into();
+        self
+    }
+
+    /// Sets the name of the representation actually served.
+    #[must_use]
+    pub fn with_served_name(mut self, served_name: impl Into<String>) -> Self {
+        self.served_name = served_name.into();
+        self
+    }
+}
+
+/// Event fired around a file download or file-token request.
+///
+/// PocketBase uses two dedicated events (`OnFileDownloadRequest` and
+/// `OnFileTokenRequest`) that share the originating record; Ferrobase keeps one
+/// plain-data payload and distinguishes the operation through the slot that
+/// fired (`on_file_download` vs `on_file_token`) and the optional `token`
+/// value:
+///
+/// * download: fired after the collection/record/field and protected-file
+///   authorization checks, after thumbnail resolution, and before any bytes are
+///   read or streamed. [`FileEvent::token`] carries the `?token=` query value
+///   when present.
+/// * token: fired after the short-lived JWT was signed and before the
+///   `{"token": ...}` response. [`FileEvent::token`] is the signed value and a
+///   handler may replace it (PocketBase's `event.Token`).
+///
+/// A handler error aborts the operation before streaming/responding.
+#[derive(Debug, Clone)]
+pub struct FileEvent {
+    /// Collection/record/file the request addressed.
+    pub file: FileRef,
+    /// Hydrated addressed record, when it could be built.
+    pub record: Option<Record>,
+    /// Addressed collection snapshot.
+    pub collection: Option<Collection>,
+    /// Signed token for a token request, or the `?token=` query value for a
+    /// protected download.
+    pub token: Option<String>,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl FileEvent {
+    /// Builds a download event, taking the timestamp now.
+    #[must_use]
+    pub fn download(file: FileRef, collection: Collection, record: Option<Record>) -> Self {
+        Self {
+            file,
+            record,
+            collection: Some(collection),
+            token: None,
+            at: Utc::now(),
+        }
+    }
+
+    /// Builds a file-token event, taking the timestamp now.
+    #[must_use]
+    pub fn token(
+        file: FileRef,
+        collection: Collection,
+        record: Option<Record>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            file,
+            record,
+            collection: Some(collection),
+            token: Some(token.into()),
+            at: Utc::now(),
+        }
+    }
+
+    /// Adds the `?token=` query value (used by protected downloads).
+    #[must_use]
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -279,5 +438,43 @@ mod tests {
         assert_eq!(event.old.meta.app_name, old.meta.app_name);
         assert_eq!(event.new.meta.app_name, "Changed");
         assert_eq!(event.source, SettingsReloadSource::Save);
+    }
+
+    #[test]
+    fn mailer_event_owns_a_plain_message_clone() {
+        let message = Message::new()
+            .with_from("support@example.com")
+            .with_to("user@example.com")
+            .with_subject("Hello");
+        let event = MailerEvent::new(message.clone());
+
+        assert_eq!(event.message.to[0].address, "user@example.com");
+        assert_eq!(event.message.subject, "Hello");
+
+        // The event payload is independent from the original value.
+        let changed = message.with_subject("Changed");
+        assert_eq!(changed.subject, "Changed");
+        assert_eq!(event.message.subject, "Hello");
+    }
+
+    #[test]
+    fn file_event_carries_the_addressed_file_and_token() {
+        let mut collection = Collection::new_base("posts");
+        collection.add_field(Field::file("doc", 0));
+        let file = FileRef::for_record(&collection.id, &collection.name, "post1")
+            .with_file("doc", "notes.txt")
+            .with_served_name("100x100_notes.txt");
+        let event = FileEvent::download(file.clone(), collection.clone(), None)
+            .with_token(Some("download-token".to_owned()));
+
+        assert_eq!(event.file, file);
+        assert_eq!(event.file.field, "doc");
+        assert_eq!(event.file.filename, "notes.txt");
+        assert_eq!(event.file.served_name, "100x100_notes.txt");
+        assert_eq!(event.collection.expect("collection").name, "posts");
+        assert_eq!(event.token.as_deref(), Some("download-token"));
+
+        let token_event = FileEvent::token(file, collection, None, "signed-token".to_owned());
+        assert_eq!(token_event.token.as_deref(), Some("signed-token"));
     }
 }

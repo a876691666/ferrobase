@@ -9,17 +9,18 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use ferrobase_core::App;
+use ferrobase_core::{App, FileEvent, FileRef};
 use ferrobase_files::mime;
 use ferrobase_files::{ThumbSize, is_servable_thumb_size};
-use ferrobase_schema::{FieldType, quote_identifier};
+use ferrobase_record::Record;
+use ferrobase_schema::{Collection, FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
 use crate::auth::{AuthContext, AuthRecord, load_token_key};
 use crate::error::ApiError;
 use crate::records::{
-    REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, record_satisfies_rule,
+    REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, query_one_by_id, record_satisfies_rule,
 };
 
 /// Environment override for [`DEFAULT_THUMB_WORKER_FALLBACK`]:
@@ -235,9 +236,50 @@ pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Resp
     );
 
     match signer {
-        Ok(token) => Json(json!({ "token": token })).into_response(),
+        Ok(token) => {
+            // PocketBase fires `OnFileTokenRequest` after `NewFileToken()`
+            // succeeds, so the event carries the signed value and a handler may
+            // replace it before the JSON response. Skip the record load and the
+            // owned payload when no handler is bound (the no-hook fast path).
+            let mut token = token;
+            if !app.hooks().on_file_token.is_empty() {
+                let record = load_event_record(&app, &collection, &auth.record.id).await;
+                let mut event = FileEvent::token(
+                    FileRef::for_record(&collection.id, &collection.name, &auth.record.id),
+                    collection.as_ref().clone(),
+                    record,
+                    token.clone(),
+                );
+                if let Err(error) = app.trigger_file_token(&mut event).await {
+                    // PocketBase's generic error handler renders an unwrapped
+                    // hook error as the standard 500 envelope.
+                    tracing::warn!(%error, record_id = %auth.record.id, "file token hook failed");
+                    return ApiError::internal(
+                        "Something went wrong while processing your request.",
+                    )
+                    .into_response();
+                }
+                token = event.token.unwrap_or(token);
+            }
+            Json(json!({ "token": token })).into_response()
+        }
         Err(_) => ApiError::internal("Failed to create file token.").into_response(),
     }
+}
+
+/// Loads the addressable record for a [`FileEvent`].
+///
+/// The file-token handler only has the auth record id; load the full record so
+/// the event exposes the same value PocketBase sets in `event.Record`. A load
+/// failure only leaves `event.record` empty (the token itself stays valid), so
+/// it never changes the endpoint's behavior.
+async fn load_event_record(app: &App, collection: &Collection, record_id: &str) -> Option<Record> {
+    let data = app
+        .db()
+        .with_conn_retry(|conn| query_one_by_id(conn, collection, record_id))
+        .await
+        .ok()??;
+    Record::from_data(Arc::new(collection.clone()), data).ok()
 }
 
 /// `GET /api/files/{collection}/{record}/{filename}`
@@ -326,12 +368,14 @@ pub(crate) async fn serve(
         .as_file()
         .map(|options| options.protected)
         .unwrap_or(false);
+    let mut download_token = None;
     if protected {
         // Mirrors Go's `file.Download`: protected files ignore the request
         // bearer token entirely and authorize only through the short-lived
         // `?token=` file JWT, whose *own* record becomes `@request.auth` when
         // the record's `viewRule` is evaluated.
         let token = query_value(&request, "token");
+        download_token = token.clone();
         let auth = match token.as_deref() {
             Some(token) => file_token_auth(&app, token).await,
             None => None,
@@ -424,6 +468,45 @@ pub(crate) async fn serve(
             {
                 thumb_file = Some(info);
             }
+        }
+    }
+
+    // PocketBase's `OnFileDownloadRequest` stage: everything about the request
+    // is resolved (record, file field, protected-file auth, thumbnail fallback)
+    // but no bytes have been read yet. A handler error aborts before the body is
+    // opened and is mapped by the router to the generic 500 envelope.
+    //
+    // The served name reflects the representation selected above: the lazily
+    // generated thumbnail when one exists, otherwise the requested filename.
+    //
+    // Skip the event construction entirely when no handler is bound, so the
+    // normal download path keeps its exact pre-hook cost (the `AsyncHook`
+    // trigger would be a no-op, but building the owned payload is not).
+    if !app.hooks().on_file_download.is_empty() {
+        let served_name = thumb_file
+            .as_ref()
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| filename.clone());
+        let event_record = Record::from_data(Arc::clone(&collection), record.clone()).ok();
+        let mut event = FileEvent::download(
+            FileRef::for_record(&collection.id, &collection.name, &record_id)
+                .with_file(&field.name, &filename)
+                .with_served_name(served_name.clone()),
+            collection.as_ref().clone(),
+            event_record,
+        )
+        .with_token(download_token);
+        if let Err(error) = app.trigger_file_download(&mut event).await {
+            tracing::warn!(
+                %error,
+                collection = %collection.name,
+                record_id = %record_id,
+                filename = %filename,
+                served_name = %served_name,
+                "file download hook failed"
+            );
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
         }
     }
 
@@ -1813,6 +1896,7 @@ async fn protected_file_authorized(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -1857,10 +1941,18 @@ mod tests {
     }
 
     async fn test_server(label: &str) -> TestServer {
+        test_server_with(label, |_| {}).await
+    }
+
+    async fn test_server_with<F>(label: &str, setup: F) -> TestServer
+    where
+        F: FnOnce(&mut App),
+    {
         let data_dir = temp_dir(label);
         let config = ferrobase_core::Config::new(&data_dir, "127.0.0.1:0".parse().unwrap(), true);
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
+        setup(&mut app);
         let app = Arc::new(app);
         let router = crate::router::router(Arc::clone(&app));
         TestServer {
@@ -2175,6 +2267,228 @@ mod tests {
         assert_eq!(header(&response, header::CONTENT_RANGE), None);
         assert!(header(&response, HeaderName::from_static("x-frame-options")).is_none());
         assert_eq!(read_body(response).await, TEXT_BODY);
+    }
+
+    // ------------------------------------------------------------------
+    // on_file_download / on_file_token hook wiring
+    // ------------------------------------------------------------------
+
+    type SeenFileEvents = Arc<Mutex<Vec<(FileRef, Option<String>, Option<String>)>>>;
+
+    fn record_file_event(event: &FileEvent, seen: &SeenFileEvents) {
+        seen.lock().unwrap().push((
+            event.file.clone(),
+            event.record.as_ref().map(|record| record.id().to_owned()),
+            event.token.clone(),
+        ));
+    }
+
+    async fn token_auth_fixture(
+        server: &TestServer,
+        name: &str,
+    ) -> (Arc<Collection>, String, String) {
+        let collection = create_collection(&server.app, name, true, false, &[]).await;
+        let record_id = "rec_token_hook01";
+        let token_key = "tokey_token_hook_000000000000000000000000001";
+        seed_record(&server.app, &collection, record_id, "", Some(token_key)).await;
+
+        let auth_options = collection.options.as_auth().expect("auth options");
+        let auth_token = ferrobase_auth::jwt::sign_record_token(
+            ferrobase_auth::jwt::auth_claims(record_id, &collection.id),
+            token_key,
+            &auth_options.auth_token.secret,
+            Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .unwrap();
+        (collection, record_id.to_owned(), auth_token)
+    }
+
+    #[tokio::test]
+    async fn download_hook_fires_once_with_the_resolved_file() {
+        let seen: SeenFileEvents = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let server = test_server_with("download-hook", move |app| {
+            app.hooks_mut().on_file_download.bind(move |event| {
+                record_file_event(event, &seen_hook);
+                Box::pin(async { Ok(()) })
+            });
+        })
+        .await;
+
+        let (collection, filename) = text_fixture(&server, "docs_hook_download").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        let response = send_get(&server, &uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_body(response).await, TEXT_BODY);
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1, "one trigger per served request");
+        let (file, record_id, token) = &events[0];
+        assert_eq!(file.collection_id, collection.id);
+        assert_eq!(file.collection_name, collection.name);
+        assert_eq!(file.record_id, TEXT_RECORD);
+        assert_eq!(file.field, "doc");
+        assert_eq!(file.filename, filename);
+        assert_eq!(file.served_name, filename);
+        assert_eq!(record_id.as_deref(), Some(TEXT_RECORD));
+        assert_eq!(token, &None);
+    }
+
+    #[tokio::test]
+    async fn download_hook_preserves_head_and_range_shapes() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let server = test_server_with("download-hook-shapes", move |app| {
+            app.hooks_mut().on_file_download.bind(move |_| {
+                let calls = Arc::clone(&calls_hook);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+            });
+        })
+        .await;
+
+        let (collection, filename) = text_fixture(&server, "docs_hook_shapes").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        // HEAD still carries the metadata and no body.
+        let head = send(&server, Method::HEAD, &uri, &[]).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            header(&head, header::CONTENT_LENGTH),
+            Some(TEXT_BODY.len().to_string().as_str())
+        );
+        assert!(read_body(head).await.is_empty());
+
+        // A byte range still answers Go's 206 shape.
+        let ranged = send(&server, Method::GET, &uri, &[("range", "bytes=0-4")]).await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header(&ranged, header::CONTENT_RANGE),
+            Some(format!("bytes 0-4/{}", TEXT_BODY.len()).as_str())
+        );
+        assert_eq!(read_body(ranged).await, b"hello");
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn download_hook_error_maps_to_the_pb_500_envelope() {
+        let server = test_server_with("download-hook-abort", |app| {
+            app.hooks_mut().on_file_download.bind(|_| {
+                Box::pin(async { Err(ferrobase_core::hooks::hook_error("download blocked")) })
+            });
+        })
+        .await;
+
+        let (collection, filename) = text_fixture(&server, "docs_hook_abort").await;
+        let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
+
+        let response = send_get(&server, &uri).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "status": 500,
+                "message": "Something went wrong while processing your request.",
+                "data": {}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn token_hook_fires_once_with_the_record_and_signed_token() {
+        let seen: SeenFileEvents = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let server = test_server_with("token-hook", move |app| {
+            app.hooks_mut().on_file_token.bind(move |event| {
+                record_file_event(event, &seen_hook);
+                Box::pin(async { Ok(()) })
+            });
+        })
+        .await;
+
+        let (collection, record_id, auth_token) =
+            token_auth_fixture(&server, "docs_hook_token").await;
+        let authorization = format!("Bearer {auth_token}");
+        let response = send(
+            &server,
+            Method::POST,
+            "/api/files/token",
+            &[("authorization", authorization.as_str())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let minted = body["token"].as_str().expect("token string").to_owned();
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1, "one trigger per token request");
+        let (file, seen_record, seen_token) = &events[0];
+        assert_eq!(file.collection_id, collection.id);
+        assert_eq!(file.collection_name, collection.name);
+        assert_eq!(file.record_id, record_id);
+        assert!(file.field.is_empty());
+        assert!(file.filename.is_empty());
+        assert_eq!(seen_record.as_deref(), Some(record_id.as_str()));
+        assert_eq!(seen_token.as_deref(), Some(minted.as_str()));
+    }
+
+    #[tokio::test]
+    async fn token_hook_can_replace_the_response_token() {
+        let server = test_server_with("token-hook-overwrite", |app| {
+            app.hooks_mut().on_file_token.bind(|event| {
+                event.token = Some("hooked-token".to_owned());
+                Box::pin(async { Ok(()) })
+            });
+        })
+        .await;
+
+        let (_collection, _record_id, auth_token) =
+            token_auth_fixture(&server, "docs_hook_token_replace").await;
+        let authorization = format!("Bearer {auth_token}");
+        let response = send(
+            &server,
+            Method::POST,
+            "/api/files/token",
+            &[("authorization", authorization.as_str())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["token"], "hooked-token");
+    }
+
+    #[tokio::test]
+    async fn token_hook_error_maps_to_the_pb_500_envelope() {
+        let server = test_server_with("token-hook-abort", |app| {
+            app.hooks_mut().on_file_token.bind(|_| {
+                Box::pin(async { Err(ferrobase_core::hooks::hook_error("token blocked")) })
+            });
+        })
+        .await;
+
+        let (_collection, _record_id, auth_token) =
+            token_auth_fixture(&server, "docs_hook_token_abort").await;
+        let authorization = format!("Bearer {auth_token}");
+        let response = send(
+            &server,
+            Method::POST,
+            "/api/files/token",
+            &[("authorization", authorization.as_str())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "status": 500,
+                "message": "Something went wrong while processing your request.",
+                "data": {}
+            })
+        );
     }
 
     #[tokio::test]

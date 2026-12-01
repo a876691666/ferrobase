@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ferrobase_auth::jwt::{self, Claims, TokenType};
-use ferrobase_core::App;
+use ferrobase_core::{App, Error as CoreError};
 use ferrobase_jobs::JobsError;
 use ferrobase_jobs::mailer::Message;
 use ferrobase_schema::{AuthOptions, Collection};
@@ -162,7 +162,7 @@ async fn send_message(
         .with_subject(subject)
         .with_html(mail_templates::layout(&body));
 
-    app.mailer().send(&message).await.map_err(mail_error_text)
+    app.send_mail(message).await.map_err(mail_error_text)
 }
 
 fn auth_options(collection: &Collection) -> Result<&AuthOptions, String> {
@@ -224,10 +224,11 @@ fn required_field(record: &Map<String, Value>, key: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing {key} record value"))
 }
 
-/// Extracts the raw transport error text (mirrors `settings_test`).
-fn mail_error_text(error: JobsError) -> String {
+/// Extracts the raw transport/hook error text (mirrors `settings_test`).
+fn mail_error_text(error: CoreError) -> String {
     match error {
-        JobsError::Mail(message) => message,
+        CoreError::Jobs(JobsError::Mail(message)) => message,
+        CoreError::Hook(message) => message,
         other => other.to_string(),
     }
 }
