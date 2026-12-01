@@ -4,7 +4,7 @@
 **HEAD at this pass:** `feat/docs15` (from `master` `0df86e2`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are 4/4 PASS at `2221f4d` (P0.2) and a
-rebuild after `0df86e2` is pending, the
+all four are 4/4 PASS at `0df86e2`, the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -98,11 +98,9 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **4/4 PASS at `2221f4d`** — four targets packaged, checksummed and
-verified after the API-level `RoutePlugin` (`r5h`). That set predates
-`0df86e2`; a rebuild after the CSS-context/URL-scheme commit is **pending**, and
-no newer build is claimed. GitHub release upload remains the
-only manual sub-item
+**Status:** **4/4 PASS at `0df86e2`** — four targets packaged, checksummed and
+verified after CSS-context/URL-scheme escaping (`r5i`). GitHub release upload
+remains the only manual sub-item
 
 **Owner:** release
 
@@ -113,30 +111,30 @@ only manual sub-item
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current `r5h` set built at `2221f4d`):
+      (current `r5i` set built at `0df86e2`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,247,183 | `0835fde052e81d081d4510e4f0457180fb282274bc43d5bb31c7c86dff5c5848` |
-| `aarch64-unknown-linux-gnu` | 10,761,870 | `224d3fd3856786fc1dd454880ffec052ee6bcdd212d66895f35dc8b0b54c7d69` |
-| `aarch64-apple-darwin` | 10,035,852 | `f3448bd0b8ad31b315097f77077224380c7638da7dffce2d13b7c4cab69b1545` |
-| `x86_64-apple-darwin` | 10,716,072 | `d39b824891c16e582c325a7cd4839d6116898b5cf634d9cf2e1b1b4ef736b909` |
+| `x86_64-unknown-linux-gnu` | 11,247,646 | `93b4d90216f8a1a4b322de15da244ace19addd8246bbf0c3b3ddc4619b4d3f56` |
+| `aarch64-unknown-linux-gnu` | 10,761,722 | `2b47978926a67b2a44a4fcb0ee1bbca39954b095ac1a619a2fbb218a221c7b26` |
+| `aarch64-apple-darwin` | 10,036,418 | `2509d2098c3e97fb2da3788aa9d29bf137c076158de3703e0930ca0289ba5eb7` |
+| `x86_64-apple-darwin` | 10,717,063 | `1b885ed8d2b07b89b414a85980de18d97f7083bb2872bb5b46434ecac06437d4` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
 - [x] Historical four-target clean-dir smoke passed (see
-      [release-archives.md](release-archives.md)). For the current `r5h` set,
+      [release-archives.md](release-archives.md)). For the current `r5i` set,
       clean-dir smoke is **2/4**: `aarch64-apple-darwin` natively and
       `x86_64-unknown-linux-gnu` in a `linux/amd64` container were extracted
       into an empty data/migrations directory and served, with `/api/health` and
       `/_/` both returning `200`; the other two targets pass extracted
       `--version`.
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The `r5h` set in `/tmp/fb-release-r5h` was built at `2221f4d`. Archives live outside the repository
+      The `r5i` set in `/tmp/fb-release-r5i` was built at `0df86e2`. Archives live outside the repository
       and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met for `2221f4d`.
+smoke test — met for `0df86e2`.
 Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations

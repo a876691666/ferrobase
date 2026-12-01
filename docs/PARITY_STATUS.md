@@ -141,7 +141,7 @@ with the oracle at **537/537 exact**.
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): reported at `0df86e2`; also reported at `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5h` | 4/4 targets PASS at `2221f4d` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`); a rebuild after `0df86e2` is pending and no newer build is claimed — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5i` | 4/4 targets PASS at `0df86e2` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`) — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: 40 HTML pages, build + link/anchor check PASS |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `0df86e2` |

@@ -1,9 +1,9 @@
 # Release archives (P0.2)
 
-> **2026-12-02 update:** the four-target set is **4/4 PASS at `2221f4d`** in
-> `/tmp/fb-release-r5h` (checksum, exact members, payload, extracted
-> `--version`). A rebuild after `0df86e2` (the CSS-context/URL-scheme commit) is
-> **pending**; no newer build is claimed. The matrix below documents
+> **2026-12-02 update:** the four-target set is **4/4 PASS at `0df86e2`** in
+> `/tmp/fb-release-r5i` (checksum, exact members, payload, extracted
+> `--version`), built after CSS-context/URL-scheme escaping. The matrix below
+> documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.
 
@@ -45,16 +45,16 @@ Version **0.1.0** for every archive. `--version` was executed from the
 Independent checks (`shasum -a 256` vs the shipped `.sha256`) match for all four
 archives.
 
-### Current `r5h` smoke (`2221f4d`)
+### Current `r5i` smoke (`0df86e2`)
 
 The current post-HTML-context set was also exercised beyond `--version`:
 
 | Target | Clean data/migrations dir | `/api/health` | `/_/` |
 | --- | --- | --- | --- |
-| `aarch64-apple-darwin` | native macOS process, `serve --http 127.0.0.1:18108 --dir .../data --migrationsDir .../migrations` | `200` healthy envelope | `200` |
+| `aarch64-apple-darwin` | native macOS process, `serve --http 127.0.0.1:18112 --dir .../data --migrationsDir .../migrations` | `200` healthy envelope | `200` |
 | `x86_64-unknown-linux-gnu` | `debian:bookworm-slim` `--platform linux/amd64`, archive mounted read-only and extracted in `/run/fb` | `200` healthy envelope | `200` |
 
-The `aarch64-unknown-linux-gnu` and `x86_64-apple-darwin` `r5h` archives pass
+The `aarch64-unknown-linux-gnu` and `x86_64-apple-darwin` `r5i` archives pass
 extracted `--version`; they were not re-run under loopback smoke in this pass.
 
 ### Smoke test evidence

@@ -24,11 +24,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Evidence:** workspace **2,057 passed / 0 failed / 9 ignored** at `0df86e2`;
   curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
   `2221f4d`'s 2,056 is the one above.
-- **P0.2 archives:** the `r5h` four-target set is **4/4 PASS at `2221f4d`**
-  (built before this commit); current-set clean-dir smoke is **2/4**
-  (`aarch64-apple-darwin` native and `x86_64-unknown-linux-gnu` in a
-  `linux/amd64` container, both `/api/health` and `/_/` `200`). A rebuild after
-  `0df86e2` is **pending**; no newer build is claimed.
+- **P0.2 archives:** the `r5i` four-target set is **4/4 PASS at `0df86e2`**;
+  current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
+  `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
+  and `/_/` `200`).
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0004,
   `release-archives` and the website `rust-templates`, `rust-sending-emails` and
