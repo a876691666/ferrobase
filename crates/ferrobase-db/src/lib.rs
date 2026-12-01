@@ -1215,6 +1215,64 @@ impl Database {
         }
     }
 
+    /// Runs a multi-statement unit of work inside a transaction, retrying
+    /// busy/locked failures as a whole.
+    ///
+    /// This is the multi-statement counterpart of
+    /// [`Database::with_write_retry`]: the closure may issue several statements
+    /// (a row write plus hook rows, a row plus a follow-up read, a table sync
+    /// plus a metadata upsert, ...) and is executed inside `BEGIN`/`COMMIT`.
+    /// When SQLite reports `SQLITE_BUSY`/`SQLITE_LOCKED`, the transaction is
+    /// rolled back before the backoff sleep and the whole closure runs again,
+    /// so an attempt can never apply a partial unit of work.
+    ///
+    /// Inside a [`TransactionScope`] the closure runs exactly once on the
+    /// scope's connection: the surrounding transaction owns rollback and
+    /// retry (matching PocketBase, where the batch transaction is retried by
+    /// its caller).
+    ///
+    /// The writer lock is released before each backoff sleep.
+    pub async fn with_write_transaction<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        if self.in_transaction_scope() {
+            return self.with_write(|conn| f(conn)).await;
+        }
+
+        let mut attempt = 0;
+        loop {
+            let result = {
+                // Gate first, then the writer mutex, matching `transaction` and
+                // the transaction-scope path so the three cannot deadlock.
+                let _gate = self.transaction_gate.lock().await;
+                let mut guard = self.write.lock().await;
+                let conn = guard.as_mut().ok_or(Error::Closed)?;
+                let tx = conn.transaction()?;
+                match f(&tx) {
+                    Ok(value) => tx.commit().map(|()| value).map_err(Error::Sqlite),
+                    Err(error) => {
+                        // `tx` drops here and rolls back before the retry, so
+                        // the next attempt starts from a clean database.
+                        drop(tx);
+                        Err(Error::Sqlite(error))
+                    }
+                }
+            };
+
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let Some(delay) = next_lock_retry(attempt, &error) else {
+                        return Err(error);
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
     /// Reports whether the current task already runs inside a
     /// [`TransactionScope`].
     ///

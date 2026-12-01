@@ -289,7 +289,9 @@ impl App {
         // fixed 10 s (T10 profile), not the query timeout.
         let db = Database::open_with_options(
             db_path,
-            DatabaseOptions::default().with_query_timeout(self.config.query_timeout),
+            DatabaseOptions::default()
+                .with_busy_timeout(self.config.db_busy_timeout)
+                .with_query_timeout(self.config.query_timeout),
         )
         .await?;
         db.ping().await?;
@@ -299,7 +301,7 @@ impl App {
         // builder; the auxiliary pool is capped at 20 readers (T10).
         let aux_db = Database::open_with_options(
             self.config.data_dir.join("auxiliary.db"),
-            DatabaseOptions::auxiliary(),
+            DatabaseOptions::auxiliary().with_busy_timeout(self.config.db_busy_timeout),
         )
         .await?;
         aux_db.ping().await?;

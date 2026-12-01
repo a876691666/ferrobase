@@ -195,7 +195,7 @@ async fn list(app: &App, query: &str) -> Response {
         };
         let ids = match app
             .db()
-            .with_conn(move |conn| {
+            .with_conn_retry(move |conn| {
                 let mut statement = conn.prepare(&sql.sql)?;
                 let rows = statement.query_map(params_from_iter(sqlite_params(&sql)), |row| {
                     row.get::<_, String>(0)
@@ -831,7 +831,7 @@ async fn collection_row_missing(app: &App, id: &str) -> Result<bool, ferrobase_d
         .from_table("_collections")
         .where_(NewExp::new("id = {:id}", params([("id", json!(id))])));
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let sql = sqlite_sql(&query)?;
             conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |_| Ok(()))
                 .optional()
@@ -1167,7 +1167,7 @@ async fn internal_table_name_error(
         .limit(1);
     let exists = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let sql = sqlite_sql(&query)?;
             conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |_| Ok(()))
                 .optional()
@@ -1334,7 +1334,7 @@ async fn existing_index_name_errors(
             .limit(1);
         let used = app
             .db()
-            .with_conn(move |conn| {
+            .with_conn_retry(move |conn| {
                 let sql = sqlite_sql(&query)?;
                 conn.query_row(&sql.sql, params_from_iter(sqlite_params(&sql)), |row| {
                     row.get::<_, String>(0)
@@ -1902,7 +1902,7 @@ async fn plan_import(
         .where_(is_in("type", vec![json!("table"), json!("view")]));
     let internal_tables: Vec<String> = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let sql = sqlite_sql(&query)?;
             let mut statement = conn.prepare(&sql.sql)?;
             let rows = statement.query_map(params_from_iter(sqlite_params(&sql)), |row| {

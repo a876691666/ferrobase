@@ -281,7 +281,14 @@ pub(crate) async fn serve(
     let collection_for_query = Arc::new(collection.clone());
     let record = app
         .db()
-        .with_conn(move |conn| query_one(conn, &sql, &[SqlValue::Text(id)], &collection_for_query))
+        .with_conn_retry(move |conn| {
+            query_one(
+                conn,
+                &sql,
+                &[SqlValue::Text(id.clone())],
+                &collection_for_query,
+            )
+        })
         .await;
 
     let record = match record {

@@ -151,13 +151,23 @@ Bootstrap tests assert the fixed 10-second `busy_timeout` and the independent
    open short-lived auxiliary connections for one-shot maintenance/VACUUM and
    file upload. These are control-plane operations, not request reads; they are
    documented as exceptions rather than pooled.
-4. **Request-path retry:** record list/view/auth-column/existence/rule reads
-   now use `Database::with_conn_retry` (12-attempt PocketBase schedule). Writes
-   still use `with_write`/transactions because a record write spans multiple
-   statements; retrying a single statement would be incorrect. A multi-statement
-   `transaction` retry wrapper already exists for future adoption.
-5. **Live contention test:** retry policy is covered by unit tests; the API
-   suite exercises the retry call sites without inducing a real 10 s lock.
+4. **Request-path retry:** record list/view/auth-column/existence/rule reads,
+   plus collection/auth/files/OTP/MFA/OAuth2/email/settings reads, use
+   `Database::with_conn_retry` (12-attempt PocketBase schedule). Writes use
+   `Database::with_write_retry` for single statements and
+   `Database::with_write_transaction` for multi-statement units (record
+   create/update, collection save/delete, password/OTP clean-up pairs); the
+   standalone record DELETE retries its `BEGIN IMMEDIATE` scope as a whole.
+   Batch items still execute once inside the batch scope (the scope owner
+   retries); bootstrap/cron control-plane writes and the `view_fields` schema
+   probe stay on `with_write`.
+5. **Live contention test:** retry policy is covered by unit tests, and
+   `crates/ferrobase-api/tests/write_retry_contention.rs` now drives the real
+   router against an external `BEGIN IMMEDIATE` writer (20 ms app
+   `busy_timeout`): transient lock → HTTP record create succeeds with exactly
+   one row; persistent lock → PocketBase's 400 failure envelope with no row;
+   auth lookup/`_authOrigins` stay live. The `Config::with_db_busy_timeout`
+   knob exists so tests can force the application-level retry loop.
 
 These are recorded here rather than silently claimed as full parity.
 

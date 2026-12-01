@@ -2495,12 +2495,12 @@ async fn find_external_auth(
     let provider = provider.to_owned();
     let provider_id = provider_id.to_owned();
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             conn.query_row(
                 "SELECT recordRef FROM _externalAuths
                  WHERE collectionRef = ?1 AND provider = ?2 AND providerId = ?3
                  LIMIT 1",
-                [collection_id, provider, provider_id],
+                rusqlite::params![collection_id, provider, provider_id],
                 |row| row.get::<_, String>(0),
             )
             .map(Some)
@@ -2526,13 +2526,15 @@ async fn find_auth_record_by_email(
     let sql = format!("SELECT id FROM {table} WHERE email = ?1 LIMIT 1");
     let email = email.to_owned();
     app.db()
-        .with_conn(move |conn| {
-            conn.query_row(&sql, [email], |row| row.get::<_, String>(0))
-                .map(Some)
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(other),
-                })
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![email], |row| {
+                row.get::<_, String>(0)
+            })
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
         })
         .await
         .map_err(|error| {
@@ -2797,7 +2799,11 @@ async fn can_assign_username(
     let sql = format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1");
     let username = username.to_owned();
     app.db()
-        .with_conn(move |conn| conn.query_row(&sql, [username], |row| row.get::<_, i64>(0)))
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![username], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
         .await
         .map(|count| count == 0)
         .unwrap_or(false)
@@ -2817,8 +2823,8 @@ async fn record_auth_state(
     let sql = format!("SELECT email, verified FROM {table} WHERE id = ?1");
     let record_id = record_id.to_owned();
     app.db()
-        .with_conn(move |conn| {
-            conn.query_row(&sql, [record_id], |row| {
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![record_id], |row| {
                 Ok(RecordAuthState {
                     email: row.get::<_, String>(0)?,
                     verified: row.get::<_, i64>(1)? != 0,
@@ -2891,10 +2897,10 @@ async fn delete_external_auths(
     let collection_id = collection.id.clone();
     let record_id = record_id.to_owned();
     app.db()
-        .with_write(move |conn| {
+        .with_write_retry(move |conn| {
             conn.execute(
                 "DELETE FROM _externalAuths WHERE collectionRef = ?1 AND recordRef = ?2",
-                [collection_id, record_id],
+                rusqlite::params![collection_id, record_id],
             )
         })
         .await
@@ -2924,12 +2930,12 @@ async fn insert_external_auth(
     let provider = provider.to_owned();
     let provider_id = provider_id.to_owned();
     app.db()
-        .with_write(move |conn| {
+        .with_write_retry(move |conn| {
             conn.execute(
                 "INSERT INTO _externalAuths
                     (id, collectionRef, recordRef, provider, providerId, created, updated)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                [id, collection_id, record_id, provider, provider_id, now],
+                rusqlite::params![id, collection_id, record_id, provider, provider_id, now],
             )
         })
         .await
@@ -2949,7 +2955,7 @@ async fn load_record(
     let collection_for_query = Arc::new(collection.clone());
     let record = app
         .db()
-        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &id))
+        .with_conn_retry(move |conn| query_one_by_id(conn, &collection_for_query, &id))
         .await
         .map_err(|_| ApiError::internal("Something went wrong while processing your request."))?;
     match record {

@@ -75,6 +75,19 @@ pub(crate) enum CascadeError {
     },
     /// A database error while deleting/updating a record.
     Database(String),
+    /// A busy/locked database error, kept typed so the delete handler can
+    /// retry the whole transaction with PocketBase's schedule.
+    Locked(ferrobase_db::Error),
+}
+
+impl CascadeError {
+    /// Returns `true` when the failure is SQLite lock contention.
+    ///
+    /// Only these errors are retried; a required-relation failure or any other
+    /// database error is terminal.
+    pub(crate) fn is_lock_error(&self) -> bool {
+        matches!(self, Self::Locked(error) if error.is_lock_error())
+    }
 }
 
 impl std::fmt::Display for CascadeError {
@@ -88,19 +101,24 @@ impl std::fmt::Display for CascadeError {
                 "the record cannot be deleted because it is part of a required reference in record {record_id} ({collection_name} collection)"
             ),
             Self::Database(message) => f.write_str(message),
+            Self::Locked(error) => write!(f, "{error}"),
         }
     }
 }
 
 impl From<ferrobase_db::Error> for CascadeError {
     fn from(error: ferrobase_db::Error) -> Self {
-        Self::Database(error.to_string())
+        if error.is_lock_error() {
+            Self::Locked(error)
+        } else {
+            Self::Database(error.to_string())
+        }
     }
 }
 
 impl From<rusqlite::Error> for CascadeError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Database(error.to_string())
+        Self::from(ferrobase_db::Error::Sqlite(error))
     }
 }
 

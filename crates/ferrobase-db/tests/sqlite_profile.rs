@@ -471,3 +471,85 @@ async fn transaction_retries_the_whole_unit_after_a_lock_error() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// `with_write_transaction` is the multi-statement retry helper: a failed
+/// attempt is rolled back before the retry, so statements executed earlier in
+/// the unit cannot leak into the committed state.
+#[tokio::test]
+async fn write_transaction_retries_the_whole_unit_and_rolls_back_partial_work() {
+    let dir = temp_dir("write-transaction-retry");
+    let db = Database::open(dir.join("data.db")).await.expect("open db");
+    db.with_write(|conn| conn.execute_batch("CREATE TABLE wtx (id INTEGER PRIMARY KEY)"))
+        .await
+        .expect("create table");
+
+    let attempts = AtomicUsize::new(0);
+    db.with_write_transaction(|conn| {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        // The first attempt writes a row and then fails: the whole transaction
+        // must roll back, including that row.
+        conn.execute("INSERT INTO wtx (id) VALUES (?1)", [attempt as i64 + 1])?;
+        if attempt == 0 {
+            return Err(busy_sqlite_error());
+        }
+        Ok(())
+    })
+    .await
+    .expect("the unit succeeds on the retry");
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "a busy failure must retry the whole unit"
+    );
+    let ids: Vec<i64> = db
+        .with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT id FROM wtx ORDER BY id")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+        .expect("read ids");
+    assert_eq!(ids, vec![2], "the first attempt's partial row must be gone");
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// Inside a `TransactionScope` the retryable helper must execute exactly once
+/// on the scope connection: the scope owner is the only one that can retry.
+#[tokio::test]
+async fn write_transaction_inside_a_scope_runs_once() {
+    let dir = temp_dir("write-transaction-scope");
+    let db = Database::open(dir.join("data.db")).await.expect("open db");
+    db.with_write(|conn| conn.execute_batch("CREATE TABLE wtx_scope (id INTEGER PRIMARY KEY)"))
+        .await
+        .expect("create table");
+
+    let scope = db.begin_transaction_scope().await.expect("begin scope");
+    let attempts = AtomicUsize::new(0);
+    let result = scope
+        .run(async {
+            db.with_write_transaction(|conn| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                conn.execute("INSERT INTO wtx_scope (id) VALUES (1)", [])
+            })
+            .await
+        })
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    scope.commit().expect("commit scope");
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a scoped write transaction must not retry itself"
+    );
+    let rows: i64 = db
+        .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM wtx_scope", [], |row| row.get(0)))
+        .await
+        .expect("count rows");
+    assert_eq!(rows, 1);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

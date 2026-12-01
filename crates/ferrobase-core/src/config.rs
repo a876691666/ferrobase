@@ -41,18 +41,27 @@ pub struct Config {
     /// Whether missing static files fall back to the public `index.html`
     /// (`--indexFallback`, default `true`).
     pub index_fallback: bool,
-    /// Per-SELECT deadline and SQLite lock-wait budget (`--queryTimeout`).
+    /// Per-SELECT deadline (`--queryTimeout`).
     ///
     /// PocketBase wraps every record/model SELECT in a context with this
     /// deadline (`execLockRetry` in `core/db_retry.go`) and cancels the
     /// statement when it expires. Ferrobase enforces the same deadline in
     /// `ferrobase_db::Database::with_conn` via SQLite's progress handler (the
-    /// query is interrupted and reported as a timeout) and additionally uses it
-    /// as the SQLite `busy_timeout` on data.db connections.
+    /// query is interrupted and reported as a timeout). It is independent of
+    /// the SQLite lock wait ([`Config::db_busy_timeout`]).
     ///
     /// Values `<= 0` are normalized to [`DEFAULT_QUERY_TIMEOUT`] at the CLI
     /// layer, exactly like Go's `BaseAppConfig` handling.
     pub query_timeout: Duration,
+    /// SQLite lock wait applied to every `data.db`/`auxiliary.db` connection.
+    ///
+    /// PocketBase hard-codes 10 s in `core/db_connect.go`
+    /// (`_pragma=busy_timeout(10000)`), and that is the production default.
+    /// This is not a user-facing flag; it exists so tests (and embedded
+    /// diagnostics) can lower the lock wait and observe the application-level
+    /// [`ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS`] retry loop instead of having
+    /// SQLite itself block for the full 10 s.
+    pub db_busy_timeout: Duration,
 }
 
 /// Base directory PocketBase derives its default paths from.
@@ -138,6 +147,7 @@ impl Config {
             public_dir,
             index_fallback: true,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
+            db_busy_timeout: ferrobase_db::DEFAULT_BUSY_TIMEOUT,
         }
     }
 
@@ -191,6 +201,18 @@ impl Config {
         } else {
             timeout
         };
+        self
+    }
+
+    /// Sets the SQLite lock wait used by `data.db`/`auxiliary.db`.
+    ///
+    /// Production keeps PocketBase's fixed 10 s
+    /// ([`ferrobase_db::DEFAULT_BUSY_TIMEOUT`]); this builder exists so tests
+    /// can force the application-level retry loop to run instead of letting
+    /// SQLite block for the whole lock wait.
+    #[must_use]
+    pub fn with_db_busy_timeout(mut self, timeout: Duration) -> Self {
+        self.db_busy_timeout = timeout;
         self
     }
 

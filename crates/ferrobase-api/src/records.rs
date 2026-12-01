@@ -8,6 +8,7 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS;
 use ferrobase_dbx::{
     And, BuildContext, Builder, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr,
     SqliteBuilder, is_in, params as dbx_params, quote_identifier as dbx_quote_identifier,
@@ -804,9 +805,10 @@ async fn create(
             .and_then(Value::as_str)
             .is_some_and(|email| !ferrobase_core::is_installer_email(email));
     let collection_for_query = Arc::clone(&collection);
+    let id_for_query = record_id.clone();
     let result = app
         .db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if delete_installer {
                 conn.execute(
@@ -814,11 +816,7 @@ async fn create(
                     [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
                 )?;
             }
-            query_one_by_id(
-                conn,
-                &collection_for_query,
-                data.get("id").and_then(Value::as_str).unwrap_or_default(),
-            )
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
         .await;
 
@@ -1098,7 +1096,7 @@ async fn update(
     let otp_collection_id = collection.id.clone();
     let result = app
         .db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if token_key_rotated {
                 // Go deletes every pending OTP of the record in the same
@@ -1275,7 +1273,7 @@ pub(crate) async fn create_record_internal(
     let id_for_query = record_id.clone();
     let result = app
         .db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if delete_installer {
                 conn.execute(
@@ -1571,7 +1569,7 @@ pub(crate) async fn update_record_internal(
     let otp_collection_id = collection.id.clone();
     let result = app
         .db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if token_key_rotated {
                 delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
@@ -1734,34 +1732,28 @@ async fn delete(
     // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
     // relation cascade inside one transaction. A batch item already runs in
     // the batch transaction (and buffers its realtime effects there), so only
-    // a standalone DELETE opens its own scope.
-    let outcome = if app.db().in_transaction_scope() {
-        crate::cascade::delete_record(&app, &collection, &existing).await
-    } else {
-        match app.db().begin_transaction_scope().await {
-            Ok(scope) => {
-                let result = scope
-                    .run(crate::cascade::delete_record(&app, &collection, &existing))
-                    .await;
-                match result {
-                    Ok(effects) => match scope.commit() {
-                        Ok(()) => Ok(effects),
-                        Err(error) => {
-                            tracing::warn!(%error, "delete transaction commit failed");
-                            Err(crate::cascade::CascadeError::Database(error.to_string()))
-                        }
-                    },
-                    Err(error) => {
-                        if let Err(rollback) = scope.rollback() {
-                            tracing::warn!(%rollback, "delete transaction rollback failed");
-                        }
-                        Err(error)
-                    }
-                }
-            }
+    // a standalone DELETE opens its own scope. A busy/locked failure retries
+    // the whole unit with PocketBase's `execLockRetry` schedule: the failed
+    // scope is rolled back before the backoff, so nothing is half-deleted.
+    let in_scope = app.db().in_transaction_scope();
+    let mut attempt = 0;
+    let outcome = loop {
+        let result = if in_scope {
+            crate::cascade::delete_record(&app, &collection, &existing).await
+        } else {
+            delete_in_own_transaction(&app, &collection, &existing).await
+        };
+        match result {
+            Ok(effects) => break Ok(effects),
             Err(error) => {
-                tracing::warn!(%error, "failed to start delete transaction");
-                Err(crate::cascade::CascadeError::Database(error.to_string()))
+                // A nested batch transaction is retried by the batch owner, so
+                // only a standalone delete owns its retry budget.
+                if !in_scope && error.is_lock_error() && attempt < LOCK_RETRY_MAX_ATTEMPTS {
+                    attempt += 1;
+                    tokio::time::sleep(ferrobase_db::lock_retry_delay(attempt)).await;
+                    continue;
+                }
+                break Err(error);
             }
         }
     };
@@ -1787,6 +1779,45 @@ async fn delete(
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Runs one standalone DELETE inside its own `BEGIN IMMEDIATE` scope.
+///
+/// The delete handler retries this whole function on lock contention; a failed
+/// commit/run rolls the scope back before returning so the retry starts from a
+/// clean transaction and the realtime/file effects of the failed attempt are
+/// dropped.
+async fn delete_in_own_transaction(
+    app: &App,
+    collection: &Collection,
+    existing: &Map<String, Value>,
+) -> Result<Vec<RealtimeEffect>, crate::cascade::CascadeError> {
+    let scope = app
+        .db()
+        .begin_transaction_scope()
+        .await
+        .map_err(crate::cascade::CascadeError::from)?;
+    match scope
+        .run(crate::cascade::delete_record(app, collection, existing))
+        .await
+    {
+        Ok(effects) => match scope.commit() {
+            Ok(()) => Ok(effects),
+            Err(error) => {
+                tracing::warn!(%error, "delete transaction commit failed");
+                if let Err(rollback) = scope.rollback() {
+                    tracing::warn!(%rollback, "delete transaction rollback failed");
+                }
+                Err(crate::cascade::CascadeError::from(error))
+            }
+        },
+        Err(error) => {
+            if let Err(rollback) = scope.rollback() {
+                tracing::warn!(%rollback, "delete transaction rollback failed");
+            }
+            Err(error)
+        }
+    }
 }
 
 fn require_rule(
@@ -3157,17 +3188,17 @@ async fn validate_storage_constraints(
     let data = data.clone();
     let exclude_id = exclude_id.map(str::to_owned);
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let mut errors = Vec::new();
 
-            for field in unique_fields {
-                let Some(value) = data.get(&field) else {
+            for field in &unique_fields {
+                let Some(value) = data.get(field) else {
                     continue;
                 };
                 if value.is_null() || value.as_str() == Some("") {
                     continue;
                 }
-                let unique_value = if geo_fields.contains(&field) {
+                let unique_value = if geo_fields.contains(field) {
                     SqlValue::Text(GeoPoint::from_input(value).storage_text())
                 } else {
                     json_to_sql(value.clone())
@@ -3177,7 +3208,7 @@ async fn validate_storage_constraints(
                 // probe value and the excluded id stay bound.
                 let statement = unique_value_count_statement(
                     &table,
-                    &field,
+                    field,
                     &unique_value,
                     exclude_id.as_deref(),
                 )
@@ -3193,13 +3224,13 @@ async fn validate_storage_constraints(
                             "validation_not_unique",
                             "Value must be unique.",
                         )
-                        .at(field),
+                        .at(field.as_str()),
                     );
                 }
             }
 
-            for (field, target_table) in relations {
-                let Some(value) = data.get(&field) else {
+            for (field, target_table) in &relations {
+                let Some(value) = data.get(field) else {
                     continue;
                 };
                 let ids: Vec<String> = match value {
@@ -3214,15 +3245,15 @@ async fn validate_storage_constraints(
                 if ids.is_empty() {
                     continue;
                 }
-                let exists = ferrobase_schema::relation_ids_exist(conn, &target_table, &ids)
-                    .unwrap_or(false);
+                let exists =
+                    ferrobase_schema::relation_ids_exist(conn, target_table, &ids).unwrap_or(false);
                 if !exists {
                     errors.push(
                         ferrobase_schema::ValidationError::new(
                             "validation_missing_rel_records",
                             "Failed to find all relation records with the provided ids.",
                         )
-                        .at(field),
+                        .at(field.as_str()),
                     );
                 }
             }
@@ -4720,7 +4751,7 @@ async fn back_relation_ids(
     let values = dbx_bind_values(&statement);
     let sql = statement.sql;
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let mut statement = conn.prepare(&sql)?;
             let ids = statement
                 .query_map(params_from_iter(values.iter()), |row| {
@@ -4926,7 +4957,7 @@ async fn expand_path(
         let sql = statement.sql;
         rows = app
             .db()
-            .with_conn(move |conn| -> rusqlite::Result<Vec<Map<String, Value>>> {
+            .with_conn_retry(move |conn| -> rusqlite::Result<Vec<Map<String, Value>>> {
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
                     row_to_record(&target_for_query, row)

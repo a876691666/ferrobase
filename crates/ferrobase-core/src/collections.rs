@@ -145,32 +145,19 @@ pub async fn save(
     // Go's `OnCollectionSaveExecute` runs the upsert and the record table sync
     // inside one transaction: a failed sync rolls the `_collections` row back
     // with it.
-    let saved = if db.in_transaction_scope() {
-        // Nested in a `TransactionScope` (the collections import): participate
-        // in the outer transaction and leave the rollback to the scope owner.
-        // This is deliberate and must not become a savepoint: Go's
-        // failed-first-import cache artifact depends on the failed save's
-        // uncommitted rows still being visible to the in-scope cache reload
-        // (`apply_import`), and a savepoint would roll them back early.
-        db.with_write(move |conn| {
-            save_within(conn, old.as_ref(), &mut new, &user_query)?;
-            Ok(new)
+    let saved = db
+        .with_write_transaction(move |conn| {
+            // Each attempt starts from the pre-save collection: a retried
+            // attempt must not inherit mutations applied by the rolled-back
+            // one (e.g. a rewritten `viewQuery`). Inside a TransactionScope
+            // the helper runs once on the scope connection and leaves rollback
+            // to the outer scope, preserving Go's failed-import cache state.
+            let mut next = new.clone();
+            save_within(conn, old.as_ref(), &mut next, &user_query)?;
+            Ok(next)
         })
         .await
-        .map_err(db_error)?
-    } else {
-        // Top-level: take the shared fair writer gate so a save racing
-        // `/api/sql` or a standalone DELETE waits asynchronously instead of
-        // leaking `SQLITE_BUSY`. The gate is released before a lock retry
-        // sleeps; a retry re-runs the unit from the validated model.
-        db.transaction(|conn| {
-            let mut candidate = new.clone();
-            save_within(conn, old.as_ref(), &mut candidate, &user_query)?;
-            Ok(candidate)
-        })
-        .await
-        .map_err(db_error)?
-    };
+        .map_err(db_error)?;
 
     *collection = saved;
     Ok(())
@@ -275,7 +262,7 @@ pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
     let delete_sql = rendered_sql(&delete).map_err(ferrobase_db::Error::Sqlite)?;
 
     let collection = collection.clone();
-    db.with_write(move |conn| {
+    db.with_write_transaction(move |conn| {
         // `delete_table` drops a view when the collection is a view.
         delete_table(conn, &collection.name).map_err(schema_to_sqlite)?;
         conn.execute(
@@ -297,7 +284,7 @@ pub async fn truncate(db: &Database, collection: &Collection) -> Result<usize> {
     }
 
     let name = collection.name.clone();
-    db.with_write(move |conn| truncate_table(conn, &name).map_err(schema_to_sqlite))
+    db.with_write_retry(move |conn| truncate_table(conn, &name).map_err(schema_to_sqlite))
         .await
         .map_err(Error::Db)
 }

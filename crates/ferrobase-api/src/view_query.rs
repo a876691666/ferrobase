@@ -71,7 +71,7 @@ pub(crate) async fn dry_run(
     );
     let sample = app
         .db()
-        .with_conn(move |conn| Ok(sample_records(conn, &temp_collection, &sql)))
+        .with_conn_retry(move |conn| Ok(sample_records(conn, &temp_collection, &sql)))
         .await
         .map_err(|error| error.to_string())?;
 
@@ -349,7 +349,7 @@ pub(crate) async fn find_view_file_record(
     let collection = Arc::new(source.collection.clone());
     let record = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             query_one(
                 conn,
                 &sql,

@@ -207,8 +207,8 @@ pub(crate) async fn with_password(
         let value = identity.to_owned();
         let row = app
             .db()
-            .with_conn(move |conn| {
-                conn.query_row(&sql, [value], |row| {
+            .with_conn_retry(move |conn| {
+                conn.query_row(&sql, rusqlite::params![value], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map(Some)
@@ -523,7 +523,7 @@ pub(crate) async fn record_response(
     let collection_for_query = Arc::new(collection.clone());
     let record = app
         .db()
-        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &id))
+        .with_conn_retry(move |conn| query_one_by_id(conn, &collection_for_query, &id))
         .await
         .map_err(|_| ApiError::internal("Something went wrong while processing your request."))?;
 

@@ -55,7 +55,7 @@ pub(crate) async fn track_auth_alert(
     let origins_collection_for_query = origins_collection.clone();
     let origins = app
         .db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             load_origins(
                 conn,
                 &origins_collection_for_query,
@@ -158,9 +158,9 @@ async fn load_record(
     let record_id = record_id.to_owned();
     let collection = collection.clone();
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let mut statement = conn.prepare(&sql)?;
-            let mut rows = statement.query([record_id])?;
+            let mut rows = statement.query([&record_id])?;
             rows.next()?
                 .map(|row| crate::records::row_to_record(&collection, row))
                 .transpose()
@@ -191,7 +191,7 @@ async fn insert_origin(
         SqlValue::Text(now),
     ];
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -209,7 +209,7 @@ async fn update_origin(
         SqlValue::Text(origin_id.to_owned()),
     ];
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -224,7 +224,7 @@ async fn delete_origin(
     let sql = format!("DELETE FROM {table} WHERE `id` = ?1");
     let origin_id = origin_id.to_owned();
     app.db()
-        .with_write(move |conn| conn.execute(&sql, [origin_id]))
+        .with_write_retry(move |conn| conn.execute(&sql, [&origin_id]))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())

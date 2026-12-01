@@ -626,8 +626,8 @@ async fn find_record_by_token(app: &App, token: &str, expected: TokenType) -> Op
     let collection_for_query = Arc::clone(&collection);
     let row = app
         .db()
-        .with_conn(move |conn| {
-            conn.query_row(&sql, [record_id], |row| {
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![record_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -762,7 +762,7 @@ async fn load_by_email(
     let values = [SqlValue::Text(email.to_owned())];
     let collection_for_query = Arc::new(collection.clone());
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             crate::records::query_one(conn, &sql, &values, &collection_for_query)
         })
         .await
@@ -779,7 +779,9 @@ async fn load_by_id(
     let collection_for_query = Arc::new(collection.clone());
     let id = record_id.to_owned();
     app.db()
-        .with_conn(move |conn| crate::records::query_one_by_id(conn, &collection_for_query, &id))
+        .with_conn_retry(move |conn| {
+            crate::records::query_one_by_id(conn, &collection_for_query, &id)
+        })
         .await
         .ok()
         .flatten()
@@ -792,8 +794,8 @@ async fn find_by_email(app: &App, collection: &Collection, email: &str) -> Optio
     );
     let email = email.to_owned();
     app.db()
-        .with_conn(move |conn| {
-            conn.query_row(&sql, [email], |row| {
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![email], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
             })
             .map(Some)
@@ -900,7 +902,7 @@ async fn update_auth_record(
     let otp_record_id = record_id.to_owned();
     let result = app
         .db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if rotates_token_key {
                 crate::records::delete_otps_for_record_conn(

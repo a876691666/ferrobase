@@ -184,8 +184,8 @@ pub(crate) async fn load_token_key(
     let id = record_id.to_owned();
 
     app.db()
-        .with_conn(move |conn| {
-            conn.query_row(&sql, [id], |row| row.get::<_, String>(0))
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![id], |row| row.get::<_, String>(0))
                 .map_err(|err| match err {
                     rusqlite::Error::QueryReturnedNoRows => rusqlite::Error::QueryReturnedNoRows,
                     other => other,

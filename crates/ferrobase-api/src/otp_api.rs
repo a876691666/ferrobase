@@ -259,7 +259,9 @@ pub(crate) async fn with_otp(
     let otp_collection_for_query = Arc::clone(&otp_collection);
     let otp = app
         .db()
-        .with_conn(move |conn| query_one_by_id(conn, &otp_collection_for_query, &id_for_query))
+        .with_conn_retry(move |conn| {
+            query_one_by_id(conn, &otp_collection_for_query, &id_for_query)
+        })
         .await;
     let otp = match otp {
         Ok(Some(otp)) => otp,
@@ -303,7 +305,9 @@ pub(crate) async fn with_otp(
     let record_ref_for_query = record_ref.clone();
     let record = app
         .db()
-        .with_conn(move |conn| query_one_by_id(conn, &collection_for_query, &record_ref_for_query))
+        .with_conn_retry(move |conn| {
+            query_one_by_id(conn, &collection_for_query, &record_ref_for_query)
+        })
         .await;
     let record = match record {
         Ok(Some(record)) => record,
@@ -426,8 +430,13 @@ async fn find_auth_record_by_email(
     let value = email.to_owned();
 
     app.db()
-        .with_conn(move |conn| {
-            query_one(conn, &sql, &[SqlValue::Text(value)], &collection_for_query)
+        .with_conn_retry(move |conn| {
+            query_one(
+                conn,
+                &sql,
+                &[SqlValue::Text(value.clone())],
+                &collection_for_query,
+            )
         })
         .await
         .map_err(|error| {
@@ -499,7 +508,7 @@ async fn create_otp(
     ];
 
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "create otp failed");
@@ -525,7 +534,7 @@ async fn assign_otp_sent_to(app: &App, otp_id: &str, to: &str) -> Result<(), Str
         SqlValue::Text(otp_id.to_owned()),
     ];
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -551,7 +560,7 @@ async fn latest_non_expired_otp(
     let values_for_query = values.clone();
 
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let mut stmt = conn.prepare(&sql)?;
             let ids = stmt.query_map(params_from_iter(values_for_query.iter()), |row| {
                 row.get::<_, String>(0)
@@ -583,7 +592,7 @@ async fn delete_otp(app: &App, otp_id: &str) -> Result<(), String> {
     let id = otp_id.to_owned();
 
     app.db()
-        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id)]))
+        .with_write_retry(move |conn| conn.execute(&sql, [SqlValue::Text(id.clone())]))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -636,7 +645,7 @@ async fn mark_verified(
     let otp_collection_id = collection.id.clone();
     let otp_record_id = record_id.to_owned();
     app.db()
-        .with_write(move |conn| {
+        .with_write_transaction(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
             if rotate_password {
                 crate::records::delete_otps_for_record_conn(

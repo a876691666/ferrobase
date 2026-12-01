@@ -190,7 +190,7 @@ async fn create_mfa(
     ];
 
     app.db()
-        .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "create MFA session failed");
@@ -208,7 +208,7 @@ async fn load_mfa(app: &App, id: &str) -> Result<Option<MfaRow>, ApiError> {
     let id = id.to_owned();
 
     app.db()
-        .with_conn(move |conn| {
+        .with_conn_retry(move |conn| {
             let row = conn
                 .query_row(&sql, [&id], |row| {
                     Ok((
@@ -249,7 +249,7 @@ async fn delete_mfa(app: &App, id: &str) {
 
     let result = app
         .db()
-        .with_write(move |conn| conn.execute(&sql, [SqlValue::Text(id)]))
+        .with_write_retry(move |conn| conn.execute(&sql, [SqlValue::Text(id.clone())]))
         .await;
     if let Err(error) = result {
         tracing::warn!(%error, "failed to delete MFA session");

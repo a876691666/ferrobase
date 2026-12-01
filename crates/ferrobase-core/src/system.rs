@@ -116,7 +116,9 @@ pub async fn bootstrap(db: &Database) -> Result<()> {
 /// order). Go's `FindAllCollections` and the unpaginated collection list both
 /// use this order; an explicit `?sort=` is applied by the API layer.
 pub async fn load(db: &Database) -> Result<Vec<Collection>> {
-    db.with_conn(select_collections).await.map_err(Error::Db)
+    db.with_conn_retry(select_collections)
+        .await
+        .map_err(Error::Db)
 }
 
 fn select_collections(conn: &Connection) -> rusqlite::Result<Vec<Collection>> {

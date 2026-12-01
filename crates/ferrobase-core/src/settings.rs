@@ -468,7 +468,7 @@ impl Settings {
     /// available, the exact Go error is returned.
     pub async fn load(db: &Database, encryption: &SettingsEncryption) -> Result<Option<Self>> {
         let raw: Option<Vec<u8>> = db
-            .with_conn(|conn| {
+            .with_conn_retry(|conn| {
                 conn.query_row(
                     "SELECT value FROM _params WHERE id = 'settings'",
                     [],
@@ -548,13 +548,13 @@ impl Settings {
             None => json,
         };
 
-        db.with_write(|conn| {
+        db.with_write_retry(|conn| {
             conn.execute(
                 "INSERT INTO _params (id, value) VALUES ('settings', ?1)
                  ON CONFLICT(id) DO UPDATE SET
                     value = excluded.value,
                     updated = strftime('%Y-%m-%d %H:%M:%fZ')",
-                [value],
+                rusqlite::params![value],
             )?;
             Ok(())
         })
