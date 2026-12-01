@@ -197,24 +197,29 @@ restore) but coordinates it with Ferrobase's owned SQLite handles:
    `backups.s3.enabled` decides where the key is looked up (`HEAD Object` for
    S3, a file in `pb_data/backups` otherwise);
 2. after a one-second grace period (Go's `routine.FireAndForget` sleep), the
-   task stops the cron ticker and closes both SQLite pools
-   (`App::quiesce_for_restore`);
-3. for an S3 backups filesystem the archive is streamed (`GET Object`, bounded
-   by `RestoreOptions::max_download_bytes`) into a temporary file inside
-   `.pb_temp_to_delete`; a download failure stops here, leaving `pb_data`
-   untouched, and the temporary archive is removed on every path;
-4. `ferrobase-jobs` extracts the archive into `.pb_temp_to_delete`, moves the
-   current data aside and moves the extracted content in (reverting on error);
+   archive is **staged** while the process keeps serving: for S3 it is
+   streamed (`GET Object`, bounded by `RestoreOptions::max_download_bytes`)
+   into a temporary file inside `.pb_temp_to_delete`, then extracted and
+   validated (`data.db` must exist). A download/extraction failure stops
+   here, leaving `pb_data` untouched, logs the Go-style `[key: …]` error and
+   keeps the process running (Go's `RestoreBackup` also returns the error to
+   the same fire-and-forget caller and keeps serving);
+3. only a valid staged archive leads to quiescing: the task stops the cron
+   ticker and closes both SQLite pools (`App::quiesce_for_restore`);
+4. `ferrobase-jobs` commits the staged restore by moving the current data
+   aside and moving the extracted content in (reverting on error);
 5. the server re-execs itself (`core/backup_restore.go`'s `App.Restart`). The
    new process bootstraps from the restored directory and removes
    `.pb_temp_to_delete/old_pb_data_*` like Go does.
 
-While the restore runs the app answers database-backed requests with errors;
-that window is a few milliseconds. A request already inside SQLite keeps the
-old inode alive on Unix, so it cannot corrupt the restored files. Windows is
-refused with a documented `400` before anything is moved. Tests replace the
-re-exec with `App::set_restart_handler`; the non-destructive paths (missing
-key, busy slot, auth, methods) are ordinary contract tests.
+While the commit/restart runs the app answers database-backed requests with
+errors; that window is a few milliseconds. A request already inside SQLite
+keeps the old inode alive on Unix, so it cannot corrupt the restored files.
+Windows is refused with a documented `400` before anything is moved. Tests
+replace the re-exec with `App::set_restart_handler`; the non-destructive paths
+(missing key, busy slot, auth, methods, staging failure) are ordinary contract
+tests, and a regression test asserts that an S3 `GET` `500` answers `204`,
+keeps the database pools open and never invokes the restart handler.
 
 ## 9. Verification strategy
 

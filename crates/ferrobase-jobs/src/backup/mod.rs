@@ -70,15 +70,19 @@
 //!   restored from that local copy. The temporary archive is removed on every
 //!   path — successful restore, download failure and extraction/swap failure.
 //!
-//! 1. Extract into `pb_data/.pb_temp_to_delete/pb_restore_<id>/` with entry
-//!    validation (zip slip, symlinks) and require `data.db`.
-//! 2. Move the current `pb_data` content (excluding `backups/`,
-//!    `.pb_temp_to_delete/`, `.autocert_cache/`, `lost+found/`) into
-//!    `pb_data/.pb_temp_to_delete/old_pb_data_<id>/`.
-//! 3. Move the extracted content into `pb_data`.
-//! 4. On any failure, undo the moves in reverse order.
+//! Restore is split into a non-destructive **stage** and a **commit**:
 //!
-//! Steps 2-4 are the same two-phase rename dance as PocketBase
+//! 1. Stage: extract into `pb_data/.pb_temp_to_delete/pb_restore_<id>/` with
+//!    entry validation (zip slip, symlinks) and require `data.db`
+//!    ([`BackupManager::stage_restore_reserved`]). The live `pb_data` is only
+//!    read, never modified.
+//! 2. Commit: move the current `pb_data` content (excluding `backups/`,
+//!    `.pb_temp_to_delete/`, `.autocert_cache/`, `lost+found/`) into
+//!    `pb_data/.pb_temp_to_delete/old_pb_data_<id>/`, then move the extracted
+//!    content into `pb_data` ([`BackupManager::commit_staged_restore`]).
+//! 3. On any failure, undo the moves in reverse order.
+//!
+//! Step 2 is the same two-phase rename dance as PocketBase
 //! (`osutils.MoveDirContent`), with a copy+remove fallback for entries that
 //! live on another device (network mounts inside `pb_data`). Per-file
 //! `rename(2)` is atomic, so a crash can leave the data directory split
@@ -86,10 +90,12 @@
 //! directory is reported so the caller can delete it (PocketBase deletes it on
 //! the next bootstrap; [`BackupManager::cleanup_temp`] does the same).
 //!
-//! A download failure happens before anything is moved, so the live `pb_data`
-//! is left untouched; the API answers `204` first and reports the failure in
-//! the background (logging it and restarting with the old data), exactly like
-//! PocketBase's fire-and-forget `backupRestore`.
+//! A download or extraction failure happens while staging, before anything is
+//! moved, so the live `pb_data` is left untouched. The API answers `204`
+//! first, logs the failure in the background and **does not restart** the
+//! process, matching PocketBase's `RestoreBackup` (whose download/extract
+//! errors also leave the server running). The process is only quiesced and
+//! re-executed after a valid archive has been staged.
 
 pub mod archive;
 pub mod filesystem;
@@ -248,6 +254,51 @@ pub struct RestoreReport {
     /// restart can still be reverted; delete it with
     /// [`BackupManager::cleanup_temp`].
     pub old_data_dir: Option<PathBuf>,
+}
+
+/// A fully downloaded, extracted and validated archive that has **not** been
+/// swapped into `pb_data` yet.
+///
+/// Staging is deliberately separate from [`RestoreReport`] so the live restore
+/// API can keep serving requests (with its database pools open) while a remote
+/// archive is downloaded. Once the process quiesces, the staged content is
+/// committed with [`BackupManager::commit_staged_restore`].
+///
+/// Dropping a staged restore removes its scratch directories in
+/// `.pb_temp_to_delete`; committing keeps the old-data directory for the next
+/// bootstrap, like PocketBase.
+#[derive(Debug)]
+pub struct StagedRestore {
+    backup: String,
+    staged: PathBuf,
+    old_data: PathBuf,
+    excludes: Vec<String>,
+    files_restored: usize,
+    directories_restored: usize,
+    committed: bool,
+}
+
+impl StagedRestore {
+    /// The archive name/key that a committed restore reports.
+    #[must_use]
+    pub fn backup(&self) -> &str {
+        &self.backup
+    }
+
+    /// The extracted, validated content waiting in `.pb_temp_to_delete`.
+    #[must_use]
+    pub fn staged_dir(&self) -> &Path {
+        &self.staged
+    }
+}
+
+impl Drop for StagedRestore {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.staged);
+            let _ = fs::remove_dir_all(&self.old_data);
+        }
+    }
 }
 
 /// Shared slot tracking the single active backup/restore operation.
@@ -801,10 +852,11 @@ impl BackupManager {
 
     /// Restores the backup `key` with explicit options.
     ///
-    /// Local archives are extracted in place; S3 archives are downloaded to a
-    /// temporary file inside `pb_data/.pb_temp_to_delete/` first (streamed and
-    /// bounded by [`RestoreOptions::max_download_bytes`]), like PocketBase's
-    /// `RestoreBackup`. The temporary download is removed on every path.
+    /// The archive is first fully downloaded (S3), extracted and validated by
+    /// [`BackupManager::stage_restore_reserved`], and only then does
+    /// [`BackupManager::commit_staged_restore`] move the live `pb_data`
+    /// content aside. A download or extraction failure therefore happens
+    /// before anything is moved and leaves the live data directory untouched.
     ///
     /// The operation slot is acquired for the whole restore; use
     /// [`BackupManager::restore_reserved_with`] when the caller already holds
@@ -818,9 +870,9 @@ impl BackupManager {
     /// Restores the backup `key` assuming the caller already reserved the
     /// operation slot with [`BackupManager::begin_operation`].
     ///
-    /// This is what the API uses for its fire-and-forget restore: the request
-    /// handler reserves the slot before answering `204`, and the background
-    /// task performs the download and swap without contending for it again.
+    /// This is what the API uses when it performs the whole restore in one
+    /// background task; the split stage/commit entry points are used by the
+    /// live restore, which must keep serving while the archive is downloaded.
     pub fn restore_reserved(&self, key: &str) -> Result<RestoreReport> {
         self.restore_reserved_with(key, &RestoreOptions::default())
     }
@@ -835,28 +887,61 @@ impl BackupManager {
         self.restore_validated(key, options)
     }
 
-    /// Restore body shared by both public entry points; the caller owns the
-    /// operation slot.
+    /// Downloads, extracts and validates the backup `key` **without touching
+    /// the live data directory**.
+    ///
+    /// This is the first half of a restore, split out for the live restore
+    /// endpoint: a failure while staging (S3 `GET Object` error, invalid zip,
+    /// missing `data.db`, ...) leaves the process fully usable, so the API can
+    /// keep serving instead of restarting. The caller must already hold the
+    /// operation slot with [`BackupManager::begin_operation`] and should call
+    /// [`BackupManager::commit_staged_restore`] after quiescing the database.
+    ///
+    /// The archive content is placed in `pb_data/.pb_temp_to_delete`, which is
+    /// excluded from the swap; dropping an uncommitted [`StagedRestore`]
+    /// removes its scratch directories.
+    pub fn stage_restore_reserved(&self, key: &str) -> Result<StagedRestore> {
+        self.stage_restore_reserved_with(key, &RestoreOptions::default())
+    }
+
+    /// [`BackupManager::stage_restore_reserved`] with explicit options.
+    pub fn stage_restore_reserved_with(
+        &self,
+        key: &str,
+        options: &RestoreOptions,
+    ) -> Result<StagedRestore> {
+        validate_backup_key(key)?;
+        self.stage_validated(key, options)
+    }
+
+    /// Restore body shared by both full-restore public entry points; the
+    /// caller owns the operation slot.
     fn restore_validated(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
+        let staged = self.stage_validated(key, options)?;
+        self.commit_staged_restore(staged)
+    }
+
+    /// Stages the local or remote archive depending on the backups filesystem.
+    fn stage_validated(&self, key: &str, options: &RestoreOptions) -> Result<StagedRestore> {
         if self.filesystem.is_remote() {
-            return self.restore_remote(key, options);
+            return self.stage_remote(key, options);
         }
 
         let path = self.path(key)?;
         if !path.is_file() {
             return Err(JobsError::BackupNotFound(key.to_string()));
         }
-        self.restore_archive_locked(&path, key, options)
+        self.stage_archive(&path, key, options)
     }
 
-    /// Downloads an S3 archive to a temporary local file and restores it.
+    /// Downloads an S3 archive to a temporary local file and stages it.
     ///
     /// The key is validated up front (same rules as list/delete) and existence
     /// is decided with the backups filesystem's `stat` (S3 `HEAD Object`), not
     /// by resolving a local path. Nothing in `pb_data` is moved until the
     /// complete archive has been downloaded and extracted, so a download
     /// failure leaves the live data directory untouched.
-    fn restore_remote(&self, key: &str, options: &RestoreOptions) -> Result<RestoreReport> {
+    fn stage_remote(&self, key: &str, options: &RestoreOptions) -> Result<StagedRestore> {
         if !self.data_dir.is_dir() {
             return Err(JobsError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -883,18 +968,19 @@ impl BackupManager {
         fs::create_dir_all(&temp_root)?;
         let temp_zip = temp_root.join(format!("pb_restore_zip_{}.zip", unique_suffix()));
 
-        let outcome =
+        let staged =
             match self
                 .filesystem
                 .download_to_bounded(key, &temp_zip, options.max_download_bytes)
             {
-                Ok(_) => self.restore_archive_locked(&temp_zip, key, options),
+                Ok(_) => self.stage_archive(&temp_zip, key, options),
                 Err(error) => Err(error),
             };
 
-        // Remove the temporary archive on success, download failure and
-        // extraction/swap failure. A process restart also removes the whole
-        // `.pb_temp_to_delete` directory on bootstrap.
+        // Remove the temporary archive once it has been extracted (or the
+        // download failed). The staged content lives in its own directory, so
+        // the zip file is not needed by the commit step. A process restart
+        // also removes the whole `.pb_temp_to_delete` directory on bootstrap.
         match fs::remove_file(&temp_zip) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -905,7 +991,7 @@ impl BackupManager {
             ),
         }
 
-        outcome
+        staged
     }
 
     /// Restores an arbitrary zip archive (e.g. an uploaded backup).
@@ -931,20 +1017,22 @@ impl BackupManager {
 
         let _active = self.begin_operation(&backup_name)?;
 
-        self.restore_archive_locked(zip_path, &backup_name, options)
+        let staged = self.stage_archive(zip_path, &backup_name, options)?;
+        self.commit_staged_restore(staged)
     }
 
-    /// Restore body shared by the slot-acquiring and slot-reserving entry
-    /// points.
+    /// Extracts and validates an archive into the scratch directory.
     ///
     /// `backup_name` is the user-facing archive name reported in the result
-    /// (the S3 key for remote backups, the file name for local ones).
-    fn restore_archive_locked(
+    /// (the S3 key for remote backups, the file name for local ones). This is
+    /// the non-destructive half of the restore: the live `pb_data` is only
+    /// read (`is_dir`), never modified.
+    fn stage_archive(
         &self,
         zip_path: &Path,
         backup_name: &str,
         options: &RestoreOptions,
-    ) -> Result<RestoreReport> {
+    ) -> Result<StagedRestore> {
         let display = zip_path.display().to_string();
         if !self.data_dir.is_dir() {
             return Err(JobsError::Io(io::Error::new(
@@ -982,23 +1070,52 @@ impl BackupManager {
             ));
         }
 
+        Ok(StagedRestore {
+            backup: backup_name.to_owned(),
+            staged,
+            old_data,
+            excludes: options.exclude.clone(),
+            files_restored: extraction.files,
+            directories_restored: extraction.directories,
+            committed: false,
+        })
+    }
+
+    /// Commits a [`StagedRestore`] by swapping the extracted content into
+    /// `pb_data`.
+    ///
+    /// Call this **after** quiescing the database pools (the live restore
+    /// endpoint does): the two-phase move renames the current content aside
+    /// and moves the staged content in, reverting on error. On success the old
+    /// data directory is returned in [`RestoreReport::old_data_dir`] and kept
+    /// for the next bootstrap; on failure everything is cleaned up and the
+    /// previous content restored.
+    pub fn commit_staged_restore(&self, mut staged: StagedRestore) -> Result<RestoreReport> {
         let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
-        if let Err(err) = self.swap_into_place(&staged, &old_data, &options.exclude, &mut moves) {
+        if let Err(err) = self.swap_into_place(
+            &staged.staged,
+            &staged.old_data,
+            &staged.excludes,
+            &mut moves,
+        ) {
             undo_moves(&mut moves);
-            cleanup(&staged, &old_data);
+            let _ = fs::remove_dir_all(&staged.staged);
+            let _ = fs::remove_dir_all(&staged.old_data);
+            staged.committed = true;
             return Err(err);
         }
 
         // The staged directory should only contain entries we deliberately
         // skipped (for example a `backups/` tree smuggled in from a foreign
         // archive); the old data directory is kept for the caller to remove.
-        let _ = fs::remove_dir_all(&staged);
+        let _ = fs::remove_dir_all(&staged.staged);
+        staged.committed = true;
 
         Ok(RestoreReport {
-            backup: backup_name.to_owned(),
-            files_restored: extraction.files,
-            directories_restored: extraction.directories,
-            old_data_dir: Some(old_data),
+            backup: staged.backup.clone(),
+            files_restored: staged.files_restored,
+            directories_restored: staged.directories_restored,
+            old_data_dir: Some(staged.old_data.clone()),
         })
     }
 

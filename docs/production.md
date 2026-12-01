@@ -127,10 +127,13 @@ they are crash-consistent; the zip path is the supported one.
 
 **Restore.** `POST /api/backups/{key}/restore` (superuser token) restores either
 a local or an S3 archive and restarts the process; it answers `204` first, then
-downloads, quiesces the database pools, swaps `pb_data` and re-execs. On any
-failure the previous data directory is kept and the process restarts with it.
-Keep a second copy of the archive anyway. For a stopped service (or to roll
-back an older instance) the manual steps still work:
+stages the archive (download, extract, validate `data.db`) while the server
+keeps serving, quiesces the database pools, swaps `pb_data` and re-execs. A
+download or extraction failure is logged with Go's `[key: …]` prefix and the
+**process keeps running** with the previous data. Once the swap has started,
+the previous data directory is kept and the process restarts with it on
+failure. Keep a second copy of the archive anyway. For a stopped service (or
+to roll back an older instance) the manual steps still work:
 
 ```bash
 systemctl stop ferrobase

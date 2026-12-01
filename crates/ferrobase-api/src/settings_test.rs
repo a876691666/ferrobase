@@ -1138,10 +1138,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
         let message = value["message"].as_str().unwrap();
+        // Go's `DeletePrefix` deletes each object through `blob.Bucket.Delete`,
+        // which wraps failures with `[key: <object>]`.
+        let key_start = message.find("[key: ").expect("Go key prefix") + "[key: ".len();
+        let key_end = key_start + message[key_start..].find(']').expect("Go key suffix");
+        let key = &message[key_start..key_end];
+        assert!(key.ends_with("/test.txt"), "{key}");
         assert!(
-            message.starts_with(
-                "Failed to test the S3 filesystem. Raw error: \nfailed to delete a test file: 403 AccessDenied: Access Denied"
-            ),
+            message.starts_with(&format!(
+                "Failed to test the S3 filesystem. Raw error: \n\
+                 failed to delete a test file: [key: {key}] 403 AccessDenied: Access Denied"
+            )),
             "{message}"
         );
         assert_eq!(value["data"], json!({}));

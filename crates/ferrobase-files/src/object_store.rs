@@ -1039,7 +1039,7 @@ impl S3ObjectStore {
             }),
             Ok(None) => Err(StorageError::NotFound(key.to_owned())),
             Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
-            Err(error) => Err(backend_error(error)),
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
@@ -1074,6 +1074,16 @@ fn backend_error(error: S3Error) -> StorageError {
     StorageError::Backend(error.to_string())
 }
 
+/// Wraps a per-object S3 failure with Go's `[key: <object>]` prefix.
+///
+/// PocketBase's `blob.Bucket.wrapError` (`tools/filesystem/blob/bucket.go`)
+/// adds the key to every read/attrs/delete error; the settings S3 probe and
+/// the backup restore log surface that text verbatim. List/prefix-level
+/// failures stay unwrapped, exactly like Go.
+fn backend_error_with_key(key: &str, error: S3Error) -> StorageError {
+    StorageError::Backend(format!("[key: {key}] {error}"))
+}
+
 fn effective_content_type(content_type: &str) -> String {
     if content_type.trim().is_empty() {
         crate::mime::OCTET_STREAM.to_string()
@@ -1090,11 +1100,11 @@ impl ObjectStore for S3ObjectStore {
     fn exists(&self, key: &str) -> Result<bool> {
         name::validate_key(key)?;
         let client = Arc::clone(&self.client);
-        let key = key.to_owned();
-        match Self::run(async move { client.head_object(&key).await }) {
+        let request_key = key.to_owned();
+        match Self::run(async move { client.head_object(&request_key).await }) {
             Ok(object) => Ok(object.is_some()),
             Err(error) if error.is_not_found() => Ok(false),
-            Err(error) => Err(backend_error(error)),
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
@@ -1112,7 +1122,7 @@ impl ObjectStore for S3ObjectStore {
             }),
             Ok(None) => Err(StorageError::NotFound(key.to_owned())),
             Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
-            Err(error) => Err(backend_error(error)),
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
@@ -1133,7 +1143,7 @@ impl ObjectStore for S3ObjectStore {
             }),
             Ok(None) => Err(StorageError::NotFound(key.to_owned())),
             Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
-            Err(error) => Err(backend_error(error)),
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
@@ -1172,8 +1182,9 @@ impl ObjectStore for S3ObjectStore {
             Err(error) if error.is_not_found() => Err(StorageError::NotFound(key.to_owned())),
             // A `416` (the offset is past the end) is reported as a backend
             // error: the caller resolves the size with `attributes` first, so
-            // it can still answer Go's `416` envelope.
-            Err(error) => Err(backend_error(error)),
+            // it can still answer Go's `416` envelope. Like every per-object
+            // read failure it carries Go's `[key: <object>]` prefix.
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
@@ -1206,13 +1217,13 @@ impl ObjectStore for S3ObjectStore {
     fn delete(&self, key: &str) -> Result<()> {
         name::validate_key(key)?;
         let client = Arc::clone(&self.client);
-        let key = key.to_owned();
-        match Self::run(async move { client.delete_object(&key).await }) {
+        let request_key = key.to_owned();
+        match Self::run(async move { client.delete_object(&request_key).await }) {
             Ok(()) => Ok(()),
             // S3 DELETE is idempotent; providers that return 404 for a missing
             // key still leave the caller with the desired state.
             Err(error) if error.is_not_found() => Ok(()),
-            Err(error) => Err(backend_error(error)),
+            Err(error) => Err(backend_error_with_key(key, error)),
         }
     }
 
