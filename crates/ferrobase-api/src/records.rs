@@ -8,6 +8,9 @@ use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
+use ferrobase_dbx::{
+    And, Expression, HashExp, Query, RawExpr, SelectQuery, SqlExpr, params as dbx_params,
+};
 use ferrobase_filter::{FilterError, RelationJoin};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 use ferrobase_schema::{
@@ -279,8 +282,10 @@ async fn list(
     }
 
     let collections = app.collections();
-    let mut clauses: Vec<String> = Vec::new();
-    let mut values: Vec<SqlValue> = Vec::new();
+    // Filters are rendered by `ferrobase-filter` with anonymous `?`
+    // placeholders; `RawExpr` rebases each fragment into the enclosing
+    // `SelectQuery`/`Query` bind order, so no value is ever interpolated.
+    let mut clauses: Vec<RawExpr> = Vec::new();
 
     if !is_superuser(auth.as_ref())
         && let Some(rule) = collection
@@ -295,9 +300,11 @@ async fn list(
             auth.as_ref(),
             Some(&request_info),
         ) {
-            Ok((sql, mut params)) => {
-                clauses.push(format!("({sql})"));
-                values.append(&mut params);
+            Ok((sql, params)) => {
+                clauses.push(RawExpr::new(
+                    format!("({sql})"),
+                    params.iter().map(sql_value_to_json).collect(),
+                ));
             }
             Err(error) => return ApiError::bad_request(error).into_response(),
         }
@@ -321,19 +328,28 @@ async fn list(
             &request_info,
             is_superuser(auth.as_ref()),
         ) {
-            Ok((sql, mut params)) => {
-                clauses.push(format!("({sql})"));
-                values.append(&mut params);
+            Ok((sql, params)) => {
+                clauses.push(RawExpr::new(
+                    format!("({sql})"),
+                    params.iter().map(sql_value_to_json).collect(),
+                ));
             }
             Err(error) => return error.into_response(),
         }
     }
 
     let table = quote_identifier(&collection.name);
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", clauses.join(" AND "))
+    let where_expr = match combine_filter_clauses(clauses) {
+        Ok(where_expr) => where_expr,
+        Err(error) => {
+            tracing::warn!(%error, "list filter build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+    let (where_sql, where_params) = match where_expr {
+        Some(expression) => (format!(" WHERE {}", expression.sql), expression.params),
+        None => (String::new(), Vec::new()),
     };
 
     let expand_spec = param(&params, "expand").cloned();
@@ -376,15 +392,48 @@ async fn list(
     } else {
         format!(" ORDER BY {}", sort.order_by)
     };
-    let select_sql = format!(
-        "SELECT {distinct_sql}{table}.* FROM {table}{}{where_sql}{order_sql} LIMIT {per_page} OFFSET {offset}",
+    // The WHERE fragment restored from `RawExpr` already numbers its values
+    // `?1..?N`; paging continues the same sequence so every value (filter and
+    // paging alike) reaches SQLite as a bound parameter.
+    let limit_index = where_params.len() + 1;
+    let offset_index = where_params.len() + 2;
+    let select = Query::new(format!(
+        "SELECT {distinct_sql}{table}.* FROM {table}{}{where_sql}{order_sql} LIMIT ?{limit_index} OFFSET ?{offset_index}",
         sort.join_sql(),
-    );
+    ))
+    .bind_all(where_params.clone())
+    .bind(json!(per_page))
+    .bind(json!(offset));
     // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
     // stable when a multi-value relation sort duplicates rows.
-    let count_sql = format!("SELECT COUNT(DISTINCT {table}.id) FROM {table}{where_sql}");
+    let count = Query::new(format!(
+        "SELECT COUNT(DISTINCT {table}.id) FROM {table}{where_sql}"
+    ))
+    .bind_all(where_params);
 
-    let page_values = values.clone();
+    let (select_sql, page_values) = match select.to_sql() {
+        Ok(expression) => {
+            let values = dbx_bind_values(&expression);
+            (expression.sql, values)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "list select build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+    let (count_sql, count_values) = match count.to_sql() {
+        Ok(expression) => {
+            let values = dbx_bind_values(&expression);
+            (expression.sql, values)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "list count build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+
     let collection_for_query = Arc::clone(&collection);
     let result = app
         .db()
@@ -392,7 +441,7 @@ async fn list(
             let total: i64 = if skip_total {
                 -1
             } else {
-                conn.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+                conn.query_row(&count_sql, params_from_iter(count_values.iter()), |row| {
                     row.get(0)
                 })?
             };
@@ -495,9 +544,8 @@ async fn view(
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     let expand_spec = query_param(&request, "expand");
     let fields_spec = query_param(&request, "fields");
-    let table = quote_identifier(&collection.name);
-    let (where_sql, values) = if is_superuser(auth.as_ref()) {
-        ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
+    let (rule_sql, rule_params) = if is_superuser(auth.as_ref()) {
+        (String::new(), Vec::new())
     } else {
         let collections = app.collections();
         match rule_clause(
@@ -507,26 +555,35 @@ async fn view(
             auth.as_ref(),
             Some(&request_info),
         ) {
-            Ok((sql, params)) => {
-                if sql.is_empty() {
-                    ("id = ?1".to_owned(), vec![SqlValue::Text(id)])
-                } else {
-                    (format!("id = ?1 AND ({sql})"), {
-                        let mut values = vec![SqlValue::Text(id)];
-                        values.extend(params);
-                        values
-                    })
-                }
-            }
+            Ok(clause) => clause,
             Err(error) => return ApiError::bad_request(error).into_response(),
         }
     };
-
-    let sql = format!("SELECT * FROM {table} WHERE {where_sql}");
+    // `SelectQuery` owns the point-read shape (`SELECT * FROM "table" WHERE
+    // "id" = ?1` plus the optional view-rule fragment); values stay bound.
+    let statement = match record_select_statement(
+        &collection,
+        &id,
+        Some((rule_sql.as_str(), rule_params.as_slice())),
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "view record query build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
     let collection_for_query = Arc::clone(&collection);
     let result = app
         .db()
-        .with_conn(move |conn| query_one(conn, &sql, &values, &collection_for_query))
+        .with_conn(move |conn| {
+            query_one(
+                conn,
+                &statement.sql,
+                &dbx_bind_values(&statement),
+                &collection_for_query,
+            )
+        })
         .await;
 
     match result {
@@ -824,17 +881,22 @@ async fn update(
     // before evaluating the update rule.
     let request_info = request_info.with_body(raw.clone());
 
-    let table = quote_identifier(&collection.name);
-    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
-    let id_for_query = id.clone();
+    let statement = match record_by_id_select(&collection, &id) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "load record query build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
     let collection_for_query = Arc::clone(&collection);
     let existing = app
         .db()
         .with_conn(move |conn| {
             query_one(
                 conn,
-                &select_sql,
-                &[SqlValue::Text(id_for_query)],
+                &statement.sql,
+                &dbx_bind_values(&statement),
                 &collection_for_query,
             )
         })
@@ -1325,17 +1387,18 @@ pub(crate) async fn update_record_internal(
     id: &str,
     patch: Map<String, Value>,
 ) -> Result<Map<String, Value>, ApiError> {
-    let table = quote_identifier(&collection.name);
-    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
-    let id_for_query = id.to_owned();
+    let statement = record_by_id_select(collection, id).map_err(|error| {
+        tracing::warn!(%error, "internal record query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
     let collection_for_query = Arc::new(collection.clone());
     let existing = app
         .db()
         .with_conn(move |conn| {
             query_one(
                 conn,
-                &select_sql,
-                &[SqlValue::Text(id_for_query)],
+                &statement.sql,
+                &dbx_bind_values(&statement),
                 &collection_for_query,
             )
         })
@@ -1551,17 +1614,22 @@ async fn delete(
         }
     }
 
-    let table = quote_identifier(&collection.name);
-    let select_sql = format!("SELECT * FROM {table} WHERE id = ?1");
-    let id_for_query = id.clone();
+    let statement = match record_by_id_select(&collection, &id) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "load record for delete query build failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
     let collection_for_query = Arc::clone(&collection);
     let existing = app
         .db()
         .with_conn(move |conn| {
             query_one(
                 conn,
-                &select_sql,
-                &[SqlValue::Text(id_for_query)],
+                &statement.sql,
+                &dbx_bind_values(&statement),
                 &collection_for_query,
             )
         })
@@ -2200,16 +2268,192 @@ pub(crate) fn query_one(
         .transpose()
 }
 
+/// Combine the rule and client-filter fragments of the list endpoint.
+///
+/// Each fragment already uses `ferrobase-filter`'s anonymous `?` placeholders;
+/// composing them through [`And`] rebases them into one `?1..?N` sequence while
+/// preserving rule-before-filter parameter order. `None` means no WHERE clause.
+fn combine_filter_clauses(
+    clauses: Vec<RawExpr>,
+) -> Result<Option<SqlExpr>, ferrobase_dbx::DbxError> {
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    let expressions: Vec<Box<dyn Expression>> = clauses
+        .into_iter()
+        .map(|clause| Box::new(clause) as Box<dyn Expression>)
+        .collect();
+    And::new(expressions).to_sql().map(Some)
+}
+
+/// Build the point-read statement Go's `FindRecordById` issues:
+/// `SELECT * FROM "table" WHERE "id" = ?1`, optionally narrowed by a rule.
+///
+/// dbx renders the SQL and numbers the placeholders; [`dbx_bind_values`]
+/// converts the bound values back into the rusqlite values the existing row
+/// hydration path consumes. This keeps the repo's row decoding (geoPoint
+/// parsing, auth column hiding, multi-value JSON parsing) unchanged while the
+/// statement itself comes from the builder.
+fn record_select_statement(
+    collection: &Collection,
+    id: &str,
+    rule: Option<(&str, &[SqlValue])>,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    let mut query = SelectQuery::new(&["*"])
+        .from_table(collection.name.clone())
+        .where_(HashExp::new(dbx_params([("id", json!(id))])));
+    if let Some((sql, params)) = rule.filter(|(sql, _)| !sql.is_empty()) {
+        query = query.and_where(RawExpr::new(
+            format!("({sql})"),
+            params.iter().map(sql_value_to_json).collect(),
+        ));
+    }
+    query.to_sql()
+}
+
+/// Plain `WHERE id = ?1` point read used by update/delete/cascade probes.
+fn record_by_id_select(
+    collection: &Collection,
+    id: &str,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    record_select_statement(collection, id, None)
+}
+
+/// Convert a rusqlite value into the JSON shape dbx binds.
+///
+/// Filters produce their parameters as JSON and are stored as [`SqlValue`];
+/// this reverses that step so the fragment can re-enter [`RawExpr`]/[`Query`]
+/// without losing numbers, strings or NULL.
+fn sql_value_to_json(value: &SqlValue) -> Value {
+    match value {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(integer) => json!(integer),
+        SqlValue::Real(real) => json!(real),
+        SqlValue::Text(text) => json!(text),
+        SqlValue::Blob(bytes) => Value::Array(bytes.iter().copied().map(Value::from).collect()),
+    }
+}
+
+/// Convert a rendered dbx statement's bound values back into rusqlite values.
+///
+/// Mirrors dbx's own bind conversion (`to_sql_value`) so `true`/`false` become
+/// SQLite integers again and numbers keep their integer/real shape.
+fn dbx_bind_values(expression: &SqlExpr) -> Vec<SqlValue> {
+    expression.params.iter().cloned().map(json_to_sql).collect()
+}
+
 pub(crate) fn query_one_by_id(
     conn: &Connection,
     collection: &Collection,
     id: &str,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
-    let sql = format!(
-        "SELECT * FROM {} WHERE id = ?1",
-        quote_identifier(&collection.name)
-    );
-    query_one(conn, &sql, &[SqlValue::Text(id.to_owned())], collection)
+    let statement = record_by_id_select(collection, id)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    query_one(
+        conn,
+        &statement.sql,
+        &dbx_bind_values(&statement),
+        collection,
+    )
+}
+
+#[cfg(test)]
+mod t06a_query_tests {
+    use super::*;
+
+    #[test]
+    fn filter_clauses_are_rebased_into_one_bind_sequence() {
+        let clauses = vec![
+            RawExpr::new("(status = ?)", vec![json!("active")]),
+            RawExpr::new(
+                "(title LIKE ? OR note LIKE ?)",
+                vec![json!("%Rust%"), json!("%dbx%")],
+            ),
+        ];
+
+        let expression = combine_filter_clauses(clauses)
+            .expect("compose list filters")
+            .expect("a where clause");
+
+        assert_eq!(
+            expression.sql,
+            "((status = ?1) AND (title LIKE ?2 OR note LIKE ?3))"
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("active".to_owned()),
+                SqlValue::Text("%Rust%".to_owned()),
+                SqlValue::Text("%dbx%".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_filter_clauses_produce_no_where_clause() {
+        assert_eq!(combine_filter_clauses(Vec::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn point_read_binds_the_record_id() {
+        let collection = Collection::new_base("posts");
+
+        let expression = record_by_id_select(&collection, "rec1").expect("point read");
+
+        assert_eq!(expression.sql, r#"SELECT * FROM "posts" WHERE "id" = ?1"#);
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![SqlValue::Text("rec1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn view_rule_continues_the_point_read_bind_order() {
+        let collection = Collection::new_base("posts");
+        let rule_params = [SqlValue::Text("user1".to_owned())];
+
+        let expression =
+            record_select_statement(&collection, "rec1", Some(("owner = ?", &rule_params)))
+                .expect("point read with rule");
+
+        assert_eq!(
+            expression.sql,
+            r#"SELECT * FROM "posts" WHERE "id" = ?1 AND (owner = ?2)"#
+        );
+        assert_eq!(
+            dbx_bind_values(&expression),
+            vec![
+                SqlValue::Text("rec1".to_owned()),
+                SqlValue::Text("user1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_rule_keeps_the_plain_point_read() {
+        let collection = Collection::new_base("posts");
+
+        let expression = record_select_statement(&collection, "rec1", Some(("", &[])))
+            .expect("point read without rule");
+
+        assert_eq!(expression.sql, r#"SELECT * FROM "posts" WHERE "id" = ?1"#);
+    }
+
+    #[test]
+    fn filter_values_round_trip_through_the_json_bind_shape() {
+        let values = [
+            SqlValue::Null,
+            SqlValue::Integer(7),
+            SqlValue::Real(1.5),
+            SqlValue::Text("x".to_owned()),
+        ];
+        let expression = SqlExpr::new(
+            "a = ?1 AND b = ?2 AND c = ?3 AND d = ?4",
+            values.iter().map(sql_value_to_json).collect(),
+        );
+
+        assert_eq!(dbx_bind_values(&expression), values);
+    }
 }
 
 pub(crate) fn row_to_record(
