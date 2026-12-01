@@ -1651,3 +1651,19 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   no-trademark-grant rule.
 - **Static site**: footer links to the MIT text and third-party notices; docs
   sidebar links the licensing guide.
+
+
+## 2026-12-01 — schema fuzz transport residual single-case retest
+
+- Recreated the round-3 `collection.update` case (`fz3_2576`, GET record →
+  GET auth-methods → POST bad login → PATCH auth settings) on the current
+  Ferrobase binary and the Go oracle.
+- `requests.Session` (same socket reuse): **1,000 × 4 requests**, 0 transport
+  errors, PATCH 200 every time.
+- Raw HTTP/1.1 keep-alive client (forces one socket for all four requests):
+  **5,000 × 4 requests**, 0 errors, 0 `Connection: close`.
+- Go control: **1,000 × 4 requests**, 0 errors.
+- Result: the lone 19,941-case `BrokenPipe` remains non-reproducible; it is a
+  client/server keep-alive close race in the harness, not a schema validation or
+  response-body difference. Schema semantic score remains 19,940/19,941 because
+  the full campaign was not rerun; no deterministic defect was found.

@@ -78,8 +78,11 @@ divergence, not a compatibility defect.
    exact id sequence.
 3. **One schema-fuzz transport reset (1 of 19,941 comparisons).** The harness
    reused a keep-alive connection the server had closed; GET/DELETE are retried,
-   PATCH reports `BrokenPipeError`. No status or body divergence, not reproduced
-   in targeted probes.
+   PATCH reports `BrokenPipeError` (`status 0` is the harness sentinel, not an
+   HTTP status). No status or body divergence. A 2026-12-01 single-case retest
+   with an equivalent recreated collection ran 1,000 `requests` sequences plus
+   5,000 raw HTTP/1.1 keep-alive sequences (4 requests each) with **0 errors**;
+   a 1,000-sequence Go control also had 0 errors. Not reproduced.
 4. **Phantom cache-only statuses after a failed import.** The database rolls
    back on both; Go's first-save cache can still expose a phantom collection
    through `GET /api/collections/{name}`. Ferrobase mirrors that cache state.
