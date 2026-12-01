@@ -240,14 +240,14 @@
   {
     "slug": "rust-routing",
     "title": "Rust Routing",
-    "description": "The Ferrobase ServerBuilder/RouteTable custom-route foundation and the in-progress plugin RouteSpec/OnServe lifecycle.",
+    "description": "The Ferrobase ServerBuilder host lifecycle (OnServe), RouteTable/RouteContext/Response APIs and the remaining plugin RouteSpec work.",
     "breadcrumb": "Extend with Rust - Routing",
     "name": "rust-routing"
   },
   {
     "slug": "rust-templates",
     "title": "Rust Templates",
-    "description": "Ferrobase's Rust text/template subset, the in-progress auth-mail integration and rendering limits.",
+    "description": "Ferrobase's Rust text/template subset, the byte-identical mail-layout integration and rendering limits.",
     "breadcrumb": "Extend with Rust - Templates",
     "name": "rust-templates"
   },

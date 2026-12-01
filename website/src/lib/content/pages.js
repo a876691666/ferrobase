@@ -71,8 +71,8 @@ export const pages = [
   { slug: "rust-miscellaneous", title: "Rust Miscellaneous", description: "Settings, expiring store, backups, restart handler and version constants in Ferrobase.", breadcrumb: "Extend with Rust - Miscellaneous", body: body31 },
   { slug: "rust-record-operations", title: "Rust Record operations", description: "Record model, app.Save, FindRecordById and the validation/hook pipeline: current Rust support and alternatives.", breadcrumb: "Extend with Rust - Record operations", body: body32 },
   { slug: "rust-record-proxy", title: "Rust Record proxy", description: "PocketBase RecordProxy semantics, typed field access and expand helpers in Rust.", breadcrumb: "Extend with Rust - Record proxy", body: body33 },
-  { slug: "rust-routing", title: "Rust Routing", description: "Custom HTTP routes and middleware in PocketBase Go extensions versus the current Ferrobase plugin surface.", breadcrumb: "Extend with Rust - Routing", body: body34 },
-  { slug: "rust-templates", title: "Rust Templates", description: "Go template rendering for extensions and emails versus Ferrobase mail placeholders and Rust rendering alternatives.", breadcrumb: "Extend with Rust - Templates", body: body35 },
+  { slug: "rust-routing", title: "Rust Routing", description: "Ferrobase's ServerBuilder host lifecycle (OnServe), RouteTable/RouteContext/Response APIs and the remaining plugin RouteSpec work.", breadcrumb: "Extend with Rust - Routing", body: body34 },
+  { slug: "rust-templates", title: "Rust Templates", description: "Ferrobase's Rust text/template subset, the byte-identical mail-layout integration and rendering limits.", breadcrumb: "Extend with Rust - Templates", body: body35 },
   { slug: "rust-console", title: "Rust Console commands", description: "Custom CLI commands in PocketBase versus the fixed Ferrobase command set and maintenance alternatives.", breadcrumb: "Extend with Rust - Console commands", body: body36 }
 ];
 
