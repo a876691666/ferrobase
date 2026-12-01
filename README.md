@@ -11,9 +11,10 @@ same screens and API contract, **without the JavaScript hook runtime**.
   Differential oracle: 537/537; records 311/311 semantic; query fuzz
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. After the
   record/mailer/file/realtime/auto-backup hook merges, the integration branch
-  reported 2,011 workspace tests passed / 0 failed / 8 ignored (historical
-  merged-tree gate: 1,790; the 537/537 oracle run predates the final
-  auto-backup commit). See `docs/audit/after.md` for the independent scoreboard
+  reported 2,016 workspace tests passed / 0 failed / 8 ignored; the
+  request-hooks commit adds 9 tests (historical
+  merged-tree gate: 1,790; the 537/537 oracle was reported at the
+  request-hooks commit). See `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
@@ -230,7 +231,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/mailer/file/realtime/auto-backup hooks (ABI v3), template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, request-level/model hooks, CLI registry, W23 derive macro and staged uploads remain |
+| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 23 kinds), template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, model hooks, CLI registry, W23 derive macro and staged uploads remain |
 
 ## Compatibility contract
 

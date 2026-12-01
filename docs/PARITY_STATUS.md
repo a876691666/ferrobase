@@ -32,7 +32,7 @@
 | Migrations (`_migrations`, Go history) | ✅ | ✅ Go baseline accepted, Rust migrations compile-time | compat go-boot + CLI tests |
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ replaced by Rust `Plugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete and ABI-v3 record hooks wired for HTTP and the service exist; the plugin-ABI re-export, request-level hooks, staged uploads and the derive macro are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete, ABI-v3 record hooks wired for HTTP and the service, and the five request-level hooks on the HTTP path exist; the plugin-ABI re-export, staged uploads and the derive macro are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
@@ -54,8 +54,9 @@ Landed pieces and remaining work per RFC:
   `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
   `RecordService` find/save/delete facade and the record hooks (ABI v3) are
   implemented. The record hooks fire from the shared pipeline for HTTP and the
-  service; mailer, file, realtime and automatic-backup hooks are wired too. The
-  request-level hooks, ABI re-export, staged uploads, transaction handle and
+  service; the five request-level hooks fire at the start of the HTTP REST
+  handlers, and mailer, file, realtime and automatic-backup hooks are wired too.
+  The ABI re-export, staged uploads, transaction handle and
   derive macro remain.
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
   through `ferrobase-template`, startup-applied Rust migrations, the
@@ -72,16 +73,18 @@ remaining work.
 
 Historical gates on the earlier merged tree (`2e9519e`), kept as the baseline of
 record. After the record/mailer/file/realtime/auto-backup hook merges, the
-`integration/pb-core-alignment` branch reported **2,011 workspace tests passed /
-0 failed / 8 ignored**; the curated oracle's last run was **537/537 exact**
-before the final auto-backup commit. Neither was re-run for the docs-only change
-that updated this page.
+`integration/pb-core-alignment` branch reported **2,016 workspace tests passed /
+0 failed / 8 ignored**; the request-hooks commit adds **9** tests, and the
+curated oracle was reported **537/537 exact** at that commit. The workspace
+suite was re-run for this docs pass at **2,026 passed / 0 failed / 8 ignored**;
+the oracle was not.
 
 | Gate | Command | Recorded result |
 |---|---|---|
 | Workspace tests (historical) | `cargo test --workspace` | **1,790 passed / 0 failed** (3 `#[ignore]` slow runs: two zip64 archives + a store microbenchmark) |
-| Workspace tests (integration report) | `cargo test --workspace` on `integration/pb-core-alignment` | **2,011 passed / 0 failed / 8 ignored** — reported by the integration run after the hook merges, not re-run for these docs |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail); last run on the integration tree before the final auto-backup commit |
+| Workspace tests (integration report) | `cargo test --workspace` on `integration/pb-core-alignment` | **2,016 passed / 0 failed / 8 ignored** — reported by the integration run after the hook merges; the request-hooks commit adds 9 tests |
+| Workspace tests (docs5 re-run) | `cargo test --workspace` in `feat/docs5` | **2,026 passed / 0 failed / 8 ignored** — re-run in this worktree (88 test targets), including the nine request-hook tests |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail); reported at the request-hooks commit |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
 | Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | 4/4 targets PASS (checksum, members, payload, `--version`, health/dashboard smoke) — [release-archives.md](release-archives.md) |
@@ -135,10 +138,11 @@ files, auth, logs, backups — Ferrobase has the same tested capabilities, with
 documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
 the supported equivalent. The public record model, Rust-native proxy,
-find/save/delete service and the record/mailer/file/realtime/auto-backup hooks
+find/save/delete service, the pipeline record hooks, the five request-level
+record hooks and the record/mailer/file/realtime/auto-backup hooks
 are implemented, with the hook kinds in ABI v3
 ([RFC 0003](rfc/0003-record-service-and-proxy.md)), but the record types/service
-are not yet re-exported through the frozen plugin ABI, and request-level hooks,
+are not yet re-exported through the frozen plugin ABI, and
 staged uploads and the derive macro are still open. Release-readiness is a
 separate question: the RC is buildable and smoke-tested, but GA still requires
 P0.3/P0.4 — see [`release-readiness.md`](release-readiness.md).

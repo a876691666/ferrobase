@@ -3,8 +3,8 @@
 - **Status:** Accepted design (2026-12-02); host lifecycle, route table and
   request/response API implemented, plugin route bridge in progress (updated
   2026-12-02).
-- **Baseline:** Ferrobase `feat/docs4` (from `integration/pb-core-alignment`,
-  `2a4b3ac`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
+  `fad2245`); PocketBase v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -394,9 +394,11 @@ Compatibility (unchanged historical gates):
 - `cargo test --workspace`: the historical merged-tree gate is **1,790
   passed / 0 failed** (3 ignored slow runs). After the record/mailer/file/
   realtime/auto-backup hook merges, `integration/pb-core-alignment` reported
-  **2,011 passed / 0 failed / 8 ignored**; this docs change did not re-run it.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed. That run
-  predates the final auto-backup hook commit and was not repeated for it.
+  **2,016 passed / 0 failed / 8 ignored**, and the request-hooks commit adds
+  **9** tests; the docs5 worktree re-ran the suite at **2,026 passed / 0
+  failed / 8 ignored** (oracle not re-run).
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed, reported
+  at the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 
 ## Risks

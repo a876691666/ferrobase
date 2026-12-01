@@ -2,6 +2,39 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — docs5: request-level record hooks landed
+
+- **Landed after docs4** (`cca4a1f`; rebased into this worktree as `fad2245`):
+  core `RecordRequestEvent` and `AppHooks::on_record_create_request`,
+  `on_record_update_request`, `on_record_delete_request`,
+  `on_records_list_request`, `on_record_view_request`. The HTTP REST handlers
+  trigger them before body parsing, query parsing or row loading; a handler
+  error maps to PocketBase's generic `500`.
+- Nine tests in `crates/ferrobase-api/tests/request_hooks.rs` cover per-operation
+  aborts, list/view, collection tags and coexistence with the pipeline hooks.
+- `HookKind` now has **23** variants (previous 18 + `RecordCreateRequest`,
+  `RecordUpdateRequest`, `RecordDeleteRequest`, `RecordsListRequest`,
+  `RecordViewRequest`); `ABI_VERSION` stays **3** (additive kinds).
+- **Still not landed (unchanged):** PocketBase model hooks, plugin
+  `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
+  ordering, W23 derive macro, `html/template` autoescaping, staged uploads in
+  `RecordService` and the four-way `RouteAuth` split.
+- **Suite evidence:** `cargo test --workspace` re-run in this worktree:
+  **2,026 passed / 0 failed / 8 ignored** (88 test targets), including the nine
+  request-hook tests. The earlier integration report was **2,016 / 0 / 8
+  ignored**; the curated oracle was **537/537 exact** at the request-hooks
+  commit (reported by the implementation agent; not re-run for this docs pass).
+- **Site verification:** `npm run site:build` writes 40 HTML pages (37 content
+  pages + landing/404) and the link/anchor check passes; the committed
+  `website/static/assets/search-index.js` is regenerated (the event-hooks page
+  gains a `request-hooks` anchor).
+- Files touched: `docs/architecture.md`, `docs/PARITY_STATUS.md`,
+  `docs/DOCS_PARITY.md`, `docs/REMAINING_ALIGNMENT.md`, `docs/progress.md`,
+  `docs/todo.md`, `docs/release-readiness.md`, `docs/rfc/0002`/`0003`/`0004`,
+  `README.md`, `docs/audit/low-level-alignment.md` and the website pages
+  (`rust-event-hooks`, `rust-record-operations`, `rust-record-proxy`,
+  `rust-overview`, `use-as-framework`).
+
 ## 2026-12-02 — docs4: hook landing reflected in RFCs, status docs and site
 
 - **Landed on `integration/pb-core-alignment` after the docs3 pass** (baseline
@@ -22,7 +55,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   - `2a4b3ac` makes `__pbAutoBackup__` fire `on_backup_create` through a
     `Weak<App>` bridge before retention; the manual `POST /api/backups` path
     still fires it once.
-  - `HookKind` now has exactly 18 variants: `Bootstrap`, `BootstrapClear`,
+  - `HookKind` had exactly 18 variants at this point (now 23 after the
+    request-hooks commit, see the docs5 entry): `Bootstrap`, `BootstrapClear`,
     `Terminate`, `SettingsReload`, `BackupCreate`, `BackupRestore`,
     `CollectionCreate`/`Update`/`Delete`, `RecordCreate`/`Update`/`Delete`,
     `MailerSend`, `FileDownload`, `FileToken`, `RealtimeConnect`,
@@ -32,15 +66,19 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   hooks, mailer/file/realtime hooks and the auto-backup hook were not landed is
   removed from RFC 0002/0003/0004, `REMAINING_ALIGNMENT`, `PARITY_STATUS`,
   `DOCS_PARITY`, `todo`, `release-readiness`, `architecture`, the README and the
-  website pages. Still open: request-level `OnRecord*Request` hooks (in
-  progress), model hooks, plugin `RouteSpec`/`on_serve` ABI, CLI registry, TLS
+  website pages. Still open at this point: request-level `OnRecord*Request`
+  hooks (landed afterwards, see the docs5 entry), model hooks, plugin
+  `RouteSpec`/`on_serve` ABI, CLI registry, TLS
   `OnServe`, W23 derive macro, `html/template` autoescaping, staged uploads in
   `RecordService` and the four-way `RouteAuth` split.
 - **Suite evidence (reported, not re-run here):** after the hook merges the
-  integration branch reported **2,011 workspace tests passed / 0 failed / 8
-  ignored**; the curated oracle was **537/537 exact** on that tree before the
-  final auto-backup commit. Historical merged-tree gates remain **1,790 / 0**
-  (3 ignored) and **537/537**. No release certification is claimed.
+  integration branch reported **2,016 workspace tests passed / 0 failed / 8
+  ignored**; the curated oracle was **537/537 exact** before the final
+  auto-backup commit, and was reported **537/537** again at the request-hooks
+  commit (see the docs5 entry). The request-hooks commit adds 9 tests, so the
+  latest reported workspace figure is **2,016+ / 0**. Historical merged-tree
+  gates remain **1,790 / 0** (3 ignored) and **537/537**. No release
+  certification is claimed.
 - **Site verification:** `npm run site:build` writes 40 HTML pages (37 content
   pages + landing/404) and the link/anchor check passes; the committed
   `website/static/assets/search-index.js` is regenerated.
@@ -92,8 +130,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   oracle **537/537 exact**. Those are reported results, not re-run for this
   docs-only pass; the historical merged-tree gates remain **1,790** and
   **537/537**. No release certification is claimed. The current figures are in
-  the docs4 entry above (**2,011 / 0 / 8 ignored**, 537/537 before the final
-  auto-backup commit).
+  the docs4 entry above (**2,016 / 0 / 8 ignored**, and the 537/537 oracle was
+  reported at the request-hooks commit; the request-hooks commit adds 9 tests).
 - **Site verification:** `npm run site:build` passes on the final content —
   40 HTML pages checked for links, anchors and required files, and
   `website/static/assets/search-index.js` regenerated (37 indexed pages,
@@ -928,8 +966,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   emailed OTP code, OTP sentTo and OTP deletion on failure.
 - Verification: `cargo test -p ferrobase-api` (199), `cargo check -p
   ferrobase-cli`, `cargo fmt --all --check`.
-- Known gaps: the 2 minute resend limiter (`app.Store()` keys) is still not
-  implemented, and the `OnMailer*`/`OnRecord*Request*` hooks are not fired.
+- Known gaps at that time: the 2 minute resend limiter (`app.Store()` keys) was
+  still not implemented, and the `OnMailer*`/`OnRecord*Request*` hooks were not
+  fired (both later landed; see the 2026-12-02 entries).
 
 ## 2026-11-30 — open real PocketBase data dirs
 
@@ -981,10 +1020,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - Verification: `cargo test -p ferrobase-api` (225), `cargo test -p
   ferrobase-core` (27), `cargo check -p ferrobase-cli`, `cargo fmt --all
   --check`.
-- Known gaps: delivery is synchronous here, so the key is armed before the
-  response (Go sets it from the background goroutine after sending, which lets
-  two concurrent requests both send); `OnMailer*`/`OnRecord*Request*` hooks are
-  still not fired and the OTP resend limiter remains unimplemented.
+- Known gaps at that time: delivery is synchronous here, so the key is armed
+  before the response (Go sets it from the background goroutine after sending,
+  which lets two concurrent requests both send); `OnMailer*`/`OnRecord*Request*`
+  hooks were not fired (both later landed; see the 2026-12-02 entries) and the
+  OTP resend limiter remained unimplemented.
 
 ## 2026-11-30 — superuser IP whitelist enforced
 

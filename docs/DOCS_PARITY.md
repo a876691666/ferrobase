@@ -64,9 +64,9 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 18 `HookKind` variants: lifecycle, settings/backup/collection, record (HTTP + `RecordService`), mailer, file and realtime. Auto-backup fires `on_backup_create`; request-level `OnRecord*Request` hooks are in progress ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 23 `HookKind` variants: lifecycle, settings/backup/collection, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3; plugin-ABI re-export, request-level hooks and staged uploads pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3 and request-level hooks fire on the HTTP path; plugin-ABI re-export, staged uploads and a transaction handle pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
@@ -105,8 +105,9 @@ relevant page rather than hidden:
 - `rust-overview`: routing and record operations now have real embedder APIs
   (`ServerBuilder`, `RecordService`, ABI v3 hook kinds, mailer/file/realtime/
   auto-backup hooks); what remains without a plugin surface is the plugin
-  `RouteSpec`/`on_serve` ABI, request-level record hooks, the CLI registry and
-  JS `$http`/JS types. The JS `$http` and types surfaces are not planned.
+  `RouteSpec`/`on_serve` ABI, the CLI registry and
+  JS `$http`/JS types. The request-level record hooks have landed on the HTTP
+  path. The JS `$http` and types surfaces are not planned.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
   **does** apply the compiled Rust migration registry after bootstrap and before
   listening (one transaction per migration); `--automigrate` remains a no-op.
@@ -133,9 +134,10 @@ in-scope core-alignment records are
 routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
 `RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
 (templates, CLI, migrations, data semantics). The host lifecycle, record
-service/hooks (HTTP + service), mailer/file/realtime hooks, auto-backup hook,
+service/hooks (HTTP + service), request-level record hooks, mailer/file/realtime
+hooks, auto-backup hook,
 template mail layout, startup migrations and delete/truncate semantics have
-landed; the plugin route ABI, request-level record hooks, hook priority
+landed; the plugin route ABI, hook priority
 ordering and CLI registry are still in progress and are not described as
 shipped behavior.
 

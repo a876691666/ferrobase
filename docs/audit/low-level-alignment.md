@@ -78,12 +78,15 @@ ACME, backups), **internal** (not observable by clients).
 
 1. **Record hooks — re-added in ABI v3 (supersedes the T08 removal).**
    `HookKind` now lists the lifecycle, settings/backup/collection, record,
-   mailer, file and realtime kinds; `AppHooks` has before/success/error record
-   slots and `ABI_VERSION = 3`. The record hooks fire from the shared pipeline
-   (`record_hooks.rs`) for both HTTP and `RecordService`, so no variant is a
+   request-level record, mailer, file and realtime kinds (23 variants);
+   `AppHooks` has before/success/error record
+   slots plus the five `OnRecord*Request` slots, and `ABI_VERSION = 3`. The
+   pipeline record hooks fire from the shared pipeline
+   (`record_hooks.rs`) for both HTTP and `RecordService`, and the request-level
+   hooks fire at the start of the HTTP REST handlers; no variant is a
    silent no-op. JavaScript `pb_hooks` request/query interception remains
-   intentionally unsupported, which is why `OnRecords*Query` and the
-   request-level hooks are still absent.
+   intentionally unsupported, which is why the generic `OnRecords*Query` kinds
+   are still absent.
 2. **Notify watcher (resolved by T09).**
    PocketBase watches `<dataDir>/.notify/` and reloads settings/collections
    when another process writes them. Ferrobase now watches the same directory
@@ -174,7 +177,8 @@ it cannot change the HTTP/SSE API or the on-disk data model.
 - ACME cache incompatibility is inferred from the two libraries' formats, not
   exercised by a test.
 - The 88-hook count comes from Ferrobase's generated tracker, not a parsed
-  PocketBase symbol list; the important fact (2 wired hooks) is verified in
+  PocketBase symbol list; the important fact (23 wired `HookKind` variants,
+  including the five request-level kinds) is verified in
   code.
 - `:upper`/`:excerpt` acceptance is confirmed from the filter crate, not from
   a live API case.

@@ -18,11 +18,14 @@ run.
 
 The gate rows below are the **recorded RC baseline** (1,790 workspace tests,
 537/537 differential). After the record/mailer/file/realtime/auto-backup hook
-merges, the `integration/pb-core-alignment` branch reported **2,011 workspace
-tests passed / 0 failed / 8 ignored** and **537/537 exact** (that oracle run
-predates the final auto-backup commit). That report is evidence about the
+merges, the `integration/pb-core-alignment` branch reported **2,016 workspace
+tests passed / 0 failed / 8 ignored**; the request-hooks commit adds **9**
+tests and the oracle was reported **537/537 exact** at that commit. That report
+is evidence about the
 branch, not a re-certification of the release artifacts, which were built from
-the earlier tree. This docs-only change did not re-run either suite.
+the earlier tree. A `cargo test --workspace` re-run in the docs5 worktree passed
+**2,026 / 0 failed / 8 ignored** (including the nine request-hook tests); the
+oracle was not re-run.
 
 ## Pass / fail checklist
 
@@ -106,9 +109,11 @@ the earlier tree. This docs-only change did not re-run either suite.
     the HTTPS CLI path keeps its own listener and does not run `OnServe`.
   - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord`, public `RecordService`
     find/save/delete, the record hooks wired from the shared pipeline for HTTP
-    and the service (8 tests in `record_hooks.rs`), and the mailer/file/realtime
+    and the service (8 tests in `record_hooks.rs`), the five request-level
+    `OnRecord*Request` hooks on the HTTP path (9 tests in `request_hooks.rs`),
+    and the mailer/file/realtime
     hooks plus automatic-backup `on_backup_create` (ABI v3) are implemented.
-    Request-level `OnRecord*Request` hooks, the plugin-ABI re-export, staged
+    The plugin-ABI re-export, staged
     uploads, a transaction handle and the derive macro remain.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), startup-applied compiled Rust migrations,

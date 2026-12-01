@@ -170,18 +170,24 @@ pub trait Plugin: Send + Sync {
 - optional collection tag;
 - first error aborts the chain (no `next()` ambiguity).
 
-Settings-reload, backup, collection, record, mailer, file and realtime hooks are
+Settings-reload, backup, collection, record, request-level record, mailer, file
+and realtime hooks are
 `AsyncHook<E>` and follow the same priority/tag/error rules. The current plugin
-ABI is **v3**: `HookKind` lists exactly the 18 kinds core actually triggers —
+ABI is **v3**: `HookKind` lists exactly the 23 kinds core actually triggers —
 `Bootstrap`, `BootstrapClear`, `Terminate`, `SettingsReload`, `BackupCreate`,
 `BackupRestore`, `CollectionCreate`/`Update`/`Delete`,
-`RecordCreate`/`Update`/`Delete`, `MailerSend`, `FileDownload`, `FileToken`,
-`RealtimeConnect`, `RealtimeSubscribe` and `RealtimeMessageSend`. Record hooks
+`RecordCreate`/`Update`/`Delete`,
+`RecordCreateRequest`/`UpdateRequest`/`DeleteRequest`/`RecordsListRequest`/`RecordViewRequest`,
+`MailerSend`, `FileDownload`, `FileToken`,
+`RealtimeConnect`, `RealtimeSubscribe` and `RealtimeMessageSend`. Pipeline
+record hooks
 fire from the shared record pipeline (`crates/ferrobase-api/src/record_hooks.rs`)
-for both HTTP and `RecordService`; mailer/file/realtime hooks are fired by
+for both HTTP and `RecordService`; the request-level hooks fire at the start of
+the HTTP REST handlers, before body/query/row work, and a handler error maps to
+the generic `500`. Mailer/file/realtime hooks are fired by
 `App::send_mail`, the file endpoints and the SSE stream, and the automatic
-backup cron fires `on_backup_create` through a `Weak<App>` bridge. Request-level
-`OnRecord*Request` hooks and model hooks are not exposed.
+backup cron fires `on_backup_create` through a `Weak<App>` bridge. Model hooks
+are not exposed.
 
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can

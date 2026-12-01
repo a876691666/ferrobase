@@ -9,9 +9,11 @@ the REST endpoints. The frozen plugin ABI does not re-export them yet.</p>
 <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete}</code>
 is public in <code>ferrobase-api</code> and tested, and the
 <code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from
-the shared pipeline for both HTTP and this service. Remaining
-gaps: request-level <code>OnRecord*Request</code> hooks, the plugin-ABI re-export
-of the record types and service, staged file uploads and transaction handles.
+the shared pipeline for both HTTP and this service. The five request-level
+<code>OnRecord*Request</code> hooks have also landed and fire at the start of
+the HTTP REST handlers. Remaining
+gaps: the plugin-ABI re-export of the record types and service, staged file
+uploads, transaction handles and the derive macro.
 This is not a shipped plugin API yet.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
@@ -78,8 +80,10 @@ must be rule-scoped.</p>
   <li><strong>Hooks are wired on both paths.</strong> The
   <code>on_record_*</code> slots exist and are in ABI v3, and the shared pipeline
   triggers them for HTTP create/update/delete and <code>RecordService</code>.
-  Request-level <code>OnRecord*Request</code> hooks are still in progress; do not
-  port <code>pb_hooks</code> request interception onto this API.</li>
+  The five request-level <code>OnRecord*Request</code> hooks have landed and
+  fire at the start of the HTTP REST handlers, before body/query/row work; they
+  do not fire for <code>RecordService</code> calls. Do not port
+  <code>pb_hooks</code> request interception onto this API.</li>
   <li><strong>Single-record operations.</strong> There is no public transaction
   handle or batch API; each call owns its pipeline transaction. Use
   <code>app.db()</code> only for maintenance where you reproduce validation,
@@ -89,9 +93,10 @@ must be rule-scoped.</p>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0003 tracks the remaining path: the request-level
-<code>OnRecord*Request</code> hooks, the plugin-ABI re-export of the record
-types/service, staged-file support and a transaction/batch surface. The HTTP
+<p>RFC 0003 tracks the remaining path: the plugin-ABI re-export of the record
+types/service, staged-file support, a transaction/batch surface and the derive
+macro. The request-level <code>OnRecord*Request</code> hooks have landed on the
+HTTP path. The HTTP
 contract stays the invariant at every stage. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003 — RecordService and the W23 proxy</a>
 and <a href="/ferrobase/docs/rust-database/">Database</a> for the direct-row

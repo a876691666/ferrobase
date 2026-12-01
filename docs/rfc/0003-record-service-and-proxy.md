@@ -1,11 +1,11 @@
 # RFC 0003 — An authoritative Record model, RecordService and the W23 proxy
 
-- **Status:** Accepted design (2026-12-02); model, proxy, `RecordService` and
-  record hooks implemented for both the HTTP pipeline and `RecordService`;
-  plugin ABI re-export, request-level hooks and the derive macro still pending
+- **Status:** Accepted design (2026-12-02); model, proxy, `RecordService`,
+  record hooks and the request-level `OnRecord*Request` hooks implemented;
+  plugin ABI re-export, staged uploads and the derive macro still pending
   (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/docs4` (from `integration/pb-core-alignment`,
-  `2a4b3ac`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
+  `fad2245`; request-hooks commit `cca4a1f`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md) W22/W23,
@@ -31,26 +31,38 @@
   **3** and `HookKind` lists exactly: `Bootstrap`, `BootstrapClear`,
   `Terminate`, `SettingsReload`, `BackupCreate`, `BackupRestore`,
   `CollectionCreate`, `CollectionUpdate`, `CollectionDelete`, `RecordCreate`,
-  `RecordUpdate`, `RecordDelete`, `MailerSend`, `FileDownload`, `FileToken`,
-  `RealtimeConnect`, `RealtimeSubscribe`, `RealtimeMessageSend`.
-  `crates/ferrobase-api/src/record_hooks.rs` triggers the record hooks from the
+  `RecordUpdate`, `RecordDelete`, `RecordCreateRequest`, `RecordUpdateRequest`,
+  `RecordDeleteRequest`, `RecordsListRequest`, `RecordViewRequest`,
+  `MailerSend`, `FileDownload`, `FileToken`,
+  `RealtimeConnect`, `RealtimeSubscribe`, `RealtimeMessageSend` (23 variants).
+  `crates/ferrobase-api/src/record_hooks.rs` triggers the pipeline record hooks
+  from the
   **shared record pipeline**, so HTTP `POST`/`PATCH`/`DELETE` and
   `RecordService` both fire each slot exactly once.
+- **Landed — request-level hooks:** `ferrobase-core::RecordRequestEvent` plus
+  `on_record_create_request`, `on_record_update_request`,
+  `on_record_delete_request`, `on_records_list_request` and
+  `on_record_view_request`. The HTTP REST handlers trigger them before body
+  parsing, query parsing or row loading; a handler error maps to PocketBase's
+  generic `500`. They are distinct from the pipeline hooks and do not fire for
+  `RecordService` calls.
 - **Not landed:** a `RecordProxy` derive macro, staged-file support in `save`,
   a public transaction/batch handle, an ABI-v3 re-export of
   `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
-  frozen plugin surface still re-exports only dbx plus the event kinds), and
-  the request-level `OnRecord*Request` hooks (in progress; the pipeline-level
-  hooks above are what landed).
+  frozen plugin surface still re-exports only dbx plus the event kinds), plus
+  model hooks and hook priority ordering.
 - **Evidence:** `crates/ferrobase-api/tests/record_hooks.rs` (eight tests:
   HTTP before/success/error ordering, validation/rule failure, `RecordService`
   parity, collection tagging, and hook-error semantics),
+  `crates/ferrobase-api/tests/request_hooks.rs` (nine tests: per-operation
+  aborts, list/view, tags and coexistence with the pipeline hooks),
   `crates/ferrobase-api/tests/record_service.rs`,
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. After the
-  hook merges the integration branch reported **2,011 workspace tests passed /
-  0 failed / 8 ignored**; the curated oracle was **537/537 exact** on that tree
-  before the final auto-backup hook commit and was not re-run after it. This
-  docs-only note makes no new differential claim.
+  hook merges the integration branch reported **2,016 workspace tests passed /
+  0 failed / 8 ignored**; the request-hooks commit adds **9** tests, a docs5
+  worktree re-run passed **2,026 / 0 / 8 ignored**, and the
+  curated oracle was reported **537/537 exact** at that commit. This docs-only
+  note makes no new differential claim.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
 
@@ -75,9 +87,10 @@ PocketBase references are `path:line` in the v0.42.3 tree.
 7. Public plugin record hooks and the pipeline are a later phase and require
    an ABI version bump; hooks are added only when they actually fire. **Landed:**
    ABI v3 and the `RecordCreate`/`RecordUpdate`/`RecordDelete` kinds fire from
-   the shared pipeline (HTTP and `RecordService`). **Still pending:** the
-   plugin-visible `Record`/`RecordService` re-export and the request-level
-   `OnRecord*Request` hooks.
+   the shared pipeline (HTTP and `RecordService`), and the five
+   `OnRecord*Request` kinds fire from the HTTP handlers. **Still pending:** the
+   plugin-visible `Record`/`RecordService` re-export, staged uploads and the
+   derive macro.
 
 ## Context and current state
 
@@ -90,7 +103,7 @@ PocketBase's record path is a real model plus an event pipeline:
 | Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `RecordProxy` trait and generic `ProxyRecord`; no reflection, no derive macro yet; HTTP still uses `row_to_record` |
 | Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | `ferrobase_record::{RecordProxy, ProxyRecord, TableName}` |
 | Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | public `RecordService` reuses `create_record_internal`, `update_record_with_rules` and `delete_record_with_rules`/cascade; the HTTP handlers still call those internals directly |
-| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`); `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete` in ABI v3. `record_hooks.rs` fires them from the shared pipeline, so HTTP and `RecordService` both trigger them |
+| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`) and the five request-level `RecordRequestEvent` slots; `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete` plus the request kinds in ABI v3. `record_hooks.rs` fires the pipeline hooks from the shared pipeline, so HTTP and `RecordService` both trigger them; the request hooks fire from the HTTP handlers only |
 | Realtime effects | emitted after successful persistence | `PendingRecordEvent` + `RealtimeEffectQueue` (`records.rs:4268-4368`) |
 
 The HTTP implementation is correct but was not reusable: before this work the
@@ -248,14 +261,24 @@ a service operation so truncate and collection delete share it (RFC 0004).
   Success/error hook errors are logged only.
 - **Public ABI.** `ferrobase-plugin-api` `ABI_VERSION` is **3** and the
   `#[non_exhaustive]` `HookKind` lists the lifecycle, settings/backup,
-  collection, record, mailer, file and realtime kinds (18 variants; see the
-  status note above). The record variants are additive; the version was bumped
+  collection, record, request-level record, mailer, file and realtime kinds
+  (23 variants; see the status note above). The record variants are additive;
+  the version was bumped
   because a plugin may want to assert the new events exist. The invariant from
   `CONTEXT.md` still applies: no hook is exposed that cannot fire.
+- **Request-level hooks.** The five API-layer kinds
+  (`RecordCreateRequest`, `RecordUpdateRequest`, `RecordDeleteRequest`,
+  `RecordsListRequest`, `RecordViewRequest`) are backed by
+  `RecordRequestEvent` and the matching `AppHooks` slots. They fire at the
+  start of the HTTP REST handlers, before body parsing, query parsing or row
+  loading, are tagged by collection name and map a handler error to the generic
+  `500`. They are independent from the pipeline slots above and do not fire for
+  `RecordService` calls.
 - **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
   through `ferrobase-plugin-api` (a plugin still cannot call the service
-  through the frozen ABI), the `RecordProxy` derive macro, and the
-  request-level `OnRecord*Request` hooks (in progress).
+  through the frozen ABI), the `RecordProxy` derive macro, staged-file support
+  in `save`, a public transaction/batch handle, model hooks and hook priority
+  ordering.
 
 ### 6. Staged extraction
 
@@ -332,10 +355,11 @@ Pipeline:
 Compatibility:
 
 - `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
-  failed**; after the hook merges the integration branch reported **2,011
-  passed / 0 failed / 8 ignored**.
-- `SKIP_BUILD=1 npm run compat:oracle` **537/537 exact**, last run before the
-  final auto-backup hook commit.
+  failed**; after the hook merges the integration branch reported **2,016
+  passed / 0 failed / 8 ignored**, and the request-hooks commit adds **9**
+  tests.
+- `SKIP_BUILD=1 npm run compat:oracle` **537/537 exact**, reported at the
+  request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 - `npm run drill:backup` 72/72.
 

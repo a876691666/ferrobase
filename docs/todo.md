@@ -1,8 +1,8 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs4` (from `integration/pb-core-alignment`,
-`2a4b3ac`)
+**HEAD at this pass:** `feat/docs5` (from `integration/pb-core-alignment`,
+`fad2245`; request-hooks commit `cca4a1f`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are built and smoke-tested (P0.2), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
@@ -15,9 +15,10 @@ JS-migration path is **decided, not open**: no runner, new projects only
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
 lifecycle, the expanded route/request API, the public record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
+request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, startup migrations and delete/truncate semantics. It is **not
-finished**: request-level record hooks, model hooks, the CLI registry, the
+finished**: model hooks, the CLI registry, the
 plugin route ABI and TLS OnServe remain. See the P2 section; do not read this
 page as a completion claim.
 
@@ -37,16 +38,16 @@ Related evidence:
 
 Current verified headline (historical merged-tree gates are kept as the baseline
 of record; after the record/mailer/file/realtime/auto-backup hook merges the
-integration branch reported 2,011 workspace tests passed / 0 failed / 8 ignored
-and 537/537 exact — reported, not re-run here; the oracle run predates the final
-auto-backup commit):
+integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
+the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
+ignored, and the oracle was reported 537/537 exact at the request-hooks commit):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail) |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); reported at the request-hooks commit |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) historical; later integration report 2,011 passing / 0 failed / 8 ignored |
+| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) historical; docs5 re-run **2,026 passing / 0 failed / 8 ignored**; earlier integration report 2,016 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -229,8 +230,9 @@ is tracked work, not a product boundary:
   staged uploads, HTTP read-path migration.
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
   public `RecordService` over the shared pipeline plus record hooks fired from
-  that pipeline for both HTTP and the service, and the mailer/file/realtime/
-  auto-backup hooks. Remaining: request-level `OnRecord*Request` hooks, model
+  that pipeline for both HTTP and the service, the five request-level
+  `OnRecord*Request` hooks on the HTTP path, and the mailer/file/realtime/
+  auto-backup hooks. Remaining: model
   hooks, the `ferrobase-plugin-api` re-export of
   `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
@@ -247,14 +249,15 @@ is tracked work, not a product boundary:
   `transaction_immediate`, JS still rejected), collection-delete reference
   pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
   plugin template API; `html/template` autoescaping is a deliberate limit.
-- **Not landed anywhere:** request-level `OnRecord*Request` hooks (in progress),
-  PocketBase model hooks, the plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe`,
+- **Not landed anywhere:** PocketBase model hooks, the plugin
+  `RouteSpec`/`on_serve` ABI, TLS `OnServe`,
   the CLI command registry and the W23 derive macro.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record; after the hook merges the integration branch reported 2,011 / 0
-failed / 8 ignored and 537/537 before the final auto-backup commit, but no suite
-was re-run for this docs-only change.
+of record; after the hook merges the integration branch reported 2,016 / 0
+failed / 8 ignored, the request-hooks commit adds 9 tests, and the oracle was
+reported 537/537 at that commit. A `cargo test --workspace` re-run in this docs5
+worktree passed **2,026 / 0 failed / 8 ignored**; the oracle was not re-run.
 
 ---
 
