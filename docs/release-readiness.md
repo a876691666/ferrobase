@@ -24,8 +24,10 @@ tests and the oracle was reported **537/537 exact** at that commit. That report
 is evidence about the
 branch, not a re-certification of the release artifacts, which were built from
 the earlier tree. A `cargo test --workspace` re-run in the docs5 worktree passed
-**2,026 / 0 failed / 8 ignored** (including the nine request-hook tests); the
-oracle was not re-run.
+**2,026 / 0 failed / 8 ignored**; after the request hooks, model hooks and typed
+`RecordProxy` derive, a fresh `master` run passed **2,043 / 0 failed / 9
+ignored** and the oracle was re-run at **537/537 exact**. Those are current-tree
+evidence, not a re-certification of the older release archives.
 
 ## Pass / fail checklist
 

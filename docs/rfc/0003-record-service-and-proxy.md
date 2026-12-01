@@ -34,8 +34,12 @@
   `CollectionCreate`, `CollectionUpdate`, `CollectionDelete`, `RecordCreate`,
   `RecordUpdate`, `RecordDelete`, `RecordCreateRequest`, `RecordUpdateRequest`,
   `RecordDeleteRequest`, `RecordsListRequest`, `RecordViewRequest`,
-  `MailerSend`, `FileDownload`, `FileToken`,
-  `RealtimeConnect`, `RealtimeSubscribe`, `RealtimeMessageSend` (23 variants).
+  `ModelValidate`, `ModelCreate`, `ModelCreateExecute`,
+  `ModelAfterCreateSuccess`, `ModelAfterCreateError`, `ModelUpdate`,
+  `ModelUpdateExecute`, `ModelAfterUpdateSuccess`, `ModelAfterUpdateError`,
+  `ModelDelete`, `ModelDeleteExecute`, `ModelAfterDeleteSuccess`,
+  `ModelAfterDeleteError`, `MailerSend`, `FileDownload`, `FileToken`,
+  `RealtimeConnect`, `RealtimeSubscribe`, `RealtimeMessageSend` (36 variants).
   `crates/ferrobase-api/src/record_hooks.rs` triggers the pipeline record hooks
   from the
   **shared record pipeline**, so HTTP `POST`/`PATCH`/`DELETE` and

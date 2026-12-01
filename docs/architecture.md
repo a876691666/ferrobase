@@ -173,9 +173,12 @@ pub trait Plugin: Send + Sync {
 Settings-reload, backup, collection, record, request-level record, mailer, file
 and realtime hooks are
 `AsyncHook<E>` and follow the same priority/tag/error rules. The current plugin
-ABI is **v3**: `HookKind` lists exactly the 23 kinds core actually triggers —
+ABI is **v3**: `HookKind` lists exactly the 36 kinds core actually triggers —
 `Bootstrap`, `BootstrapClear`, `Terminate`, `SettingsReload`, `BackupCreate`,
 `BackupRestore`, `CollectionCreate`/`Update`/`Delete`,
+`ModelValidate`, `ModelCreate`/`CreateExecute`/`AfterCreateSuccess`/`AfterCreateError`,
+`ModelUpdate`/`UpdateExecute`/`AfterUpdateSuccess`/`AfterUpdateError`,
+`ModelDelete`/`DeleteExecute`/`AfterDeleteSuccess`/`AfterDeleteError`,
 `RecordCreate`/`Update`/`Delete`,
 `RecordCreateRequest`/`UpdateRequest`/`DeleteRequest`/`RecordsListRequest`/`RecordViewRequest`,
 `MailerSend`, `FileDownload`, `FileToken`,
@@ -187,7 +190,7 @@ the HTTP REST handlers, before body/query/row work, and a handler error maps to
 the generic `500`. Mailer/file/realtime hooks are fired by
 `App::send_mail`, the file endpoints and the SSE stream, and the automatic
 backup cron fires `on_backup_create` through a `Weak<App>` bridge. Model hooks
-are not exposed.
+are exposed for records; collection model hooks are not wired yet.
 
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can

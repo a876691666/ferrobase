@@ -31,6 +31,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
   ordering, `html/template` autoescaping, staged uploads in `RecordService`
   and the four-way `RouteAuth` split.
+- **Suite evidence on master after merge:** `cargo test --workspace` **2,043
+  passed / 0 failed / 9 ignored**; curated oracle **537/537 exact**; clippy and
+  fmt clean; `npm run site:build` checks 40 HTML pages. A local offline Docker
+  build (cached `rust:1.97-bookworm`/`debian:bookworm-slim`, no BuildKit
+  frontend fetch) passed `--version` and `/api/health`; the official frontend
+  fetch still returns `docker.io ... EOF`.
 
 ## 2026-12-02 — docs5: request-level record hooks landed
 

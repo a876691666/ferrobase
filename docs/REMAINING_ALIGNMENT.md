@@ -37,7 +37,7 @@
 > (`on_realtime_connect`/`_subscribe`/`_message`) hooks, automatic-backup
 > `on_backup_create` through the `Weak<App>` cron bridge, the five
 > request-level `OnRecord*Request` hooks on the HTTP path, `ABI_VERSION = 3`
-> with 23 `HookKind` variants, the host `ServerBuilder` lifecycle
+> with 36 `HookKind` variants, the host `ServerBuilder` lifecycle
 > (bind → OnServe → freeze → accept → terminate) with `ServeEvent`/
 > `ServeTls`/`ServeError`, the expanded `RouteContext`/`Response`/`RouteTable`
 > API, the fixed mail layout rendered through `ferrobase-template`,
