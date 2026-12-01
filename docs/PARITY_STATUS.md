@@ -42,7 +42,7 @@ in the T06a/T10 tickets.
 
 | Gate | Command | Current result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | final run after T06a/T10: recorded in [T15](tickets/dbx-runtime-alignment/T15-final-docs-parity-map-and-full-validation.md) |
+| Workspace tests | `cargo test --workspace` | **1663 passed / 0 failed** (69 binaries) |
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | 283/283 passed |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |

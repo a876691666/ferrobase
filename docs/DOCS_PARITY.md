@@ -7,6 +7,9 @@ PocketBase documentation and where the content intentionally differs.
 - **PocketBase reference site:** <https://pocketbase.io/docs/> (the upstream
   site currently documents a newer release; newer-only behavior is not copied
   into Ferrobase docs without a matching implementation and test).
+- **Capability verdict:** [PARITY_STATUS.md](PARITY_STATUS.md) separates the
+  observable PocketBase contract (compatible) from the Go/JS extension ABI
+  (intentionally different) and records the benchmark deviations.
 - **Parity definition:** same information architecture and the same concepts,
   endpoints, parameters, response envelopes and operational guidance. Prose,
   examples and branding are written for Ferrobase; this is not a verbatim copy
