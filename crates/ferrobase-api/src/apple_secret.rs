@@ -10,9 +10,9 @@ use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
 use ferrobase_core::App;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use serde::Serialize;
+use jsonwebtoken::{Algorithm, EncodingKey};
 use serde_json::{Map, Value, json};
 
 use crate::auth::require_superuser;
@@ -108,7 +108,7 @@ fn generate(object: Map<String, Value>, form_encoded: bool) -> Response {
         .into_response();
     }
 
-    match sign(client_id, team_id, key_id, private_key, duration) {
+    match sign(&client_id, &team_id, &key_id, &private_key, duration) {
         Ok(secret) => Json(json!({ "secret": secret })).into_response(),
         Err(error) => ApiError::bad_request(format!(
             "Failed to generate client secret. Raw error: \n{error}"
@@ -118,11 +118,44 @@ fn generate(object: Map<String, Value>, form_encoded: bool) -> Response {
 }
 
 fn sign(
-    client_id: String,
-    team_id: String,
-    key_id: String,
-    private_key: String,
+    client_id: &str,
+    team_id: &str,
+    key_id: &str,
+    private_key: &str,
     duration: i64,
+) -> Result<String, String> {
+    sign_at(
+        client_id,
+        team_id,
+        key_id,
+        private_key,
+        duration,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// Signs the Apple client secret JWT as of `now` (Unix seconds).
+///
+/// Go's `Submit` hands a `jwt.RegisteredClaims` value to golang-jwt v5.3.1,
+/// which serializes the header/claims with `encoding/json`:
+///
+/// * header: a `map[string]any` sorted by key — `{"alg","kid","typ"}`;
+/// * claims: the `RegisteredClaims` struct field order — `iss`, `sub`, `aud`,
+///   `exp`, `nbf`, `iat`, `jti` (only the populated ones are emitted), with
+///   `aud` always an array and the numeric dates as integers.
+///
+/// The JOSE parts are therefore written by hand in that exact byte order (a
+/// `serde` struct would fix the order too, but Go's `encoding/json` also
+/// HTML-escapes claim strings, which `serde_json` does not). Signing still goes
+/// through `jsonwebtoken`, so ES256 (and its key parsing) is shared with the
+/// rest of the crate.
+fn sign_at(
+    client_id: &str,
+    team_id: &str,
+    key_id: &str,
+    private_key: &str,
+    duration: i64,
+    now: i64,
 ) -> Result<String, String> {
     let key = match EncodingKey::from_ec_pem(private_key.trim().as_bytes()) {
         Ok(key) => key,
@@ -130,36 +163,74 @@ fn sign(
             // Go wraps `jwt.ParseECPrivateKeyFromPEM`: a missing PEM block is
             // jwt's `ErrKeyMustBePEMEncoded`, a malformed key surfaces the raw
             // `encoding/asn1` error from `x509.ParsePKCS8PrivateKey`.
-            return Err(match pem_der(&private_key) {
+            return Err(match pem_der(private_key) {
                 Some(der) => go_pkcs8_error(&der).unwrap_or_else(|| error.to_string()),
                 None => "invalid key: Key must be a PEM encoded PKCS1 or PKCS8 key".to_owned(),
             });
         }
     };
 
-    let now = chrono::Utc::now().timestamp();
-    let claims = AppleClaims {
-        aud: [APPLE_AUDIENCE],
-        sub: client_id,
-        iss: team_id,
-        iat: now,
-        exp: now + duration,
-    };
+    let signing_input = go_signing_input(client_id, team_id, key_id, now, now + duration);
+    let signature = jsonwebtoken::crypto::sign(signing_input.as_bytes(), &key, Algorithm::ES256)
+        .map_err(|error| error.to_string())?;
 
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(key_id);
-    header.typ = Some("JWT".to_owned());
-
-    jsonwebtoken::encode(&header, &claims, &key).map_err(|error| error.to_string())
+    Ok(format!("{signing_input}.{signature}"))
 }
 
-#[derive(Debug, Serialize)]
-struct AppleClaims<'a> {
-    aud: [&'a str; 1],
-    sub: String,
-    iss: String,
-    iat: i64,
-    exp: i64,
+/// Builds `base64url(header).base64url(claims)` exactly as golang-jwt v5.3.1
+/// does for `jwt.NewWithClaims(jwt.SigningMethodES256, &jwt.RegisteredClaims{...})`
+/// with `token.Header["kid"] = keyId`.
+fn go_signing_input(client_id: &str, team_id: &str, key_id: &str, iat: i64, exp: i64) -> String {
+    // `json.Marshal` sorts map keys: alg < kid < typ.
+    let header = format!(
+        r#"{{"alg":"ES256","kid":{},"typ":"JWT"}}"#,
+        go_json_string(key_id)
+    );
+    // `RegisteredClaims` field order: iss, sub, aud, exp, nbf, iat, jti.
+    let claims = format!(
+        r#"{{"iss":{},"sub":{},"aud":["{APPLE_AUDIENCE}"],"exp":{exp},"iat":{iat}}}"#,
+        go_json_string(team_id),
+        go_json_string(client_id)
+    );
+    format!(
+        "{}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.as_bytes()),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.as_bytes()),
+    )
+}
+
+/// Quotes a JSON string the way Go's `encoding/json` does.
+///
+/// `encoding/json` (including Go 1.26's implementation) escapes `<`, `>`, `&`
+/// and U+2028/U+2029 for HTML/JS safety, and uses `\b`/`\f` for 0x08/0x0c; the
+/// remaining control characters become lowercase `\u00XX` escapes. `serde_json`
+/// does not HTML-escape, so claim values (`clientId`, `teamId`, `keyId`) need
+/// this to stay byte-identical.
+fn go_json_string(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\u{0008}' => quoted.push_str("\\b"),
+            '\u{0009}' => quoted.push_str("\\t"),
+            '\u{000a}' => quoted.push_str("\\n"),
+            '\u{000c}' => quoted.push_str("\\f"),
+            '\u{000d}' => quoted.push_str("\\r"),
+            '\u{0000}'..='\u{001f}' => {
+                quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
+            }
+            '<' => quoted.push_str("\\u003c"),
+            '>' => quoted.push_str("\\u003e"),
+            '&' => quoted.push_str("\\u0026"),
+            '\u{2028}' => quoted.push_str("\\u2028"),
+            '\u{2029}' => quoted.push_str("\\u2029"),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Extracts the DER bytes of a `-----BEGIN PRIVATE KEY-----` PEM block.
@@ -326,6 +397,25 @@ pEsKHh1y5Gd+bdN6qVuOG/4L3uxx40wR2VmzWrC7uNYiWB9TMjY9dorF
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEvctsUbrWh4YVSUDLuiFxSCwHXX+k
 bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
 -----END PUBLIC KEY-----"#;
+
+    /// Fixed signing instant for the oracle vector: 2024-01-02T03:04:05Z.
+    const FIXED_IAT: i64 = 1_704_164_645;
+
+    /// Go v0.42.3 `/api/settings/apple/generate-client-secret` oracle output
+    /// (golang-jwt v5.3.1, Go 1.26 `encoding/json`) for [`TEST_PRIVATE_KEY`],
+    /// `clientId = com.example.app`, `teamId = TEAMID1234`,
+    /// `keyId = KEYID12345`, `duration = 3600` and `iat = 1704164645`.
+    ///
+    /// The signature is one of the infinitely many valid samples: Go's
+    /// `ecdsa.Sign(rand.Reader, ...)` draws a fresh nonce per call, so two Go
+    /// runs of the same claims produce different signature bytes.
+    const GO_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsImtpZCI6IktFWUlEMTIzNDUiLCJ0eXAiOiJKV1QifQ\
+.eyJpc3MiOiJURUFNSUQxMjM0Iiwic3ViIjoiY29tLmV4YW1wbGUuYXBwIiwiYXVkIjpbImh0dHBzOi8vYXBwbGVpZC5hcHBsZS5jb20iXSwiZXhwIjoxNzA0MTY4MjQ1LCJpYXQiOjE3MDQxNjQ2NDV9\
+.V_nXhZHM4QJG7dwx4UmZN6P--9BGnHwX3N9-mqRxMy5n5wH0Fw7Ypsw5frYRwZRXAgQkoonK1ZpzO9BYK5ZEHA";
+
+    /// `GO_TOKEN`'s `base64url(header).base64url(claims)` prefix.
+    const GO_SIGNING_INPUT: &str = "eyJhbGciOiJFUzI1NiIsImtpZCI6IktFWUlEMTIzNDUiLCJ0eXAiOiJKV1QifQ\
+.eyJpc3MiOiJURUFNSUQxMjM0Iiwic3ViIjoiY29tLmV4YW1wbGUuYXBwIiwiYXVkIjpbImh0dHBzOi8vYXBwbGVpZC5hcHBsZS5jb20iXSwiZXhwIjoxNzA0MTY4MjQ1LCJpYXQiOjE3MDQxNjQ2NDV9";
 
     async fn test_app() -> (axum::Router, String) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -495,6 +585,26 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
         let header = decode_header(&secret).unwrap();
         assert_eq!(header.alg, Algorithm::ES256);
         assert_eq!(header.kid.as_deref(), Some("KEYID12345"));
+        // The endpoint path must emit Go's member order too, not just `sign_at`.
+        let (header_part, rest) = secret.split_once('.').unwrap();
+        assert_eq!(
+            header_part,
+            "eyJhbGciOiJFUzI1NiIsImtpZCI6IktFWUlEMTIzNDUiLCJ0eXAiOiJKV1QifQ"
+        );
+        let payload = &rest[..rest.find('.').unwrap()];
+        let payload = String::from_utf8(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            payload.starts_with(
+                r#"{"iss":"TEAMID1234","sub":"com.example.app","aud":["https://appleid.apple.com"],"exp":"#
+            ),
+            "{payload}"
+        );
+        assert!(payload.contains(r#","iat":"#), "{payload}");
 
         let mut validation = Validation::new(Algorithm::ES256);
         validation.validate_exp = false;
@@ -510,6 +620,94 @@ bqRLCh4dcuRnfm3Teqlbjhv+C97sceNMEdlZs1qwu7jWIlgfUzI2PXaKxQ==
         assert_eq!(
             claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
             3600
+        );
+    }
+
+    /// W14: JOSE header/claims must be byte-identical to Go v0.42.3's
+    /// golang-jwt v5.3.1 output for the same key/claims/time.
+    ///
+    /// `GO_SIGNING_INPUT` was captured from the Go oracle at the fixed instant
+    /// and is compared byte for byte (header `alg,kid,typ`; claims
+    /// `iss,sub,aud,exp,iat`; base64url without padding). Go's ECDSA nonce is
+    /// random (`crypto/ecdsa` reads `crypto/rand`), so the full token bytes can
+    /// never be reproduced: only the signature segment differs from the capture,
+    /// and both signatures are valid ES256 over the same signing input. The
+    /// Rust signer (p256, RFC 6979) is deterministic, so the emitted full token
+    /// is instead checked to be valid and to carry the oracle's claims.
+    #[test]
+    fn signing_input_is_go_byte_identical_at_a_fixed_time() {
+        let secret = sign_at(
+            "com.example.app",
+            "TEAMID1234",
+            "KEYID12345",
+            TEST_PRIVATE_KEY,
+            3600,
+            FIXED_IAT,
+        )
+        .unwrap();
+
+        let (signing_input, signature) = secret.rsplit_once('.').expect("signature");
+        assert_eq!(signing_input, GO_SIGNING_INPUT);
+        assert_eq!(signing_input, GO_TOKEN.rsplit_once('.').unwrap().0);
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(signature)
+                .expect("signature base64")
+                .len(),
+            64,
+            "ES256 signatures are 64 raw bytes (r || s)"
+        );
+
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.validate_exp = false;
+        validation.set_audience(&[APPLE_AUDIENCE]);
+        let key = DecodingKey::from_ec_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap();
+        let decoded = decode::<Value>(&secret, &key, &validation).unwrap();
+        assert_eq!(decoded.claims["iss"], "TEAMID1234");
+        assert_eq!(decoded.claims["sub"], "com.example.app");
+        assert_eq!(decoded.claims["aud"], json!([APPLE_AUDIENCE]));
+        assert_eq!(decoded.claims["exp"], json!(FIXED_IAT + 3600));
+        assert_eq!(decoded.claims["iat"], json!(FIXED_IAT));
+
+        // The captured Go token covers the same signing input and claims, so it
+        // verifies against the same key.
+        let go_decoded = decode::<Value>(GO_TOKEN, &key, &validation).unwrap();
+        assert_eq!(go_decoded.claims, decoded.claims);
+    }
+
+    /// Go's `encoding/json` HTML-escapes claim strings, which `serde_json` does
+    /// not; the hand-written encoder must match Go byte for byte. `clientId` is
+    /// free-form and `teamId`/`keyId` only have a length check, so these values
+    /// are reachable through the API.
+    #[test]
+    fn claim_strings_use_go_encoding_json_escaping() {
+        let secret = sign_at(
+            "a<b&c>d \u{2028} \"q\" \\ \t\n",
+            "TEAM<&>123",
+            "KEYID<123>",
+            TEST_PRIVATE_KEY,
+            3600,
+            FIXED_IAT,
+        )
+        .unwrap();
+        let (signing_input, _) = secret.rsplit_once('.').unwrap();
+        let (header, payload) = signing_input.split_once('.').unwrap();
+        let decode = |part: &str| {
+            String::from_utf8(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(part)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            decode(header),
+            r#"{"alg":"ES256","kid":"KEYID\u003c123\u003e","typ":"JWT"}"#
+        );
+        assert_eq!(
+            decode(payload),
+            r#"{"iss":"TEAM\u003c\u0026\u003e123","sub":"a\u003cb\u0026c\u003ed \u2028 \"q\" \\ \t\n","aud":["https://appleid.apple.com"],"exp":1704168245,"iat":1704164645}"#
         );
     }
 
