@@ -12,6 +12,7 @@ members = [
     "crates/ferrobase-api",
     "crates/ferrobase-plugin-api",
     "crates/ferrobase-realtime",
+    "crates/ferrobase-record",
     "crates/ferrobase-schema",
     "crates/ferrobase-ui",
     "crates/ferrobase-cli",
@@ -38,6 +39,7 @@ ferrobase-files = { path = "crates/ferrobase-files" }
 ferrobase-jobs = { path = "crates/ferrobase-jobs" }
 ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
 ferrobase-schema = { path = "crates/ferrobase-schema" }
+ferrobase-record = { path = "crates/ferrobase-record" }
 ferrobase-realtime = { path = "crates/ferrobase-realtime" }
 ferrobase-ui = { path = "crates/ferrobase-ui" }
 

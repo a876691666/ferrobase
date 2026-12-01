@@ -1,0 +1,16 @@
+[package]
+name = "ferrobase-record"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rust-native authoritative record model and dynamic proxy for Ferrobase"
+
+[dependencies]
+ferrobase-schema.workspace = true
+ferrobase-dbx.workspace = true
+ferrobase-filter.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
