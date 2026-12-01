@@ -38,7 +38,8 @@
 pub mod context;
 pub mod lifecycle;
 pub mod manifest;
-pub mod route;
+pub mod plugin;
+mod route;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use ferrobase_core::App;
 pub use context::{Response, RouteContext};
 pub use lifecycle::{ServeError, ServeEvent, ServeTls};
 pub use manifest::{RouteManifest, RouteManifestEntry};
+pub use plugin::RoutePlugin;
 pub use route::{BuildError, MethodSet, Route, RouteAuth, RouteGroup, RouteSpec, RouteTable};
 
 use crate::error::ApiError;
@@ -135,6 +137,22 @@ impl ServerBuilder {
         for spec in specs {
             spec.install(&mut self.routes);
         }
+        self
+    }
+
+    /// Installs a compile-time [`RoutePlugin`].
+    ///
+    /// Its [`RoutePlugin::routes`] are installed immediately; its
+    /// [`RoutePlugin::on_serve`] hook is appended to the startup pipeline in
+    /// registration order. The plugin is moved into the hook, so it must be
+    /// `'static` (the trait already requires it).
+    pub fn route_plugin<P>(&mut self, plugin: P) -> &mut Self
+    where
+        P: RoutePlugin,
+    {
+        let specs = plugin.routes();
+        self.route_specs(specs);
+        self.on_serve(move |event| plugin.on_serve(event));
         self
     }
 
