@@ -7,6 +7,12 @@ license.workspace = true
 description = "Stable compile-time plugin/hook boundary for Ferrobase (no JS, no dynamic loading in v1)."
 
 [dependencies]
+ferrobase-dbx.workspace = true
 ferrobase-filter.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ferrobase-db.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

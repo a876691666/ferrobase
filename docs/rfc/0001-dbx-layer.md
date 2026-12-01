@@ -324,3 +324,25 @@ after this RFC, but each must preserve the default PB contract.
    PocketBase itself has fexpr parse into a `dbx.Expression`; the Rust
    equivalent is `ferrobase-filter` producing `SqlExpr { sql, params }` and
    `ferrobase-dbx` accepting it as a raw expression.
+
+## Public plugin subset (T07, frozen)
+
+`ferrobase-plugin-api::dbx` re-exports the stable subset below. It is the
+contract plugins may rely on; additions are fine, removals/re-signatures are
+breaking. Internal rendering helpers (`BuildContext`, `quote_identifier`,
+`generate_placeholder`) stay private.
+
+| Area | Re-exported items |
+|---|---|
+| Builder | `Builder`, `SqliteBuilder`, `QueryBuilder`, `DualBuilder` |
+| SQL | `Query`, `SelectQuery`, `Executable`, `RawExpr`, `SqlExpr` |
+| Expressions | `Expression`, `HashExp`, `NewExp`, `And`, `Or`, `Not`, `like`, `not_like`, `is_in`, `not_in`, `between`, `not_between`, `exists`, `not_exists` |
+| Values | `Params`, `params`, `Value` |
+| Rows | `Row`, `FromRow`, `FromValue`, `ToValue`, `Json` |
+| Models | `Model`, `ModelQuery`, `#[derive(Model)]` |
+| DDL | `Ddl`, `CreateTable`, `ColumnDef`, `ForeignKeyDef`, `ForeignKeyAction`, `ColumnAlteration`, `create_table`, `add_column`, `drop_column`, `rename_column`, `alter_column`, `rename_table`, `drop_table`, `truncate_table`, `create_index`, `create_unique_index`, `drop_index`, `add_primary_key`, `drop_primary_key`, `add_foreign_key`, `drop_foreign_key` |
+| Lifecycle | `CancellationToken` |
+| Errors | `DbxError`, `Result` |
+
+Go-name mapping lives in the rustdoc for `ferrobase_plugin_api::dbx`. A
+compiling end-to-end example is `crates/ferrobase-plugin-api/examples/query.rs`.

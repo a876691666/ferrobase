@@ -1,6 +1,6 @@
 # T07 — Freeze and re-export the public dbx API
 
-- **Status:** todo
+- **Status:** done (2026-12-01)
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
@@ -30,3 +30,25 @@ Plugins should get a stable query API, not raw SQL. Freeze the subset now; later
 - `crates/ferrobase-plugin-api/src/lib.rs`
 - `crates/ferrobase-plugin-api/examples/query.rs`
 - `docs/rfc/0001-dbx-layer.md`
+
+## Implementation notes
+
+- Frozen subset re-exported as `ferrobase_plugin_api::dbx`; no internal
+  `BuildContext`/quoting/placeholder helpers leak.
+- Rustdoc module page documents the Go dbx ↔ Rust name mapping and the
+  deliberate exclusions.
+- `crates/ferrobase-plugin-api/examples/query.rs` opens a temp SQLite DB,
+  inserts a row through `SqliteBuilder`, then queries it with
+  `Builder::model`/`ModelQuery` and a derived `Model`.
+- `ferrobase-dbx` is a direct dependency; `ferrobase-db`/`serde_json`/`tokio`
+  are dev-dependencies for the example only.
+
+## Validation
+
+- `cargo check -p ferrobase-plugin-api --examples` — clean.
+- `cargo run -p ferrobase-plugin-api --example query` — prints the rendered
+  query and succeeds.
+- `cargo test -p ferrobase-plugin-api` — passes.
+- `RUSTDOCFLAGS="-D warnings" cargo doc -p ferrobase-plugin-api --no-deps` —
+  clean.
+- `cargo fmt --all -- --check` — clean.
