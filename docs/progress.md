@@ -2,6 +2,51 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — final docs reconciliation: P0.2, W11/W14/W20 and P1 outcomes
+
+- **Final gates re-confirmed:** `cargo test --workspace` **1,786 passed / 0
+  failed**; curated differential **537/537 exact, 0 failed, 0 tracked xfail**;
+  `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets --
+  -D warnings` clean; `npm run site:build` writes 40 HTML pages and the
+  link/anchor check passes. The docs now use these numbers everywhere.
+- **P0.2 done (`a800c12`):** `tools/release/package.mjs` produced and verified
+  all four archives; `docs/release-archives.md` records the matrix. Linux
+  x86_64 is 11,079,037 B / `a318bced…`, Linux arm64 10,548,557 B / `91dc138e…`,
+  macOS arm64 9,839,690 B / `a7a12013…`, macOS x86_64 10,492,911 B /
+  `15dc8e00…`. All pass extracted `--version` and clean-dir health/dashboard
+  smoke. Archives are in `/tmp/fb-release-dist`, not committed; the GitHub
+  release upload remains the only manual step.
+- **P0.1 remains local-only:** the Docker image builds and passes the uid-1000,
+  license-file, health/dashboard and create/read/restart smoke locally, after an
+  initial failure fetching the `docker.io` frontend. The official release
+  workflow/clean-CI build was not run, so it is documented as “local verified,
+  CI unverified”, not fully closed.
+- **W11 closed (`fc5ed8a`):** collection create/update `BindBody` parity
+  (exact-case JSON, urlencoded/multipart, `@jsonPayload`, full form/query merge
+  and lowercase content-type dispatch); 15 new cases in
+  `zz_125_collection_bind.json`.
+- **W14:** the Apple client-secret header/claims are byte-identical to Go; the
+  full token signature still differs only by the ECDSA nonce because Go itself
+  signs with `crypto/rand`. Docs explicitly do not claim full-token byte
+  equality.
+- **W20:** binary signatures are hand-ported from `mimetype` v1.4.16 with no
+  `infer` content detection; the 6,240-case corpus has 0 mismatches and the 57
+  fixture payloads pass. A separate stream is closing 245 text-subtree
+  truncation cases; text MIME is not claimed fully exact until it lands.
+- **P1 outcomes:** P1.1 is a deterministic superset (base-`id` pagination
+  tiebreaker; Go's order is SQLite-plan-dependent), not exact Go page parity;
+  P1.2 phantom-cache statuses now match Go; P1.3 SMTP text and P1.4 panic-stack
+  detail are accepted with evidence; P1.5 ZIP64 is byte-identical; P1.6 S3
+  multipart failure counts are fixed and the remaining request-shape/part-order
+  differences accepted; P1.7 cleanup timing is accepted (no HTTP-observable
+  difference); P1.8 uses the post-backup `wal_checkpoint(TRUNCATE)` and accepts
+  runtime sidecar presence, with archives never containing `-wal`/`-shm`.
+- **README/audit/parity/todo/compat-matrix/REMAINING_ALIGNMENT** were
+  reconciled to these facts. Added `docs/release-readiness.md` with the RC/GA
+  verdict: RC possible, GA still blocked by P0.3 (real vendor certification) and
+  P0.4 (72-hour soak), plus the clean-CI Docker build and manual artifact
+  upload. W22/W23 and the JS/Go ABI remain intentional non-goals.
+
 ## 2026-12-01 — P1.1 joined-sort pagination tiebreaker (deterministic superset)
 
 - **P1.1 closed as a deterministic superset, not Go page parity.** The five

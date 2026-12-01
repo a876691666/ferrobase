@@ -1,10 +1,14 @@
 # Ferrobase — open work and release checklist
 
-**As of:** 2026-12-01  
-**HEAD:** `b55bafc` (plus the uncommitted Node tooling/`website` migration)  
-**Status:** core non-JS functionality complete; remaining work is release
-engineering, public vendor certification and the 72-hour soak. The JS-migration
-path is **decided, not open**: no runner, new projects only
+**As of:** 2026-12-01
+**HEAD at this pass:** `2e9519e` (`docs-final-work`, based on current `main`)
+**Status:** core non-JS functionality is complete and the release-engineering
+work is mostly done: release archives are built and smoke-tested (P0.2), the
+Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
+residuals are fixed or accepted with evidence. **GA is still blocked by real
+vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
+locally verified, but its official clean-CI build has not run (P0.1). The
+JS-migration path is **decided, not open**: no runner, new projects only
 ([ADR 0005](adr/0005-no-js-migrations.md)).
 
 Related evidence:
@@ -14,6 +18,8 @@ Related evidence:
 - [Security review](audit/security-review.md)
 - [Backup/restore and DR drill](audit/backup-restore.md)
 - [Soak harness and 72-hour runbook](audit/soak.md)
+- [Release archives (P0.2)](release-archives.md)
+- [Release readiness](release-readiness.md)
 - [Rust dependency licenses](RUST_DEPENDENCIES.md)
 - [Query fuzz semantic report](audit/query-fuzz-semantic.md)
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
@@ -23,12 +29,12 @@ Current verified headline:
 
 | Check | Result |
 |---|---:|
-| Curated differential | 272 / 272 |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail) |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 55 groups / 1,502 passing |
+| Workspace tests | 1,786 passing / 0 failed (3 ignored slow runs) |
 | Playwright | 23 / 23 |
-| Static site | https://a876691666.github.io/ferrobase/ (200) |
+| Static site build | 40 HTML pages, links/anchors OK |
 
 ---
 
@@ -36,40 +42,61 @@ Current verified headline:
 
 ### P0.1 Rebuild and verify the Docker image
 
-**Status:** blocked by registry network at the last attempt  
+**Status:** local build and smoke PASS; official release workflow / clean-CI
+build **unverified** — not fully closed
+
 **Owner:** release
 
-- [ ] Retry `docker build -t ferrobase:local .` after network recovery.
-- [ ] Confirm `/usr/share/licenses/ferrobase/LICENSE` and
-      `THIRD_PARTY_NOTICES.md` exist in the runtime image.
-- [ ] Run the container as uid 1000 with a fresh `/pb_data` volume.
-- [ ] Check `/api/health`, `/_/`, and a create/read/restart cycle.
-- [ ] Record the image digest and the exact build command in
+- [x] `docker build -t ferrobase:local .` on a local machine. The first attempt
+      failed while fetching the `docker.io` build frontend; the retry built.
+- [x] Runtime image contains `/usr/share/licenses/ferrobase/LICENSE` and
+      `THIRD_PARTY_NOTICES.md`.
+- [x] Run as uid 1000 with a fresh `/pb_data`: `/api/health`, `/_/`, and a
+      create/read/restart cycle pass.
+- [ ] Run `.github/workflows/release.yml` (or an equivalent clean CI checkout)
+      and record the image digest and exact build command in
       [production.md](production.md).
 
-**Done when:** image builds from a clean context and the above smoke checks pass.
+**Done when:** the image builds from a clean CI context and the above smoke
+checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** workflow exists; not exercised after the license/branding changes  
+**Status:** **done** (`a800c12`) — four targets packaged, checksummed and
+smoke-tested; GitHub release upload remains the only manual sub-item
+
 **Owner:** release
 
-- [ ] Run `.github/workflows/release.yml` for all four targets
-      (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-      `aarch64-apple-darwin`, `x86_64-apple-darwin`).
-- [ ] Confirm each tarball contains `ferrobase`, `README.md`, `LICENSE`,
-      `THIRD_PARTY_NOTICES.md`, `production.md` and the `.sha256` file.
-- [ ] Install each archive on a clean machine/container and run
-      `serve --http 127.0.0.1:8090`; verify health and dashboard.
-- [ ] Attach the archives to a GitHub release or document the manual publish
-      step.
+- [x] Added `tools/release/package.mjs`, which resolves the version from
+      `cargo metadata`, builds `ferrobase-cli` for a target (natively or in a
+      Docker image), stages the six payload files, writes the `.tar.gz` plus
+      `.sha256`, and verifies gzip magic, checksum, exact tar members, no
+      absolute/`..` paths or symlinks, file bytes, `0755` mode and
+      `ferrobase --version`.
+- [x] All four targets build and pass `--version` from the extracted archive:
+
+| Target | Bytes | SHA-256 |
+|---|---:|---|
+| `x86_64-unknown-linux-gnu` | 11,079,037 | `a318bceda6cc4da281917a19711119ef569bc833e49dc999d14182f6d50fac2a` |
+| `aarch64-unknown-linux-gnu` | 10,548,557 | `91dc138ebd65a1318ae0917355e9851483990c68545d8e69cbafba4475043764` |
+| `aarch64-apple-darwin` | 9,839,690 | `a7a12013445d775f16a8ae81364e0594aa9a52d6ebad74296224baed7bca9e0c` |
+| `x86_64-apple-darwin` | 10,492,911 | `15dc8e00502cc8fc95941f51b032970624604a7bb740f2a56663ec8f36f7ba74` |
+
+- [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
+      `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
+- [x] Each archive was extracted into an empty directory and served on loopback;
+      `/api/health` and `/_/` pass on all four (see
+      [release-archives.md](release-archives.md)).
+- [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
+      Archives live in `/tmp/fb-release-dist` and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test.
+smoke test — met. Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations
 
-**Status:** mock/private-CA/MinIO only  
+**Status:** mock/private-CA/MinIO only; **hard blocker for GA**
+
 **Owner:** integrations
 
 - [ ] **ACME**: real domain, HTTP-01 and/or DNS-01, issuance, renewal and
@@ -84,12 +111,14 @@ smoke test.
       [production.md](production.md) or a new certification note.
 
 **Done when:** each integration has a dated, reproducible test against a real
-vendor, including at least one failure path.
+vendor, including at least one failure path. The local loopback fakes and
+MinIO are not a substitute.
 
 ### P0.4 Security review, soak and disaster recovery
 
-**Status:** security review and restore drill complete (no open high/critical);
-72-hour soak harness ready and smoke-passing, full 72-hour run still pending  
+**Status:** security review and restore drill pass; **72-hour soak not run** —
+only 95 s and 300 s smoke runs; **hard blocker for GA**
+
 **Owner:** security / ops
 
 - [x] Independent review of authentication, authorization/rules, file uploads,
@@ -110,11 +139,12 @@ vendor, including at least one failure path.
       [production.md](production.md) §4.
 
 **Done when:** findings are triaged, no open high/critical issue remains, and a
-restore drill has a dated record — met; only the 72-hour soak remains.
+restore drill has a dated record — met; **only the 72-hour soak remains**.
 
 ### P0.5 Complete the Rust dependency license bundle
 
-**Status:** complete — generated from `Cargo.lock`, policy-gated and shipped  
+**Status:** complete — generated from `Cargo.lock`, policy-gated and shipped
+
 **Owner:** release / legal
 
 - [x] Generate a third-party license report from `Cargo.lock`
@@ -137,12 +167,13 @@ notice bundle — met.
 ### P0.6 Resolve the SDK package name
 
 **Status:** resolved — examples use the upstream `pocketbase` package; CI
-enforces it  
+enforces it
+
 **Owner:** SDK / docs
 
 - [x] Decision: do **not** publish; the examples use the upstream
       `pocketbase` package (option B).
-- [x] change dashboard SDK examples back to the upstream `pocketbase` package
+- [x] Change dashboard SDK examples back to the upstream `pocketbase` package
       until `ferrobase` exists.
 - [x] Make the static site, README and dashboard examples agree — dashboard
       JS/Dart samples, `website/`, README and docs all use `pocketbase`;
@@ -157,16 +188,16 @@ examples clearly use the upstream package — met.
 
 ## P1 — compatibility and operational edges
 
-| # | Item | Action |
-|---:|---|---|
-| P1.1 | 5 multi-relation sort cases | **Closed as a deterministic superset.** Semantic results match, but page order cannot: Go's `DISTINCT … ORDER BY joined.col` representative row is SQLite-plan-dependent (adding an index + `ANALYZE` changed Go's own order on all five), so there is no stable Go page order to copy. Ferrobase now appends the base `id` as the final `ORDER BY` key for every multiple/back-relation sort without a unique key: every page walk returns each record exactly once, in the same order for every page size. `sort=<field>,id` remains a valid explicit recipe. |
-| P1.2 | Phantom cache audit text | `docs/audit/after.md` still describes two deliberately different statuses, while current code/tests expect Go's 400/404 parity. Reconcile the doc with the test. |
-| P1.3 | SMTP text-only errors | TLS “not trusted” and connection-reset messages differ in wording; status/envelope already match. Decide whether to match Go's exact strings. |
-| P1.4 | Panic stack | Both return 500 with the same stable message; Rust omits Go's goroutine stack. Optional: capture a Rust backtrace at `panic=abort` build time. |
-| P1.5 | ZIP64 layout | Valid and restorable but not byte-identical to Go. Only pursue if byte-level backup parity is a requirement. |
-| P1.6 | S3 wire shape | Request count/part order differs; bytes, status and cleanup match. Document or align if billing/request-count parity matters. |
-| P1.7 | Record-dir cleanup timing | Rust removes synchronously, Go after ~25–30 ms; final state identical. No action unless a client depends on the window. |
-| P1.8 | WAL/SHM side files | Logical data identical; file presence depends on SQLite state. Document for backup tooling. |
+| # | Item | Final status |
+| ---: | --- | --- |
+| P1.1 | 5 multi-relation sort cases | **Closed as a deterministic superset.** Same status, `totalItems`, id set and item bodies; Go's `DISTINCT … ORDER BY joined.col` representative row is SQLite-plan-dependent (adding indexes + `ANALYZE` changed Go's own order on all five). Ferrobase appends the base `id` as the final `ORDER BY` key for every multiple/back-relation sort without a unique key, so every page walk returns each record exactly once in a stable order. `sort=<field>,id` remains a valid explicit recipe. Not exact Go page parity. |
+| P1.2 | Phantom-cache statuses | **Fixed and now matches Go.** After a failed first import save, `GET .../records` is Go's generic `400`; record view/PATCH/DELETE and collection PATCH/DELETE are generic `404` (the collection cache is kept); truncate/create are `400` with Go's messages. `audit/after.md` was corrected to the test. |
+| P1.3 | SMTP text-only errors | **Accepted with evidence.** TLS “not trusted” names the leaf CN or reports “certificate signed by unknown authority” in Go; rustls reports `UnknownIssuer` without exposing the peer certificate, and Go's reset text carries a per-connection socket pair that two Go runs print differently. Stable status/envelope/prefix match; MIME for the 5 templates + 3 real flows is byte-identical after normalising volatile values. |
+| P1.4 | Panic stack | **Accepted with evidence.** Both return `500` with the same stable `[PANIC RECOVER] …` message; Go appends a non-deterministic `runtime.Stack` snapshot (goroutine ids, PCs, build paths), and the release profile is `panic = "abort"` with no Rust backtrace on this path. Stable status/envelope/prefix match. |
+| P1.5 | ZIP64 layout | **Fixed, byte-identical to Go 1.27.** The Go `archive/zip` writer is ported exactly (zip64 extra field ordering, sentinel/`version needed` rules, 64-bit descriptors, end record + locator). Verified against 4 GiB sparse and 65,535-entry archives; normal archives are unchanged. |
+| P1.6 | S3 wire shape | **Accepted with evidence.** Multipart failure-path request counts now match Go (at most `MaxConcurrency` failed part uploads before abort); remaining GET/HEAD/thumbnail differences are deliberate — Rust issues fewer requests with identical status, headers and bytes. Concurrent `UploadPart` wire order is scheduling-dependent on both sides; the complete XML is sorted. |
+| P1.7 | Record-dir cleanup timing | **Accepted with evidence.** Go defers the empty-directory removal through `FireAndForget` (local window measured 0.03–0.4 ms, not 25–30 ms); the record row is already gone, so no HTTP client can observe the window. Ferrobase keeps the cleanup awaited before `204`, which avoids Go's delete/recreate race. |
+| P1.8 | WAL/SHM side files | **Fixed/accepted.** Go's post-backup `PRAGMA wal_checkpoint(TRUNCATE)` now runs on the live and auxiliary connections after the `VACUUM INTO` snapshots, so `data.db-wal` matches the oracle. Runtime sidecar presence still depends on SQLite journal state (accepted); backups never include `-wal`/`-shm` and are byte-equivalent. |
 
 ---
 
@@ -187,24 +218,31 @@ the current single-node BaaS target:
 - Windows build/service integration (not tested; add only if Windows is a target).
 - Hosted demo and custom domain (the project publishes a static GitHub Pages site only).
 - Multi-node clustering (PocketBase is single-node SQLite; Ferrobase matches that architecture).
+- W22/W23: public plugin record pipeline and dynamic record proxy; the frozen
+  dbx query/model/DDL subset is the extension contract.
 
 ---
 
 ## Open product decisions
 
 1. **Windows**: in scope or not?
-2. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
-   “valid/restorable and normal ZIP byte-identical” sufficient?
+2. **Public vendor certification depth**: which providers must be certified
+   for GA (P0.3 names ACME, Google, GitHub, a real SMTP relay and a real S3
+   provider), and whether any can be acceptably marked “operator-tested at
+   deployment” instead of vendor-certified by the project.
 
-*(The JS-migration policy is no longer open: new projects only, no runner — see
-[ADR 0005](adr/0005-no-js-migrations.md). The SDK identity is resolved: the
-examples use the upstream `pocketbase` package and CI enforces it — see P0.6.)*
+The ZIP64 byte-layout question is no longer open: P1.5 made normal and zip64
+archives byte-identical to Go.
 
 ---
 
 ## Suggested order
 
-1. Docker + release archives (P0.1, P0.2).
-2. Real ACME/OAuth/SMTP/S3 certification (P0.3).
-3. 72-hour soak on a dedicated host (P0.4 remaining item).
-4. P1 items as needed; leave P2 excluded unless the product scope changes.
+1. **P0.3** real ACME/OAuth/SMTP/S3 certification — GA blocker.
+2. **P0.4** 72-hour soak on a dedicated host — GA blocker.
+3. **P0.1** clean-CI Docker build and image-digest record — closes the local/CI
+   verification gap.
+4. **P0.2** GitHub release upload once a `v0.1.0` tag exists (manual; archives
+   are already verified).
+5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
+   and P1.2/P1.5 are fixed. Leave P2 excluded unless the product scope changes.

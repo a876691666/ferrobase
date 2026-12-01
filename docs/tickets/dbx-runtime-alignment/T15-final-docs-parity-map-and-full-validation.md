@@ -4,6 +4,15 @@
 - **Blocked by:** T00, T06, T07, T08, T09, T10, T11, T12, T13, T14
 - **Blocks:** none
 
+> **Historical ticket — current gates are higher.** The tables below record the
+> T15 point-in-time results (1,652/1,663 tests, 283/283 differential cases).
+> After the later parity wave the final merged tree is **1,786 workspace tests /
+> 537/537 differential cases**; see [`docs/PARITY_STATUS.md`](../../PARITY_STATUS.md)
+> and [`docs/release-readiness.md`](../../release-readiness.md). The DELETE
+> benchmark in this ticket predates W5/W5b and is superseded by
+> **1.48×/1.64×/1.70×** (c=1/8/32); see
+> [`docs/bench/README.md`](../../bench/README.md#delete-status).
+
 ## Context
 
 After the code and pages land, update the docs so they describe reality, not the plan.
@@ -44,7 +53,7 @@ After the code and pages land, update the docs so they describe reality, not the
 | `cargo test --workspace` | **1652 passed, 0 failed** across 69 test binaries |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS after targeted lint cleanup |
 | `npm run site:build` | PASS — 40 HTML pages, links/anchors/required files OK |
-| `SKIP_BUILD=1 npm run compat:oracle` | **283/283 cases passed**, 0 failed, 0 xfail |
+| `SKIP_BUILD=1 npm run compat:oracle` | **283/283 cases passed at T15**, 0 failed, 0 xfail; current final tree **537/537** |
 | `SKIP_BUILD=1 npm run compat:go-boot` | PASS — Go v0.42.3 booted/served/authenticated/restored a Ferrobase data dir; `_migrations` 8/8 before/after |
 | `npm run drill:backup` | PASS — **72 checks passed**, 0 failed (backup/restore/crash/lock/durability) |
 | `git diff --check` | PASS |
@@ -90,7 +99,7 @@ earlier T15 record.
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
 | `cargo fmt --all -- --check` | PASS |
 | `npm run site:build` | PASS — 40 pages, links/anchors/required files OK |
-| `SKIP_BUILD=1 npm run compat:oracle` | **283/283 passed**, 0 failed, 0 xfail |
+| `SKIP_BUILD=1 npm run compat:oracle` | **283/283 passed at T15**, 0 failed, 0 xfail; current final tree **537/537** |
 | `SKIP_BUILD=1 npm run compat:go-boot` | PASS — Go v0.42.3 boot/authenticate/restore of a Ferrobase dir; `_migrations` 8/8 |
 | `npm run drill:backup` | PASS — **72 checks passed**, 0 failed |
 | `git diff --check` | PASS |
@@ -108,12 +117,15 @@ earlier T15 record.
   `with_conn_retry`. The request-log writer, cron/backup one-shots and
   multi-statement writes remain documented direct/exception paths.
 - A fair transaction gate plus per-connection `journal_size_limit` improved
-  standalone DELETE concurrency; it did not close the performance gap to Go.
+  standalone DELETE concurrency at T15; the remaining gap was closed later by
+  W5/W5b (current DELETE 1.48×/1.64×/1.70×).
 
 ### Performance verdict
 
 Final `npm run bench:compare` (3 rounds, 1/8/32, loopback, same fixtures;
-median paired Rust/Go):
+median paired Rust/Go). **This table is superseded**: the DELETE row was
+0.54×/0.27×/0.32× at T15 and is now **1.48×/1.64×/1.70×** after the W5/W5b
+fixes — see [`docs/bench/README.md`](../../bench/README.md#delete-status).
 
 | Workload | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
@@ -124,10 +136,15 @@ median paired Rust/Go):
 | Update | 1.61× | 1.75× | 1.69× |
 | **Delete** | **0.54×** | **0.27×** | **0.32×** |
 
-Ferrobase is faster for reads/create/update in this workload and **slower for
-DELETE**; the gap is recorded in `docs/bench/README.md` as an open performance
-deviation, not claimed as fixed. Host load was ~9–11, so absolute req/s is
-machine-specific; the per-round directions are consistent.
+Ferrobase is faster for reads/create/update in this workload. At T15 it was
+**slower for DELETE**; that gap was later closed by W5 (warm transaction
+connection pool) and W5b (prefix-scoped cleanup), so the current DELETE ratios
+are all above 1×. Host load was ~9–11, so absolute req/s is machine-specific;
+the per-round directions are consistent.
+
+> The 0.54×/0.27×/0.32× row and the “open performance deviation” wording above
+> are **historical**. Current values: 1.48×/1.64×/1.70× (Rust faster 3/3 rounds
+> at every level).
 
 ### Capability verdict
 

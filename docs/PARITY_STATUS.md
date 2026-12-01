@@ -9,12 +9,13 @@
 
 | Question | Answer |
 |---|---|
-| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 520 differential cases pass (520 exact, 0 tracked xfail). |
+| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
 | Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no Go plugin ABI; Rust compile-time `Plugin` is the extension model. |
 | Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v2), see T07. |
 | Is performance identical? | **Measured, not assumed.** See [`bench/`](bench/) and the summary below; results are machine- and workload-specific. |
 | Are all internal Go implementation details identical? | **No.** The contract is replicated; internal library choices differ where they are not observable. |
+| Is it ready for GA? | **Release candidate only.** Real vendor certification (P0.3) and the 72-hour soak (P0.4) are still open; see [`release-readiness.md`](release-readiness.md). |
 
 ## Capability matrix (observable contract)
 
@@ -40,14 +41,19 @@ itemized backlog with acceptance criteria is
 
 ## Verification gates
 
+Final gates on the merged tree (`2e9519e`):
+
 | Gate | Command | Current result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | **1758 passed / 0 failed** (69 binaries) |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | 283/283 passed |
+| Workspace tests | `cargo test --workspace` | **1,786 passed / 0 failed** (3 `#[ignore]` slow runs: two zip64 archives + a store microbenchmark) |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Site/link check | `npm run site:build` | 40 pages OK |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-dist` | 4/4 targets PASS (checksum, members, payload, `--version`, health/dashboard smoke) — [release-archives.md](release-archives.md) |
+| Docker image | `docker build -t ferrobase:local .` + container smoke | **local PASS; clean CI unverified** (P0.1) |
+| Site/link check | `npm run site:build` | 40 HTML pages OK |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| Format | `cargo fmt --all -- --check` | clean |
 
 ## Performance
 
@@ -66,13 +72,23 @@ Median paired ratio, Rust/Go (3 rounds, 1/8/32 concurrent clients):
 | Filter + sort | 1.86× | 2.79× | 2.59× |
 | Create | 1.31× | 1.44× | 1.36× |
 | Update | 1.61× | 1.75× | 1.69× |
-| Delete | **0.54×** | **0.27×** | **0.32×** |
+| Delete | 1.48× | 1.64× | 1.70× |
 
-Reads/create/update are faster in this workload; **DELETE is consistently
-slower than Go** and is recorded as an open performance deviation, not hidden.
-The machine was loaded (load average ~9–11), so absolute req/s is lower than an
-idle host; the per-round directions were consistent. This does not change the
-capability verdict above.
+**DELETE is no longer slower than Go.** The early benchmark measured
+0.54×/0.27×/0.32×; two fixes closed that gap:
+
+- **W5** replaced the per-delete connection open/configure with a warm
+  transaction-connection pool (cap 4).
+- **W5b** scoped local `ObjectStore::list(prefix)` traversal to the prefix
+  directory, so file-cleanup cost no longer grows with the total file count.
+
+A fresh 3-round run on the final merge measured 1.48×/1.64×/1.70× with zero
+errors and Rust faster in 3/3 rounds at every level. The raw pre-W5
+`docs/bench/compare.md` report is kept as a historical snapshot; the current
+table is in [`docs/bench/README.md`](bench/README.md#delete-status). The machine
+was loaded (load average ~9–11), so absolute req/s is lower than an idle host;
+the per-round directions were consistent. This does not change the capability
+verdict above.
 
 ## Bottom line
 
@@ -80,4 +96,6 @@ For normal PocketBase use — existing clients, REST/SSE, `pb_data`, dashboard,
 files, auth, logs, backups — Ferrobase has the same tested capabilities, with
 documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
-the supported equivalent.
+the supported equivalent. Release-readiness is a separate question: the RC is
+buildable and smoke-tested, but GA still requires P0.3/P0.4 — see
+[`release-readiness.md`](release-readiness.md).

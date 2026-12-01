@@ -259,8 +259,9 @@ per-request connection open/configure with a warm transaction-connection pool,
 and W5b made local prefix deletion scope-aware. A fresh 3-round run on the final
 merge measured **1.48× / 1.64× / 1.70×** at c=1/8/32 (Rust 6,962 / 19,428 /
 20,085 req/s; Go 4,718 / 11,957 / 11,695), with zero errors and Rust faster in
-3/3 rounds at every level. The old 0.54×/0.27×/0.32× table and the "known gap"
-section were removed rather than left as historical claims.
+3/3 rounds at every level. The old 0.54×/0.27×/0.32× table is superseded by this
+one; the generated `compare.md` snapshot is kept as pre-W5 history and is
+flagged at the top of that file.
 
 Benchmark caveat: the harness used to build only when the binary was missing, so
 a stale artifact could silently be measured. It now always rebuilds unless

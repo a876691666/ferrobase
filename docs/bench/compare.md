@@ -2,6 +2,11 @@
 
 Identical HTTP workloads, keep-alive, separate fresh data dirs, loopback only. The harness alternates which server runs first cell-by-cell and repeats every measurement for 3 rounds.
 
+> **Historical snapshot (pre-W5).** The DELETE rows below predate the W5/W5b
+> fixes and are retained for methodology and reproducibility. The current
+> 3-round paired DELETE ratios are **1.48× / 1.64× / 1.70×** at c=1/8/32; see
+> [`README.md`](README.md#delete-status). The other workload rows are unchanged.
+
 - Generated: 2026-12-01T11:35:45.978Z (Asia/Shanghai)
 - Command: `/Users/zhangjingshi/n/bin/node /Users/zhangjingshi/Documents/projects/ferrobase/tools/bench/compare.mjs --rounds 3 --concurrency 1,8,32 --out docs/bench/compare` (npm: `npm run bench:compare -- --rounds 3 --concurrency 1,8,32 --out docs/bench/compare`)
 - Working directory: `/Users/zhangjingshi/Documents/projects/ferrobase`

@@ -13,7 +13,7 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **535 cases / 535 exact matches / 0 tracked `xfail`
+Current coverage: **537 cases / 537 exact matches / 0 tracked `xfail`
 differences**. The previously tracked malformed-provider OAuth2 payloads (a
 non-string OIDC `sub` and a missing provider id) now match Go exactly, so every
 provider payload in the matrix is compared without exemptions. The newest files

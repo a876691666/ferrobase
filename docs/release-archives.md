@@ -1,7 +1,8 @@
 # Release archives (P0.2)
 
-Produced and verified on 2026-12-01 from `0cc3abb` on branch `p02-release-work`,
-with `tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). This closes
+Produced and verified on 2026-12-01 from `0cc3abb` on branch `p02-release-work`;
+the packaging tool and this record were committed as **`a800c12`**. Built with
+`tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). This closes
 the P0.2 "four archives exist, checksums match, each passes the smoke test"
 criterion; see [`docs/todo.md`](todo.md) for the remaining manual publish step.
 
@@ -45,8 +46,8 @@ Every archive was extracted into an empty directory and served on loopback:
 | --- | --- | --- | --- |
 | `aarch64-apple-darwin` | `200` `{"message":"API is healthy.","code":200,"data":{}}` | `200` (index HTML) | native macOS process, `serve --http 127.0.0.1:18101 --dir ./pb_data` |
 | `x86_64-apple-darwin` | `200` same envelope | `200` | native process under Rosetta 2, port 18102 |
-| `aarch64-unknown-linux-gnu` | `200` same envelope | `200` (4,760 bytes) | `debian:bookworm-slim` linux/arm64 container, port 18093 |
-| `x86_64-unknown-linux-gnu` | `200` same envelope | `200` (4,760 bytes) | `debian:bookworm-slim` linux/amd64 container (Docker Desktop emulation), port 18094 |
+| `aarch64-unknown-linux-gnu` | `200` same envelope | `200` (4,033 bytes, index HTML) | `debian:bookworm-slim` linux/arm64 container, port 18093 |
+| `x86_64-unknown-linux-gnu` | `200` same envelope | `200` (4,033 bytes, index HTML) | `debian:bookworm-slim` linux/amd64 container (Docker Desktop emulation), port 18094 |
 
 The container checks use `bash`'s `/dev/tcp` because `debian:bookworm-slim` has
 no `curl`; the requests are plain HTTP/1.0 `GET`s.

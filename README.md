@@ -8,11 +8,12 @@ same screens and API contract, **without the JavaScript hook runtime**.
 - License: MIT
 - Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
-  Differential oracle: 272/272; records 311/311 semantic; query fuzz
+  Differential oracle: 537/537; records 311/311 semantic; query fuzz
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. See `docs/audit/after.md` for the
   independent scoreboard and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
-  Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md).
+  Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
+  release verdict and GA blockers: [`docs/release-readiness.md`](docs/release-readiness.md).
 
 ## Why
 
@@ -219,7 +220,7 @@ tools/ + website/
 | M3 | Password/OTP/OAuth2/MFA auth, JWT, refresh, impersonation, rate limits | ✅ |
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
-| M6 | Full differential/UI/benchmark hardening | ✅ (compat 283/283; remaining deviations in audit) |
+| M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
 
 ## Compatibility contract
 
@@ -269,18 +270,29 @@ symbolized production backtrace use
   `aarch64-apple-darwin` and `x86_64-apple-darwin` (manual dispatch or a `v*`
   tag), uploads `ferrobase-<version>-<target>.tar.gz` plus a `.sha256`
   checksum, and additionally builds the Docker image without pushing it.
+- The same archives can be produced locally with
+  `node tools/release/package.mjs --dist <dir>`. The 2026-12-01 four-target run
+  — sizes, SHA-256 values, clean-dir `--version` and health/dashboard smoke
+  evidence — is recorded in [`docs/release-archives.md`](docs/release-archives.md).
+  The archives themselves are not committed.
 - `.github/workflows/playwright.yml` runs the optional admin-UI suite on
   manual dispatch only; it needs a Chromium download and a live server, so it is
   deliberately not a required check.
 
 Nothing is published automatically: release jobs are read-only and only upload
-workflow artifacts. Publishing a GitHub release or pushing an image is a manual
-step.
+workflow artifacts. The archives are **not** published; attaching them to a
+GitHub release or pushing an image is a manual step.
 
 ### Docker
 
 The `Dockerfile` is a two-stage build (`rust:1.97-bookworm` → `debian:bookworm-slim`)
 that runs the binary as uid/gid 1000 with `/pb_data` as the only writable path:
+
+> **Verification note (2026-12-01):** the image was built and smoke-tested
+> locally (uid 1000, `/api/health`, `/_/`, license files, create/read/restart).
+> The official release workflow/clean-CI image build has **not** run — the first
+> local attempt failed fetching the `docker.io` frontend — so CI image builds are
+> unverified (P0.1 in [`docs/todo.md`](docs/todo.md)).
 
 ```bash
 docker build -t ferrobase:local .

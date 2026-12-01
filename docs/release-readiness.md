@@ -1,0 +1,104 @@
+# Release readiness
+
+**As of:** 2026-12-01  
+**Base:** `2e9519e` (`docs-final-work`)  
+**Target:** PocketBase v0.42.3 (`022d53e`)
+
+## Verdict
+
+| Milestone | Verdict | Why |
+|---|---|---|
+| **Release candidate (RC)** | **YES** | All code gates pass (1,786 tests, 537/537 differential, clippy/fmt/site), four release archives are built and smoke-tested, the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) and the GitHub release artifact upload are also still unverified/manual. |
+
+The RC can be built, installed and exercised. It must not be advertised as
+production-ready until P0.3 and P0.4 close. Do not describe the archives as
+“published”: they live in `/tmp/fb-release-dist` and the upload step was not
+run.
+
+## Pass / fail checklist
+
+| # | Gate | Evidence | Result |
+|---:|---|---|---|
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — 1,786 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
+| 2 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **PASS** — 537/537 exact, 0 failed, 0 tracked xfail |
+| 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
+| 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
+| 5 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-dist` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
+| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS** — `/api/health` and `/_/` on all four targets |
+| 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
+| 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **UNVERIFIED** — not run; the first local attempt failed fetching the `docker.io` frontend |
+| 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |
+| 11 | Security review (P0.4) | [audit/security-review.md](audit/security-review.md) | **PASS** — 0 open high/critical |
+| 12 | Restore drill (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — 72/72 checks + API restore |
+| 13 | Failure/DR drills (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — crash, lock, interrupted restore, S3/SMTP outage, cron backup (disk-full/power-loss documented, not physically simulated) |
+| 14 | **72-hour soak (P0.4)** | [audit/soak.md](audit/soak.md) | **FAIL / NOT RUN** — only 95 s and 300 s smoke runs |
+| 15 | **Real vendor certification (P0.3)** | [production.md](production.md) | **FAIL / NOT DONE** — mock/private-CA/MinIO only; no real ACME, Google/GitHub OAuth, SMTP relay or S3 vendor |
+| 16 | Rust license bundle (P0.5) | [RUST_DEPENDENCIES.md](RUST_DEPENDENCIES.md) | **PASS** — 406 crates, 262 texts, policy PASS, shipped in archives/image |
+| 17 | SDK package name (P0.6) | `tools/check-sdk-package.mjs` | **PASS** — examples use upstream `pocketbase`; CI-enforced |
+| 18 | Official JS SDK | `pocketbase@0.29.0`, two rounds | **PASS** — 46/46, 0 diffs |
+| 19 | Data-dir interop | Go ↔ Ferrobase both directions | **PASS** — 0 deterministic diffs |
+| 20 | Admin UI browser suite | Playwright on the branded build | **PASS** — 23/23 |
+
+## GA blockers
+
+1. **P0.3 — real vendor certification.** Exercise ACME (real domain,
+   HTTP-01/DNS-01, renewal, failure fallback), OAuth2 (at least Google and
+   GitHub, callback/state/PKCE/linking/denial), SMTP (real relay with
+   STARTTLS/AUTH, all templates, bounce/limit behavior) and S3 (real provider,
+   signed PUT/GET/LIST/DELETE, multipart ≥6 MiB, 403/5xx). Record provider,
+   region, date and observed behavior. MinIO and loopback fakes are not
+   certification.
+2. **P0.4 — 72-hour soak.** Run `tools/soak/run-72h.mjs` on a dedicated host
+   for 72 h wall clock; report error rate, latency, realtime delivery, RSS/fd
+   growth, WAL growth and disk headroom. The 95 s/300 s smoke runs prove the
+   harness, not 72-hour stability.
+
+## Non-GA items still worth closing
+
+- **P0.1 — clean-CI Docker build.** Re-run the official workflow (or an
+  equivalent clean checkout) and record the image digest and exact build
+  command in [production.md](production.md).
+- **P0.2 — publish.** Attach the four verified archives and `.sha256` files to
+  a `v0.1.0` GitHub release once a tag exists. Until then they are build
+  artifacts, not a release.
+
+## Known residuals (accepted; not GA blockers by themselves)
+
+- **P1.1 multi-relation sort:** deterministic superset, not exact Go page order
+  (Go's representative row is SQLite-plan-dependent). All sets and values match;
+  pagination is stable via the base-`id` tiebreaker.
+- **`@random`:** inherently random on both servers; only pagination metadata is
+  compared.
+- **P1.3 SMTP text:** stable status/envelope/suffix match; Go's leaf-CN and
+  per-connection socket text are not reproducible (and vary between Go runs).
+- **P1.4 panic log detail:** same 500 and stable `[PANIC RECOVER] …` prefix; Go's
+  `runtime.Stack` suffix is non-deterministic and the release binary is
+  `panic = "abort"`.
+- **W14 Apple JWT:** header/claims byte-identical; signature differs only by the
+  ECDSA nonce (Go is random too). Full-token byte equality is not claimed.
+- **P1.6 S3 wire:** multipart failure-path counts match; Rust's fewer
+  GET/HEAD/thumbnail requests produce identical status/headers/bytes; concurrent
+  part order is scheduling-dependent on both sides.
+- **P1.7 cleanup timing:** synchronous removal before `204`; no HTTP-observable
+  difference, and it avoids Go's delete/recreate race.
+- **P1.8 WAL side files:** post-backup checkpoint fixed; runtime sidecar presence
+  follows SQLite journal state, and backups never include `-wal`/`-shm`.
+- **W20 text MIME:** binary signatures replay 6,240/6,240 with no `infer`
+  detection and 57 fixtures pass, but a separate stream is still closing 245
+  text-subtree truncation cases. Text MIME is not claimed fully exact yet.
+- **Intentional boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
+  no Go plugin ABI, no dynamic record proxy (W22/W23), no browser auto-open in
+  the installer, no Windows service integration, no hosted demo/clustering.
+
+## To reach GA
+
+1. Complete **P0.3** with dated vendor evidence and at least one failure path per
+   integration.
+2. Complete **P0.4** 72-hour soak and attach its report.
+3. Run the clean-CI Docker build (**P0.1**) and record the digest.
+4. Publish the four archives (**P0.2**) after tagging.
+5. Re-run gates 1–5 on the final tree and update this page plus
+   [todo.md](todo.md), [PARITY_STATUS.md](PARITY_STATUS.md),
+   [compat-matrix.md](compat-matrix.md) and [audit/after.md](audit/after.md).

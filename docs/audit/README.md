@@ -15,7 +15,8 @@ every finding was reproduced against the live Go oracle.
 | Ops / data dir / CLI | 58 / 100 | [ops.md](ops.md) |
 | Test integrity | 72 / 100 | [integrity.md](integrity.md) |
 
-The advertised `140/140` differential result is reproducible but is a curated
+The curated differential result advertised when these audits ran (`140/140`,
+now **537/537** — see [after.md](after.md)) is reproducible but is a curated
 checklist; the independent integrity audit's 92 cross-module probes passed
 69/92 (75%). Treat the "before fixes" score as roughly **60–65 / 100** overall.
 
