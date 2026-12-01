@@ -1507,6 +1507,11 @@ fn submitted_secret(patch: &Value, option: &str) -> bool {
 
 fn collection_error(message: &str, error: ferrobase_core::Error, _app: &App) -> ApiError {
     tracing::debug!(%error, message);
+    if matches!(error, ferrobase_core::Error::Hook(_)) {
+        // A model/collection hook abort is an internal handler failure, not a
+        // bind/validation error: PocketBase renders the generic 500 envelope.
+        return ApiError::internal("Something went wrong while processing your request.");
+    }
     if let ferrobase_core::Error::Validation(errors) = error {
         return collection_validation_error(message, errors);
     }

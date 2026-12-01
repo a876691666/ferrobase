@@ -13,7 +13,7 @@ same screens and API contract, **without the JavaScript hook runtime**.
   record/mailer/file/realtime/auto-backup hook merges, the integration branch
   reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
   request hooks, model hooks and typed `RecordProxy` derive the current
-  `master` suite is **2,043 passed / 0 failed / 9 ignored**, with the
+  `master` suite is **2,045 passed / 0 failed / 9 ignored**, with the
   differential oracle still **537/537 exact** (historical merged-tree gate:
   1,790). See `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See

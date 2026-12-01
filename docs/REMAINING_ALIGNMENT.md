@@ -44,7 +44,7 @@
 > startup-applied compiled Rust migrations (one transaction per migration,
 > JavaScript still rejected), collection-delete reference pre-scan,
 > truncate-via-cascade, the record-pipeline model hooks and the W23
-> `RecordProxy` derive. **Not landed:** collection model hooks, the two-phase
+> `RecordProxy` derive. **Not landed:** the two-phase
 > CLI registry, the plugin `RouteSpec`/`on_serve` ABI, TLS OnServe, hook
 > priority ordering, `html/template` autoescaping and staged uploads in
 > `RecordService`. Do not describe the program as complete.
@@ -249,8 +249,9 @@ pre-scan and truncate-via-cascade are in place
 [RFC 0003](rfc/0003-record-service-and-proxy.md),
 [RFC 0004](rfc/0004-extension-surfaces.md)).
 
-Still open — do not overclaim: collection model hooks (the `OnModel*` slots
-fire for records only), the plugin-ABI re-export of the record types/service,
+Still open — do not overclaim: generic model hooks for arbitrary tables (the
+`OnModel*` slots cover records and collection writes), the plugin-ABI re-export
+of the record types/service,
 staged uploads and a transaction handle, the two-phase CLI registry, the
 plugin `RouteSpec`/`on_serve` ABI, TLS `OnServe` (the HTTPS path does not run
 it), hook priority ordering and Go `html/template` autoescaping. The W23

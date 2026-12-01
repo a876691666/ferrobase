@@ -32,8 +32,8 @@ record pipeline for <strong>both HTTP create/update/delete and
 <code>OnRecord*Request</code> hooks have landed: they fire at the start of the
 HTTP REST handlers, before body, query and row work. The mailer, file and
 realtime hooks and the automatic-backup <code>on_backup_create</code> bridge
-have landed. Model hooks cover records only (collection writes keep
-<code>on_collection_*</code>), and there is no JavaScript
+have landed. Model hooks cover records and collection create/update/delete
+(collection writes also keep <code>on_collection_*</code>), and there is no JavaScript
 <code>pb_hooks</code> interception.</p></div></div>
 
 <h2 id="bind">Bind</h2>
@@ -420,11 +420,11 @@ explicit <code>Err</code> values.</p>
   <code>ServerBuilder::on_serve</code>, but that is a host startup hook, not a
   per-event hook surface
   (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>).</li>
-  <li><strong>Model hooks are record-only:</strong> the <code>OnModel*</code> slots
-  fire for the records that flow through the shared pipeline. There is no
-  generic <code>OnModel*</code> interception for arbitrary tables (including the
-  logs table), and collection writes keep their dedicated
-  <code>on_collection_*</code> slots.</li>
+  <li><strong>Model hooks cover records and collection writes:</strong> the
+  <code>OnModel*</code> slots fire from the shared record pipeline and from
+  collection save/delete. There is no generic <code>OnModel*</code>
+  interception for arbitrary tables (including the logs table); collection
+  writes additionally keep their dedicated <code>on_collection_*</code> slots.</li>
   <li><strong>Plugin-ABI payloads:</strong> <code>HookKind</code> and
   <code>AppHooks</code> exist, but the record/model/mailer/file/realtime event
   types

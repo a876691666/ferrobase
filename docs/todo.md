@@ -249,7 +249,7 @@ is tracked work, not a product boundary:
   `transaction_immediate`, JS still rejected), collection-delete reference
   pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
   plugin template API; `html/template` autoescaping is a deliberate limit.
-- **Not landed anywhere:** collection model hooks (the `OnModel*` slots fire
+- **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots fire
   for records only; collection writes keep `on_collection_*`), the plugin
   `RouteSpec`/`on_serve` ABI, TLS `OnServe` and the CLI command registry.
 

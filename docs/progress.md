@@ -19,19 +19,23 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   model-after-success → record-success (model-after-error → record-error on
   failure). A before/validate/execute error aborts with PocketBase's generic
   `500` and fires the error slots exactly once.
-- **Scope:** model hooks fire for **records** only. Collection writes keep
-  their dedicated `on_collection_*` slots; collection model hooks are not
-  wired (no `ModelValue::Collection` trigger yet).
+- **Scope:** model hooks fire for **records** and **collection writes**.
+  Collection create/update run validate → create/update → create/update-execute
+  → after-success (after-error on failure); collection delete runs delete →
+  delete-execute → after-success. Collection writes keep their dedicated
+  `on_collection_*` slots as well.
 - **Tests:** nine tests in `crates/ferrobase-api/tests/model_hooks.rs` cover all
   13 slots once per success path, HTTP and `RecordService` parity, exact
   record/model ordering, validation/execute/delete failures, generic-500
   aborts for `OnModelValidate`/`OnModelCreate`, collection tags and
-  success-hook error logging.
-- **Still not landed (unchanged):** collection model hooks, plugin
-  `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
+  success-hook error logging. Two tests in
+  `crates/ferrobase-api/tests/collection_model_hooks.rs` cover the
+  collection-backed set and the pre-write abort/error slot.
+- **Still not landed (unchanged):** plugin `RouteSpec`/`on_serve` ABI, TLS
+  `OnServe`, CLI registry, hook priority
   ordering, `html/template` autoescaping, staged uploads in `RecordService`
   (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
-- **Suite evidence on master after merge:** `cargo test --workspace` **2,043
+- **Suite evidence on master after merge:** `cargo test --workspace` **2,045
   passed / 0 failed / 9 ignored**; curated oracle **537/537 exact**; clippy and
   fmt clean; `npm run site:build` checks 40 HTML pages. A local offline Docker
   build (cached `rust:1.97-bookworm`/`debian:bookworm-slim`, no BuildKit

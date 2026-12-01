@@ -30,9 +30,9 @@ use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, MailerEvent,
-    ModelErrorEvent, ModelEvent, RealtimeConnectEvent, RealtimeMessageEvent,
-    RealtimeSubscribeEvent, RecordErrorEvent, RecordEvent, RecordRequestEvent, SettingsEvent,
-    SettingsReloadSource,
+    ModelAction, ModelErrorEvent, ModelEvent, ModelValue, RealtimeConnectEvent,
+    RealtimeMessageEvent, RealtimeSubscribeEvent, RecordErrorEvent, RecordEvent,
+    RecordRequestEvent, SettingsEvent, SettingsReloadSource,
 };
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
@@ -105,6 +105,13 @@ pub struct TerminateEvent {
 /// error slot (`on_model_after_create_error` → `on_record_create_error`, and
 /// likewise for update/delete). Model hooks fire once per operation because
 /// both the HTTP handlers and the Rust `RecordService` share the same pipeline.
+///
+/// Collection writes use the same model slots with [`ModelValue::Collection`]:
+/// `on_model_validate` → `on_model_create`/`on_model_update` →
+/// `on_model_create_execute`/`on_model_update_execute` → the write →
+/// `on_model_after_*_success`, and collection deletes use
+/// `on_model_delete`/`_execute`/`_after_delete_success`. A pre-write hook error
+/// aborts the save as [`Error::Hook`]; the API maps it to the generic `500`.
 ///
 /// Each async slot documents its exact trigger point. Some slots fire *after* a
 /// completed operation (the observable "success" point); handler errors there
@@ -1047,6 +1054,81 @@ impl App {
         crate::collections::find_references(self.collections.all().as_slice(), collection, exclude)
     }
 
+    /// Runs one collection-backed model hook (`OnModel*`).
+    ///
+    /// Collections have no generic reflected model layer, so the collection
+    /// itself is wrapped in [`ModelValue::Collection`]. The collection name is
+    /// the tag, matching the record/model hook convention. A pre-write hook
+    /// error aborts the save as [`Error::Hook`]; the API maps it to
+    /// PocketBase's generic `500`.
+    async fn trigger_collection_model_hook(
+        &self,
+        hook: &AsyncHook<ModelEvent>,
+        action: ModelAction,
+        collection: &Collection,
+        stage: &'static str,
+    ) -> Result<()> {
+        if hook.is_empty() {
+            return Ok(());
+        }
+        let mut event = ModelEvent::new(ModelValue::Collection(collection.clone()), action);
+        let tag = collection.name.clone();
+        if let Err(error) = hook.trigger_tagged(&tag, &mut event).await {
+            tracing::warn!(collection = %tag, ?action, stage, %error, "collection model hook failed");
+            return Err(match error {
+                Error::Hook(message) => Error::Hook(message),
+                other => Error::Hook(other.to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fires the matching collection model after-error slot.
+    ///
+    /// Called for both a pre-write hook failure and a persistence failure; the
+    /// original error is never masked.
+    async fn trigger_collection_model_error(
+        &self,
+        action: ModelAction,
+        collection: &Collection,
+        message: impl Into<String>,
+    ) {
+        let hook = match action {
+            ModelAction::Create => &self.hooks.on_model_after_create_error,
+            ModelAction::Update => &self.hooks.on_model_after_update_error,
+            ModelAction::Delete => &self.hooks.on_model_after_delete_error,
+        };
+        if hook.is_empty() {
+            return;
+        }
+        let tag = collection.name.clone();
+        let mut event = ModelErrorEvent::new(
+            ModelValue::Collection(collection.clone()),
+            action,
+            message.into(),
+        );
+        if let Err(error) = hook.trigger_tagged(&tag, &mut event).await {
+            tracing::warn!(collection = %tag, ?action, %error, "collection model error hook failed");
+        }
+    }
+
+    /// Fires the collection model after-success slot after a committed write.
+    async fn trigger_collection_model_success(&self, action: ModelAction, collection: &Collection) {
+        let hook = match action {
+            ModelAction::Create => &self.hooks.on_model_after_create_success,
+            ModelAction::Update => &self.hooks.on_model_after_update_success,
+            ModelAction::Delete => &self.hooks.on_model_after_delete_success,
+        };
+        if hook.is_empty() {
+            return;
+        }
+        let tag = collection.name.clone();
+        let mut event = ModelEvent::new(ModelValue::Collection(collection.clone()), action);
+        if let Err(error) = hook.trigger_tagged(&tag, &mut event).await {
+            tracing::warn!(collection = %tag, ?action, %error, "collection model success hook failed");
+        }
+    }
+
     /// Persists a collection and synchronizes its physical table.
     ///
     /// The in-memory collections cache is reloaded from the database right
@@ -1060,7 +1142,48 @@ impl App {
         collection: &mut Collection,
         old: Option<&Collection>,
     ) -> Result<()> {
-        self.save_collection_without_cache(collection, old).await?;
+        let model_action = if old.is_none() {
+            ModelAction::Create
+        } else {
+            ModelAction::Update
+        };
+        // Collection-backed model hooks. The schema/rule validation already
+        // ran in the API handler, so `OnModelValidate` here is the last
+        // pre-write model moment rather than a second schema validator.
+        for (hook, stage) in [
+            (&self.hooks.on_model_validate, "validate"),
+            (
+                if model_action == ModelAction::Create {
+                    &self.hooks.on_model_create
+                } else {
+                    &self.hooks.on_model_update
+                },
+                "before",
+            ),
+            (
+                if model_action == ModelAction::Create {
+                    &self.hooks.on_model_create_execute
+                } else {
+                    &self.hooks.on_model_update_execute
+                },
+                "execute",
+            ),
+        ] {
+            if let Err(error) = self
+                .trigger_collection_model_hook(hook, model_action, collection, stage)
+                .await
+            {
+                self.trigger_collection_model_error(model_action, collection, error.to_string())
+                    .await;
+                return Err(error);
+            }
+        }
+
+        if let Err(error) = self.save_collection_without_cache(collection, old).await {
+            self.trigger_collection_model_error(model_action, collection, error.to_string())
+                .await;
+            return Err(error);
+        }
         self.reload_collections().await?;
         // Go's `OnModelSaveExecute` re-derives the fields of every view whose
         // source collection schema changed. Errors are only logged there (a
@@ -1085,6 +1208,8 @@ impl App {
         if let Err(error) = hook.trigger_tagged(&tag, &mut event).await {
             tracing::warn!(collection = %tag, %error, "collection save hook failed");
         }
+        self.trigger_collection_model_success(model_action, collection)
+            .await;
         Ok(())
     }
 
@@ -1229,7 +1354,30 @@ impl App {
             }
         }
 
-        self.delete_collection_without_cache(collection).await?;
+        // Collection-backed model hooks before the row/table is dropped.
+        for (hook, stage) in [
+            (&self.hooks.on_model_delete, "before"),
+            (&self.hooks.on_model_delete_execute, "execute"),
+        ] {
+            if let Err(error) = self
+                .trigger_collection_model_hook(hook, ModelAction::Delete, collection, stage)
+                .await
+            {
+                self.trigger_collection_model_error(
+                    ModelAction::Delete,
+                    collection,
+                    error.to_string(),
+                )
+                .await;
+                return Err(error);
+            }
+        }
+
+        if let Err(error) = self.delete_collection_without_cache(collection).await {
+            self.trigger_collection_model_error(ModelAction::Delete, collection, error.to_string())
+                .await;
+            return Err(error);
+        }
         self.reload_collections().await?;
         self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
         // Observable after-delete point (PocketBase's
@@ -1245,6 +1393,8 @@ impl App {
         {
             tracing::warn!(collection = %tag, %error, "collection delete hook failed");
         }
+        self.trigger_collection_model_success(ModelAction::Delete, collection)
+            .await;
         Ok(())
     }
 

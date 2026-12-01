@@ -3,8 +3,7 @@
 - **Status:** Accepted design (2026-12-02); model, proxy, `RecordService`,
   record hooks, the request-level `OnRecord*Request` hooks, the typed
   `RecordProxy` derive and the record-pipeline `OnModel*` hooks implemented;
-  plugin ABI re-export, staged uploads and collection model hooks still
-  pending (updated 2026-12-02).
+  plugin ABI re-export and staged uploads still pending (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
   `fad2245`; request-hooks commit `cca4a1f`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
@@ -62,7 +61,7 @@
   a public transaction/batch handle, an ABI-v3 re-export of
   `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
   frozen plugin surface still re-exports only dbx plus the event kinds),
-  collection model hooks and hook priority ordering. The record-pipeline
+  hook priority ordering. The record-pipeline
   model hooks (`OnModel*`) are wired and tested.
 - **Evidence:** `crates/ferrobase-api/tests/record_hooks.rs` (eight tests:
   HTTP before/success/error ordering, validation/rule failure, `RecordService`
@@ -104,9 +103,9 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    `OnRecord*Request` kinds fire from the HTTP handlers. The `RecordProxy`
    derive macro landed in `ferrobase-record-derive`. The 13 `Model*` kinds are
    in ABI v3 and fire from the same record pipeline for create/update/delete
-   (records only; collection model hooks remain). **Still pending:** the
+   (records and collection writes; arbitrary table models remain). **Still pending:** the
    plugin-visible `Record`/`RecordService` re-export, staged uploads and
-   collection model hooks.
+   generic model interception for arbitrary tables.
 
 ## Context and current state
 
@@ -293,7 +292,7 @@ a service operation so truncate and collection delete share it (RFC 0004).
 - **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
   through `ferrobase-plugin-api` (a plugin still cannot call the service
   through the frozen ABI), staged-file support in `save`, a public
-  transaction/batch handle, collection model hooks and hook priority ordering.
+  transaction/batch handle and hook priority ordering.
 
 ### 6. Staged extraction
 

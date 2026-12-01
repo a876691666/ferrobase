@@ -190,7 +190,8 @@ the HTTP REST handlers, before body/query/row work, and a handler error maps to
 the generic `500`. Mailer/file/realtime hooks are fired by
 `App::send_mail`, the file endpoints and the SSE stream, and the automatic
 backup cron fires `on_backup_create` through a `Weak<App>` bridge. Model hooks
-are exposed for records; collection model hooks are not wired yet.
+are exposed for records and collection writes (collection create/update/delete
+use `ModelValue::Collection`).
 
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can
