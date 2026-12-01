@@ -19,10 +19,11 @@ pub use ferrobase_filter::Expr;
 /// against version 1 and matching those variants must be updated.
 ///
 /// Version 3 adds the settings/backup/collection/record event kinds that the
-/// core now actually triggers, plus the mailer/file kinds (`MailerSend`,
-/// `FileDownload`, `FileToken`) wired through the same lifecycle slots. The
-/// variants are additive, but the contract version is bumped because a plugin
-/// may want to assert the new events exist.
+/// core now actually triggers, plus the mailer/file/realtime kinds
+/// (`MailerSend`, `FileDownload`, `FileToken`, `RealtimeConnect`,
+/// `RealtimeSubscribe`, `RealtimeMessageSend`) wired through the same lifecycle
+/// slots. The variants are additive, but the contract version is bumped because
+/// a plugin may want to assert the new events exist.
 pub const ABI_VERSION: u32 = 3;
 
 /// The lifecycle points a plugin can observe.
@@ -81,6 +82,15 @@ pub enum HookKind {
     /// Fired after a file token was signed and before the response
     /// (`on_file_token`, PocketBase's `OnFileTokenRequest`).
     FileToken,
+    /// Fired before a realtime SSE client is registered
+    /// (`on_realtime_connect`, PocketBase's `OnRealtimeConnectRequest`).
+    RealtimeConnect,
+    /// Fired before a realtime client replaces its subscriptions
+    /// (`on_realtime_subscribe`, PocketBase's `OnRealtimeSubscribeRequest`).
+    RealtimeSubscribe,
+    /// Fired before each realtime SSE frame is written
+    /// (`on_realtime_message`, PocketBase's `OnRealtimeMessageSend`).
+    RealtimeMessageSend,
 }
 
 #[cfg(test)]
@@ -114,12 +124,24 @@ mod tests {
         assert_eq!(format!("{:?}", HookKind::MailerSend), "MailerSend");
         assert_eq!(format!("{:?}", HookKind::FileDownload), "FileDownload");
         assert_eq!(format!("{:?}", HookKind::FileToken), "FileToken");
+        assert_eq!(
+            format!("{:?}", HookKind::RealtimeConnect),
+            "RealtimeConnect"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RealtimeSubscribe),
+            "RealtimeSubscribe"
+        );
+        assert_eq!(
+            format!("{:?}", HookKind::RealtimeMessageSend),
+            "RealtimeMessageSend"
+        );
     }
 
     #[test]
     fn abi_version_covers_the_triggered_hook_set() {
-        // ABI v3 is the settings/backup/collection/record/mailer/file aligned
-        // set. The new variants are additive, so the version stays 3.
+        // ABI v3 is the settings/backup/collection/record/mailer/file/realtime
+        // aligned set. The new variants are additive, so the version stays 3.
         assert_eq!(ABI_VERSION, 3);
     }
 
@@ -152,6 +174,9 @@ mod tests {
             HookKind::MailerSend,
             HookKind::FileDownload,
             HookKind::FileToken,
+            HookKind::RealtimeConnect,
+            HookKind::RealtimeSubscribe,
+            HookKind::RealtimeMessageSend,
         ] {
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(serde_json::from_str::<HookKind>(&json).unwrap(), kind);

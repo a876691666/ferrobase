@@ -6,10 +6,11 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::{App, RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent};
 use ferrobase_realtime::{
-    AuthIdentity, BrokerError, CLIENT_IP_METADATA_KEY, Client, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY,
-    OAUTH2_TOPIC, RealtimeSse, SubscribeForm, ValidationError, sse_response_headers,
+    AuthIdentity, BrokerError, CLIENT_IP_METADATA_KEY, Client, Message, MessageHook,
+    MessageHookFuture, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC, RealtimeSse,
+    SubscribeForm, ValidationError, sse_response_headers,
 };
 use http_body::Body as _;
 use serde_json::json;
@@ -21,6 +22,10 @@ use crate::connection::{
 use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Generic message PocketBase uses when a raw realtime hook error bubbles out of
+/// the handler (`router.ToApiError` wraps non-API errors in a plain `400`).
+const REALTIME_HOOK_ERROR_MESSAGE: &str = "Something went wrong while processing your request.";
 
 /// Go's `net/http` `maxFormSize`: `request.ParseForm` reads at most
 /// `maxFormSize + 1` bytes and rejects anything longer with
@@ -45,8 +50,22 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
         client.set_metadata(CLIENT_IP_METADATA_KEY, serde_json::json!(ip));
     }
 
+    // PocketBase's `OnRealtimeConnectRequest`: the client exists, but it is not
+    // registered and no SSE headers/frames have been produced yet. A hook error
+    // aborts here, so the broker never sees the client.
+    let mut event = RealtimeConnectEvent::new(client.id(), Vec::new());
+    if let Err(error) = app.trigger_realtime_connect(&mut event).await {
+        return hook_error_envelope(error).into_response();
+    }
+    // PocketBase handlers may subscribe the fresh client before it is
+    // registered; the connect event exposes that mutable list.
+    if !event.subscriptions.is_empty() {
+        client.subscribe(event.subscriptions.iter().map(String::as_str));
+    }
+
     match RealtimeSse::connect(app.realtime_broker(), client) {
         Ok(stream) => {
+            let stream = install_message_hook(Arc::clone(&app), stream);
             let mut response = Response::new(stream.into_body());
             *response.status_mut() = StatusCode::OK;
             *response.headers_mut() = sse_response_headers();
@@ -57,6 +76,52 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
             ApiError::internal("Failed to initialize SSE connection.").into_response()
         }
     }
+}
+
+/// Installs the `on_realtime_message` interceptor on an SSE stream.
+///
+/// The no-hook path returns the untouched [`RealtimeSse`], preserving the exact
+/// wire bytes and cost. When the slot has a handler, every outgoing frame
+/// (`PB_CONNECT` included, like PocketBase) is routed through
+/// [`App::trigger_realtime_message`]; the handler may rewrite the event name or
+/// payload, and an error closes the stream without writing that frame.
+fn install_message_hook(app: Arc<App>, stream: RealtimeSse) -> RealtimeSse {
+    if app.hooks().on_realtime_message.is_empty() {
+        return stream;
+    }
+
+    let hook: MessageHook = Arc::new(move |client, message| {
+        let app = Arc::clone(&app);
+        let future: MessageHookFuture = Box::pin(async move {
+            let mut subscriptions: Vec<String> = client.subscriptions().into_keys().collect();
+            subscriptions.sort();
+
+            let mut event = RealtimeMessageEvent::new(
+                client.id(),
+                subscriptions,
+                message.name,
+                String::from_utf8_lossy(&message.data).into_owned(),
+            );
+            app.trigger_realtime_message(&mut event)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            Ok(Message::new(event.name, event.message.into_bytes()))
+        });
+        future
+    });
+
+    stream.with_message_hook(hook)
+}
+
+/// Maps a rejected connect/subscribe hook to PocketBase's generic `400`.
+///
+/// Go's realtime handlers return the raw `OnRealtime*` error; the router wraps
+/// non-API errors in `NewBadRequestError("", err)`, which yields the generic
+/// message with an empty `data` object.
+fn hook_error_envelope(_error: ferrobase_core::Error) -> ApiError {
+    // `App::trigger_realtime_*` already logs the handler error with context.
+    ApiError::bad_request(REALTIME_HOOK_ERROR_MESSAGE)
 }
 
 async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -105,28 +170,58 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
         Err(error) => return validation_error(error).into_response(),
     };
 
+    let broker = app.realtime_broker();
+    // PocketBase resolves the client and checks the auth transition before it
+    // builds the subscribe event, so 404/403 keep their exact envelopes and do
+    // not observe a hook.
+    let client = match broker.client_by_id(validated.client_id()) {
+        Ok(client) => client,
+        Err(BrokerError::ClientNotFound { .. }) => {
+            return ApiError::new(
+                StatusCode::NOT_FOUND,
+                "Missing or invalid client id.",
+                json!({}),
+            )
+            .into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "realtime subscription client lookup failed");
+            return ApiError::internal("Something went wrong while processing your request.")
+                .into_response();
+        }
+    };
+    let auth_identity = auth
+        .as_ref()
+        .map(|auth| AuthIdentity::new(auth.record.collection_id.clone(), auth.record.id.clone()));
+    if !client.can_switch_auth(auth_identity.as_ref()) {
+        return ApiError::forbidden(
+            "The current and the previous request authorization don't match.",
+        )
+        .into_response();
+    }
+
+    // PocketBase's `OnRealtimeSubscribeRequest`: the submitted list has been
+    // validated but has not replaced the client's subscriptions yet. A handler
+    // may rewrite the list; an error aborts before anything is applied.
+    let mut event = RealtimeSubscribeEvent::new(client.id(), validated.subscriptions().to_vec());
+    if let Err(error) = app.trigger_realtime_subscribe(&mut event).await {
+        return hook_error_envelope(error).into_response();
+    }
+    let subscriptions = event.subscriptions;
+
     // Store the IP of the first `@oauth2` subscription request so the redirect
     // relay can fall back to it when the connection IP changed (PocketBase
-    // `realtimeSetSubscriptions`).
-    let subscriptions = validated.subscriptions().to_vec();
+    // `realtimeSetSubscriptions`). Use the hook-mutated list, matching the list
+    // the broker is about to apply.
     if subscriptions.len() == 1
         && subscriptions[0] == OAUTH2_TOPIC
-        && let Ok(client) = app.realtime_broker().client_by_id(validated.client_id())
         && client.subscription_count() == 0
         && let Some(ip) = client_ip
     {
         client.set_metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, json!(ip));
     }
 
-    let auth_identity = auth
-        .as_ref()
-        .map(|auth| AuthIdentity::new(auth.record.collection_id.clone(), auth.record.id.clone()));
-
-    match app.realtime_broker().update_subscriptions(
-        validated.client_id(),
-        validated.subscriptions(),
-        auth_identity,
-    ) {
+    match broker.update_subscriptions(client.id(), &subscriptions, auth_identity) {
         // The broker stored the new auth identity (or cleared it for a guest
         // request); per-subscription access checks read it directly.
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -512,7 +607,7 @@ mod tests {
 
     use crate::router;
 
-    async fn test_router() -> axum::Router {
+    async fn test_app() -> App {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -528,7 +623,98 @@ mod tests {
         let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
         let mut app = App::new(config);
         app.bootstrap().await.unwrap();
-        router(Arc::new(app))
+        app
+    }
+
+    async fn test_router() -> axum::Router {
+        router(Arc::new(test_app().await))
+    }
+
+    /// Opens a realtime connection through the router and returns the live body
+    /// (which keeps the client registered) plus the id from `PB_CONNECT`.
+    async fn open_connection(router: &axum::Router) -> (Body, String) {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/realtime")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = next_frame(&mut body).await;
+        let client_id = frame_client_id(&frame);
+        (body, client_id)
+    }
+
+    /// Reads one SSE frame as text, failing on timeout or a closed body.
+    async fn next_frame(body: &mut Body) -> String {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("frame timeout")
+            .expect("frame")
+            .expect("frame payload");
+        String::from_utf8_lossy(&frame.into_data().expect("data frame")).into_owned()
+    }
+
+    /// Reads the next frame, returning `None` when the body ended.
+    async fn next_frame_or_end(body: &mut Body) -> Option<String> {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .expect("frame timeout")?;
+        let frame = frame.expect("frame payload");
+        Some(String::from_utf8_lossy(&frame.into_data().expect("data frame")).into_owned())
+    }
+
+    fn frame_client_id(frame: &str) -> String {
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .expect("data line");
+        let value: serde_json::Value = serde_json::from_str(data).expect("connect payload");
+        value["clientId"].as_str().expect("client id").to_owned()
+    }
+
+    async fn post_subscription_update(
+        router: &axum::Router,
+        client_id: &str,
+        subscriptions: &[&str],
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "clientId": client_id,
+                            "subscriptions": subscriptions,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        };
+        (status, value)
+    }
+
+    fn sorted_subscriptions(client: &Client) -> Vec<String> {
+        let mut subscriptions: Vec<String> = client.subscriptions().into_keys().collect();
+        subscriptions.sort();
+        subscriptions
     }
 
     #[tokio::test]
@@ -570,15 +756,233 @@ mod tests {
             .unwrap();
 
         let mut body = response.into_body();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+        let text = next_frame(&mut body).await;
+        let client_id = frame_client_id(&text);
+
+        // With no message hook the frame must keep PocketBase's exact bytes.
+        assert_eq!(
+            text,
+            format!("id:{client_id}\nevent:PB_CONNECT\ndata:{{\"clientId\":\"{client_id}\"}}\n\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_hook_fires_once_before_registration() {
+        let mut app = test_app().await;
+        type Seen = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        app.hooks_mut().on_realtime_connect.bind(move |event| {
+            let seen = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                seen.lock()
+                    .unwrap()
+                    .push((event.client_id.clone(), event.subscriptions.clone()));
+                Ok(())
+            })
+        });
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (_body, client_id) = open_connection(&router).await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, client_id);
+        assert!(seen[0].1.is_empty());
+        assert!(app.realtime_broker().contains(&client_id));
+    }
+
+    #[tokio::test]
+    async fn connect_hook_error_maps_to_the_pb_400_envelope_and_registers_nothing() {
+        let mut app = test_app().await;
+        app.hooks_mut()
+            .on_realtime_connect
+            .bind(|_| Box::pin(async { Err(ferrobase_core::hooks::hook_error("blocked")) }));
+
+        let app = Arc::new(app);
+        let response = router(Arc::clone(&app))
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/realtime")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .expect("frame timeout")
-            .expect("frame")
             .unwrap();
-        let bytes = frame.into_data().unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.starts_with("id:"));
-        assert!(text.contains("\nevent:PB_CONNECT\ndata:{\"clientId\":\""));
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["message"], REALTIME_HOOK_ERROR_MESSAGE);
+        assert_eq!(value["data"], json!({}));
+        assert_eq!(app.realtime_broker().total_clients(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_hook_fires_once_and_can_replace_the_subscription_list() {
+        let mut app = test_app().await;
+        type Seen = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        app.hooks_mut().on_realtime_subscribe.bind(move |event| {
+            let seen = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                seen.lock()
+                    .unwrap()
+                    .push((event.client_id.clone(), event.subscriptions.clone()));
+                event.subscriptions = vec!["hooked/one".to_owned(), "hooked/two".to_owned()];
+                Ok(())
+            })
+        });
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (_body, client_id) = open_connection(&router).await;
+
+        let (status, _) = post_subscription_update(&router, &client_id, &["users/rec1"]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, client_id);
+        assert_eq!(seen[0].1, vec!["users/rec1".to_owned()]);
+
+        let client = app
+            .realtime_broker()
+            .client_by_id(&client_id)
+            .expect("registered client");
+        assert_eq!(
+            sorted_subscriptions(&client),
+            vec!["hooked/one".to_owned(), "hooked/two".to_owned()]
+        );
+        assert!(!client.has_subscription("users/rec1"));
+    }
+
+    #[tokio::test]
+    async fn subscribe_hook_error_preserves_the_existing_subscriptions_and_status() {
+        let mut app = test_app().await;
+        app.hooks_mut()
+            .on_realtime_subscribe
+            .bind(|_| Box::pin(async { Err(ferrobase_core::hooks::hook_error("blocked")) }));
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (_body, client_id) = open_connection(&router).await;
+        let client = app
+            .realtime_broker()
+            .client_by_id(&client_id)
+            .expect("registered client");
+        client.subscribe(["keep/one"]);
+
+        let (status, value) = post_subscription_update(&router, &client_id, &["users/rec1"]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["message"], REALTIME_HOOK_ERROR_MESSAGE);
+        assert_eq!(value["data"], json!({}));
+        assert_eq!(sorted_subscriptions(&client), vec!["keep/one".to_owned()]);
+        assert!(app.realtime_broker().contains(&client_id));
+    }
+
+    #[tokio::test]
+    async fn subscribe_hook_is_not_reached_for_an_unknown_client() {
+        let mut app = test_app().await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        app.hooks_mut().on_realtime_subscribe.bind(move |_| {
+            calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+
+        let router = router(Arc::new(app));
+        let (status, value) = post_subscription_update(&router, "nope", &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["message"], "Missing or invalid client id.");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn message_hook_can_rewrite_outgoing_broker_messages() {
+        let mut app = test_app().await;
+        type Seen = Arc<std::sync::Mutex<Vec<(String, String, String, Vec<String>)>>>;
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        app.hooks_mut().on_realtime_message.bind(move |event| {
+            let seen = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                seen.lock().unwrap().push((
+                    event.name.clone(),
+                    event.message.clone(),
+                    event.client_id.clone(),
+                    event.subscriptions.clone(),
+                ));
+                // Leave PB_CONNECT untouched and rewrite the broadcast frame.
+                if event.name != ferrobase_realtime::PB_CONNECT {
+                    event.name = "renamed".to_owned();
+                    event.message = "rewritten".to_owned();
+                }
+                Ok(())
+            })
+        });
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (mut body, client_id) = open_connection(&router).await;
+
+        let (status, _) = post_subscription_update(&router, &client_id, &["users/rec1"]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        app.realtime_broker().broadcast("users/rec1?", "original");
+        let frame = next_frame(&mut body).await;
+        assert_eq!(
+            frame,
+            format!("id:{client_id}\nevent:renamed\ndata:rewritten\n\n")
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, ferrobase_realtime::PB_CONNECT);
+        assert_eq!(seen[0].2, client_id);
+        assert_eq!(seen[1].0, "users/rec1");
+        assert_eq!(seen[1].1, "original");
+        assert_eq!(seen[1].2, client_id);
+        assert_eq!(seen[1].3, vec!["users/rec1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn message_hook_error_closes_the_stream_and_unregisters_the_client() {
+        let mut app = test_app().await;
+        let seen_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_id_hook = Arc::clone(&seen_id);
+        app.hooks_mut().on_realtime_message.bind(move |event| {
+            *seen_id_hook.lock().unwrap() = Some(event.client_id.clone());
+            Box::pin(async { Err(ferrobase_core::hooks::hook_error("blocked by message hook")) })
+        });
+
+        let app = Arc::new(app);
+        let response = router(Arc::clone(&app))
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/realtime")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+
+        let mut body = response.into_body();
+        assert!(next_frame_or_end(&mut body).await.is_none());
+        let client_id = seen_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("hook saw the client");
+        assert_eq!(app.realtime_broker().total_clients(), 0);
+        assert!(!app.realtime_broker().contains(&client_id));
     }
 
     #[tokio::test]

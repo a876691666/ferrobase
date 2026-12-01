@@ -387,6 +387,114 @@ impl FileEvent {
     }
 }
 
+/// Event fired when a realtime SSE client is about to be registered.
+///
+/// Mirrors PocketBase's `OnRealtimeConnectRequest` (`RealtimeConnectRequestEvent`):
+/// the client exists, its IP metadata is populated and the SSE headers are
+/// about to be returned, but the broker does not know the client yet. A handler
+/// error aborts the connect before registration, so no dangling client is
+/// left behind (PocketBase returns the generic `400` envelope for a raw hook
+/// error).
+///
+/// `subscriptions` is empty for a fresh connection; a handler may add entries
+/// and they are applied before the stream starts, matching PocketBase's
+/// mutable client.
+#[derive(Debug, Clone)]
+pub struct RealtimeConnectEvent {
+    /// Id of the client that is about to connect.
+    pub client_id: String,
+    /// Subscriptions the client starts with (empty by default).
+    pub subscriptions: Vec<String>,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl RealtimeConnectEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(client_id: impl Into<String>, subscriptions: Vec<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            subscriptions,
+            at: Utc::now(),
+        }
+    }
+}
+
+/// Event fired when a realtime client updates its subscriptions.
+///
+/// Mirrors PocketBase's `OnRealtimeSubscribeRequest`
+/// (`RealtimeSubscribeRequestEvent`): the form was validated, the client was
+/// resolved and the auth transition was checked, but the new list has not been
+/// applied. A handler may replace [`RealtimeSubscribeEvent::subscriptions`];
+/// the resulting list is what the broker stores (and replaces **all** previous
+/// subscriptions, like `POST /api/realtime`). A handler error aborts the update
+/// and leaves the client's current subscriptions untouched.
+#[derive(Debug, Clone)]
+pub struct RealtimeSubscribeEvent {
+    /// Id of the client whose subscriptions are changing.
+    pub client_id: String,
+    /// Submitted subscriptions; handlers may replace the list.
+    pub subscriptions: Vec<String>,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl RealtimeSubscribeEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(client_id: impl Into<String>, subscriptions: Vec<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            subscriptions,
+            at: Utc::now(),
+        }
+    }
+}
+
+/// Event fired before a realtime SSE frame is written to a client.
+///
+/// Mirrors PocketBase's `OnRealtimeMessageSend` (`RealtimeMessageEvent`). It
+/// fires for every outgoing frame, including the initial `PB_CONNECT` message
+/// and every subscription broadcast. [`RealtimeMessageEvent::name`] is the SSE
+/// `event:` value (the raw subscription string for record broadcasts) and
+/// [`RealtimeMessageEvent::message`] is the `data:` JSON payload; a handler may
+/// replace either one. A handler error closes the connection without writing
+/// the frame (PocketBase's message-send abort path).
+#[derive(Debug, Clone)]
+pub struct RealtimeMessageEvent {
+    /// Id of the client the frame is for.
+    pub client_id: String,
+    /// Subscriptions the client had when the frame was queued, sorted by name.
+    pub subscriptions: Vec<String>,
+    /// SSE event name (PocketBase's `Message.Name`); handlers may replace it.
+    pub name: String,
+    /// SSE data payload (PocketBase's `Message.Data`, UTF-8 JSON); handlers may
+    /// replace it.
+    pub message: String,
+    /// Timestamp of the hook.
+    pub at: DateTime<Utc>,
+}
+
+impl RealtimeMessageEvent {
+    /// Builds an event, taking the timestamp now.
+    #[must_use]
+    pub fn new(
+        client_id: impl Into<String>,
+        subscriptions: Vec<String>,
+        name: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            subscriptions,
+            name: name.into(),
+            message: message.into(),
+            at: Utc::now(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -476,5 +584,47 @@ mod tests {
 
         let token_event = FileEvent::token(file, collection, None, "signed-token".to_owned());
         assert_eq!(token_event.token.as_deref(), Some("signed-token"));
+    }
+
+    #[test]
+    fn realtime_connect_event_is_plain_and_mutable() {
+        let mut event = RealtimeConnectEvent::new("client-1", Vec::new());
+        assert_eq!(event.client_id, "client-1");
+        assert!(event.subscriptions.is_empty());
+
+        event.subscriptions.push("users/*".to_owned());
+        assert_eq!(event.subscriptions, vec!["users/*".to_owned()]);
+    }
+
+    #[test]
+    fn realtime_subscribe_event_exposes_the_mutable_replacement_list() {
+        let mut event = RealtimeSubscribeEvent::new(
+            "client-1",
+            vec!["posts/1".to_owned(), "@oauth2".to_owned()],
+        );
+        assert_eq!(event.client_id, "client-1");
+        assert_eq!(event.subscriptions.len(), 2);
+
+        event.subscriptions = vec!["users/*".to_owned()];
+        assert_eq!(event.subscriptions, vec!["users/*".to_owned()]);
+    }
+
+    #[test]
+    fn realtime_message_event_can_replace_name_and_payload() {
+        let mut event = RealtimeMessageEvent::new(
+            "client-1",
+            vec!["posts/*".to_owned()],
+            "posts/*",
+            r#"{"record":{"id":"1"},"action":"create"}"#,
+        );
+        assert_eq!(event.client_id, "client-1");
+        assert_eq!(event.subscriptions, vec!["posts/*".to_owned()]);
+        assert_eq!(event.name, "posts/*");
+        assert!(event.message.contains("\"action\":\"create\""));
+
+        event.name = "custom".to_owned();
+        event.message = "{\"hooked\":true}".to_owned();
+        assert_eq!(event.name, "custom");
+        assert_eq!(event.message, "{\"hooked\":true}");
     }
 }

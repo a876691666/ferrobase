@@ -28,7 +28,8 @@ use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, MailerEvent,
-    RecordErrorEvent, RecordEvent, SettingsEvent, SettingsReloadSource,
+    RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RecordErrorEvent,
+    RecordEvent, SettingsEvent, SettingsReloadSource,
 };
 use crate::hooks::Hook;
 use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
@@ -209,6 +210,38 @@ pub struct AppHooks {
     /// `FileTokenRequestEvent.Token`). A handler error aborts the response;
     /// the API maps it to PocketBase's generic `500` error envelope.
     pub on_file_token: AsyncHook<FileEvent>,
+    /// Runs when a realtime SSE client is about to be registered.
+    ///
+    /// Fired by `GET /api/realtime` after the fresh [`crate::App::realtime_broker`]
+    /// client was created and its IP metadata was stored, before the broker
+    /// registers it and before the `PB_CONNECT` frame is queued. The event is
+    /// PocketBase's `OnRealtimeConnectRequest`: a handler may add
+    /// [`RealtimeConnectEvent::subscriptions`] and a handler error aborts the
+    /// connection before registration, so no dangling client is left behind.
+    /// Raw handler errors map to PocketBase's generic `400` envelope.
+    pub on_realtime_connect: AsyncHook<RealtimeConnectEvent>,
+    /// Runs when a realtime client updates its subscriptions.
+    ///
+    /// Fired by `POST /api/realtime` after the form was validated, the client
+    /// was resolved and the auth transition was checked, before the broker
+    /// applies the new list. A handler may replace
+    /// [`RealtimeSubscribeEvent::subscriptions`]; the resulting list replaces
+    /// **all** previous subscriptions, like PocketBase's
+    /// `RealtimeSubscribeRequestEvent`. A handler error aborts the update
+    /// without touching the client's current subscriptions and maps to
+    /// PocketBase's generic `400` envelope.
+    pub on_realtime_subscribe: AsyncHook<RealtimeSubscribeEvent>,
+    /// Runs before every realtime SSE frame is written to a client.
+    ///
+    /// Fired by the `GET /api/realtime` stream for the `PB_CONNECT` frame and
+    /// every broadcast message, after the message left the broker outbox and
+    /// before it is framed. A handler may replace
+    /// [`RealtimeMessageEvent::name`]/[`RealtimeMessageEvent::message`]; the
+    /// stream writes the resulting values. A handler error closes the
+    /// connection without writing the frame (PocketBase's
+    /// `OnRealtimeMessageSend` abort path). With no handler bound the stream
+    /// keeps its plain framing fast path and bytes are unchanged.
+    pub on_realtime_message: AsyncHook<RealtimeMessageEvent>,
 }
 
 /// Compile-time extension point.
@@ -1390,6 +1423,54 @@ impl App {
     pub async fn trigger_file_token(&self, event: &mut FileEvent) -> Result<()> {
         if let Err(error) = self.hooks.on_file_token.trigger(event).await {
             tracing::warn!(%error, "file token hook failed");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Fires [`AppHooks::on_realtime_connect`] before a client is registered.
+    ///
+    /// The API connect handler calls this after creating the fresh client (and
+    /// storing its IP metadata) but before `RealtimeSse::connect` registers it
+    /// and queues `PB_CONNECT`. A handler may add subscriptions to the event; a
+    /// handler error aborts the connection before registration and is mapped by
+    /// the caller to PocketBase's generic `400` envelope.
+    pub async fn trigger_realtime_connect(&self, event: &mut RealtimeConnectEvent) -> Result<()> {
+        if let Err(error) = self.hooks.on_realtime_connect.trigger(event).await {
+            tracing::warn!(%error, "realtime connect hook failed");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Fires [`AppHooks::on_realtime_subscribe`] before applying subscriptions.
+    ///
+    /// The API subscribe handler calls this after validating the form,
+    /// resolving the client and checking the auth transition, but before the
+    /// broker replaces the subscription list. A handler may replace
+    /// [`RealtimeSubscribeEvent::subscriptions`]; a handler error aborts the
+    /// update without changing the client and is mapped by the caller to
+    /// PocketBase's generic `400` envelope.
+    pub async fn trigger_realtime_subscribe(
+        &self,
+        event: &mut RealtimeSubscribeEvent,
+    ) -> Result<()> {
+        if let Err(error) = self.hooks.on_realtime_subscribe.trigger(event).await {
+            tracing::warn!(%error, "realtime subscribe hook failed");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Fires [`AppHooks::on_realtime_message`] before framing an SSE message.
+    ///
+    /// The API stream calls this for every outgoing message (including
+    /// `PB_CONNECT`) only when the slot has a handler, so the no-hook path stays
+    /// byte-for-byte identical. A handler may replace the event name/payload; a
+    /// handler error closes the connection without writing the frame.
+    pub async fn trigger_realtime_message(&self, event: &mut RealtimeMessageEvent) -> Result<()> {
+        if let Err(error) = self.hooks.on_realtime_message.trigger(event).await {
+            tracing::warn!(%error, "realtime message hook failed");
             return Err(error);
         }
         Ok(())

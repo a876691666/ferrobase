@@ -35,7 +35,8 @@ pub use cron::{
 pub use error::{Error, Result};
 pub use events::{
     BackupAction, BackupEvent, CollectionAction, CollectionEvent, FileEvent, FileRef, MailerEvent,
-    RecordAction, RecordErrorEvent, RecordEvent, SettingsEvent, SettingsReloadSource,
+    RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RecordAction,
+    RecordErrorEvent, RecordEvent, SettingsEvent, SettingsReloadSource,
 };
 pub use hooks::{Handler, Hook};
 pub use restore::{RestartHandler, RestoreOutcome};

@@ -128,7 +128,7 @@ pub use session::{
     ClientSession, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TIMEOUT, SessionExpiry, SessionState,
 };
 #[cfg(feature = "axum")]
-pub use sse::{RealtimeSse, sse_response_headers};
+pub use sse::{MessageHook, MessageHookFuture, RealtimeSse, sse_response_headers};
 pub use topic::{
     Topic, TopicKind, collection_topic_prefix, oauth2_topic_prefix, record_broadcast_prefixes,
     record_topic_prefix, record_wildcard_topic_prefix, subscription_matches_prefix,

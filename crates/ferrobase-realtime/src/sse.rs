@@ -9,13 +9,16 @@
 //! 3. yields one SSE frame per message (see [`crate::message::Message`]);
 //! 4. enforces the [`ClientSession`] idle/max-lifetime timers (ending the stream
 //!    when one fires);
-//! 5. unregisters and discards the client when the stream is dropped.
+//! 5. awaits an optional [`MessageHook`] before framing each message, so an
+//!    async interceptor can rewrite or abort a frame without changing the
+//!    no-hook fast path;
+//! 6. unregisters and discards the client when the stream is dropped.
 //!
 //! # Contract
 //!
 //! - The stream ends (`None`) when the session expires, the client is discarded
-//!   (for example by an explicit [`crate::Broker::unregister`]), or the
-//!   receiver is closed.
+//!   (for example by an explicit [`crate::Broker::unregister`]), the receiver is
+//!   closed, or a [`MessageHook`] rejects a frame.
 //! - Dropping the stream (including dropping the [`axum::body::Body`] built by
 //!   [`RealtimeSse::into_body`]) removes the client from the broker.
 //! - Frames are byte-for-byte compatible with PocketBase's
@@ -77,6 +80,18 @@ pub fn sse_response_headers() -> HeaderMap {
     headers
 }
 
+/// A boxed future returned by a [`MessageHook`].
+pub type MessageHookFuture = Pin<Box<dyn Future<Output = Result<Message, String>> + Send>>;
+
+/// Callback invoked for every outgoing SSE message before it is framed.
+///
+/// The hook receives the owning client (for id/subscriptions) and the message
+/// that left the broker outbox. It returns the message to write, or an error to
+/// close the connection without writing a frame (PocketBase's
+/// `OnRealtimeMessageSend` abort semantics). The future is owned and does not
+/// borrow the stream, so the SSE adapter can drive it from `poll_next`.
+pub type MessageHook = Arc<dyn Fn(Arc<Client>, Message) -> MessageHookFuture + Send + Sync>;
+
 /// SSE stream for one realtime client.
 ///
 /// See the [module docs](self) for the adapter contract.
@@ -87,6 +102,8 @@ pub struct RealtimeSse {
     session: ClientSession,
     sleep: Pin<Box<Sleep>>,
     done: bool,
+    message_hook: Option<MessageHook>,
+    pending_hook: Option<MessageHookFuture>,
 }
 
 impl RealtimeSse {
@@ -117,6 +134,8 @@ impl RealtimeSse {
             session,
             sleep: Box::pin(sleep_until(deadline)),
             done: false,
+            message_hook: None,
+            pending_hook: None,
         })
     }
 
@@ -144,6 +163,20 @@ impl RealtimeSse {
         let deadline = session.next_deadline();
         self.session = session;
         self.sleep.as_mut().reset(deadline);
+        self
+    }
+
+    /// Installs a callback that runs before every outgoing message is framed.
+    ///
+    /// Must be called before the stream is polled. The hook may rewrite the
+    /// message (PocketBase's mutable `RealtimeMessageEvent.Message`) or return
+    /// an error to close the connection without writing the frame. A hook is
+    /// only polled when a message is ready, so an installed hook adds no work to
+    /// an idle stream; with no hook installed [`RealtimeSse::poll_next`] keeps
+    /// the original byte-for-byte framing path.
+    #[must_use]
+    pub fn with_message_hook(mut self, hook: MessageHook) -> Self {
+        self.message_hook = Some(hook);
         self
     }
 
@@ -179,52 +212,89 @@ impl Stream for RealtimeSse {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if this.done {
-            return Poll::Ready(None);
-        }
-
-        // Expired sessions end before draining any buffered frame, matching
-        // Go's timer-driven `cancelRequest()`.
-        if this.session.expire_now(Instant::now()).is_some() {
-            this.finish();
-            return Poll::Ready(None);
-        }
-
-        // A disconnected client (slow-client policy, explicit unregister, ...)
-        // ends the stream immediately.
-        if this.client.is_discarded() {
-            this.finish();
-            return Poll::Ready(None);
-        }
-
-        let mut incoming = None;
-        let mut channel_closed = false;
-
-        match this.receiver.poll_recv(context) {
-            Poll::Ready(Some(message)) => incoming = Some(message),
-            Poll::Ready(None) => channel_closed = true,
-            Poll::Pending => {}
-        }
-
-        if let Some(message) = incoming {
-            this.session.touch();
-            let deadline = this.session.next_deadline();
-            this.sleep.as_mut().reset(deadline);
-            return Poll::Ready(Some(Ok(message.to_sse_bytes(this.client.id()))));
-        }
-
-        if channel_closed {
-            this.finish();
-            return Poll::Ready(None);
-        }
-
-        match this.sleep.as_mut().poll(context) {
-            Poll::Ready(()) => {
-                let _ = this.session.expire_now(Instant::now());
-                this.finish();
-                Poll::Ready(None)
+        loop {
+            if this.done {
+                return Poll::Ready(None);
             }
-            Poll::Pending => Poll::Pending,
+
+            // Expired sessions end before draining any buffered frame, matching
+            // Go's timer-driven `cancelRequest()`.
+            if this.session.expire_now(Instant::now()).is_some() {
+                this.finish();
+                return Poll::Ready(None);
+            }
+
+            // A disconnected client (slow-client policy, explicit unregister, ...)
+            // ends the stream immediately.
+            if this.client.is_discarded() {
+                this.finish();
+                return Poll::Ready(None);
+            }
+
+            // A message hook that is already running owns the next frame. Poll it
+            // to completion before dequeuing anything else, preserving outbox
+            // order.
+            if let Some(mut pending) = this.pending_hook.take() {
+                match pending.as_mut().poll(context) {
+                    Poll::Ready(Ok(message)) => {
+                        this.session.touch();
+                        let deadline = this.session.next_deadline();
+                        this.sleep.as_mut().reset(deadline);
+                        return Poll::Ready(Some(Ok(message.to_sse_bytes(this.client.id()))));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        // PocketBase closes the connection without writing the
+                        // frame when OnRealtimeMessageSend returns an error.
+                        this.finish();
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending => {
+                        this.pending_hook = Some(pending);
+                        // Keep the idle/max-lifetime timer registered while the
+                        // handler is in flight.
+                        if this.sleep.as_mut().poll(context).is_ready() {
+                            let _ = this.session.expire_now(Instant::now());
+                            this.finish();
+                            return Poll::Ready(None);
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            let mut incoming = None;
+            let mut channel_closed = false;
+
+            match this.receiver.poll_recv(context) {
+                Poll::Ready(Some(message)) => incoming = Some(message),
+                Poll::Ready(None) => channel_closed = true,
+                Poll::Pending => {}
+            }
+
+            if let Some(message) = incoming {
+                if let Some(hook) = this.message_hook.clone() {
+                    this.pending_hook = Some(hook(Arc::clone(&this.client), message));
+                    continue;
+                }
+                this.session.touch();
+                let deadline = this.session.next_deadline();
+                this.sleep.as_mut().reset(deadline);
+                return Poll::Ready(Some(Ok(message.to_sse_bytes(this.client.id()))));
+            }
+
+            if channel_closed {
+                this.finish();
+                return Poll::Ready(None);
+            }
+
+            return match this.sleep.as_mut().poll(context) {
+                Poll::Ready(()) => {
+                    let _ = this.session.expire_now(Instant::now());
+                    this.finish();
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            };
         }
     }
 }
@@ -236,6 +306,7 @@ impl std::fmt::Debug for RealtimeSse {
             .field("client_id", &self.client.id())
             .field("session", &self.session.state())
             .field("done", &self.done)
+            .field("has_message_hook", &self.message_hook.is_some())
             .finish()
     }
 }
@@ -410,6 +481,69 @@ mod tests {
         assert_eq!(broker.total_clients(), 1);
 
         drop(body);
+        assert_eq!(broker.total_clients(), 0);
+        assert!(client.is_discarded());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_hook_rewrites_each_frame() {
+        let broker = Arc::new(Broker::new());
+        let client = Client::new().shared();
+        client.subscribe(["users/rec1"]);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let hook: MessageHook = Arc::new(move |client, message| {
+            let seen = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                // Exercise the pending-hook path: the stream must park the
+                // future and resume it without losing the message.
+                tokio::task::yield_now().await;
+                seen.lock().unwrap().push((
+                    client.id().to_owned(),
+                    message.name.clone(),
+                    String::from_utf8_lossy(&message.data).into_owned(),
+                ));
+                Ok(Message::new("hooked", "{}".to_owned().into_bytes()))
+            })
+        });
+
+        let mut stream = RealtimeSse::connect(Arc::clone(&broker), Arc::clone(&client))
+            .expect("stream")
+            .with_message_hook(hook);
+
+        let first = next_frame(&mut stream).await.expect("pb connect frame");
+        assert_eq!(
+            frame_text(&first),
+            format!("id:{}\nevent:hooked\ndata:{{}}\n\n", client.id())
+        );
+
+        broker.broadcast("users/rec1?", "original");
+        let second = next_frame(&mut stream).await.expect("broadcast frame");
+        assert_eq!(
+            frame_text(&second),
+            format!("id:{}\nevent:hooked\ndata:{{}}\n\n", client.id())
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, client.id());
+        assert_eq!(seen[0].1, PB_CONNECT);
+        assert_eq!(seen[1].1, "users/rec1");
+        assert_eq!(seen[1].2, "original");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_hook_error_closes_the_stream_without_a_frame() {
+        let broker = Arc::new(Broker::new());
+        let client = Client::new().shared();
+
+        let hook: MessageHook = Arc::new(|_, _| Box::pin(async { Err("blocked".to_owned()) }));
+        let mut stream = RealtimeSse::connect(Arc::clone(&broker), Arc::clone(&client))
+            .expect("stream")
+            .with_message_hook(hook);
+
+        assert!(next_frame(&mut stream).await.is_none());
         assert_eq!(broker.total_clients(), 0);
         assert!(client.is_discarded());
     }
