@@ -10,27 +10,34 @@
 //! subscriptions carrying an unsupported or missing `Content-Type`
 //! (Go's `BindBody` returns `ErrUnsupportedContentType` before reading the
 //! body). The decision itself lives in [`crate::realtime`]; this module only
-//! exposes the two pieces it needs:
+//! exposes the transport pieces it needs:
 //!
 //! * [`go_request_head_len`] — the number of bytes Go would have consumed from
 //!   the socket while parsing the request head. Go buffers at most 4 KiB, so a
 //!   body fits exactly when `body_len <= 4096 - head_len`.
+//! * [`request_keep_alive`] and [`GO_MAX_POST_HANDLER_READ_BYTES`] — Go's
+//!   connection-reuse rules. On a keep-alive connection `net/http` drains up to
+//!   `maxPostHandlerReadBytes` (256 KiB) of a rejected body so the connection
+//!   can be reused; only a larger remainder is dropped (`Connection: close`).
+//!   `Connection: close` requests keep the 4 KiB abort boundary.
 //! * [`ConnectionAbort`] — a handle stored in the request extensions by
-//!   [`abort_aware_make_service`]. Calling [`ConnectionAbort::abort`] sets
-//!   `SO_LINGER` (on/0) and shuts the socket down before hyper writes the
-//!   response. The peer therefore never receives the 400; it observes a reset
-//!   (or EOF) just like Go's unread-body abort. Aborting before the response is
-//!   what makes the path deterministic: hyper always performs a graceful
-//!   write-side shutdown when a response says `Connection: close`, which would
-//!   otherwise deliver the 400 whenever the payload had already been read into
-//!   hyper's own buffers.
+//!   [`abort_aware_make_service`] (plain HTTP) and [`abort_aware_acceptor`]
+//!   (TLS). Calling [`ConnectionAbort::abort`] sets `SO_LINGER` (on/0) and
+//!   shuts the socket down before hyper writes the response. The peer therefore
+//!   never receives the 400; it observes a reset (or EOF) just like Go's
+//!   unread-body abort. Aborting before the response is what makes the path
+//!   deterministic: hyper always performs a graceful write-side shutdown when a
+//!   response says `Connection: close`, which would otherwise deliver the 400
+//!   whenever the payload had already been read into hyper's own buffers.
 //!
 //! The handle is `Clone` and is inserted per connection by
-//! [`abort_aware_make_service`]; routers driven without a socket (unit tests
-//! using `tower::ServiceExt::oneshot`) simply do not have it and fall back to
-//! the dry 400 + `Connection: close` response.
+//! [`abort_aware_make_service`] / [`abort_aware_acceptor`]; routers driven
+//! without a socket (unit tests using `tower::ServiceExt::oneshot`) simply do
+//! not have it and fall back to the dry 400 + `Connection: close` response.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::Router;
@@ -41,6 +48,41 @@ use tokio::net::TcpListener;
 
 /// Go's `net/http` request read buffer (`bufio.NewReaderSize(r, 4096)`).
 pub(crate) const GO_HTTP1_READ_BUFFER: usize = 4096;
+
+/// Go's `net/http` `maxPostHandlerReadBytes`: the number of request-body bytes
+/// a handler may leave unread and still keep the connection alive
+/// (`net/http` drains them after the response).
+pub(crate) const GO_MAX_POST_HANDLER_READ_BYTES: usize = 256 << 10;
+
+/// Whether `net/http` would keep this request's connection alive after the
+/// response (`response.closeAfterReply == false`).
+///
+/// Go's rule is: HTTP/1.1 keeps the connection alive unless the request asked
+/// for `Connection: close`; HTTP/1.0 closes unless the request asked for
+/// `Connection: keep-alive`. HTTP/2 has no `Connection` header and the stream
+/// is always reused.
+pub(crate) fn request_keep_alive(request: &Request) -> bool {
+    let mut wants_close = false;
+    let mut wants_keep_alive = false;
+    for value in request.headers().get_all(http::header::CONNECTION) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("close") {
+                wants_close = true;
+            } else if token.eq_ignore_ascii_case("keep-alive") {
+                wants_keep_alive = true;
+            }
+        }
+    }
+    match request.version() {
+        Version::HTTP_10 => wants_keep_alive && !wants_close,
+        Version::HTTP_09 => false,
+        _ => !wants_close,
+    }
+}
 
 /// Length of the request head (request line + headers + the final CRLF) as it
 /// appeared on the wire, reconstructed from the parsed request.
@@ -179,10 +221,8 @@ impl ConnectionAbort {
 /// `ConnectInfo`) for every connection.
 ///
 /// The plain-HTTP `serve` path uses this so `/api/realtime` can abort oversized
-/// unsupported bodies exactly like Go. TLS (`axum_server`) keeps the previous
-/// behaviour: the 400 is delivered and the connection is closed gracefully,
-/// because `axum_server` does not expose the accepted socket to a per-connection
-/// service.
+/// unsupported bodies exactly like Go. The TLS path uses the analogous
+/// [`abort_aware_acceptor`].
 #[derive(Clone)]
 pub struct AbortAwareMakeService {
     router: Router,
@@ -212,6 +252,91 @@ impl<'a> tower::Service<IncomingStream<'a, TcpListener>> for AbortAwareMakeServi
 /// Builds the abort-aware `make_service` used by `axum::serve`.
 pub fn abort_aware_make_service(router: Router) -> AbortAwareMakeService {
     AbortAwareMakeService { router }
+}
+
+/// `axum_server::accept::Accept` wrapper that installs a [`ConnectionAbort`]
+/// into every connection's service.
+///
+/// `axum_server` hands the accepted TCP stream to the acceptor *before* the TLS
+/// handshake, so this is the only place where the TLS path can capture a
+/// duplicate of the socket. The wrapper is generic over the inner acceptor:
+/// the local-certificate (`tls_rustls::RustlsAcceptor`) and ACME
+/// (`rustls_acme::axum::AxumAcceptor`) servers are both wrapped with it.
+#[derive(Clone)]
+pub struct AbortAwareAcceptor<A> {
+    inner: A,
+}
+
+impl<A> AbortAwareAcceptor<A> {
+    /// Wraps `inner`.
+    pub fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+/// Wraps an `axum_server` acceptor with [`AbortAwareAcceptor`].
+pub fn abort_aware_acceptor<A>(inner: A) -> AbortAwareAcceptor<A> {
+    AbortAwareAcceptor::new(inner)
+}
+
+/// Service wrapper that inserts the connection's [`ConnectionAbort`] into each
+/// request's extensions.
+#[derive(Clone)]
+pub struct AbortService<S> {
+    inner: S,
+    abort: ConnectionAbort,
+}
+
+impl<S, B> tower::Service<http::Request<B>> for AbortService<S>
+where
+    S: tower::Service<http::Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        request.extensions_mut().insert(self.abort.clone());
+        self.inner.call(request)
+    }
+}
+
+impl<A, S> axum_server::accept::Accept<tokio::net::TcpStream, S> for AbortAwareAcceptor<A>
+where
+    A: axum_server::accept::Accept<tokio::net::TcpStream, S>,
+    A::Future: Send + 'static,
+    A::Stream: Send + 'static,
+    A::Service: Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = A::Stream;
+    type Service = AbortService<A::Service>;
+    type Future = Pin<
+        Box<
+            dyn Future<Output = std::io::Result<(A::Stream, AbortService<A::Service>)>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let abort = ConnectionAbort::from_tcp(&stream);
+        let future = self.inner.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = future.await?;
+            Ok((
+                stream,
+                AbortService {
+                    inner: service,
+                    abort,
+                },
+            ))
+        })
+    }
 }
 
 #[cfg(test)]

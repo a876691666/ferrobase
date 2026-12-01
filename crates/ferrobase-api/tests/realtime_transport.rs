@@ -18,7 +18,10 @@ use std::time::Duration;
 use axum::Router;
 use ferrobase_api::{abort_aware_make_service, router};
 use ferrobase_core::{App, Config};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const GO_GENERIC_400: &str =
@@ -59,6 +62,8 @@ async fn start_server(router: Router) -> u16 {
 struct Captured {
     status: u16,
     body: Vec<u8>,
+    /// Response carried `Connection: close` (or the connection closed).
+    close: bool,
 }
 
 fn parse(raw: &[u8]) -> Captured {
@@ -66,6 +71,7 @@ fn parse(raw: &[u8]) -> Captured {
         return Captured {
             status: 0,
             body: Vec::new(),
+            close: true,
         };
     };
     let head = String::from_utf8_lossy(&raw[..head_end]);
@@ -77,6 +83,7 @@ fn parse(raw: &[u8]) -> Captured {
         .unwrap_or(0);
     let mut content_length = None;
     let mut chunked = false;
+    let mut close = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -84,6 +91,7 @@ fn parse(raw: &[u8]) -> Captured {
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_length = value.trim().parse::<usize>().ok(),
             "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => chunked = true,
+            "connection" if value.to_ascii_lowercase().contains("close") => close = true,
             _ => {}
         }
     }
@@ -95,7 +103,11 @@ fn parse(raw: &[u8]) -> Captured {
     } else {
         rest.to_vec()
     };
-    Captured { status, body }
+    Captured {
+        status,
+        body,
+        close,
+    }
 }
 
 fn dechunk(mut rest: &[u8]) -> Vec<u8> {
@@ -310,4 +322,445 @@ async fn empty_body_matches_go_validation_error() {
     assert_eq!(captured.status, 400);
     let value: serde_json::Value = serde_json::from_slice(&captured.body).expect("json");
     assert_eq!(value["data"]["clientId"]["code"], "validation_required");
+}
+
+// ---------------------------------------------------------------------------
+// Keep-alive / chunked / TLS transport edges
+// ---------------------------------------------------------------------------
+
+/// Builds one raw `POST /api/realtime` request.
+fn request_bytes(
+    port: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+    chunked: bool,
+    close: bool,
+) -> Vec<u8> {
+    let mut head =
+        format!("POST /api/realtime HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: */*\r\n");
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    if let Some(content_type) = content_type {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut wire = head.into_bytes();
+    if chunked {
+        for chunk in body.chunks(8192) {
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+    } else {
+        wire.extend_from_slice(body);
+    }
+    wire
+}
+
+/// One persistent connection. Writes and reads run concurrently so a
+/// multi-megabyte body cannot deadlock against a server that closes early.
+struct Live<S: AsyncRead + AsyncWrite + Unpin> {
+    reader: tokio::io::ReadHalf<S>,
+    writer: tokio::io::WriteHalf<S>,
+    buf: Vec<u8>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Live<S> {
+    fn new(stream: S) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader,
+            writer,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, request: Vec<u8>) -> Captured {
+        let Self {
+            reader,
+            writer,
+            buf,
+        } = self;
+        let write = async {
+            let _ = tokio::time::timeout(Duration::from_secs(20), writer.write_all(&request)).await;
+        };
+        let read = read_one(reader, buf);
+        let ((), captured) = tokio::join!(write, read);
+        captured
+    }
+
+    async fn health(&mut self, port: u16) -> u16 {
+        let request =
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").into_bytes();
+        self.send(request).await.status
+    }
+}
+
+/// Reads exactly one `Content-Length` response from a persistent connection.
+async fn read_one<S: AsyncRead + Unpin>(reader: &mut S, buf: &mut Vec<u8>) -> Captured {
+    loop {
+        if let Some(captured) = take_response(buf) {
+            return captured;
+        }
+        let mut scratch = [0u8; 16 * 1024];
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => {
+                return Captured {
+                    status: 0,
+                    body: Vec::new(),
+                    close: true,
+                };
+            }
+            Ok(read) => buf.extend_from_slice(&scratch[..read]),
+        }
+    }
+}
+
+fn take_response(buf: &mut Vec<u8>) -> Option<Captured> {
+    let head_end = buf.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())?;
+    let mut content_length = None;
+    let mut close = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => content_length = value.trim().parse::<usize>().ok(),
+            "connection" if value.to_ascii_lowercase().contains("close") => close = true,
+            _ => {}
+        }
+    }
+    let body_start = head_end + 4;
+    let length = content_length.unwrap_or(0);
+    if buf.len() < body_start + length {
+        return None;
+    }
+    let body = buf[body_start..body_start + length].to_vec();
+    buf.drain(..body_start + length);
+    Some(Captured {
+        status,
+        body,
+        close,
+    })
+}
+
+fn assert_keep_alive_400(captured: &Captured, label: &str) {
+    assert_eq!(captured.status, 400, "{label}: status");
+    assert_eq!(captured.body.len(), 88, "{label}: generic 400 body");
+    assert!(!captured.close, "{label}: must stay reusable");
+}
+
+fn assert_close_400(captured: &Captured, label: &str) {
+    assert_eq!(captured.status, 400, "{label}: status");
+    assert_eq!(captured.body.len(), 88, "{label}: generic 400 body");
+    assert!(captured.close, "{label}: must ask for Connection: close");
+}
+
+/// Keep-alive: Go drains up to `maxPostHandlerReadBytes` (256 KiB) after the
+/// 400 and reuses the connection; a bigger body is dropped with
+/// `Connection: close`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_alive_unsupported_body_matches_go_post_handler_drain() {
+    let port = start_server(test_router().await).await;
+
+    for size in [3968usize, 4032, 4096, 64 * 1024, 256 * 1024] {
+        let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], false, false))
+            .await;
+        assert_keep_alive_400(&captured, &format!("no-ct {size}"));
+        assert_eq!(live.health(port).await, 200, "no-ct {size}: reusable");
+    }
+
+    for size in [256 * 1024 + 1, 1 << 20, 12 << 20] {
+        let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], false, false))
+            .await;
+        assert_close_400(&captured, &format!("no-ct {size}"));
+        assert_eq!(live.health(port).await, 0, "no-ct {size}: closed");
+    }
+}
+
+/// Chunked wire bodies: Go's chunked reader keeps `body.hdr` non-nil, so even
+/// `Connection: close` requests are drained up to `maxPostHandlerReadBytes`
+/// and always receive the 400. Keep-alive uses the same 256 KiB tolerance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunked_unsupported_body_matches_go_drain_semantics() {
+    let port = start_server(test_router().await).await;
+
+    for size in [4096usize, 64 * 1024, 256 * 1024] {
+        let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], true, false))
+            .await;
+        assert_keep_alive_400(&captured, &format!("chunked keep-alive {size}"));
+        assert_eq!(live.health(port).await, 200, "chunked {size}: reusable");
+    }
+
+    for size in [1 << 20, 2 << 20] {
+        let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], true, false))
+            .await;
+        assert_close_400(&captured, &format!("chunked keep-alive {size}"));
+        assert_eq!(live.health(port).await, 0, "chunked {size}: closed");
+    }
+
+    for size in [4096usize, 64 * 1024, 256 * 1024, 1 << 20, 2 << 20] {
+        let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], true, true))
+            .await;
+        assert_close_400(&captured, &format!("chunked close {size}"));
+    }
+}
+
+/// Form-urlencoded on a keep-alive connection: `ParseForm` stops at
+/// `maxFormSize + 1`; the generic 400 stays reusable while the unread
+/// remainder fits `maxPostHandlerReadBytes`, otherwise the connection closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_alive_urlencoded_matches_go_parse_form_and_drain() {
+    let port = start_server(test_router().await).await;
+    let form = Some("application/x-www-form-urlencoded");
+
+    let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    let captured = live
+        .send(request_bytes(
+            port,
+            form,
+            &vec![b'a'; 10 * 1024 * 1024],
+            false,
+            false,
+        ))
+        .await;
+    assert_eq!(captured.status, 400);
+    assert_eq!(captured.body.len(), 158, "validation envelope");
+    assert!(!captured.close);
+    assert_eq!(live.health(port).await, 200);
+
+    let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    let captured = live
+        .send(request_bytes(
+            port,
+            form,
+            &vec![b'a'; 10 * 1024 * 1024 + 1],
+            false,
+            false,
+        ))
+        .await;
+    assert_keep_alive_400(&captured, "form 10 MiB + 1");
+    assert_eq!(live.health(port).await, 200);
+
+    let mut live = Live::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    let captured = live
+        .send(request_bytes(
+            port,
+            form,
+            &vec![b'a'; 11 * 1024 * 1024],
+            false,
+            false,
+        ))
+        .await;
+    assert_close_400(&captured, "form 11 MiB");
+    assert_eq!(live.health(port).await, 0);
+}
+
+/// Accepts the server's self-signed certificate.
+#[derive(Debug)]
+struct NoVerifier;
+
+impl ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Starts the HTTPS listener through the production acceptor wrapper
+/// (`abort_aware_acceptor`), with a generated self-signed certificate.
+async fn start_tls_server(router: Router) -> u16 {
+    install_crypto_provider();
+
+    let key = rcgen::KeyPair::generate().expect("certificate key");
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+    let certificate = params.self_signed(&key).expect("self-signed certificate");
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+        certificate.pem().into_bytes(),
+        key.serialize_pem().into_bytes(),
+    )
+    .await
+    .expect("tls config");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config);
+        let _ = axum_server::from_tcp(listener)
+            .expect("axum-server")
+            .acceptor(ferrobase_api::abort_aware_acceptor(acceptor))
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await;
+    });
+    port
+}
+
+async fn tls_connect(port: u16) -> tokio_rustls::client::TlsStream<TcpStream> {
+    install_crypto_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default protocol versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(NoVerifier))
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    connector
+        .connect(
+            ServerName::try_from("localhost").expect("server name"),
+            stream,
+        )
+        .await
+        .expect("tls handshake")
+}
+
+/// TLS uses the same per-connection abort handle as plain HTTP
+/// (`abort_aware_acceptor`): `Connection: close` bodies above the 4 KiB buffer
+/// abort with no HTTP response, while keep-alive bodies follow the 256 KiB
+/// drain/reuse rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_listener_matches_plain_abort_and_keep_alive_rules() {
+    let port = start_tls_server(test_router().await).await;
+
+    let mut live = Live::new(tls_connect(port).await);
+    let captured = live
+        .send(request_bytes(port, None, &vec![b'a'; 3968], false, true))
+        .await;
+    assert_close_400(&captured, "TLS close 3968");
+
+    for size in [4096usize, 28 * 1024] {
+        let mut live = Live::new(tls_connect(port).await);
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], false, true))
+            .await;
+        assert_eq!(
+            captured.status, 0,
+            "TLS close {size}: expected no HTTP response"
+        );
+        assert!(captured.body.is_empty(), "TLS close {size}: body");
+    }
+
+    for size in [64 * 1024usize, 256 * 1024] {
+        let mut live = Live::new(tls_connect(port).await);
+        let captured = live
+            .send(request_bytes(port, None, &vec![b'a'; size], false, false))
+            .await;
+        assert_keep_alive_400(&captured, &format!("TLS keep-alive {size}"));
+        assert_eq!(live.health(port).await, 200, "TLS {size}: reusable");
+    }
+
+    let mut live = Live::new(tls_connect(port).await);
+    let captured = live
+        .send(request_bytes(
+            port,
+            None,
+            &vec![b'a'; 256 * 1024 + 1],
+            false,
+            false,
+        ))
+        .await;
+    assert_close_400(&captured, "TLS keep-alive 256 KiB + 1");
+    assert_eq!(live.health(port).await, 0);
+
+    let mut live = Live::new(tls_connect(port).await);
+    let captured = live
+        .send(request_bytes(
+            port,
+            None,
+            &vec![b'a'; 64 * 1024],
+            true,
+            true,
+        ))
+        .await;
+    assert_close_400(&captured, "TLS chunked close 64 KiB");
+
+    // Valid JSON is read in full and keeps its validation envelope.
+    let size = 12 * 1024 * 1024usize;
+    let pad =
+        size - r#"{"clientId":""#.len() - 40 - r#"","subscriptions":[""#.len() - r#""]}"#.len();
+    let body = format!(
+        r#"{{"clientId":"{}","subscriptions":["{}"]}}"#,
+        "c".repeat(40),
+        "b".repeat(pad)
+    );
+    let mut live = Live::new(tls_connect(port).await);
+    let captured = live
+        .send(request_bytes(
+            port,
+            Some("application/json"),
+            body.as_bytes(),
+            false,
+            false,
+        ))
+        .await;
+    assert_eq!(captured.status, 400);
+    assert_eq!(captured.body.len(), 227, "TLS JSON 12 MiB envelope");
+    assert!(!captured.close);
+    assert_eq!(live.health(port).await, 200);
 }

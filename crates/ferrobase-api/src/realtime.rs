@@ -15,7 +15,9 @@ use http_body::Body as _;
 use serde_json::json;
 
 use crate::auth::AuthContext;
-use crate::connection::{ConnectionAbort, go_unsupported_body_limit};
+use crate::connection::{
+    ConnectionAbort, GO_MAX_POST_HANDLER_READ_BYTES, go_unsupported_body_limit, request_keep_alive,
+};
 use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -61,8 +63,9 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     let auth = request.extensions().get::<AuthContext>().cloned();
     // Captured before the request body is consumed.
     let client_ip = crate::request_log::client_ip(&app, &request);
-    // Per-connection abort handle, installed by `abort_aware_make_service`.
-    // Absent when the router is driven through `oneshot` (unit tests).
+    // Per-connection abort handle, installed by `abort_aware_make_service`
+    // (plain HTTP) or `abort_aware_acceptor` (TLS). Absent when the router is
+    // driven through `oneshot` (unit tests).
     let connection_abort = request.extensions().get::<ConnectionAbort>().cloned();
 
     let form = match read_subscribe_form(request).await {
@@ -76,6 +79,17 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
             if let Some(connection) = &connection_abort {
                 connection.abort();
             }
+            let mut response = bad_request().into_response();
+            response.headers_mut().insert(
+                axum::http::header::CONNECTION,
+                axum::http::HeaderValue::from_static("close"),
+            );
+            return response;
+        }
+        // The payload was rejected after reading it, but the unread remainder
+        // is larger than Go's `maxPostHandlerReadBytes`: `net/http` answers
+        // with `Connection: close` and drops the rest of the payload.
+        Err(ReadFormError::Close) => {
             let mut response = bad_request().into_response();
             response.headers_mut().insert(
                 axum::http::header::CONNECTION,
@@ -142,6 +156,9 @@ enum ReadFormError {
     /// the connection, so the peer observes a reset (or a bare EOF on platforms
     /// where the abort cannot be turned into an RST) instead of the 400.
     Abort,
+    /// Go reads the payload but leaves more than `maxPostHandlerReadBytes`
+    /// unread; it answers 400 with `Connection: close` and drops the rest.
+    Close,
 }
 
 /// Binds `POST /api/realtime`'s body like Go's `e.BindBody(form)`:
@@ -155,6 +172,11 @@ enum ReadFormError {
 ///   with Go's exact transport boundary (see [`read_unsupported`]).
 async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ReadFormError> {
     use axum::http::header;
+
+    // Go keeps the connection alive for HTTP/1.1 unless the client asked for
+    // `Connection: close`; the body handling after a rejected payload depends
+    // on it (see `read_unsupported` and the urlencoded branch below).
+    let keep_alive = request_keep_alive(&request);
 
     let content_type = request
         .headers()
@@ -186,7 +208,7 @@ async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ReadForm
     if !content_type.starts_with("application/json")
         && !content_type.starts_with("application/x-www-form-urlencoded")
     {
-        return read_unsupported(request).await;
+        return read_unsupported(request, keep_alive).await;
     }
 
     if content_type.starts_with("application/json") {
@@ -197,17 +219,91 @@ async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ReadForm
     }
 
     // `application/x-www-form-urlencoded`: Go's `ParseForm` reads at most
-    // `maxFormSize + 1` bytes, so a body of exactly 10 MiB + 1 is fully
-    // consumed and answered with the generic 400, while anything longer leaves
-    // the rest unread and aborts the connection.
-    let (body, exceeded) = read_body_until(request.into_body(), FORM_MAX_BYTES + 1).await?;
-    if exceeded {
-        return Err(ReadFormError::Abort);
+    // `maxFormSize + 1` bytes. A body of exactly 10 MiB + 1 is fully consumed
+    // and answered with the generic 400; anything longer leaves the rest
+    // unread. What happens to that remainder is the same `net/http`
+    // post-handler drain rule as for unsupported bodies: on a keep-alive
+    // connection up to `maxPostHandlerReadBytes` are drained (400, reusable),
+    // a larger remainder forces `Connection: close`; on a `Connection: close`
+    // request the connection is aborted like before.
+    read_form_urlencoded(request, keep_alive).await
+}
+
+/// Applies Go's `request.ParseForm` (`maxFormSize` = 10 MiB) and the
+/// `net/http` post-handler drain rules for the unread remainder.
+async fn read_form_urlencoded(
+    request: Request,
+    keep_alive: bool,
+) -> Result<SubscribeForm, ReadFormError> {
+    use axum::http::header;
+    use http_body_util::BodyExt as _;
+
+    let content_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+
+    if !keep_alive {
+        let (body, exceeded) = read_body_until(request.into_body(), FORM_MAX_BYTES + 1).await?;
+        if exceeded {
+            return Err(ReadFormError::Abort);
+        }
+        if body.len() > FORM_MAX_BYTES {
+            return Err(ReadFormError::BadRequest);
+        }
+        return Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)));
     }
-    if body.len() > FORM_MAX_BYTES {
+
+    // Declared length: Go knows the unread remainder up front, so it can skip
+    // the drain entirely when it exceeds the tolerance.
+    if let Some(length) = content_length {
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        if length <= FORM_MAX_BYTES {
+            let body = to_bytes(request.into_body(), FORM_MAX_BYTES + 1)
+                .await
+                .map_err(|_| ReadFormError::BadRequest)?;
+            return Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)));
+        }
+        let remainder = length.saturating_sub(FORM_MAX_BYTES + 1);
+        if remainder > GO_MAX_POST_HANDLER_READ_BYTES {
+            return Err(ReadFormError::Close);
+        }
+        // Drain the remainder so the connection stays reusable, then answer
+        // Go's generic 400 (`http: POST too large`).
+        let (_, exceeded) = read_body_until(
+            request.into_body(),
+            FORM_MAX_BYTES + 1 + GO_MAX_POST_HANDLER_READ_BYTES,
+        )
+        .await?;
+        if exceeded {
+            return Err(ReadFormError::Close);
+        }
         return Err(ReadFormError::BadRequest);
     }
-    Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)))
+
+    // Chunked/unknown length: `ParseForm` stops after `maxFormSize + 1` bytes;
+    // `net/http` then drains up to another `maxPostHandlerReadBytes`.
+    let mut total = 0usize;
+    let mut body = Vec::new();
+    let mut frames = request.into_body();
+    while let Some(frame) = frames.frame().await {
+        let frame = frame.map_err(|_| ReadFormError::BadRequest)?;
+        let Some(chunk) = frame.data_ref() else {
+            continue;
+        };
+        if total <= FORM_MAX_BYTES {
+            body.extend_from_slice(chunk);
+        }
+        total = total.saturating_add(chunk.len());
+        if total > FORM_MAX_BYTES + 1 + GO_MAX_POST_HANDLER_READ_BYTES {
+            return Err(ReadFormError::Close);
+        }
+    }
+    if total <= FORM_MAX_BYTES {
+        return Ok(SubscribeForm::from_pairs(&parse_urlencoded(&body)));
+    }
+    Err(ReadFormError::BadRequest)
 }
 
 /// Reproduces Go's `ErrUnsupportedContentType` transport boundary.
@@ -222,7 +318,10 @@ async fn read_subscribe_form(request: Request) -> Result<SubscribeForm, ReadForm
 ///
 /// For bodies that fit we drain them and answer Go's generic 400. For anything
 /// larger we abort before the payload is consumed (Go never reads it either).
-async fn read_unsupported(request: Request) -> Result<SubscribeForm, ReadFormError> {
+async fn read_unsupported(
+    request: Request,
+    keep_alive: bool,
+) -> Result<SubscribeForm, ReadFormError> {
     use axum::http::header;
 
     let content_length = request
@@ -230,28 +329,51 @@ async fn read_unsupported(request: Request) -> Result<SubscribeForm, ReadFormErr
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let Some(limit) = go_unsupported_body_limit(&request) else {
+    let chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
+    let Some(buffer_limit) = go_unsupported_body_limit(&request) else {
         // HTTP/2 has no shared 4 KiB read buffer; Go answers on the stream and
         // hyper resets the stream when the unread body is dropped.
         return Err(ReadFormError::BadRequest);
     };
 
-    // A declared length above the boundary can never fit; Go does not read a
-    // single byte of it before closing.
-    if content_length.is_some_and(|length| length > limit as u64) {
-        return Err(ReadFormError::Abort);
+    if keep_alive {
+        // `net/http` keeps the connection: after the 400 it drains up to
+        // `maxPostHandlerReadBytes` of the unread body, which is enough to
+        // reuse the connection. Only a larger remainder is dropped.
+        // (PocketBase's middleware leaves one byte accounted for differently,
+        // so the measured inclusive limit is Go's `maxPostHandlerReadBytes`.)
+        if content_length.is_some_and(|length| length > GO_MAX_POST_HANDLER_READ_BYTES as u64) {
+            return Err(ReadFormError::Close);
+        }
+        let (_body, exceeded) =
+            read_body_until(request.into_body(), GO_MAX_POST_HANDLER_READ_BYTES).await?;
+        return if exceeded {
+            Err(ReadFormError::Close)
+        } else {
+            Err(ReadFormError::BadRequest)
+        };
     }
 
-    // Chunked (or an understated `Content-Length`): decide by peeking up to the
-    // boundary. hyper decodes the chunk framing before the handler sees it, so
-    // this counts decoded payload bytes while Go counts wire bytes (chunk
-    // headers included); a chunked body within a few bytes of the boundary can
-    // therefore differ. Go's chunked path is different again (`body.hdr` stays
-    // non-nil because of trailers, so `net/http` drains up to
-    // `maxPostHandlerReadBytes` and still answers 400 for bodies up to ~1 MiB);
-    // the differential harness only sends `Content-Length` bodies and this rule
-    // keeps chunked payloads deterministic instead of racing a 400/reset.
-    let (_body, exceeded) = read_body_until(request.into_body(), limit).await?;
+    // Chunked bodies take Go's `doEarlyClose` path even when the connection is
+    // closing: the request body has a trailer (`body.hdr != nil`), so
+    // `net/http` drains up to `maxPostHandlerReadBytes` and the 400 is
+    // delivered for every probed size (the remainder, if any, is closed
+    // afterwards). Drain the same amount so the response is written before the
+    // socket goes away.
+    if chunked {
+        let (_body, _exceeded) =
+            read_body_until(request.into_body(), GO_MAX_POST_HANDLER_READ_BYTES).await?;
+        return Err(ReadFormError::Close);
+    }
+
+    // `Connection: close` with a `Content-Length` body: Go closes the
+    // connection with the body unread, so only a payload that fits the 4 KiB
+    // request buffer is drained and gets the 400; larger payloads abort (the
+    // client sees no HTTP response).
+    if content_length.is_some_and(|length| length > buffer_limit as u64) {
+        return Err(ReadFormError::Abort);
+    }
+    let (_body, exceeded) = read_body_until(request.into_body(), buffer_limit).await?;
     if exceeded {
         Err(ReadFormError::Abort)
     } else {
@@ -740,9 +862,33 @@ mod tests {
         assert_eq!(bytes.len(), 88);
     }
 
-    /// A form body longer than 10 MiB + 1 leaves the remainder unread, so the
-    /// connection is aborted (`Connection: close` on the response; the socket
-    /// path turns it into Go's reset via the connection abort handle).
+    /// A form body longer than 10 MiB + 1 leaves a remainder that `net/http`
+    /// drains on a keep-alive connection (`maxPostHandlerReadBytes`), so the
+    /// generic 400 keeps the connection reusable.
+    #[tokio::test]
+    async fn subscribe_form_body_above_ten_mib_plus_one_drains_remainder() {
+        let size = 10 * 1024 * 1024 + 2;
+        let response = test_router()
+            .await
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/realtime")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::CONTENT_LENGTH, size)
+                    .body(Body::from(vec![b'a'; size]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::CONNECTION).is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 88);
+    }
+
+    /// With `Connection: close` the remainder is not drained: the response asks
+    /// to close and the socket path aborts it (Go's unread-body reset).
     #[tokio::test]
     async fn subscribe_form_body_above_ten_mib_plus_one_aborts() {
         let size = 10 * 1024 * 1024 + 2;
@@ -753,6 +899,7 @@ mod tests {
                     .method("POST")
                     .uri("/api/realtime")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::CONNECTION, "close")
                     .header(header::CONTENT_LENGTH, size)
                     .body(Body::from(vec![b'a'; size]))
                     .unwrap(),
