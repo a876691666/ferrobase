@@ -822,11 +822,13 @@ mod tests {
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))));
 
-        let settings = |proxy: TrustedProxyConfig| {
-            let mut settings = ferrobase_core::Settings::default();
-            settings.trusted_proxy = proxy;
-            settings.logs.log_ip = true;
-            settings
+        let settings = |proxy: TrustedProxyConfig| ferrobase_core::Settings {
+            trusted_proxy: proxy,
+            logs: ferrobase_core::settings::LogsConfig {
+                log_ip: true,
+                ..Default::default()
+            },
+            ..Default::default()
         };
         let entry_for_settings = |settings: &ferrobase_core::Settings| {
             RequestMeta::capture(&request).into_entry(

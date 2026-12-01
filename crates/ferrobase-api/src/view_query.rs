@@ -45,8 +45,7 @@ pub(crate) async fn dry_run(
         .db()
         .with_write(move |conn| Ok(derive_view_fields(conn, &collections, &query_owned)))
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|message| message)?;
+        .map_err(|error| error.to_string())??;
     if derived.missing_id {
         return Err(MISSING_ID_COLUMN.to_owned());
     }

@@ -186,10 +186,7 @@ async fn get(router: &Router, uri: &str, headers: &[(&str, &str)]) -> axum::resp
         .expect("request")
 }
 
-fn header_value<'a>(
-    response: &'a axum::response::Response,
-    name: axum::http::HeaderName,
-) -> &'a str {
+fn header_value(response: &axum::response::Response, name: axum::http::HeaderName) -> &str {
     response
         .headers()
         .get(&name)

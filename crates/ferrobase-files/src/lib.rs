@@ -112,10 +112,23 @@
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+// The codec/thumbnail code below is a direct port of Go's image/JPEG/PNG
+// paths. Clippy 1.97 added style lints (div_ceil, needless_range_loop, ...)
+// that the crate's MSRV 1.89 toolchain does not enforce; keep the ported
+// arithmetic readable and suppress those toolchain-only suggestions here.
+#![allow(
+    clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
+    clippy::needless_range_loop,
+    clippy::excessive_precision,
+    clippy::unnecessary_cast,
+    clippy::useless_conversion
+)]
 
 pub mod async_storage;
 pub mod deflate;
 pub mod error;
+
 mod exif;
 mod gif_encoder;
 pub mod jpeg_decoder;

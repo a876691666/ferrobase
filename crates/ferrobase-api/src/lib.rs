@@ -5,6 +5,11 @@
 //! envelope (`status`, `message`, `data`). Collections, records and auth are
 //! added in later milestones.
 
+// ApiError is intentionally a rich envelope used on every handler path; boxing
+// it would obscure the public contract. RealtimeEffect mirrors PocketBase's
+// event payload and is also kept as-is.
+#![allow(clippy::result_large_err, clippy::large_enum_variant)]
+
 pub mod apple_secret;
 pub mod auth;
 pub mod auth_api;
