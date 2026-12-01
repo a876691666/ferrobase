@@ -8,7 +8,7 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,051 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `58ff5f6` (`/tmp/fb-release-r5c`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,051 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `5e921d2` (`/tmp/fb-release-r5d`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
@@ -42,8 +42,8 @@ evidence, not a re-certification of the older release archives.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5c` | **PASS at `58ff5f6`** — 4/4 targets rebuilt and verified after TLS `OnServe`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `89abf7c2…`, `aarch64-unknown-linux-gnu` `187d6742…`, `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin` `06dbc8e1…`). |
-| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5c` set was verified with extracted `--version` per target |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d` | **PASS at `5e921d2`** — 4/4 targets rebuilt and verified after TLS `OnServe`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `43eb9b74…`, `aarch64-unknown-linux-gnu` `4cbfe95f…`, `aarch64-apple-darwin` `a97c8709…`, `x86_64-apple-darwin` `cf042841…`). |
+| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5d` set was verified with extracted `--version` per target |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
 | 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |

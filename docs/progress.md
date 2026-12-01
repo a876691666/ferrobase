@@ -68,10 +68,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `prepare_with_listener` is described as preparation, not TLS termination, and
   plugin ABI/CLI registry claims are unchanged.
 - **P0.2 archives:** the four targets were rebuilt after this landing at
-  `58ff5f6` in `/tmp/fb-release-r5c` and verified **4/4 PASS** (checksum,
+  `5e921d2` in `/tmp/fb-release-r5d` and verified **4/4 PASS** (checksum,
   members, payload, extracted `--version`): `x86_64-unknown-linux-gnu`
-  `89abf7c2…`, `aarch64-unknown-linux-gnu` `187d6742…`,
-  `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin` `06dbc8e1…`.
+  `43eb9b74…`, `aarch64-unknown-linux-gnu` `4cbfe95f…`,
+  `aarch64-apple-darwin` `a97c8709…`, `x86_64-apple-darwin` `cf042841…`.
 - **Remaining at that commit (superseded by the newer entry above):** plugin
   `RouteSpec`/`on_serve` ABI, CLI registry, hook priority ordering,
   `html/template` autoescaping, generic arbitrary-table model hooks,
@@ -79,15 +79,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   longer on the remaining list; a caller-supplied TLS configuration
   (mTLS/custom certificate sources) still is.
 
-## 2026-12-02 — P0.2 re-verified after TLS OnServe
+## 2026-12-02 — P0.2 re-verified after HTML autoescaping
 
-- Rebuilt all four targets from `58ff5f6` after the TLS/HTTPS `OnServe`
+- Rebuilt all four targets from `5e921d2` after the HTML text-context autoescaping
   landing and verified them with
-  `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5c`:
+  `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d`:
   **4/4 PASS** (checksum, exact members, payload, extracted `--version`).
-- SHA-256: `x86_64-unknown-linux-gnu` `89abf7c26eeb…`, `aarch64-unknown-linux-gnu`
-  `187d67424fda…`, `aarch64-apple-darwin` `5326908de1fe…`,
-  `x86_64-apple-darwin` `06dbc8e1266b…`. GitHub upload remains manual.
+- SHA-256: `x86_64-unknown-linux-gnu` `43eb9b744f96…`, `aarch64-unknown-linux-gnu`
+  `4cbfe95f68f9…`, `aarch64-apple-darwin` `a97c8709ac36…`,
+  `x86_64-apple-darwin` `cf042841e96f…`. GitHub upload remains manual.
 
 ## 2026-12-02 — staged file uploads landed in `RecordService`
 
