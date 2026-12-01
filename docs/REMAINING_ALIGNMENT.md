@@ -164,7 +164,7 @@ Closed with evidence: W1–W26. W20's only residual is the documented
 and test helpers. W22/W23 are intentional non-goals (frozen dbx, no dynamic
 record proxy).
 
-Final gates on the merged tree: **final workspace count**; **520 differential
+Final gates on the merged tree: **1758 passed / 0 failed**; **520 differential
 cases, 520 exact + 0 tracked xfail, 0 failed**; clippy
 `--workspace --all-targets -D warnings` clean; `cargo fmt --all --check` clean.
 

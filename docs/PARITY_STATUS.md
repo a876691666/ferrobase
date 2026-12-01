@@ -42,7 +42,7 @@ itemized backlog with acceptance criteria is
 
 | Gate | Command | Current result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | **1738 passed / 0 failed** (69 binaries) |
+| Workspace tests | `cargo test --workspace` | **1758 passed / 0 failed** (69 binaries) |
 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | 283/283 passed |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
