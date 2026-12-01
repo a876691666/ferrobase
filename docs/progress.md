@@ -29,9 +29,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   observe the logger's rows; the record pipeline itself is unchanged.
 - **Evidence:** workspace **2,052 passed / 0 failed / 9 ignored**; curated
   oracle **537/537 exact**; clippy/fmt clean. These are reported at `122f1f8`.
-- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5d` was built and
-  verified **4/4 PASS** at `5e921d2`, before this commit; a rebuild/verify
-  after `122f1f8` is pending. Do not claim a newer archive build.
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5e` was rebuilt
+  and verified **4/4 PASS** at `122f1f8` (checksum, members, payload,
+  extracted `--version`).
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, `architecture`, RFC 0003,
   `release-archives` and the website `rust-event-hooks`, `rust-overview`,
@@ -110,11 +110,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (status and P4) and the website `rust-routing` / `rust-overview` pages.
   `prepare_with_listener` is described as preparation, not TLS termination, and
   plugin ABI/CLI registry claims are unchanged.
-- **P0.2 archives:** the four targets were rebuilt after this landing at
-  `5e921d2` in `/tmp/fb-release-r5d` and verified **4/4 PASS** (checksum,
-  members, payload, extracted `--version`): `x86_64-unknown-linux-gnu`
-  `43eb9b74…`, `aarch64-unknown-linux-gnu` `4cbfe95f…`,
-  `aarch64-apple-darwin` `a97c8709…`, `x86_64-apple-darwin` `cf042841…`.
+- **P0.2 archives at that point (historical):** the TLS-era set was built at
+  `58ff5f6` in `/tmp/fb-release-r5c` and verified **4/4 PASS**:
+  `x86_64-unknown-linux-gnu` `89abf7c2…`, `aarch64-unknown-linux-gnu`
+  `187d6742…`, `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin`
+  `06dbc8e1…`; the current post-log-hooks set is recorded above.
 - **Remaining at that commit (superseded by the newer entry above):** plugin
   `RouteSpec`/`on_serve` ABI, CLI registry, hook priority ordering,
   `html/template` autoescaping, generic arbitrary-table model hooks,
@@ -122,15 +122,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   longer on the remaining list; a caller-supplied TLS configuration
   (mTLS/custom certificate sources) still is.
 
-## 2026-12-02 — P0.2 re-verified after HTML autoescaping
+## 2026-12-02 — P0.2 re-verified after HTML autoescaping (historical)
 
-- Rebuilt all four targets from `5e921d2` after the HTML text-context autoescaping
-  landing and verified them with
+- At `a121979`, rebuilt all four targets and verified them with
   `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d`:
   **4/4 PASS** (checksum, exact members, payload, extracted `--version`).
 - SHA-256: `x86_64-unknown-linux-gnu` `43eb9b744f96…`, `aarch64-unknown-linux-gnu`
   `4cbfe95f68f9…`, `aarch64-apple-darwin` `a97c8709ac36…`,
-  `x86_64-apple-darwin` `cf042841e96f…`. GitHub upload remains manual.
+  `x86_64-apple-darwin` `cf042841e96f…`. Superseded by the post-log-hooks set
+  above; GitHub upload remains manual.
 
 ## 2026-12-02 — staged file uploads landed in `RecordService`
 

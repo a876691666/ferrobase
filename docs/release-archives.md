@@ -1,7 +1,7 @@
 # Release archives (P0.2)
 
 > **2026-12-02 update:** the four-target set was rebuilt and verified at
-> `5e921d2` in `/tmp/fb-release-r5d` after the TLS/HTTPS `OnServe` landing
+> `122f1f8` in `/tmp/fb-release-r5e` after the TLS/HTTPS `OnServe` landing
 > (4/4 PASS). That set predates the model-hooks-for-`_logs` commit `122f1f8`;
 > a rebuild/verify after `122f1f8` is pending. The matrix below documents the
 > earlier `/tmp/fb-release-final`

@@ -3,7 +3,7 @@
 **As of:** 2026-12-02
 **HEAD at this pass:** `feat/docs11` (from `master` `122f1f8`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are rebuilt and verified at `5e921d2`
+work is mostly done: release archives are rebuilt and verified at `122f1f8`
 (P0.2; a rebuild after `122f1f8` is pending), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
@@ -89,7 +89,7 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **done at `5e921d2`** — four targets packaged, checksummed and
+**Status:** **done at `122f1f8`** — four targets packaged, checksummed and
 verified after the TLS `OnServe` landing. That set predates the
 model-hooks-for-`_logs` commit `122f1f8`; a rebuild/verify after `122f1f8` is
 pending. GitHub release upload remains the
@@ -104,14 +104,14 @@ only manual sub-item
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current set rebuilt at `5e921d2`, after TLS `OnServe`):
+      (current set rebuilt at `122f1f8`, after TLS `OnServe`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
-| `x86_64-unknown-linux-gnu` | 11,234,589 | `43eb9b744f968373f81a57bddf16046e904e08c57e7bbb71db6ea076accd29f5` |
-| `aarch64-unknown-linux-gnu` | 10,748,866 | `4cbfe95f68f97bf7e3390c29153787fa77cd0bf7a9483d934ed469a47ded38f3` |
-| `aarch64-apple-darwin` | 10,028,325 | `a97c8709ac3604cb32b87c1dc8fbbd93addc5f2d8aeafb76c151e2d823916355` |
-| `x86_64-apple-darwin` | 10,701,360 | `cf042841e96f7ce34dd76ddaa57bf1774f24553c0b4051a5018e920d15105dab` |
+| `x86_64-unknown-linux-gnu` | 11,242,930 | `31665b23b66b20c99dd880821485a9db50e0e441093b9e2d2d49084e07db41c2` |
+| `aarch64-unknown-linux-gnu` | 10,755,548 | `2291b3af4996502e9439a651a15f347301bd8858f8bee1842784ff473dc1e668` |
+| `aarch64-apple-darwin` | 10,034,125 | `4d28f04102a4414f878cebad25e545e712dd59d1b73d2ff8f12d0dc04eee52b6` |
+| `x86_64-apple-darwin` | 10,713,257 | `6ead135521bc34dba6d0c390aed7f22eea139f7e0dc4cf8833fb305487ee43ca` |
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
@@ -119,7 +119,7 @@ only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The current set in `/tmp/fb-release-r5d` was built at `5e921d2`, before
+      The current set in `/tmp/fb-release-r5e` was built at `122f1f8`, before
       `122f1f8`; rebuild/verify it after `122f1f8` before attaching.
       Archives live outside the repository and are **not** committed.
 

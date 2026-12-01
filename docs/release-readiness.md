@@ -8,12 +8,12 @@
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,052 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `5e921d2` (`/tmp/fb-release-r5d`, before `122f1f8`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (RC)** | **YES** | All code gates pass on the current tree (2,052 tests, 537/537 differential, clippy/fmt/site), four release archives are rebuilt and verified at `122f1f8` (`/tmp/fb-release-r5e`), the license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload remains manual. |
 
 The RC can be built, installed and exercised. It must not be advertised as
 production-ready until P0.3 and P0.4 close. Do not describe the archives as
-“published”: they live in `/tmp/fb-release-r5d` and the upload step was not
+“published”: they live in `/tmp/fb-release-r5e` and the upload step was not
 run.
 
 The gate rows below are the **recorded RC baseline** (1,790 workspace tests,
@@ -43,8 +43,8 @@ current-tree evidence, not a re-certification of the older release archives.
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d` | **PASS at `5e921d2`** — 4/4 targets rebuilt and verified after TLS `OnServe`: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `43eb9b74…`, `aarch64-unknown-linux-gnu` `4cbfe95f…`, `aarch64-apple-darwin` `a97c8709…`, `x86_64-apple-darwin` `cf042841…`). Built before `122f1f8`; a rebuild/verify after that commit is pending. |
-| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5d` set was verified with extracted `--version` per target |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5e` | **PASS at `122f1f8`** — 4/4 targets rebuilt and verified: checksum, exact members, payload, extracted `--version` (`x86_64-unknown-linux-gnu` `31665b23…`, `aarch64-unknown-linux-gnu` `2291b3af…`, `aarch64-apple-darwin` `4d28f041…`, `x86_64-apple-darwin` `6ead1355…`). |
+| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS (historical)** — `/api/health` and `/_/` on the earlier `fb-release-final` four-target set; the `r5e` set was verified with extracted `--version` per target |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` |
 | 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass |
@@ -78,8 +78,8 @@ current-tree evidence, not a re-certification of the older release archives.
 - **P0.1 — clean-CI Docker build.** Re-run the official workflow (or an
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
-- **P0.2 — publish.** The four archives in `/tmp/fb-release-r5d` were rebuilt
-  and verified at `5e921d2` after the TLS `OnServe` landing, but that commit
+- **P0.2 — publish.** The four archives in `/tmp/fb-release-r5e` were rebuilt
+  and verified at `122f1f8` after the TLS `OnServe` landing, but that commit
   predates the model-hooks-for-`_logs` commit `122f1f8`; rebuild/verify them
   from the current tree before attaching them and
   their `.sha256` files to a `v0.1.0` GitHub release once a tag exists. Until
