@@ -36,7 +36,7 @@ Everything else is a work item.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W1** | Production writes never call `with_write_retry`; record/collection/auth/settings/OTP/MFA/OAuth2/email writes use `with_write`/`transaction`. PB retries busy/locked writes. **2026-12-01 (`w1-retry-work`):** record create/update (HTTP and internal) and delete now use `Database::with_write_transaction` / a retried standalone delete scope; core collection save/delete/truncate, settings save, OTP/MFA rows, `_authOrigins`/`_externalAuths` rows and auth-record updates use the single-statement or transaction retry helper. Residual: batch item writes execute once inside the batch scope (retried by the scope owner once batch retry lands), bootstrap/cron control-plane writes, and the `view_fields` probe stay on `with_write`. | Transient external write lock: create/update/delete succeeds within 12-attempt budget; persistent lock returns PB-compatible envelope; multi-statement unit retried atomically via transaction, not a partially retried statement. | — |
+| **W1** | **Mostly closed; one residual.** Production writes originally never called `with_write_retry`; record/collection/auth/settings/OTP/MFA/OAuth2/email writes use `with_write`/`transaction`. PB retries busy/locked writes. **2026-12-01 (`w1-retry-work`):** record create/update (HTTP and internal) and delete now use `Database::with_write_transaction` / a retried standalone delete scope; core collection save/delete/truncate, settings save, OTP/MFA rows, `_authOrigins`/`_externalAuths` rows and auth-record updates use the single-statement or transaction retry helper. **Open residual:** batch item writes execute once inside the batch scope; the batch owner (`begin_transaction_scope`) is not itself retried on busy/locked. Bootstrap/cron control-plane writes and the `view_fields` probe stay on `with_write` by design. | Transient external write lock: create/update/delete succeeds within 12-attempt budget; persistent lock returns PB-compatible envelope; multi-statement unit retried atomically via transaction, not a partially retried statement. | — |
 | **W2** ✅ closed | `Database::transaction` now takes the same fair gate as `begin_transaction_scope` (gate → writer lock everywhere); nested transaction inside a scope becomes a savepoint, avoiding deadlock. Evidence: db gate/savepoint/reuse tests + API concurrent `/api/sql` INSERT + DELETE + collection save with zero `SQLITE_BUSY`. | Concurrent `/api/sql` write + record DELETE + collection save serializes on one writer, no `SQLITE_BUSY` leak, no deadlock; rollback tests unchanged. | — |
 | **W3** | `with_conn_retry` is only in `records.rs`; collection/auth/files/settings/OTP/MFA/OAuth2/email reads still use `with_conn`. **2026-12-01 (`w1-retry-work`):** collection list/filter/item probes, collection-cache load, auth lookups, files record/view-file lookups, OTP/MFA/OAuth2/email reads and settings load use `with_conn_retry`; moved-value closures now borrow/clone. Live non-record contention test: HTTP `auth-with-password` lookup + `_authOrigins` side-row write under an external writer. | Transient lock on collection list and auth lookup succeeds; at least one non-record live contention integration test. | — |
 | **W4** ✅ closed | Request-log writer, backup aux `VACUUM INTO`, cron log cleanup and `PRAGMA optimize` now use `App::aux_db()` / pooled `acquire_conn()`; no private non-test `Connection::open(auxiliary.db)` remains. Evidence: 593 API, 100 core, 20 db and 19 backup tests; acquisition-counter tests assert pool use and size 20. | All non-exclusive aux operations use `App::aux_db()`; exclusive `VACUUM`/one-shot maintenance documented; test asserts aux pool size/profile. | — |
@@ -137,8 +137,8 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** | Public plugin record pipeline is partial: dbx `Model`/queries/DDL exist, but no `app.Save`-equivalent running validation, rules, files and realtime effects. | If scheduled: public record API with parity tests for validation/rules/files/realtime; otherwise move this row to intentional non-goals in `PARITY_STATUS.md`. | — |
-| **W23** | No `Record` proxy/dynamic field access equivalent. | If scheduled: typed proxy with field/file/relation helpers and plugin migration note; otherwise classify as intentional. | W22 |
+| **W22** ⏳ open (product decision) | Public plugin record pipeline is partial: dbx `Model`/queries/DDL exist, but no `app.Save`-equivalent running validation, rules, files and realtime effects. | If scheduled: public record API with parity tests for validation/rules/files/realtime; otherwise move this row to intentional non-goals in `PARITY_STATUS.md`. | — |
+| **W23** ⏳ open (product decision) | No `Record` proxy/dynamic field access equivalent. | If scheduled: typed proxy with field/file/relation helpers and plugin migration note; otherwise classify as intentional. | W22 |
 | **W24** | **Mostly closed 2026-12-01 (`w24-sql-work`).** Record/cascade skeletons now render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. **Open residual:** `view_query.rs` view sampling/file probes plus intentional `RawExpr` wrappers and test helpers. | Every site represented by a dbx expression/helper; no value interpolation; SQL/error-text tests unchanged. | — |
 
 ## P3 — verification gaps
@@ -147,6 +147,19 @@ unaffected.
 |---|---|---|---|
 | **W25** ✅ closed | Harness now supports `--seed-records 10000/100000`, bounded-memory seeding, a multipart `upload` workload, external HTTP/HTTPS endpoints (`--go-url`/`--rust-url`), soak sampling of peak RSS/WAL, and histogram-based latency for long runs. Evidence: 10k all-workload smoke (0 errors), 100k list/filter proof, external Go+Rust TLS run, 3 s soak. | Add those scenarios, report memory/WAL growth and paired ratios. | W5 |
 | **W26** ✅ closed | `crates/ferrobase-api/tests/write_retry_contention.rs` holds a real external `BEGIN IMMEDIATE` with a 20 ms app `busy_timeout`: transient lock → HTTP record create 200 and exactly one row; persistent lock → PocketBase `400 {"data":{},"message":"Failed to create record.","status":400}` with zero rows; a concurrent collection read and `auth-with-password` stay live. WAL does not block readers behind a writer, so the read half proves liveness; forced read `SQLITE_BUSY` remains covered by the db busy-injection test. | HTTP contention tests for write and read, asserting retry success and PB-compatible failures. | W1, W3 |
+
+## Status after the parallel wave (2026-12-01)
+
+Closed with evidence: W2, W3, W4, W5, W5b, W6, W7, W9, W10–W19,
+W21, W25, W26. W24 is mostly closed (record/cascade; `view_query.rs` remains).
+W1 is mostly closed (only batch-scope retry remains). W8 is partial by two
+malformed-provider OAuth2 xfails. W20 is partial by OLE
+`SummaryInformation`/infer edge cases. W22/W23 are open product decisions for
+the plugin extension surface.
+
+Final gates on the merged tree: **1738 workspace tests, 0 failed**;
+**520 differential cases, 518 exact + 2 tracked xfail, 0 failed**; clippy
+`--workspace --all-targets -D warnings` clean; `cargo fmt --all --check` clean.
 
 ## Suggested order
 
