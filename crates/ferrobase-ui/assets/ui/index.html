@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
-    <title>PocketBase</title>
+    <title>Ferrobase</title>
     <script id="shablon-script" src="./libs/shablon/shablon.iife.js"></script>
 
     <!-- uplot -->
@@ -15,6 +15,85 @@
     <script src="./libs/prism/prism.js" data-manual></script>
   <script type="module" crossorigin src="./assets/index-C2y6DcSI.js"></script>
   <link rel="stylesheet" crossorigin href="./assets/index-Cx1HYrDT.css">
+
+    <style id="ferrobase-theme">
+        /* Ferrobase brand palette: indigo + cream, light and dark. */
+        :root,
+        [data-color-scheme="light"] {
+            --accentColor: #4f46e5;
+            --accentAlt1Color: #6058ea;
+            --accentAlt2Color: #7169ee;
+            --accentTxtColor: #fbf8f1;
+            --accentTxtHintColor: rgba(251, 248, 241, 0.62);
+            --accentTxtDisabledColor: rgba(251, 248, 241, 0.44);
+            --surfaceColor: #fbf8f1;
+            --surfaceAlt1Color: #f5f0e5;
+            --surfaceAlt2Color: #ebe3d4;
+            --surfaceAlt3Color: #ded3bf;
+            --surfaceAlt4Color: #cec0a7;
+            --surfaceAlt5Color: #b8a78b;
+            --surfaceTxtColor: #252334;
+            --surfaceTxtHintColor: #6d6673;
+            --surfaceTxtDisabledColor: #9b938c;
+            --primaryColor: #312e81;
+            --primaryAlt1Color: #3d3a9e;
+            --primaryAlt2Color: #4b48b8;
+            --primaryTxtColor: #fbf8f1;
+            --primaryTxtHintColor: rgba(251, 248, 241, 0.62);
+            --primaryTxtDisabledColor: rgba(251, 248, 241, 0.44);
+            --secondaryColor: #ebe3d4;
+            --secondaryAlt1Color: #ded3bf;
+            --secondaryAlt2Color: #cec0a7;
+            --secondaryTxtColor: #252334;
+            --secondaryTxtHintColor: #6d6673;
+            --secondaryTxtDisabledColor: #9b938c;
+            --infoColor: #2563eb;
+            --successColor: #0f766e;
+            --warningColor: #b45309;
+            --dangerColor: #be123c;
+        }
+
+        [data-color-scheme="dark"] {
+            --accentColor: #8b84ff;
+            --accentAlt1Color: #9d97ff;
+            --accentAlt2Color: #aea9ff;
+            --accentTxtColor: #171522;
+            --accentTxtHintColor: rgba(23, 21, 34, 0.66);
+            --accentTxtDisabledColor: rgba(23, 21, 34, 0.48);
+            --surfaceColor: #17151f;
+            --surfaceAlt1Color: #1f1c29;
+            --surfaceAlt2Color: #292535;
+            --surfaceAlt3Color: #363043;
+            --surfaceAlt4Color: #453d55;
+            --surfaceAlt5Color: #574c69;
+            --surfaceTxtColor: #f4ecde;
+            --surfaceTxtHintColor: #b9afc2;
+            --surfaceTxtDisabledColor: #857b90;
+            --primaryColor: #4f46e5;
+            --primaryAlt1Color: #4338ca;
+            --primaryAlt2Color: #3730a3;
+            --primaryTxtColor: #fbf8f1;
+            --primaryTxtHintColor: rgba(244, 236, 222, 0.62);
+            --primaryTxtDisabledColor: rgba(244, 236, 222, 0.44);
+            --secondaryColor: #292535;
+            --secondaryAlt1Color: #363043;
+            --secondaryAlt2Color: #453d55;
+            --secondaryTxtColor: #f4ecde;
+            --secondaryTxtHintColor: #b9afc2;
+            --secondaryTxtDisabledColor: #857b90;
+            --infoColor: #60a5fa;
+            --successColor: #34d399;
+            --warningColor: #fbbf24;
+            --dangerColor: #fb7185;
+        }
+
+        /* Keep the login/header mark legible on both themes. */
+        img[src*="images/logo.svg"],
+        img[src*="images/logo_white.svg"] {
+            object-fit: contain;
+        }
+    </style>
+
 </head>
 <body>
 </body>

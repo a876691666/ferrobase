@@ -721,7 +721,7 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8_lossy(&bytes);
         assert!(html.contains("<!doctype html>"));
-        assert!(html.contains("<title>PocketBase</title>"));
+        assert!(html.contains("<title>Ferrobase</title>"));
     }
 
     #[tokio::test]

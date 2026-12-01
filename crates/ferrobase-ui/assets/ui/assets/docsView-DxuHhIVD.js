@@ -11,26 +11,26 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
               "data": {}
             }
         `}),t.div({pbEvent:`apiPreviewView`,className:`content`},t.p(null,`Fetch a single ${r.name} record.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import PocketBase from 'pocketbase';
+                        import Ferrobase from 'ferrobase';
 
-                        const pb = new PocketBase('${i}');
+                        const pb = new Ferrobase('${i}');
 
                         ...
 
                         const record = await pb.collection('${r.name}').getOne('RECORD_ID', {
                             expand: 'relField1,relField2.subRelField',
                         });
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ganigeorgiev.com/pocketbase/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:pocketbase/pocketbase.dart';
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                        import 'package:ferrobase/ferrobase.dart';
 
-                        final pb = PocketBase('${i}');
+                        final pb = Ferrobase('${i}');
 
                         ...
 
                         final record = await pb.collection('${r.name}').getOne('RECORD_ID',
                           expand: 'relField1,relField2.subRelField',
                         );
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ganigeorgiev.com/pocketbase/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         curl \\
                           -H 'Authorization:TOKEN' \\
                           '${i}/api/collections/${r.name}/records/RECORD_ID'
