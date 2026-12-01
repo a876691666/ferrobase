@@ -2,6 +2,58 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Generic other-model write pipeline (`App::write_other_model`)
+
+- **Landed on master `3bdcfaa`:** public
+  `App::write_other_model(table, value, action, write)` where
+  `write: FnOnce() -> Future<Output = Result<()>>` owns the SQL statement. It
+  builds a `ModelValue::Other { table, value }` and fires the action's before
+  hooks in PocketBase order — create/update/delete →
+  `on_model_validate` → `on_model_*_execute` — awaits the caller-owned write,
+  then fires `on_model_after_*_success`, or `on_model_after_*_error` with
+  `error.to_string()` as the message. A before-hook error aborts without
+  running `write`.
+- **Triggers:** public `trigger_other_model_update` and
+  `trigger_other_model_delete` now sit alongside the existing
+  `trigger_other_model_create`; custom write-boundary callers can compose
+  them. Only create keeps public success/error wrappers
+  (`trigger_other_model_create_success`/`_error`).
+- **Docs:** `ModelValue::Other` now points to `App::write_other_model` instead
+  of saying generic other-table writes have no pipeline. `_logs` request rows
+  remain one consumer of the same slots, not the only table.
+- **Tests:** `crates/ferrobase-core/tests/other_model_pipeline.rs` —
+  `write_other_model_runs_update_hooks_around_the_write` asserts the exact
+  phase order `update → validate → update-execute → update-success` for table
+  `widgets` with action `Update`;
+  `write_other_model_fires_error_and_skips_write_when_a_hook_rejects` asserts a
+  write error fires update-error with `hook error: boom`, and a delete
+  before-hook error skips the write entirely (the write flag stays false).
+  Targeted re-run in this worktree:
+  `cargo test -p ferrobase-core --test other_model_pipeline` → **2 passed, 0
+  failed, 0 ignored**.
+- **Evidence:** workspace **2,059 passed / 0 failed / 9 ignored** at `3bdcfaa`
+  (the two tests above over `0df86e2`'s 2,057); clippy/fmt clean. The curated
+  oracle's first run reported **536/537** — only
+  `import.unknown_field_type` body length 341 vs 338, the known nondeterministic
+  map-error text — and an immediate rerun reported **537/537 exact**. Do not
+  cite 537/537 as the first-run result.
+- **P0.2 archives:** the `r5i` four-target set is **4/4 PASS at `0df86e2`**;
+  current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
+  `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
+  and `/_/` `200`). The set predates `3bdcfaa`; rebuild after that commit is
+  pending and no newer build exists.
+- **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0003/RFC 0004,
+  `release-archives`, `architecture`, the low-level audit matrix and the
+  website `rust-event-hooks`, `rust-database`, `rust-overview`,
+  `use-as-framework` and `rust-logging` pages now describe the pipeline and
+  remove "generic write pipeline beyond `_logs`" from the remaining list.
+- **Remaining (current list):** full Go `html/template` contextual analyzer (no
+  CSS/JS parser; conservative URL normalization; no CSS URL context), plugin-ABI
+  `Record`/`RecordService` re-export plus a transaction/batch handle,
+  caller-supplied TLS configuration, P0.3 real vendor certification, P0.4
+  72-hour soak and the manual P0.2 upload (plus the pending archive rebuild).
+
 ## 2026-12-02 — CSS context escaping and URL scheme allowlist
 
 - **Landed on master `0df86e2`:** `<style>` bodies and `style` attributes now
@@ -19,7 +71,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   becomes `#ZgotmplZ`, and `https://example.com/a?b=1` is preserved. The crate
   is now lib **25** + rendering **31** + doctests.
 - **Still not Go's full `html/template`:** no CSS/JS parser, conservative URL
-  normalization and no contextual URL-in-CSS handling. Do not claim full
+  normalization and no CSS URL context. Do not claim full
   contextual parity.
 - **Evidence:** workspace **2,057 passed / 0 failed / 9 ignored** at `0df86e2`;
   curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
@@ -34,8 +86,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `rust-overview` pages now describe
   the precise CSS escaping, URL scheme allowlist, limits and current remaining
   list.
-- **Remaining (current list):** full Go `html/template` contextual analyzer (no
-  CSS/JS parser; conservative URL normalization; no contextual URL-in-CSS), a
+- **Remaining (list at `0df86e2`, superseded by the entry above):** full Go
+  `html/template` contextual analyzer (no CSS/JS parser; conservative URL
+  normalization; no CSS URL context), a
   generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService`
   re-export plus a transaction/batch handle, caller-supplied TLS configuration,
   P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload.

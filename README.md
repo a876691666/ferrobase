@@ -14,11 +14,14 @@ same screens and API contract, **without the JavaScript hook runtime**.
   reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
   request hooks, model hooks, typed `RecordProxy` derive, staged file uploads,
   TLS/HTTPS `OnServe`, the declarative host `RouteSpec`, the API-level
-  `RoutePlugin` extension trait and HTML contextual escaping (including CSS
-  contexts and URL schemes) the current `master` suite is **2,057 passed / 0
-  failed / 9 ignored** at `0df86e2`, with
-  the differential oracle **537/537 exact** (historical merged-tree gate:
-  1,790). See `docs/audit/after.md` for the independent scoreboard
+  `RoutePlugin` extension trait, HTML contextual escaping (including CSS
+  contexts and URL schemes) and the generic other-model write pipeline
+  (`App::write_other_model`) the current `master` suite is **2,059 passed / 0
+  failed / 9 ignored** at `3bdcfaa`; the differential oracle's first run
+  reported **536/537** (only `import.unknown_field_type` body length 341 vs
+  338, the known nondeterministic map-error text) and an immediate rerun
+  **537/537 exact** (historical merged-tree gate: 1,790). See
+  `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
@@ -235,7 +238,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with basic HTML contextual escaping (text/attribute values HTML-escaped, `on*`/`<script>` JS-escaped, `<style>`/`style` CSS-escaped with a minimal hex escaper, URL attributes limited to relative/`http`/`https`/`mailto`/`tel`/`ftp` with `#ZgotmplZ` otherwise; not Go's full analyzer), startup migrations | 🚧 partial — **full** Go `html/template` contextual analyzer (no CSS/JS parser; conservative URL normalization; no contextual URL-in-CSS), a generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload remain |
+| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes, `_logs` request-activity rows and arbitrary tables through `App::write_other_model`, with the `_logs` request logger as one consumer), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with basic HTML contextual escaping (text/attribute values HTML-escaped, `on*`/`<script>` JS-escaped, `<style>`/`style` CSS-escaped with a minimal hex escaper, URL attributes limited to relative/`http`/`https`/`mailto`/`tel`/`ftp` with `#ZgotmplZ` otherwise; not Go's full analyzer), startup migrations | 🚧 partial — **full** Go `html/template` contextual analyzer (no CSS/JS parser; conservative URL normalization; no CSS URL context), plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle, caller-supplied TLS configuration, P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload remain |
 
 ## Compatibility contract
 

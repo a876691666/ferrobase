@@ -4,11 +4,11 @@
   contextual escaping (text/attribute/event/script, minimal CSS escaping and a
   URL scheme allowlist), startup migrations and data semantics implemented;
   **full** Go `html/template` contextual analysis (no CSS/JS parser; conservative
-  URL normalization; no contextual URL-in-CSS) not implemented;
+  URL normalization; no CSS URL context) not implemented;
   the CLI-command registry is N/A / not a PocketBase contract; the separate
   API-level `RoutePlugin` HTTP extension point is recorded in
   [RFC 0002](0002-core-server-lifecycle.md) (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/docs15` (from `master` `0df86e2`); PocketBase
+- **Baseline:** Ferrobase `feat/docs16` (from `master` `3bdcfaa`); PocketBase
   v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -62,7 +62,19 @@
   injection is escaped (no literal `</style>`), `data:` → `#ZgotmplZ`, and
   `https://example.com/a?b=1` preserved. JS/event/script behavior from
   `efa77ed` is unchanged. Still **not** Go's full `html/template`: no CSS/JS
-  parser, conservative URL normalization and no contextual URL-in-CSS.
+  parser, conservative URL normalization and no CSS URL context.
+- **Landed — generic other-model write pipeline (`3bdcfaa`, extension
+  surface):** `App::write_other_model(table, value, action, write)` takes a
+  caller-owned `FnOnce() -> Future<Output = Result<()>>` SQL write, fires the
+  action's model before hooks in PocketBase order (create/update/delete →
+  `on_model_validate` → `on_model_*_execute`), awaits the write, then fires
+  `on_model_after_*_success` or `on_model_after_*_error` (message =
+  `error.to_string()`). A before-hook error aborts without running `write`.
+  `trigger_other_model_update`/`_delete` join the existing
+  `trigger_other_model_create`, so custom write-boundary callers can compose
+  them; the create success/error wrappers are unchanged. `_logs` request rows
+  are one consumer of the same slots. Coverage:
+  `crates/ferrobase-core/tests/other_model_pipeline.rs`.
 - **Landed — migrations:** `serve` applies the compiled Rust migration registry
   after `App::bootstrap()` and before binding, via
   `crates/ferrobase-cli/src/migrations_startup.rs`; migrations are applied one
@@ -77,7 +89,7 @@
   probably due to existing reference in …`) and truncate deletes through the
   record delete/cascade path inside one transaction.
 - **Not landed:** **full** Go `html/template` contextual analysis (no CSS/JS
-  parser; conservative URL normalization; no contextual URL-in-CSS); any
+  parser; conservative URL normalization; no CSS URL context); any
   template API for plugins. The
   CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
   no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
@@ -106,9 +118,13 @@
   0 / 9 ignored**, the declarative host `RouteSpec` commit `dd2b313` passed
   **2,053 / 0 / 9 ignored**, the HTML attribute/script context commit `efa77ed`
   passed **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit
-  `2221f4d` passed **2,056 / 0 / 9 ignored**, and the CSS-context/URL-scheme
-  commit `0df86e2` passes **2,057 / 0 / 9 ignored**, all with the curated oracle
-  **537/537 exact**. There is **no
+  `2221f4d` passed **2,056 / 0 / 9 ignored**, the CSS-context/URL-scheme
+  commit `0df86e2` passed **2,057 / 0 / 9 ignored**, and the generic
+  other-model write pipeline commit `3bdcfaa` passes **2,059 / 0 / 9 ignored**.
+  At `3bdcfaa` the curated oracle's first run reported **536/537** (only
+  `import.unknown_field_type` body length 341 vs 338, the known nondeterministic
+  map-error text) and the immediate rerun reported **537/537 exact**. There is
+  **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
 
@@ -240,7 +256,7 @@ versioned extension surface.
   escaper, and URL attributes allow only relative values and
   `http`/`https`/`mailto`/`tel`/`ftp` (other schemes become `#ZgotmplZ`). There
   is no CSS/JS parser, URL normalization is conservative, and there is no
-  contextual URL-in-CSS handling; use `js`/`urlquery` explicitly where nuanced
+  CSS URL context; use `js`/`urlquery` explicitly where nuanced
   handling is needed. `raw` is an explicit opt-out for trusted markup.
 - The layout source is fixed; user input never becomes a template.
 
@@ -544,10 +560,13 @@ work and must not be re-opened as unexplained failures:
   `122f1f8` passed **2,052 / 0 / 9 ignored**, `dd2b313` passed **2,053 / 0 / 9
   ignored**, the HTML attribute/script context commit `efa77ed` passed
   **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit `2221f4d`
-  passed **2,056 / 0 / 9 ignored**, and the CSS-context/URL-scheme commit
-  `0df86e2` passes **2,057 / 0 / 9 ignored**.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
-  `0df86e2`; also reported at `2221f4d`, `efa77ed`, `a121979`, `122f1f8`,
+  passed **2,056 / 0 / 9 ignored**, the CSS-context/URL-scheme commit
+  `0df86e2` passed **2,057 / 0 / 9 ignored**, and the generic other-model write
+  pipeline commit `3bdcfaa` passes **2,059 / 0 / 9 ignored**.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact** on the immediate rerun
+  at `3bdcfaa` (first run 536/537, only `import.unknown_field_type` body length
+  341 vs 338, the known nondeterministic map-error text), 0 tracked xfail; also
+  reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`,
   `dd2b313` and the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
@@ -562,10 +581,10 @@ work and must not be re-opened as unexplained failures:
   cover the shared registry, but **serve-startup migration
   ordering has no dedicated test**.
 - Still open: **full** Go `html/template` contextual analysis (no CSS/JS parser;
-  conservative URL normalization; no contextual URL-in-CSS; deliberately out of
-  scope), a generic write pipeline beyond `_logs`, the plugin-ABI record
+  conservative URL normalization; no CSS URL context; deliberately out of
+  scope), the plugin-ABI record
   re-export plus a transaction/batch handle, caller-supplied TLS configuration,
-  P0.3, P0.4 and the manual P0.2 upload. The API-level `RoutePlugin` HTTP
+  P0.3, P0.4 and the manual P0.2 upload/rebuild. The API-level `RoutePlugin` HTTP
   extension point is
   recorded in [RFC 0002](0002-core-server-lifecycle.md), and the CLI-command
   registry is **N/A / not a PocketBase contract**, so it is not on the remaining

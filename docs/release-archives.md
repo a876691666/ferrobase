@@ -2,7 +2,9 @@
 
 > **2026-12-02 update:** the four-target set is **4/4 PASS at `0df86e2`** in
 > `/tmp/fb-release-r5i` (checksum, exact members, payload, extracted
-> `--version`), built after CSS-context/URL-scheme escaping. The matrix below
+> `--version`), built after CSS-context/URL-scheme escaping. The set predates
+> the generic other-model write pipeline commit `3bdcfaa`; **rebuild after
+> `3bdcfaa` is pending**, and no newer build exists. The matrix below
 > documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.

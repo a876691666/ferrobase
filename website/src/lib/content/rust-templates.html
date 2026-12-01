@@ -17,7 +17,7 @@ keep the rendered bytes identical. <code>TemplateKind::Html</code> now selects
 an escaper from a minimal HTML state (text, tag, quoted/unquoted attribute
 value, comment, <code>&lt;script&gt;</code>/<code>&lt;style&gt;</code> body);
 <strong>full</strong> Go <code>html/template</code> contextual analysis (no
-CSS/JS parser, conservative URL normalization, no contextual URL-in-CSS) is
+CSS/JS parser, conservative URL normalization, no CSS URL context) is
 still not implemented. A per-collection template program and a general public
 render API are also not exposed; collection bodies still use literal
 placeholders.</p></div></div>
@@ -112,7 +112,7 @@ assert_eq!(
 <code>escape_css</code> (there is no CSS parser), URL attributes use the
 relative/<code>http</code>/<code>https</code>/<code>mailto</code>/<code>tel</code>/
 <code>ftp</code> allowlist with conservative normalization, and there is no
-JS/CSS parser and no contextual URL-in-CSS handling. Use <code>js</code> and
+JS/CSS parser and no CSS URL context. Use <code>js</code> and
 <code>urlquery</code> explicitly where you need more; <code>raw</code> is an
 explicit opt-out and must only wrap trusted markup.</p>
 
@@ -150,7 +150,7 @@ expect them to execute; only the layout is a template program.</p>
   <code>escape_css</code>; URL attributes allow only relative and
   <code>http</code>/<code>https</code>/<code>mailto</code>/<code>tel</code>/
   <code>ftp</code>), but there is no CSS/JS parser, URL normalization is
-  conservative, and there is no contextual URL-in-CSS handling. Use
+  conservative, and there is no CSS URL context. Use
   <code>js</code>/<code>urlquery</code> explicitly where needed;
   <code>raw</code> is an explicit opt-out and must only wrap trusted markup.</li>
   <li><strong>No methods, function values or Go method sets.</strong>
@@ -190,7 +190,7 @@ expect them to execute; only the layout is a template program.</p>
 <code>App::render</code> API is exposed, whether collection bodies ever become
 template programs, and whether <strong>full</strong> Go
 <code>html/template</code> contextual analysis (no CSS/JS parser, conservative
-URL normalization, contextual URL-in-CSS) is ever ported. Today the integrated
+URL normalization, CSS URL context) is ever ported. Today the integrated
 surface is the fixed mail layout rendered by <code>ferrobase-template</code> plus
 the reusable HTML-kind renderer with basic contextual escaping; there is no
 plugin template hook and no full analyzer. The CLI-command

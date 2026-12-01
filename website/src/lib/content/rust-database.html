@@ -54,6 +54,13 @@ single writer and returns the closure's value. Writes have no per-statement
 deadline, so a long migration or bulk update will hold the writer for its whole
 run; keep such work inside one explicit transaction rather than many small
 writes.</p>
+<p>For a table outside the record path, wrap the SQL write with
+<code>App::write_other_model(table, value, action, write)</code>. The helper
+runs the action's <code>on_model_*</code> before/validate/execute hooks,
+awaits your <code>FnOnce() -&gt; Future&lt;Output = Result&lt;()&gt;&gt;</code>
+write, and fires the matching after-success/error slot. A before-hook error
+aborts without running the write; a write error is reported to
+<code>on_model_after_*_error</code> with <code>error.to_string()</code>.</p>
 <h2 id="transactions">Transactions</h2>
 <pre><code>app.db()
     .transaction(|tx| {
@@ -151,7 +158,7 @@ a plugin should usually map them to an internal error instead.</p>
   <li><strong>Query builder / DAO:</strong> no production dbx integration yet. The <code>ferrobase-dbx</code> scaffold provides expressions/params/placeholders, but no <code>Dao</code>, no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
   <li><strong>Custom drivers:</strong> no <code>DBConnect</code>, no driver registry and no connection-string PRAGMA tuning; SQLite is bundled and fixed.</li>
   <li><strong>Other engines:</strong> no Postgres or MySQL support, and no second database handle.</li>
-  <li><strong>Hooks:</strong> no database/save-pipeline hook at the SQL layer, but the model hooks exist: <code>OnModel*</code> fires for records, collection writes and <code>_logs</code> request-activity rows (ABI v3). Other arbitrary tables have no generic write pipeline yet, so a plugin cannot intercept their SQL through a hook.</li>
+  <li><strong>Hooks:</strong> no database/save-pipeline hook at the SQL layer, but the model hooks exist: <code>OnModel*</code> fires for records, collection writes, <code>_logs</code> request-activity rows and arbitrary tables through <code>App::write_other_model</code> (ABI v3). The helper covers tables you write through it; raw SQL that bypasses it does not fire hooks.</li>
   <li><strong>Cancellation:</strong> the query deadline covers reads only; writes and transactions cannot be cancelled per statement.</li>
 </ul>
 <h2 id="dbx">Typed dbx API for plugins</h2>

@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs15` (from `master` `0df86e2`)
+**HEAD at this pass:** `feat/docs16` (from `master` `3bdcfaa`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are 4/4 PASS at `2221f4d` (P0.2) and a
-all four are 4/4 PASS at `0df86e2`, the
+work is mostly done: release archives are 4/4 PASS at `0df86e2` (`r5i`, P0.2),
+but they predate `3bdcfaa`, so a rebuild is pending. The
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -22,13 +22,14 @@ record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
 layout, basic HTML contextual escaping, startup migrations, delete/truncate
-semantics and the record-pipeline model hooks (`OnModel*`, covering records,
-collection writes and `_logs` request-activity rows). It is
+semantics and the model hooks (`OnModel*`, covering records, collection
+writes, `_logs` request-activity rows and arbitrary tables through
+`App::write_other_model`; `_logs` is one consumer). It is
 **not finished**: **full** Go `html/template` contextual analysis (no CSS/JS
-parser; conservative URL normalization; no contextual URL-in-CSS), a generic
-write pipeline beyond `_logs`, the plugin-ABI `Record`/`RecordService` re-export
+parser; conservative URL normalization; no CSS URL context), the plugin-ABI
+`Record`/`RecordService` re-export
 plus a transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4
-and the manual P0.2 upload remain. OnServe callbacks run in registration order.
+and the manual P0.2 upload/rebuild remain. OnServe callbacks run in registration order.
 Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
@@ -60,15 +61,19 @@ commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
 `122f1f8` passed **2,052 / 0 / 9**, the declarative host `RouteSpec` commit
 `dd2b313` passed **2,053 / 0 / 9**, the HTML attribute/script context commit
 `efa77ed` passed **2,055 / 0 / 9**, the API-level `RoutePlugin` commit
-`2221f4d` passed **2,056 / 0 / 9**, and the CSS-context/URL-scheme commit
-`0df86e2` passes **2,057 / 0 / 9** with the oracle at **537/537 exact**):
+`2221f4d` passed **2,056 / 0 / 9**, the CSS-context/URL-scheme commit
+`0df86e2` passed **2,057 / 0 / 9**, and the generic other-model write pipeline
+commit `3bdcfaa` passes **2,059 / 0 / 9**. At `3bdcfaa` the oracle's first run
+reported 536/537 — only `import.unknown_field_type` body length 341 vs 338, the
+known nondeterministic map-error text — and the immediate rerun reported
+**537/537 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `0df86e2` |
+| Curated differential (exact) | 537 / 537 on the immediate `3bdcfaa` rerun (first run 536/537, known `import.unknown_field_type` map-text length); 0 failed, 0 xfail |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,057 passing / 0 failed / 9 ignored** at `0df86e2` (adds `html_kind_escapes_css_contexts_and_url_schemes`); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055, API `RoutePlugin` 2,056 |
+| Workspace tests | **2,059 passing / 0 failed / 9 ignored** at `3bdcfaa` (adds the two `other_model_pipeline.rs` tests); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055, API `RoutePlugin` 2,056, CSS contexts/URL schemes 2,057 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -99,8 +104,9 @@ checks pass — the local half is done, the clean-CI half is not.
 ### P0.2 Produce and verify release archives
 
 **Status:** **4/4 PASS at `0df86e2`** — four targets packaged, checksummed and
-verified after CSS-context/URL-scheme escaping (`r5i`). GitHub release upload
-remains the only manual sub-item
+verified after CSS-context/URL-scheme escaping (`r5i`). The set predates
+`3bdcfaa`; rebuild after that commit is pending, and the GitHub release upload
+remains manual
 
 **Owner:** release
 
@@ -129,12 +135,14 @@ remains the only manual sub-item
       into an empty data/migrations directory and served, with `/api/health` and
       `/_/` both returning `200`; the other two targets pass extracted
       `--version`.
+- [ ] Rebuild the four-target set after `3bdcfaa` (the current `r5i` set was cut
+      at `0df86e2`; no newer build exists).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
       The `r5i` set in `/tmp/fb-release-r5i` was built at `0df86e2`. Archives live outside the repository
       and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met for `0df86e2`.
+smoke test — met for `0df86e2`, pending rebuild at `3bdcfaa`.
 Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations
@@ -263,10 +271,10 @@ is tracked work, not a product boundary:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
   `OnRecord*Request` hooks on the HTTP path, the model hooks (records,
-  collection writes and `_logs` request-activity rows), and the
+  collection writes, `_logs` request-activity rows and arbitrary tables
+  through `App::write_other_model`; `_logs` is one consumer), and the
   mailer/file/realtime/
-  auto-backup hooks. Remaining: a generic write pipeline for arbitrary tables
-  beyond `_logs`, the
+  auto-backup hooks. Remaining: the
   `ferrobase-plugin-api` re-export of
   `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
@@ -302,14 +310,17 @@ is tracked work, not a product boundary:
   migrations (per-migration `transaction_immediate`, JS still rejected),
   collection-delete reference pre-scan and truncate-via-cascade. Remaining:
   **full** Go `html/template` contextual analysis (no CSS/JS parser;
-  conservative URL normalization; no contextual URL-in-CSS), which stays a
+  conservative URL normalization; no CSS URL context), which stays a
   deliberate limit. The CLI-command registry is **N/A / not a PocketBase
   contract**.
-- **Not landed anywhere:** a generic write pipeline for arbitrary tables
-  beyond `_logs` (the `OnModel*` slots cover records, collection writes and
-  `_logs` request-activity rows), the plugin-ABI `Record`/`RecordService`
+- **Not landed anywhere:** the plugin-ABI `Record`/`RecordService`
   re-export plus a transaction/batch handle. Caller-supplied TLS
-  configuration, P0.3, P0.4 and the manual P0.2 upload also remain.
+  configuration, P0.3, P0.4 and the manual P0.2 upload/rebuild also remain.
+  The generic other-model write pipeline landed at `3bdcfaa`:
+  `App::write_other_model(table, value, action, write)` wraps a caller-owned
+  SQL write with the model-hook phase order, and
+  `trigger_other_model_create`/`_update`/`_delete` remain for custom write
+  boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
@@ -321,8 +332,13 @@ the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
 the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
 ignored**; the HTML attribute/script context commit `efa77ed` passed **2,055 /
 0 / 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
-/ 9 ignored**, and the CSS-context/URL-scheme commit `0df86e2` passes **2,057 /
-0 / 9 ignored**, with the curated oracle at **537/537 exact**.
+/ 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
+/ 9 ignored**; the CSS-context/URL-scheme commit `0df86e2` passed **2,057 /
+0 / 9 ignored**; and the generic other-model write pipeline commit `3bdcfaa`
+passes **2,059 / 0 / 9 ignored**. The curated oracle's first run at `3bdcfaa`
+reported 536/537 (only `import.unknown_field_type` body length 341 vs 338, the
+known nondeterministic map-error text); the immediate rerun reported
+**537/537 exact**.
 
 ---
 

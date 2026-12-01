@@ -112,8 +112,10 @@ the five request kinds <code>RecordCreateRequest</code>/<code>RecordUpdateReques
 The record hooks fire from the shared pipeline for both HTTP and the public
 <code>RecordService</code>, and the request-level <code>OnRecord*Request</code>
 hooks fire at the start of the HTTP REST handlers. Model hooks cover records,
-collection writes and <code>_logs</code> request-activity rows; other arbitrary
-tables have no generic write pipeline yet. The record types/service
+collection writes, <code>_logs</code> request-activity rows and arbitrary tables
+through <code>App::write_other_model</code> (a caller-owned SQL write wrapped
+by the action's before/validate/execute and after-success/error slots;
+<code>_logs</code> is one consumer). The record types/service
 themselves are not re-exported
 through this crate; that re-export is the remaining ABI stage under
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
@@ -146,8 +148,8 @@ handler can hold an <code>Arc</code> without locking the request path.
       <code>RecordService</code>, and the mailer/file/realtime/auto-backup hooks
       are wired. The five request-level <code>OnRecord*Request</code> hooks have
       landed and fire at the start of the HTTP REST handlers; model hooks cover
-      records, collection writes and <code>_logs</code> request-activity rows
-      (no generic write pipeline for other arbitrary tables yet).
+      records, collection writes, <code>_logs</code> request-activity rows and
+      arbitrary tables through <code>App::write_other_model</code>.
       The record types/service are not re-exported through the frozen plugin ABI
       yet.</li>
   <li>Migrations are compile-time functions. <code>migrate create</code> writes a

@@ -32,12 +32,11 @@ record pipeline for <strong>both HTTP create/update/delete and
 <code>OnRecord*Request</code> hooks have landed: they fire at the start of the
 HTTP REST handlers, before body, query and row work. The mailer, file and
 realtime hooks and the automatic-backup <code>on_backup_create</code> bridge
-have landed. Model hooks cover records, collection create/update/delete and
-<code>_logs</code> request-activity rows (collection writes are tagged by
+have landed. Model hooks cover records, collection create/update/delete,
+<code>_logs</code> request-activity rows and arbitrary tables through
+<code>App::write_other_model</code> (collection writes are tagged by
 collection name, <code>_logs</code> rows by the <code>_logs</code> tag;
-collection writes also keep <code>on_collection_*</code>), and other arbitrary
-tables have no generic
-write pipeline yet. There is no JavaScript
+collection writes also keep <code>on_collection_*</code>). There is no JavaScript
 <code>pb_hooks</code> interception.</p></div></div>
 
 <h2 id="bind">Bind</h2>
@@ -156,7 +155,7 @@ place: a later handler observes every change an earlier one made.</p>
 <tr><td><code>on_backup_restore</code></td><td><code>BackupEvent</code></td><td>A live restore</td><td>After the archive is committed and before the process restarts; database pools are already closed, so inspect only data you hold. Failed restores do not fire it</td></tr>
 <tr><td><code>on_collection_create</code> / <code>_update</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> with <code>old</code> = <code>None</code> / <code>Some</code></td><td>After the collection is persisted and the cache reloaded; handler errors are logged because the write already committed</td></tr>
 <tr><td><code>on_collection_delete</code></td><td><code>CollectionEvent</code></td><td><code>App::delete_collection</code></td><td>After the table and <code>_collections</code> row are gone and the cache reloaded; the event carries the removed collection</td></tr>
-<tr><td><code>on_model_*</code></td><td><code>ModelEvent</code> / <code>ModelErrorEvent</code></td><td>Records through the shared pipeline (HTTP + <code>RecordService</code>), collection save/delete, and <code>_logs</code> rows written by the request logger; other arbitrary tables have no generic write pipeline yet</td><td>Validate before validation, create/update/delete before the rule work, execute after validation and before the SQL/cascade, after-success after the commit, after-error on failure — see below</td></tr>
+<tr><td><code>on_model_*</code></td><td><code>ModelEvent</code> / <code>ModelErrorEvent</code></td><td>Records through the shared pipeline (HTTP + <code>RecordService</code>), collection save/delete, <code>_logs</code> rows written by the request logger, and arbitrary tables through <code>App::write_other_model</code></td><td>Validate before validation, create/update/delete before the rule work, execute after validation and before the SQL/cascade, after-success after the commit, after-error on failure — see below</td></tr>
 <tr><td><code>on_record_*</code></td><td><code>RecordEvent</code> / <code>RecordErrorEvent</code></td><td>The shared record pipeline: HTTP create/update/delete and <code>RecordService::save</code>/<code>delete</code></td><td>Before the shared pipeline (rules/validation), after the write + realtime broadcast, or on failure — see below</td></tr>
 <tr><td><code>on_mailer_send</code></td><td><code>MailerEvent</code></td><td><code>App::send_mail</code> (all production mail paths)</td><td>Once per outgoing message, after rendering and before the transport; a handler may replace the message and an error aborts the send</td></tr>
 <tr><td><code>on_file_download</code></td><td><code>FileEvent</code></td><td><code>GET</code>/<code>HEAD /api/files/{collection}/{record}/{filename}</code></td><td>After the record/file field, protected-file authorization and thumbnail fallback resolved, before bytes stream; an error maps to the generic 500</td></tr>
@@ -195,7 +194,7 @@ pub struct CollectionEvent {
 pub enum ModelAction { Create, Update, Delete }
 pub enum ModelValue {
     Record(Record),
-    Collection(Collection),        // reserved for future collection wiring
+    Collection(Collection),        // collection create/update/delete
     Other { table: String, value: serde_json::Value },
 }
 
@@ -312,7 +311,8 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   validation/rule failures, service parity, tags and the error semantics.</li>
   <li><strong>Model layer.</strong> The 13 PocketBase-named <code>on_model_*</code>
   slots fire <em>inside</em> that same pipeline for records, and also for
-  collection writes and <code>_logs</code> request-activity rows:
+  collection writes, <code>_logs</code> request-activity rows and arbitrary
+  tables through <code>App::write_other_model</code>:
   <code>on_model_create</code>/<code>_update</code>/<code>_delete</code> right
   after the record before slot, <code>on_model_validate</code> immediately
   before the schema validation, <code>on_model_create_execute</code>/
@@ -333,10 +333,12 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   save, and after-hook errors are logged without masking the original write
   error. Nine tests in
   <code>crates/ferrobase-api/tests/model_hooks.rs</code> cover the record and
-  collection slots, ordering, aborts, HTTP/service parity and tags, and the
+  collection slots, ordering, aborts, HTTP/service parity and tags, the
   <code>request_log.rs</code> unit test
   <code>request_logs_fire_other_model_create_hooks</code> covers the
-  <code>_logs</code> path.</li>
+  <code>_logs</code> path, and two tests in
+  <code>crates/ferrobase-core/tests/other_model_pipeline.rs</code> cover the
+  generic pipeline below.</li>
   <li><strong>Tags:</strong> collection, model and record hooks are triggered
   with the collection/table name, so <code>bind_tagged("posts", ..)</code>
   observes only that collection and untagged handlers observe all of them.</li>
@@ -347,6 +349,44 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   <code>HookKind::RecordCreate</code>/<code>HookKind::ModelCreate</code> etc.
   but cannot construct or consume the payloads yet.</li>
 </ul>
+
+<h3 id="other-model">Generic other-table writes</h3>
+<p><code>App::write_other_model(table, value, action, write)</code> is the
+generic pipeline for a table outside the record path. It builds
+<code>ModelValue::Other { table, value }</code>, fires the action's before
+hooks in PocketBase order (create/update/delete → <code>on_model_validate</code>
+→ <code>on_model_*_execute</code>), awaits the caller-owned
+<code>write</code> closure, then fires <code>on_model_after_*_success</code> or
+<code>on_model_after_*_error</code> with <code>error.to_string()</code> as the
+event message. The closure is <code>FnOnce() -&gt; Future&lt;Output =
+Result&lt;()&gt;&gt;</code> and owns the SQL; a before-hook error aborts without
+running it.</p>
+<pre><code>use ferrobase_core::ModelAction;
+
+app.write_other_model(
+    "audit_events",
+    serde_json::json!({ "id": "evt1", "kind": "import" }),
+    ModelAction::Update,
+    || async {
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "UPDATE audit_events SET kind = ?1 WHERE id = ?2",
+                    ("import", "evt1"),
+                )
+            })
+            .await?;
+        Ok::&lt;(), ferrobase_core::Error&gt;(())
+    },
+)
+.await?;</code></pre>
+<p>Custom write-boundary callers can compose
+<code>trigger_other_model_create</code>/<code>_update</code>/<code>_delete</code>
+with their own SQL and then fire the matching after slot. Only create keeps
+public success/error wrappers
+(<code>trigger_other_model_create_success</code>/<code>_error</code>). The
+<code>_logs</code> request writer remains one consumer of these slots, not the
+only table with a pipeline.</p>
 
 <h3 id="request-hooks">Request-level record hooks</h3>
 <p>The five API-layer kinds have landed and are in ABI v3. They fire at the
@@ -435,10 +475,11 @@ explicit <code>Err</code> values.</p>
   <code>ServerBuilder::on_serve</code>, but that is a host startup hook, not a
   per-event hook surface
   (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>).</li>
-  <li><strong>Model hooks cover records, collections and <code>_logs</code> rows:</strong> the
+  <li><strong>Model hooks cover records, collections, <code>_logs</code> and
+  arbitrary tables:</strong> the
   <code>OnModel*</code> slots fire from the shared record pipeline, from
-  collection save/delete and from the request logger's <code>_logs</code> batch
-  write. There is no generic write pipeline for other arbitrary tables yet;
+  collection save/delete, from the request logger's <code>_logs</code> batch
+  write and from <code>App::write_other_model</code> for any other table;
   collection writes additionally keep their dedicated <code>on_collection_*</code> slots.</li>
   <li><strong>Plugin-ABI payloads:</strong> <code>HookKind</code> and
   <code>AppHooks</code> exist, but the record/model/mailer/file/realtime event

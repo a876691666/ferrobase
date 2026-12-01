@@ -64,7 +64,7 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 36 `HookKind` variants: lifecycle, settings/backup/collection, model, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Model hooks cover records, collection writes and `_logs` request-activity rows; other arbitrary tables have no generic write pipeline yet. Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 36 `HookKind` variants: lifecycle, settings/backup/collection, model, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Model hooks cover records, collection writes, `_logs` request-activity rows and arbitrary tables through `App::write_other_model` (`_logs` is one consumer; the helper wraps the caller's SQL write with the action's before/validate/execute and after-success/error slots). Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
 | Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3 and request-level hooks fire on the HTTP path; staged file uploads in `save` reuse the multipart selection/validation/storage pipeline and metadata-only files return `400`; plugin-ABI re-export and a transaction/batch handle pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
@@ -72,7 +72,7 @@ compile-time Rust stack, so the page names are not identical.
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned; `App::send_mail` fires `on_mailer_send` |
 | Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response` and the declarative host `RouteSpec` (`get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)` plus `with_auth`/`named`/`body_limit`, installed with `route_spec`/`route_specs` into the same table, validation, layers and manifest); the HTTPS CLI path now uses `prepare_with_listener` so OnServe runs there after bind, while TLS/ACME termination stays in the CLI; the API-level compile-time `RoutePlugin` trait (`name`/`routes`/`on_serve`, installed with `ServerBuilder::route_plugin`) is implemented and core `Plugin` stays registration-only; caller-supplied TLS configuration remains ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
-| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements basic contextual escaping: text/attribute values use the Go-compatible `& < > " '` set, `on*` event attributes and `<script>` bodies use the JS escaper, `<style>` bodies and `style` attributes use a minimal `escape_css` (ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`, `%` pass through; every other character becomes a CSS hex escape `\XX `), and URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`; `Value::Html` is verbatim and `html` escapes once. **Full** Go `html/template` contextual analysis (no CSS/JS parser, conservative URL normalization, no contextual URL-in-CSS) and a general `App::render` remain unimplemented ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements basic contextual escaping: text/attribute values use the Go-compatible `& < > " '` set, `on*` event attributes and `<script>` bodies use the JS escaper, `<style>` bodies and `style` attributes use a minimal `escape_css` (ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`, `%` pass through; every other character becomes a CSS hex escape `\XX `), and URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`; `Value::Html` is verbatim and `html` escapes once. **Full** Go `html/template` contextual analysis (no CSS/JS parser, conservative URL normalization, no CSS URL context) and a general `App::render` remain unimplemented ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | **N/A — not a PocketBase contract**: v0.42.3 exposes no `OnConsole`/CLI-command extension point; Ferrobase's fixed clap CLI covers the supported commands. No dynamic registry exists ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned; realtime connect/subscribe/message hooks exposed |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned; file download/token hooks exposed |
@@ -109,12 +109,12 @@ relevant page rather than hidden:
   registration-only (`name`/`register`); HTTP routes come from
   `ferrobase_api::server::RoutePlugin`, and a plugin may implement both. What
   remains is **full** Go `html/template` contextual analysis (no CSS/JS parser;
-  conservative URL normalization; no contextual URL-in-CSS), a generic write
-  pipeline for arbitrary tables beyond `_logs`, plugin-ABI
+  conservative URL normalization; no CSS URL context), plugin-ABI
   `Record`/`RecordService` re-export plus a transaction/batch handle, and
   caller-supplied TLS configuration. The request-level record hooks have landed
-  on the HTTP path; model hooks cover records, collection writes and `_logs`
-  request-activity rows; event-hook `Hook`/`AsyncHook` priority ordering is
+  on the HTTP path; model hooks cover records, collection writes, `_logs`
+  request-activity rows and arbitrary tables through `App::write_other_model`;
+  event-hook `Hook`/`AsyncHook` priority ordering is
   implemented; the CLI-command registry is not a PocketBase contract. The JS
   `$http` and types surfaces are not planned.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
@@ -144,7 +144,8 @@ routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
 `RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
 (templates, CLI, migrations, data semantics). The host lifecycle, record
 service/hooks (HTTP + service), request-level record hooks, model hooks
-(records, collection writes and `_logs` request-activity rows), mailer/file/
+(records, collection writes, `_logs` request-activity rows and arbitrary tables
+through `App::write_other_model`), mailer/file/
 realtime hooks, auto-backup hook, basic HTML contextual escaping (text,
 attributes, `on*`/`<script>` JS, `<style>`/`style` CSS with a minimal hex
 escaper, relative/`http`/`https`/`mailto`/`tel`/`ftp` URL allowlist with
@@ -153,12 +154,11 @@ delete/truncate semantics have landed, including the API-level compile-time
 `RoutePlugin` trait for routes and `OnServe` (core `Plugin` stays
 registration-only; OnServe callbacks run in registration order). **Full** Go
 `html/template` contextual analysis (no CSS/JS parser, conservative URL
-normalization, no contextual URL-in-CSS), a generic write pipeline for arbitrary
-tables beyond `_logs`, the plugin-ABI `Record`/`RecordService` re-export with a
-transaction/batch handle, and caller-supplied TLS configuration are still in
-progress and are not described as shipped behavior. Event-hook
-`Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
-**N/A / not a PocketBase contract**.
+normalization, no CSS URL context), the plugin-ABI `Record`/`RecordService`
+re-export with a transaction/batch handle, and caller-supplied TLS
+configuration are still in progress and are not described as shipped behavior.
+Event-hook `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command
+registry is **N/A / not a PocketBase contract**.
 
 ## Maintenance
 
