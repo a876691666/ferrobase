@@ -565,7 +565,8 @@ fn detects_content_types_on_save() {
         .unwrap();
     assert_eq!(svg.content_type, "image/svg+xml");
 
-    // A client-declared type is used only when detection is inconclusive.
+    // PocketBase ignores the client-declared type and stores the bytes-based
+    // detection result, even when that is the generic fallback.
     let unknown = storage
         .save(
             COLLECTION,
@@ -575,7 +576,28 @@ fn detects_content_types_on_save() {
             &SaveOptions::default(),
         )
         .unwrap();
-    assert_eq!(unknown.content_type, "application/x-custom");
+    assert_eq!(unknown.content_type, "application/octet-stream");
+    assert_eq!(
+        read_attrs(_dir.path(), &unknown)["user.content_type"],
+        "application/octet-stream"
+    );
+
+    // The filename extension is not part of the decision either: a DOCX archive
+    // is detected from its entries, and a plain ZIP named `.docx` stays a ZIP.
+    let mut docx = vec![0x50, 0x4b, 0x03, 0x04];
+    docx.extend_from_slice(&[0u8; 22]);
+    docx.extend_from_slice(&15u16.to_le_bytes());
+    docx.extend_from_slice(&0u16.to_le_bytes());
+    docx.extend_from_slice(b"[Content_Types]");
+    let docx_ext = storage
+        .save(
+            COLLECTION,
+            RECORD,
+            Upload::new(docx, "report.docx"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(docx_ext.content_type, "application/zip");
 }
 
 /// Matrix captured from the Go oracle: high-byte non-UTF-8 payloads are
@@ -605,7 +627,8 @@ fn stores_go_mimetype_content_type_matrix() {
             "application/octet-stream",
             "text/plain; charset=utf-8",
         ),
-        // NUL is a binary-data byte; the declared type then wins.
+        // NUL is a binary-data byte, so the bytes stay `application/octet-stream`
+        // no matter what the client declared.
         (
             &[0x00, 0xFF, 0x01, 0x02],
             "application/octet-stream",

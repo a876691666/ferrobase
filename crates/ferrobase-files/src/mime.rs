@@ -106,141 +106,555 @@ pub const SERVED_CACHE_CONTROL: &str = "max-age=2592000, stale-while-revalidate=
 /// Go's `mimetype` package reads at most 4096 bytes (`defaultLimit`).
 const DETECTION_SNIFF_LEN: usize = 4096;
 
-/// Number of leading bytes used for the plain-text charset decision.
+/// Number of leading bytes used for the charset decisions.
 ///
 /// Go's `mimetype` charset helpers inspect `in[:min(len(in), 1024)]`.
 const CHARSET_SNIFF_LEN: usize = 1024;
 
-/// Detects the content type of `bytes` from magic bytes and a text heuristic.
+/// The PNG signature shared by `image/png` and its APNG child type.
+const PNG_SIGNATURE: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The ZIP local-file-header signature (`mimetype`'s `zipLocalFileHeader`).
+const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
+
+/// Detects the content type of `bytes` the way PocketBase v0.42.3 does.
 ///
-/// Magic bytes win. Otherwise this mirrors Go's `mimetype` root fallback: any
-/// payload without "binary" control bytes is text (even when it is not valid
-/// UTF-8), classified as `text/html`, `text/xml`, `application/json` or
-/// `text/plain`; only data that trips the binary detector is
-/// `application/octet-stream`.
+/// PocketBase stores `mimetype.Detect(content).String()` verbatim in the
+/// `.attrs` sidecar (`user.content_type`) and later serves that string (with a
+/// handful of extension overrides). The upload filename and the
+/// client-declared `Content-Type` are *not* part of the decision; this
+/// function reproduces that content-only behaviour for the formats Ferrobase
+/// recognizes:
 ///
-/// Go's `mimetype` reports a charset parameter for `text/plain`/`text/html`/
-/// `text/xml` (for example `text/plain; charset=iso-8859-1` for high-byte
-/// non-UTF-8 data), and PocketBase stores that string verbatim in `.attrs`.
+/// - PocketBase-specific containers are matched with ports of the
+///   `mimetype v1.4.16` signatures that `infer` does not reproduce: the ZIP
+///   container and its Office/ODF/EPUB/APK/JAR/KMZ/Visio children, Ogg
+///   audio/video, animated PNG and the EOT font header;
+/// - every other binary format is matched with `infer` and its MIME string is
+///   normalized to the exact string `mimetype` reports where the two libraries
+///   disagree (`audio/x-wav` becomes `audio/wav`, `image/vnd.microsoft.icon`
+///   becomes `image/x-icon`, ...);
+/// - payloads without a binary signature go through the ported `mimetype`
+///   text subtree, so `text/html`, `text/xml`, `application/json`, `text/csv`,
+///   `image/svg+xml`, shell scripts and friends keep `mimetype`'s type *and*
+///   its charset parameter;
+/// - unrecognized data is [`OCTET_STREAM`].
+///
+/// # Known deviations
+///
+/// These are formats outside the set PocketBase detects with `mimetype
+/// v1.4.16` in a way Ferrobase can reproduce without a full signature port. The
+/// list is deliberately explicit so a future ticket can close an entry:
+///
+/// - `infer`-only formats (CR2, LLVM bitcode, QEMU images, OpenRaster, X.509
+///   certificates, PAR2, bzip3, DSF, LZ4, Unix `ar`, `.Z`, Opus frames outside
+///   Ogg) keep `infer`'s MIME where PocketBase would store
+///   `application/octet-stream`.
+/// - OLE storage subtypes are only split where `infer` splits them
+///   (`doc`/`xls`/`ppt`); `msi`, `msg` and `pub` stay
+///   `application/x-ole-storage` instead of PocketBase's specific type.
+/// - The `mimetype` XML sub-tree (RSS, Atom, KML, GPX, XLIFF, COLLADA, ...),
+///   Netpbm, RFC 822, GEDCOM and the JSON sub-types (GeoJSON, HAR, glTF,
+///   CycloneDX, NDJSON-in-XML) are not ported; those payloads fall back to the
+///   parent type (`text/xml`/`text/plain`/`application/json`).
+/// - `detect_extension` still uses `infer`'s extension labels, so an
+///   extensionless upload of a PocketBase-only container (`.jar`, `.apk`,
+///   `.ott`, animated PNG) can keep a generic `.zip`/`.png` extension.
 pub fn detect_content_type(bytes: &[u8]) -> String {
-    if let Some(magic) = magic_content_type(bytes) {
-        return magic;
+    let prefix = sniff(bytes);
+    if let Some(mime) = pocketbase_binary_content_type(prefix) {
+        return mime;
+    }
+    if let Some(kind) = infer::get(prefix)
+        && !is_textual_infer_mime(kind.mime_type())
+    {
+        return normalize_infer_content_type(&kind);
     }
     detect_text_content_type(bytes).unwrap_or_else(|| OCTET_STREAM.to_string())
 }
 
-/// Magic-byte detection plus Go's charset parameter for textual types.
+/// Detects an upload content type.
 ///
-/// `infer` can return `text/html`/`text/plain` directly; Go's `mimetype`
-/// always pairs those with the charset it detects.
-fn magic_content_type(bytes: &[u8]) -> Option<String> {
-    let kind = infer::get(sniff(bytes))?;
-    let mime = kind.mime_type().to_ascii_lowercase();
-    // Go checks APK before plain ZIP: a "Zipflinger virtual entry" (an empty
-    // local header with a zero method/CRC/sizes/name) is reported as an APK
-    // even though it is not a real archive. Keep that quirk out of the way of
-    // real zip files, whose first entry has a non-zero CRC/size or a name.
-    if mime == "application/zip" && is_zipflinger_virtual_entry(bytes) {
-        return Some("application/vnd.android.package-archive".to_owned());
-    }
-    Some(with_detected_charset(&mime, bytes))
+/// PocketBase ignores the filename when it decides the stored content type
+/// (`mimetype.Detect` only sees the bytes), so this is now an alias of
+/// [`detect_content_type`]. It is kept for source compatibility: callers that
+/// pass a filename still get the PocketBase-compatible, content-only result.
+pub fn detect_content_type_with_name(bytes: &[u8], _filename: &str) -> String {
+    detect_content_type(bytes)
 }
 
-/// Mirrors Go's `mimetype` `zipIterator.skipZipflingerEntry`.
+/// Matches the containers whose `mimetype` tree differs from `infer`.
+///
+/// The ordering mirrors `mimetype`'s root detectors: ZIP (including every
+/// ZIP-backed document type) first, then Ogg, PNG/APNG and the EOT header.
+fn pocketbase_binary_content_type(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if is_zip_archive(bytes) {
+        return Some(zip_content_type(bytes).to_string());
+    }
+    if bytes.starts_with(b"OggS\x00") {
+        return Some(ogg_content_type(bytes).to_string());
+    }
+    if bytes.starts_with(PNG_SIGNATURE) {
+        let mime = if is_apng(bytes) {
+            "image/apng"
+        } else {
+            "image/png"
+        };
+        return Some(mime.to_string());
+    }
+    // Go checks `gzip` before its PE/EOT checks and only needs the two magic
+    // bytes (its detector does not require compression method 8).
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        return Some("application/gzip".to_string());
+    }
+    if is_eot(bytes) {
+        return Some("application/vnd.ms-fontobject".to_string());
+    }
+    if is_ttc(bytes) {
+        return Some("font/collection".to_string());
+    }
+    None
+}
+
+/// `true` when `infer` reports a textual type that the ported `mimetype` text
+/// subtree handles more precisely (type and charset).
+fn is_textual_infer_mime(mime: &str) -> bool {
+    mime.starts_with("text/") || mime == "application/json"
+}
+
+/// Maps `infer`'s MIME string to the exact string `mimetype` would report.
+///
+/// Only the formats where the two signature databases disagree are listed;
+/// everything else keeps `infer`'s (already matching) string. The font entries
+/// need `infer`'s extension label because both `ttf`/`otf` and
+/// `woff`/`woff2` share one MIME string in `infer`'s table.
+fn normalize_infer_content_type(kind: &infer::Type) -> String {
+    let mime = match kind.mime_type() {
+        // Java class files: `mimetype` uses the historical applet type.
+        "application/java" => "application/x-java-applet",
+        "application/x-nintendo-nes-rom" => "application/vnd.nintendo.snes.rom",
+        "application/x-google-chrome-extension" => "application/x-chrome-extension",
+        "application/x-lzip" => "application/lzip",
+        // Icons.
+        "image/vnd.microsoft.icon" => "image/x-icon",
+        "image/vnd.ms-photo" => "image/jxr",
+        // Video aliases: `mimetype` reports the canonical Matroska name and
+        // folds ASF/WMV into the `x-ms-asf` container.
+        "video/x-matroska" => "video/matroska",
+        "video/x-ms-wmv" => "video/x-ms-asf",
+        // Audio aliases.
+        "audio/m4a" => "audio/x-m4a",
+        "audio/x-flac" => "audio/flac",
+        "audio/x-wav" => "audio/wav",
+        "audio/x-aiff" => "audio/aiff",
+        "audio/x-ape" => "audio/ape",
+        // Rich text lives inside `mimetype`'s text/plain subtree.
+        "application/rtf" => "text/rtf",
+        // Web fonts: `infer` shares one MIME per pair, `mimetype` splits by
+        // signature.
+        "application/font-woff" => {
+            if kind.extension() == "woff2" {
+                "font/woff2"
+            } else {
+                "font/woff"
+            }
+        }
+        "application/font-sfnt" => {
+            if kind.extension() == "otf" {
+                "font/otf"
+            } else {
+                "font/ttf"
+            }
+        }
+        other => other,
+    };
+    mime.to_string()
+}
+
+/// `true` for the ZIP signatures `mimetype` accepts (`PK\x03\x04`,
+/// `PK\x05\x06`, `PK\x07\x08`). `infer` also accepts a WinZip marker; that
+/// form is not part of the PocketBase signature table.
+fn is_zip_archive(bytes: &[u8]) -> bool {
+    bytes.len() > 3
+        && bytes[0] == 0x50
+        && bytes[1] == 0x4B
+        && matches!(bytes[2], 0x03 | 0x05 | 0x07)
+        && matches!(bytes[3], 0x04 | 0x06 | 0x08)
+}
+
+/// Detects the ZIP-backed document type (`mimetype`'s `zip` subtree order).
+///
+/// This is the content-based replacement for the old filename-extension
+/// heuristic: PocketBase recognizes DOCX/XLSX/PPTX/EPUB/APK/JAR/ODF/KMZ/Visio
+/// by inspecting the archive entries themselves, so the stored type no longer
+/// depends on what the client named the upload.
+fn zip_content_type(bytes: &[u8]) -> &'static str {
+    // Order copied from `mimetype` v1.4.16 `tree.go`.
+    if zip_msoxml(bytes, b"word/") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    }
+    if zip_msoxml(bytes, b"ppt/") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    }
+    if zip_msoxml(bytes, b"xl/") {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    }
+    if starts_at(bytes, 30, b"mimetypeapplication/epub+zip") {
+        return "application/epub+zip";
+    }
+    if zip_is_apk(bytes) {
+        return "application/vnd.android.package-archive";
+    }
+    if zip_is_jar(bytes) {
+        return "application/java-archive";
+    }
+    if let Some(odf) = zip_open_document_type(bytes) {
+        return odf;
+    }
+    if zip_has(bytes, &[ZipEntry::Exact(b"doc.kml")], 100) {
+        return "application/vnd.google-earth.kmz";
+    }
+    if zip_msoxml(bytes, b"visio/") {
+        return "application/vnd.ms-visio.drawing.main+xml";
+    }
+    "application/zip"
+}
+
+/// One entry predicate of the ported `mimetype` `zipEntries` matcher.
+enum ZipEntry {
+    /// Matches the whole entry name.
+    Exact(&'static [u8]),
+    /// Matches the entry-name prefix (a directory inside the archive).
+    Directory(&'static [u8]),
+}
+
+/// Ported `mimetype` `zipIterator`.
+///
+/// Go's iterator searches for the next local-file-header signature, advances
+/// 26 bytes to the name-length field, skips the extra-field length and returns
+/// the entry name. It intentionally does not validate the rest of the header.
+struct ZipIterator<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> ZipIterator<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let found = find_subslice(&self.data[self.position..], ZIP_LOCAL_HEADER)?;
+        let signature = self.position + found;
+        let name_length = read_u16_le(self.data, signature + 26)? as usize;
+        // Go advances over the extra-field length without reading it.
+        let name_start = signature + 30;
+        if name_start + name_length > self.data.len() {
+            self.position = self.data.len();
+            return None;
+        }
+        self.position = name_start;
+        Some(&self.data[name_start..name_start + name_length])
+    }
+}
+
+/// Ported `mimetype` `zipHas`.
+fn zip_has(data: &[u8], entries: &[ZipEntry], stop_after: usize) -> bool {
+    let mut iterator = ZipIterator::new(data);
+    for _ in 0..stop_after {
+        let Some(name) = iterator.next() else {
+            break;
+        };
+        if name.is_empty() {
+            break;
+        }
+        let matched = entries.iter().any(|entry| match entry {
+            ZipEntry::Exact(expected) => name == *expected,
+            ZipEntry::Directory(prefix) => name.starts_with(prefix),
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ported `mimetype` `msoxml`: OOXML/Visio archives must start with a
+/// container-plumbing entry and contain the product directory.
+fn zip_msoxml(data: &[u8], directory: &[u8]) -> bool {
+    let mut iterator = ZipIterator::new(data);
+    for index in 0..100 {
+        let Some(name) = iterator.next() else {
+            break;
+        };
+        if name.is_empty() {
+            break;
+        }
+        if name.starts_with(directory) {
+            return true;
+        }
+        if index == 0 {
+            let allowed = name == b"[Content_Types].xml"
+                || name.starts_with(b"_rels/")
+                || name.starts_with(b"docProps/")
+                || name.starts_with(b"customXml/")
+                || name.starts_with(b"[trash]/");
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Ported `mimetype` `APK` detector, including the Zipflinger quirk.
+fn zip_is_apk(data: &[u8]) -> bool {
+    if is_zipflinger_virtual_entry(data) {
+        return true;
+    }
+    zip_has(
+        data,
+        &[
+            ZipEntry::Exact(b"AndroidManifest.xml"),
+            ZipEntry::Exact(b"META-INF/com/android/build/gradle/app-metadata.properties"),
+            ZipEntry::Exact(b"classes.dex"),
+            ZipEntry::Exact(b"resources.arsc"),
+            ZipEntry::Directory(b"res/drawable"),
+        ],
+        100,
+    )
+}
+
+/// Ported `mimetype` `JAR` detector (executable flag or `META-INF` entry).
+fn zip_is_jar(data: &[u8]) -> bool {
+    is_executable_jar(data)
+        || zip_has(
+            data,
+            &[
+                ZipEntry::Exact(b"META-INF/"),
+                ZipEntry::Exact(b"META-INF/MANIFEST.MF"),
+            ],
+            1,
+        )
+}
+
+/// Ported `mimetype` `executableJar`.
+fn is_executable_jar(data: &[u8]) -> bool {
+    let Some(extra_length) = read_u16_le(data, 26) else {
+        return false;
+    };
+    let cafe = 30 + usize::from(extra_length);
+    read_u16_le(data, cafe) == Some(0xCAFE)
+}
+
+/// Ported `mimetype` `zipIterator.skipZipflingerEntry`.
+///
+/// A Zipflinger virtual entry is an empty local header (zero method, CRC,
+/// sizes and name). Go reads those fields from fixed absolute offsets rather
+/// than from the signature position, which this port preserves.
 fn is_zipflinger_virtual_entry(bytes: &[u8]) -> bool {
-    let bytes = sniff(bytes);
-    // Go only verifies that a local-file-header signature exists anywhere in
-    // the sniffed window; the fields below are read from the absolute offset
-    // it uses afterwards (not from the signature position).
     if !bytes
-        .windows(4)
-        .any(|window| window == [0x50, 0x4B, 0x03, 0x04])
+        .windows(ZIP_LOCAL_HEADER.len())
+        .any(|window| window == ZIP_LOCAL_HEADER)
     {
         return false;
     }
-    // signature (4) + version (2) + flags (2) + method (2)
-    let Some(fields) = bytes.get(8..) else {
-        return false;
-    };
-    let read_u16 = |offset: usize| {
-        fields
-            .get(offset..offset + 2)
-            .map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
-    };
-    let read_u32 = |offset: usize| {
-        fields
-            .get(offset..offset + 4)
-            .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    };
     // fields[0..2] = compression method, 6..10 = CRC32,
     // 10..14 = compressed size, 14..18 = uncompressed size, 18..20 = name len.
-    if read_u16(0) != Some(0)
-        || read_u32(6) != Some(0)
-        || read_u32(10) != Some(0)
-        || read_u32(14) != Some(0)
-        || read_u16(18) != Some(0)
-    {
-        return false;
-    }
-    true
+    read_u16_le(bytes, 8) == Some(0)
+        && read_u32_le(bytes, 14) == Some(0)
+        && read_u32_le(bytes, 18) == Some(0)
+        && read_u32_le(bytes, 22) == Some(0)
+        && read_u16_le(bytes, 26) == Some(0)
 }
 
-/// Appends Go's charset parameter to the mime types that carry one.
-fn with_detected_charset(mime: &str, bytes: &[u8]) -> String {
-    match mime {
-        "text/plain" | "text/html" | "text/xml" => with_charset(mime, plain_charset(bytes)),
-        other => other.to_string(),
+/// Ported `mimetype` OpenDocument/OpenOffice ZIP detectors.
+fn zip_open_document_type(bytes: &[u8]) -> Option<&'static str> {
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.text",
+    ) {
+        return Some(
+            if starts_at(
+                bytes,
+                30,
+                b"mimetypeapplication/vnd.oasis.opendocument.text-template",
+            ) {
+                "application/vnd.oasis.opendocument.text-template"
+            } else {
+                "application/vnd.oasis.opendocument.text"
+            },
+        );
     }
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.spreadsheet",
+    ) {
+        return Some(
+            if starts_at(
+                bytes,
+                30,
+                b"mimetypeapplication/vnd.oasis.opendocument.spreadsheet-template",
+            ) {
+                "application/vnd.oasis.opendocument.spreadsheet-template"
+            } else {
+                "application/vnd.oasis.opendocument.spreadsheet"
+            },
+        );
+    }
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.presentation",
+    ) {
+        return Some(
+            if starts_at(
+                bytes,
+                30,
+                b"mimetypeapplication/vnd.oasis.opendocument.presentation-template",
+            ) {
+                "application/vnd.oasis.opendocument.presentation-template"
+            } else {
+                "application/vnd.oasis.opendocument.presentation"
+            },
+        );
+    }
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.graphics",
+    ) {
+        return Some(
+            if starts_at(
+                bytes,
+                30,
+                b"mimetypeapplication/vnd.oasis.opendocument.graphics-template",
+            ) {
+                "application/vnd.oasis.opendocument.graphics-template"
+            } else {
+                "application/vnd.oasis.opendocument.graphics"
+            },
+        );
+    }
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.formula",
+    ) {
+        return Some("application/vnd.oasis.opendocument.formula");
+    }
+    if starts_at(
+        bytes,
+        30,
+        b"mimetypeapplication/vnd.oasis.opendocument.chart",
+    ) {
+        return Some("application/vnd.oasis.opendocument.chart");
+    }
+    if starts_at(bytes, 30, b"mimetypeapplication/vnd.sun.xml.calc") {
+        return Some("application/vnd.sun.xml.calc");
+    }
+    None
 }
 
-/// Detects the content type of an upload, using the filename extension to
-/// recover types that pure magic-byte detection cannot represent.
-///
-/// The extension is only preferred when magic bytes report a generic
-/// container (`application/zip`), or when magic bytes are absent but the data
-/// looks like text and the extension describes a textual type
-/// (`text/*`, `application/json`, `image/svg+xml`, ...). A `.png` file that
-/// actually contains HTML is therefore still detected as `text/html` and can
-/// be rejected by the configured mime allow-list.
-pub fn detect_content_type_with_name(bytes: &[u8], filename: &str) -> String {
-    let magic = magic_content_type(bytes);
-    let by_extension = mime_guess::from_path(filename)
-        .first_raw()
-        .map(normalize_mime);
-
-    match magic {
-        Some(magic) if !is_container_mime(&magic) => magic,
-        Some(magic) => match by_extension {
-            Some(extension) if extension != magic => extension,
-            _ => magic,
-        },
-        None => match detect_text_content_type(bytes) {
-            Some(detected) => {
-                match by_extension {
-                    // Go detects `.docx`/`.svg`/... from content; recover the
-                    // same specific type from the extension when the payload is
-                    // text and the extension describes a textual type. Keep
-                    // Go's charset decision for the textual extension as well
-                    // (a high-byte `.txt` is still Latin-1, not UTF-8).
-                    Some(extension) if is_textual_mime(&extension) => {
-                        match extension.as_str() {
-                            // Charset-bearing types keep Go's charset decision
-                            // (a high-byte `.txt` is still Latin-1, not UTF-8).
-                            "text/plain" | "text/html" | "text/xml" => {
-                                with_charset(&extension, plain_charset(bytes))
-                            }
-                            _ => extension,
-                        }
-                    }
-                    _ => detected,
-                }
-            }
-            // Go's `mimetype` falls back to the `application/octet-stream`
-            // root type here; it never trusts a binary extension alone, so
-            // neither do we (a higher-level caller may still declare one).
-            None => OCTET_STREAM.to_string(),
-        },
+/// Ported `mimetype` Ogg audio/video split.
+fn ogg_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 37 {
+        let codec = &bytes[28..];
+        if codec.starts_with(b"\x7fFLAC")
+            || codec.starts_with(b"\x01vorbis")
+            || codec.starts_with(b"OpusHead")
+            || codec.starts_with(b"Speex   ")
+        {
+            return "audio/ogg";
+        }
+        if codec.starts_with(b"\x80theora")
+            || codec.starts_with(b"fishead\x00")
+            || codec.starts_with(b"\x01video\x00\x00\x00")
+        {
+            return "video/ogg";
+        }
     }
+    "application/ogg"
+}
+
+/// Ported `mimetype` `Apng`: an `acTL` chunk must precede any `IDAT` chunk.
+fn is_apng(bytes: &[u8]) -> bool {
+    let mut offset = PNG_SIGNATURE.len();
+    for _ in 0..32 {
+        let Some(length) = read_u32_be(bytes, offset) else {
+            return false;
+        };
+        let Some(chunk) = bytes.get(offset + 4..offset + 8) else {
+            return false;
+        };
+        if chunk == b"acTL" {
+            return true;
+        }
+        if chunk == b"IDAT" {
+            return false;
+        }
+        let Some(next) = offset
+            .checked_add(length as usize)
+            .and_then(|value| value.checked_add(12))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    false
+}
+
+/// Ported `mimetype` `Eot` header check.
+fn is_eot(bytes: &[u8]) -> bool {
+    bytes.len() > 35
+        && &bytes[34..36] == b"LP"
+        && matches!(
+            &bytes[8..11],
+            b"\x02\x00\x01" | b"\x01\x00\x00" | b"\x02\x00\x02"
+        )
+}
+
+/// Ported `mimetype` `Ttc` header check (TrueType collection).
+fn is_ttc(bytes: &[u8]) -> bool {
+    bytes.len() > 7
+        && bytes.starts_with(b"ttcf")
+        && matches!(&bytes[4..8], b"\x00\x01\x00\x00" | b"\x00\x02\x00\x00")
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn starts_at(bytes: &[u8], offset: usize, signature: &[u8]) -> bool {
+    bytes.get(offset..offset + signature.len()) == Some(signature)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Detects a file extension (with the leading dot) from `bytes`, mirroring
@@ -400,31 +814,8 @@ fn sniff(bytes: &[u8]) -> &[u8] {
     &bytes[..len]
 }
 
-fn is_container_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "application/zip" | "application/x-zip-compressed" | "application/octet-stream"
-    )
-}
-
-fn is_textual_mime(mime: &str) -> bool {
-    mime.starts_with("text/")
-        || matches!(
-            mime,
-            "application/json"
-                | "application/xml"
-                | "application/xhtml+xml"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/yaml"
-                | "application/x-yaml"
-                | "application/x-sh"
-                | "image/svg+xml"
-        )
-}
-
-/// Detects the content type of a payload that has no magic-byte signature,
-/// mirroring the `text/plain` branch of Go's `mimetype` tree.
+/// Detects the content type of a payload that has no binary signature,
+/// mirroring the `text/plain` subtree of Go's `mimetype` tree.
 ///
 /// Returns `None` when Go's binary-data check rejects the payload (it contains
 /// a byte in `0x00..=0x08`, `0x0B`, `0x0E..=0x1A` or `0x1C..=0x1F`).
@@ -432,9 +823,11 @@ fn detect_text_content_type(bytes: &[u8]) -> Option<String> {
     if !mimetype_text(bytes) {
         return None;
     }
-    let subtype = sniff_text_type(bytes);
+    let subtype = pocketbase_text_subtype(sniff(bytes));
     Some(match subtype {
-        TEXT_PLAIN | "text/html" | "text/xml" => with_detected_charset(subtype, bytes),
+        TEXT_PLAIN => with_charset(TEXT_PLAIN, plain_charset(bytes).map(str::to_string)),
+        "text/html" => with_charset("text/html", html_charset(bytes)),
+        "text/xml" => with_charset("text/xml", xml_charset(bytes)),
         other => other.to_string(),
     })
 }
@@ -456,42 +849,681 @@ fn mimetype_text(bytes: &[u8]) -> bool {
     })
 }
 
-/// Best-effort classification of textual payloads that have no magic bytes.
-fn sniff_text_type(bytes: &[u8]) -> &'static str {
-    let prefix = sniff(bytes);
-    // Go's HTML/XML/JSON detectors need their signature bytes; a payload that
-    // is not valid UTF-8 cannot match them and stays plain text.
-    let text = match std::str::from_utf8(prefix) {
-        Ok(text) => text,
-        Err(_) => return TEXT_PLAIN,
-    };
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    let lower = trimmed
-        .chars()
-        .take(64)
-        .collect::<String>()
-        .to_ascii_lowercase();
-
-    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+/// The `mimetype` text subtree, in the same order as `tree.go`.
+///
+/// XML/JSON sub-types, Netpbm, RFC 822 and GEDCOM are intentionally absent
+/// (see [`detect_content_type`]); their payloads fall back to the parent type.
+fn pocketbase_text_subtype(prefix: &[u8]) -> &'static str {
+    if is_svg(prefix) {
+        return "image/svg+xml";
+    }
+    if is_html(prefix) {
         return "text/html";
     }
-    if lower.starts_with("<?xml") {
+    if is_xml(prefix) {
+        if is_xhtml(prefix) {
+            return "application/xhtml+xml";
+        }
         return "text/xml";
     }
-    if (lower.starts_with('{') || lower.starts_with('['))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
-    {
+    if is_php_page(prefix) {
+        return "text/x-php";
+    }
+    if let Some(script) = shebang_content_type(prefix) {
+        return script;
+    }
+    if is_json(prefix) {
         return "application/json";
+    }
+    if is_ndjson(prefix) {
+        return "application/x-ndjson";
+    }
+    if prefix.starts_with(b"{\\rtf") {
+        return "text/rtf";
+    }
+    if is_srt(prefix) {
+        return "application/x-subrip";
+    }
+    if is_csv(prefix, b',') {
+        return "text/csv";
+    }
+    if is_csv(prefix, b'\t') {
+        return "text/tab-separated-values";
+    }
+    if is_vcard(prefix) {
+        return "text/vcard";
+    }
+    if is_icalendar(prefix) {
+        return "text/calendar";
+    }
+    if is_warc(prefix) {
+        return "application/warc";
+    }
+    if is_vtt(prefix) {
+        return "text/vtt";
     }
     TEXT_PLAIN
 }
 
+/// The signatures `mimetype` checks in `magic.HTML` (compared
+/// case-insensitively, followed by whitespace or `>`).
+const HTML_SIGNATURES: &[&[u8]] = &[
+    b"<!DOCTYPE HTML",
+    b"<HTML",
+    b"<HEAD",
+    b"<SCRIPT",
+    b"<IFRAME",
+    b"<H1",
+    b"<DIV",
+    b"<FONT",
+    b"<TABLE",
+    b"<A",
+    b"<STYLE",
+    b"<TITLE",
+    b"<B",
+    b"<BODY",
+    b"<BR",
+    b"<P",
+    b"<!--",
+];
+
+/// Ported `magic.HTML` / `magic.markup`.
+fn is_html(bytes: &[u8]) -> bool {
+    let bytes = trim_start_ws(strip_utf8_bom(bytes));
+    HTML_SIGNATURES.iter().any(|signature| {
+        ascii_prefix_ci(bytes, signature)
+            && bytes.len() > signature.len()
+            && (is_ascii_ws(bytes[signature.len()]) || bytes[signature.len()] == b'>')
+    })
+}
+
+/// Ported `magic.XML`.
+fn is_xml(bytes: &[u8]) -> bool {
+    let bytes = trim_start_ws(strip_utf8_bom(bytes));
+    const SIGNATURE: &[u8] = b"<?XML";
+    ascii_prefix_ci(bytes, SIGNATURE)
+        && bytes.len() > SIGNATURE.len()
+        && (is_ascii_ws(bytes[SIGNATURE.len()]) || bytes[SIGNATURE.len()] == b'>')
+}
+
+/// Ported `magic.XHTML` (a child of the `text/xml` node).
+fn is_xhtml(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(CHARSET_SNIFF_LEN)];
+    let lowered = window.to_ascii_lowercase();
+    let collapsed = collapse_ascii_ws(&lowered);
+    find_subslice(&collapsed, b"<!doctype html").is_some()
+        || find_subslice(&collapsed, b"<html xmlns=").is_some()
+}
+
+/// Ported `magic.Svg`: either a bare `<svg>` element with the SVG namespace or
+/// an XML declaration with a required `version` attribute followed by `<svg>`.
+fn is_svg(bytes: &[u8]) -> bool {
+    svg_without_xml_declaration(bytes) || svg_with_xml_declaration(bytes)
+}
+
+fn svg_without_xml_declaration(bytes: &[u8]) -> bool {
+    let mut rest = trim_start_ws(bytes);
+    // Go skips leading whitespace and any number of leading HTML comments.
+    loop {
+        rest = trim_start_ws(rest);
+        if let Some(comment) = rest.strip_prefix(b"<!--")
+            && let Some(end) = find_subslice(comment, b"-->")
+        {
+            rest = &comment[end + 3..];
+            continue;
+        }
+        break;
+    }
+    if !rest.starts_with(b"<svg") {
+        return false;
+    }
+    parse_tag_attributes(rest, b"<svg".len())
+        .into_iter()
+        .any(|(name, value)| name == b"xmlns" && value == b"http://www.w3.org/2000/svg")
+}
+
+fn svg_with_xml_declaration(bytes: &[u8]) -> bool {
+    let rest = trim_start_ws(bytes);
+    if !rest.starts_with(b"<?xml") {
+        return false;
+    }
+    let attributes = parse_tag_attributes(rest, b"<?xml".len());
+    if !attributes.iter().any(|(name, _)| *name == b"version") {
+        return false;
+    }
+    find_subslice(&rest[..rest.len().min(DETECTION_SNIFF_LEN)], b"<svg").is_some()
+}
+
+/// Ported `magic.JSON`: a JSON object or array that parses as far as the
+/// detection window allows (`mimetype` accepts a clean prefix when the input
+/// was truncated at 4096 bytes).
+fn is_json(bytes: &[u8]) -> bool {
+    let trimmed = trim_start_ws(bytes);
+    let Some(&first) = trimmed.first() else {
+        return false;
+    };
+    if first != b'{' && first != b'[' {
+        return false;
+    }
+    match serde_json::from_slice::<serde_json::Value>(trimmed) {
+        Ok(_) => true,
+        Err(error) => bytes.len() >= DETECTION_SNIFF_LEN && error.is_eof(),
+    }
+}
+
+/// Ported `magic.NdJSON`: more than one line, every complete line a valid JSON
+/// document, and at least one object/array line.
+fn is_ndjson(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let truncated = bytes.len() >= DETECTION_SNIFF_LEN;
+    let mut objects = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let line = line.trim_start();
+        if line.is_empty() {
+            continue;
+        }
+        let is_last = index + 1 == lines.len();
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(_) => {
+                if line.starts_with('{') || line.starts_with('[') {
+                    objects += 1;
+                }
+            }
+            Err(error) => {
+                // Only the final line may be cut by the detection window.
+                if is_last && truncated && error.is_eof() {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    objects > 0
+}
+
+/// Ported `magic.CSV`/`magic.TSV` field-count check (without multi-line quoted
+/// fields, which `mimetype` supports but which no `/api/files` fixture needs).
+fn is_csv(bytes: &[u8], separator: u8) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let truncated = bytes.len() >= DETECTION_SNIFF_LEN;
+    let mut records: Vec<usize> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        records.push(count_csv_fields(line.as_bytes(), separator));
+    }
+    if records.len() < 2 || records[0] < 2 {
+        return false;
+    }
+    let header = records[0];
+    for (index, &fields) in records.iter().enumerate().skip(1) {
+        if fields == header {
+            continue;
+        }
+        // `mimetype` tolerates a short final row only when the input was cut
+        // at the read limit.
+        if truncated && index + 1 == records.len() && fields < header {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Counts comma/tab separated fields on a single CSV line, honouring quotes.
+fn count_csv_fields(line: &[u8], separator: u8) -> usize {
+    let mut fields = 1;
+    let mut index = 0;
+    while index < line.len() {
+        if line[index] == b'"' {
+            index += 1;
+            while index < line.len() {
+                if line[index] == b'"' {
+                    index += 1;
+                    if index < line.len() && line[index] == b'"' {
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if line[index] == separator {
+            fields += 1;
+        }
+        index += 1;
+    }
+    fields
+}
+
+/// Ported `magic.Srt` (number, timestamp range, non-empty text line).
+fn is_srt(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first != "1" {
+        return false;
+    }
+    let Some(timestamps) = lines.next() else {
+        return false;
+    };
+    if timestamps.len() != 29 || timestamps.contains('.') {
+        return false;
+    }
+    let Some((start, end)) = timestamps.split_once(" --> ") else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (parse_srt_timestamp(start), parse_srt_timestamp(end)) else {
+        return false;
+    };
+    start <= end && lines.next().is_some_and(|line| !line.is_empty())
+}
+
+/// Parses an SRT timestamp (`HH:MM:SS,mmm`) into milliseconds.
+fn parse_srt_timestamp(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b',' {
+        return None;
+    }
+    let digits =
+        |range: std::ops::Range<usize>| -> Option<u64> { value.get(range)?.parse::<u64>().ok() };
+    let hours = digits(0..2)?;
+    let minutes = digits(3..5)?;
+    let seconds = digits(6..8)?;
+    let millis = digits(9..12)?;
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+}
+
+/// Ported `magic.Vtt` prefix checks.
+fn is_vtt(bytes: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"\xEF\xBB\xBFWEBVTT\n",
+        b"\xEF\xBB\xBFWEBVTT\r",
+        b"\xEF\xBB\xBFWEBVTT ",
+        b"\xEF\xBB\xBFWEBVTT\t",
+        b"WEBVTT\n",
+        b"WEBVTT\r",
+        b"WEBVTT ",
+        b"WEBVTT\t",
+    ];
+    PREFIXES.iter().any(|prefix| bytes.starts_with(prefix))
+        || bytes == b"WEBVTT"
+        || bytes == b"\xEF\xBB\xBFWEBVTT"
+}
+
+/// Ported `magic.VCard` (`ciPrefix`).
+fn is_vcard(bytes: &[u8]) -> bool {
+    ci_prefix_with_extra(bytes, b"BEGIN:VCARD\n") || ci_prefix_with_extra(bytes, b"BEGIN:VCARD\r\n")
+}
+
+/// Ported `magic.ICalendar` (`ciPrefix`).
+fn is_icalendar(bytes: &[u8]) -> bool {
+    ci_prefix_with_extra(bytes, b"BEGIN:VCALENDAR\n")
+        || ci_prefix_with_extra(bytes, b"BEGIN:VCALENDAR\r\n")
+}
+
+/// Ported `magic.Warc`.
+fn is_warc(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"WARC/1.0") || bytes.starts_with(b"WARC/1.1")
+}
+
+/// Ported `magic.Php` page form (`<?php` and the short-tag openings).
+fn is_php_page(bytes: &[u8]) -> bool {
+    ci_prefix_with_extra(bytes, b"<?PHP")
+        || bytes.starts_with(b"<?\n")
+        || bytes.starts_with(b"<?\r")
+        || bytes.starts_with(b"<? ")
+}
+
+/// Ported `mimetype` shebang detectors (PHP, JS, Lua, Perl, Python, Ruby, Tcl
+/// and shell), collapsed into one lookup because no two interpreters overlap.
+fn shebang_content_type(bytes: &[u8]) -> Option<&'static str> {
+    let line = bytes.split(|byte| *byte == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if !line.starts_with(b"#!") {
+        return None;
+    }
+    // `mimetype`'s CompactWS flag lets `env  -S  interpreter` use any run of
+    // whitespace; collapsing it makes the signature table flat.
+    let line = collapse_ascii_ws(trim_start_ws(&line[2..]));
+    let signatures: &[(&[u8], bool, &str)] = &[
+        (b"/usr/local/bin/php", false, "text/x-php"),
+        (b"/usr/bin/php", false, "text/x-php"),
+        (b"/usr/bin/env php", true, "text/x-php"),
+        (b"/usr/bin/env -S php", true, "text/x-php"),
+        (b"/bin/node", false, "text/javascript"),
+        (b"/usr/bin/node", false, "text/javascript"),
+        (b"/bin/nodejs", false, "text/javascript"),
+        (b"/usr/bin/nodejs", false, "text/javascript"),
+        (b"/usr/bin/env node", true, "text/javascript"),
+        (b"/usr/bin/env -S node", true, "text/javascript"),
+        (b"/usr/bin/env nodejs", true, "text/javascript"),
+        (b"/usr/bin/env -S nodejs", true, "text/javascript"),
+        (b"/usr/bin/lua", true, "text/x-lua"),
+        (b"/usr/local/bin/lua", true, "text/x-lua"),
+        (b"/usr/bin/env lua", true, "text/x-lua"),
+        (b"/usr/bin/env -S lua", true, "text/x-lua"),
+        (b"/usr/bin/perl", true, "text/x-perl"),
+        (b"/usr/bin/env perl", true, "text/x-perl"),
+        (b"/usr/bin/env -S perl", true, "text/x-perl"),
+        (b"/usr/bin/python", false, "text/x-python"),
+        (b"/usr/local/bin/python", false, "text/x-python"),
+        (b"/usr/bin/env python", true, "text/x-python"),
+        (b"/usr/bin/env -S python", true, "text/x-python"),
+        (b"/usr/bin/python2", false, "text/x-python"),
+        (b"/usr/local/bin/python2", false, "text/x-python"),
+        (b"/usr/bin/env python2", true, "text/x-python"),
+        (b"/usr/bin/env -S python2", true, "text/x-python"),
+        (b"/usr/bin/python3", false, "text/x-python"),
+        (b"/usr/local/bin/python3", false, "text/x-python"),
+        (b"/usr/bin/env python3", true, "text/x-python"),
+        (b"/usr/bin/env -S python3", true, "text/x-python"),
+        (b"/usr/bin/ruby", false, "text/x-ruby"),
+        (b"/usr/local/bin/ruby", false, "text/x-ruby"),
+        (b"/usr/bin/env ruby", true, "text/x-ruby"),
+        (b"/usr/bin/env -S ruby", true, "text/x-ruby"),
+        (b"/usr/bin/tcl", false, "text/x-tcl"),
+        (b"/usr/local/bin/tcl", false, "text/x-tcl"),
+        (b"/usr/bin/env tcl", true, "text/x-tcl"),
+        (b"/usr/bin/env -S tcl", true, "text/x-tcl"),
+        (b"/usr/bin/tclsh", false, "text/x-tcl"),
+        (b"/usr/local/bin/tclsh", false, "text/x-tcl"),
+        (b"/usr/bin/env tclsh", true, "text/x-tcl"),
+        (b"/usr/bin/env -S tclsh", true, "text/x-tcl"),
+        (b"/usr/bin/wish", false, "text/x-tcl"),
+        (b"/usr/local/bin/wish", false, "text/x-tcl"),
+        (b"/usr/bin/env wish", true, "text/x-tcl"),
+        (b"/usr/bin/env -S wish", true, "text/x-tcl"),
+        (b"/bin/sh", true, "text/x-shellscript"),
+        (b"/bin/bash", true, "text/x-shellscript"),
+        (b"/usr/local/bin/bash", true, "text/x-shellscript"),
+        (b"/usr/bin/env bash", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S bash", true, "text/x-shellscript"),
+        (b"/bin/csh", true, "text/x-shellscript"),
+        (b"/usr/local/bin/csh", true, "text/x-shellscript"),
+        (b"/usr/bin/env csh", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S csh", true, "text/x-shellscript"),
+        (b"/bin/dash", true, "text/x-shellscript"),
+        (b"/usr/local/bin/dash", true, "text/x-shellscript"),
+        (b"/usr/bin/env dash", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S dash", true, "text/x-shellscript"),
+        (b"/bin/ksh", true, "text/x-shellscript"),
+        (b"/usr/local/bin/ksh", true, "text/x-shellscript"),
+        (b"/usr/bin/env ksh", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S ksh", true, "text/x-shellscript"),
+        (b"/bin/tcsh", true, "text/x-shellscript"),
+        (b"/usr/local/bin/tcsh", true, "text/x-shellscript"),
+        (b"/usr/bin/env tcsh", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S tcsh", true, "text/x-shellscript"),
+        (b"/bin/zsh", true, "text/x-shellscript"),
+        (b"/usr/local/bin/zsh", true, "text/x-shellscript"),
+        (b"/usr/bin/env zsh", true, "text/x-shellscript"),
+        (b"/usr/bin/env -S zsh", true, "text/x-shellscript"),
+    ];
+    signatures.iter().find_map(|(signature, full_word, mime)| {
+        if !line.starts_with(signature) {
+            return None;
+        }
+        if *full_word && line.len() > signature.len() && line[signature.len()] != b' ' {
+            return None;
+        }
+        Some(*mime)
+    })
+}
+
 /// Appends a `charset` parameter when one was detected.
-fn with_charset(mime: &str, charset: Option<&'static str>) -> String {
+fn with_charset(mime: &str, charset: Option<String>) -> String {
     match charset {
         Some(charset) => format!("{mime}; charset={charset}"),
         None => mime.to_string(),
     }
+}
+
+/// Mirrors Go's `charset.FromHTML`: BOM first, then a `<meta>` charset, then
+/// the plain-text charset.
+fn html_charset(bytes: &[u8]) -> Option<String> {
+    let window = &bytes[..bytes.len().min(CHARSET_SNIFF_LEN)];
+    if let Some(charset) = bom_charset(window) {
+        return Some(charset.to_string());
+    }
+    if let Some(charset) = html_meta_charset(window) {
+        return Some(charset);
+    }
+    plain_charset(bytes).map(str::to_string)
+}
+
+/// Mirrors Go's `charset.FromXML`: the `encoding` attribute of the XML
+/// declaration, then the plain-text charset.
+fn xml_charset(bytes: &[u8]) -> Option<String> {
+    let window = &bytes[..bytes.len().min(CHARSET_SNIFF_LEN)];
+    if let Some(charset) = xml_declared_charset(window) {
+        return Some(charset);
+    }
+    plain_charset(bytes).map(str::to_string)
+}
+
+fn xml_declared_charset(window: &[u8]) -> Option<String> {
+    let mut search = 0;
+    while let Some(relative) = find_subslice(&window[search..], b"<?xml") {
+        let start = search + relative + b"<?xml".len();
+        for (name, value) in parse_tag_attributes(window, start) {
+            if name == b"encoding" && !value.is_empty() {
+                return Some(String::from_utf8_lossy(value).into_owned());
+            }
+        }
+        search = start;
+    }
+    None
+}
+
+fn html_meta_charset(window: &[u8]) -> Option<String> {
+    let lowered = window.to_ascii_lowercase();
+    let body = find_subslice(&lowered, b"<body").unwrap_or(lowered.len());
+    let mut search = 0;
+    while let Some(relative) = find_subslice(&lowered[search..body], b"<meta") {
+        let start = search + relative + b"<meta".len();
+        if start >= window.len() {
+            return None;
+        }
+        let next = window[start];
+        if !is_ascii_ws(next) && next != b'/' {
+            return None;
+        }
+        let mut pragma = false;
+        let mut charset: Option<String> = None;
+        let mut needs_pragma: Option<bool> = None;
+        for (name, value) in parse_tag_attributes(window, start) {
+            match name.to_ascii_lowercase().as_slice() {
+                b"http-equiv" if value.eq_ignore_ascii_case(b"content-type") => pragma = true,
+                b"content" => {
+                    if let Some(found) = charset_from_meta_content(value) {
+                        charset = Some(found);
+                        needs_pragma = Some(true);
+                    }
+                }
+                b"charset" => {
+                    charset = Some(String::from_utf8_lossy(value).into_owned());
+                    needs_pragma = Some(false);
+                }
+                _ => {}
+            }
+        }
+        match needs_pragma {
+            Some(false) => return charset,
+            Some(true) if pragma => return charset,
+            _ => {}
+        }
+        search = start;
+    }
+    None
+}
+
+/// Extracts the `charset=` token from a `<meta content="...">` value.
+fn charset_from_meta_content(value: &[u8]) -> Option<String> {
+    let mut search = 0;
+    while let Some(relative) = find_subslice(&value[search..], b"charset") {
+        let mut index = search + relative + b"charset".len();
+        while index < value.len() && is_ascii_ws(value[index]) {
+            index += 1;
+        }
+        if index >= value.len() || value[index] != b'=' {
+            search = index;
+            continue;
+        }
+        index += 1;
+        while index < value.len() && is_ascii_ws(value[index]) {
+            index += 1;
+        }
+        if index >= value.len() {
+            return None;
+        }
+        let quote = value[index];
+        if quote == b'"' || quote == b'\'' {
+            index += 1;
+            let start = index;
+            while index < value.len() && value[index] != quote {
+                index += 1;
+            }
+            return Some(String::from_utf8_lossy(&value[start..index]).into_owned());
+        }
+        let start = index;
+        while index < value.len()
+            && !matches!(value[index], b';' | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+        {
+            index += 1;
+        }
+        return Some(String::from_utf8_lossy(&value[start..index]).into_owned());
+    }
+    None
+}
+
+/// Parses the attributes of an SGML tag starting at `start` (after the tag
+/// name). Returns `(name, value)` pairs; a value-less attribute yields an empty
+/// value. Mirrors `mimetype/internal/markup.GetAnAttribute` closely enough for
+/// the SVG/HTML/XML charset checks.
+fn parse_tag_attributes(bytes: &[u8], start: usize) -> Vec<(&[u8], &[u8])> {
+    let mut attributes = Vec::new();
+    let mut position = start;
+    loop {
+        while position < bytes.len() && (is_ascii_ws(bytes[position]) || bytes[position] == b'/') {
+            position += 1;
+        }
+        if position >= bytes.len() || bytes[position] == b'>' {
+            break;
+        }
+        let name_start = position;
+        while position < bytes.len()
+            && !is_ascii_ws(bytes[position])
+            && !matches!(bytes[position], b'=' | b'>' | b'/')
+        {
+            position += 1;
+        }
+        let name = &bytes[name_start..position];
+        while position < bytes.len() && is_ascii_ws(bytes[position]) {
+            position += 1;
+        }
+        if position >= bytes.len() || bytes[position] != b'=' {
+            if !name.is_empty() {
+                attributes.push((name, &b""[..]));
+            }
+            if position < bytes.len() && !is_ascii_ws(bytes[position]) {
+                position += 1;
+            }
+            continue;
+        }
+        position += 1;
+        while position < bytes.len() && is_ascii_ws(bytes[position]) {
+            position += 1;
+        }
+        let value = if position < bytes.len() && matches!(bytes[position], b'"' | b'\'') {
+            let quote = bytes[position];
+            position += 1;
+            let value_start = position;
+            while position < bytes.len() && bytes[position] != quote {
+                position += 1;
+            }
+            let value = &bytes[value_start..position];
+            if position < bytes.len() {
+                position += 1;
+            }
+            value
+        } else {
+            let value_start = position;
+            while position < bytes.len() && !is_ascii_ws(bytes[position]) && bytes[position] != b'>'
+            {
+                position += 1;
+            }
+            &bytes[value_start..position]
+        };
+        if !name.is_empty() {
+            attributes.push((name, value));
+        }
+    }
+    attributes
+}
+
+fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+fn trim_start_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if is_ascii_ws(first) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn ascii_prefix_ci(bytes: &[u8], signature: &[u8]) -> bool {
+    bytes.len() >= signature.len() && bytes[..signature.len()].eq_ignore_ascii_case(signature)
+}
+
+/// `mimetype`'s `ciPrefix` requires at least one byte after the signature.
+fn ci_prefix_with_extra(bytes: &[u8], signature: &[u8]) -> bool {
+    bytes.len() > signature.len() && bytes[..signature.len()].eq_ignore_ascii_case(signature)
+}
+
+fn collapse_ascii_ws(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_whitespace = false;
+    for &byte in bytes {
+        if is_ascii_ws(byte) {
+            if !in_whitespace {
+                out.push(b' ');
+                in_whitespace = true;
+            }
+        } else {
+            out.push(byte);
+            in_whitespace = false;
+        }
+    }
+    out
 }
 
 /// Mirrors Go's `charset.FromPlain`: BOM first, then valid UTF-8, then the
@@ -583,6 +1615,191 @@ mod tests {
         0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
+    /// A minimal 1x1 JPEG (159 bytes).
+    const JPEG_1X1: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06,
+        0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b,
+        0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20,
+        0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29, 0x2c, 0x30, 0x31,
+        0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32, 0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff,
+        0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00,
+        0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x0b, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08,
+        0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x1f, 0xff, 0xd9,
+    ];
+
+    /// Builds one ZIP local-file-header entry the way `mimetype`'s
+    /// `zipIterator` reads it (name length at offset 26, name at offset 30).
+    fn zip_entry(name: &str, compression: u8) -> Vec<u8> {
+        let name = name.as_bytes();
+        let mut entry = Vec::with_capacity(30 + name.len());
+        entry.extend_from_slice(b"PK\x03\x04");
+        let mut header = [0u8; 22];
+        header[4] = compression; // compression method at the absolute offset 8
+        header[10] = 1; // non-zero CRC so the Zipflinger quirk does not apply
+        entry.extend_from_slice(&header);
+        entry.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        entry.extend_from_slice(&0u16.to_le_bytes());
+        entry.extend_from_slice(name);
+        entry
+    }
+
+    fn zip_archive(entries: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for entry in entries {
+            bytes.extend_from_slice(&zip_entry(entry, 8));
+        }
+        bytes
+    }
+
+    /// An OpenDocument/EPUB ZIP: the uncompressed `mimetype` entry is the
+    /// first one, so the MIME string starts at detection offset 30.
+    fn open_document_zip(mime: &str) -> Vec<u8> {
+        let mut bytes = zip_entry("mimetype", 0);
+        bytes.extend_from_slice(mime.as_bytes());
+        bytes
+    }
+
+    /// A minimal Matroska/WebM header (> 256 bytes so `infer` also matches).
+    fn matroska(doc_type: &str) -> Vec<u8> {
+        let mut bytes = vec![
+            0x1A,
+            0x45,
+            0xDF,
+            0xA3,
+            0x42,
+            0x82,
+            0x80 | doc_type.len() as u8,
+        ];
+        bytes.extend_from_slice(doc_type.as_bytes());
+        bytes.resize(300, 0);
+        bytes
+    }
+
+    fn gif() -> Vec<u8> {
+        let mut bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn webp() -> Vec<u8> {
+        let mut bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn wav() -> Vec<u8> {
+        let mut bytes = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn aiff() -> Vec<u8> {
+        let mut bytes = b"FORM\x00\x00\x00\x00AIFF".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn flac() -> Vec<u8> {
+        let mut bytes = b"fLaC\x00\x00\x00\x22".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn ape() -> Vec<u8> {
+        let mut bytes = b"MAC \x96\x0F\x00\x00\x34\x00\x00\x00\x18\x00\x00\x00\x90\xE3".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn m4a() -> Vec<u8> {
+        let mut bytes = b"\x00\x00\x00\x20ftypM4A ".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn mp4() -> Vec<u8> {
+        let mut bytes = b"\x00\x00\x00\x18ftypmp42".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn avi() -> Vec<u8> {
+        let mut bytes = b"RIFF\x24\x00\x00\x00AVI LIST".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn ogg(codec: &[u8]) -> Vec<u8> {
+        let mut bytes = b"OggS\x00".to_vec();
+        bytes.resize(28, 0);
+        bytes.extend_from_slice(codec);
+        // `mimetype` only inspects the codec header when at least 37 bytes
+        // are available.
+        bytes.resize(bytes.len().max(40), 0);
+        bytes
+    }
+
+    fn apng() -> Vec<u8> {
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 8]);
+        bytes.extend_from_slice(b"acTL");
+        bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(b"IDAT");
+        bytes.extend_from_slice(&[0; 8]);
+        bytes
+    }
+
+    fn eot() -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[8..11].copy_from_slice(&[0x02, 0x00, 0x01]);
+        bytes[34..36].copy_from_slice(b"LP");
+        bytes
+    }
+
+    fn woff(flavor: &[u8]) -> Vec<u8> {
+        let mut bytes = b"wOFF".to_vec();
+        bytes.extend_from_slice(flavor);
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn woff2() -> Vec<u8> {
+        let mut bytes = b"wOF2".to_vec();
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn ttf() -> Vec<u8> {
+        let mut bytes = vec![0u8; 200];
+        bytes[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        bytes[12..16].copy_from_slice(b"cmap");
+        bytes
+    }
+
+    fn otf() -> Vec<u8> {
+        let mut bytes = b"OTTO".to_vec();
+        bytes.extend_from_slice(&[0u8; 60]);
+        bytes[12..16].copy_from_slice(b"CFF ");
+        bytes
+    }
+
+    fn ttc() -> Vec<u8> {
+        let mut bytes = b"ttcf\x00\x01\x00\x00".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
+    fn mp3() -> Vec<u8> {
+        let mut bytes = b"ID3\x03\x00\x00\x00\x00\x00\x10".to_vec();
+        bytes.resize(64, 0);
+        bytes
+    }
+
     #[test]
     fn detects_common_types_from_magic_bytes() {
         assert_eq!(detect_content_type(PNG_1X1), "image/png");
@@ -658,53 +1875,313 @@ mod tests {
         );
     }
 
+    fn padded(prefix: &[u8], length: usize) -> Vec<u8> {
+        let mut bytes = prefix.to_vec();
+        bytes.resize(length, 0);
+        bytes
+    }
+
+    /// Fixture matrix captured from the Go oracle (`mimetype` v1.4.16, the
+    /// library PocketBase v0.42.3 stores `Content-Type` from) for the formats
+    /// the ticket calls out plus the aliases where `infer` disagrees with
+    /// `mimetype`.
     #[test]
-    fn prefers_extension_for_office_documents() {
-        // A zip container with a docx extension must not be labelled "zip".
-        // Give the fake archive a real (non-empty) first entry name so Go's
-        // Zipflinger/APK special case does not kick in.
-        let mut zip = vec![0x50, 0x4b, 0x03, 0x04];
-        zip.extend_from_slice(&[0u8; 22]);
-        zip.extend_from_slice(&1u16.to_le_bytes()); // file name length
-        zip.extend_from_slice(&0u16.to_le_bytes()); // extra field length
-        zip.push(b'x');
-        let detected = detect_content_type_with_name(&zip, "report_ab12cd34ef.docx");
+    fn detects_pocketbase_fixture_matrix() {
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("png", PNG_1X1.to_vec(), "image/png"),
+            ("jpeg", JPEG_1X1.to_vec(), "image/jpeg"),
+            ("gif", gif(), "image/gif"),
+            ("webp", webp(), "image/webp"),
+            (
+                "pdf",
+                b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n".to_vec(),
+                "application/pdf",
+            ),
+            ("zip", zip_archive(&["hello.txt"]), "application/zip"),
+            (
+                "text",
+                b"hello world\n".to_vec(),
+                "text/plain; charset=utf-8",
+            ),
+            ("json", br#"{"a":1}"#.to_vec(), "application/json"),
+            (
+                "unknown binary",
+                vec![0x00, 0x01, 0x02, 0xFF],
+                "application/octet-stream",
+            ),
+        ];
+        for (label, bytes, expected) in cases {
+            assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
+        }
+    }
+
+    /// ZIP-backed document types are recognized from the archive entries, not
+    /// from the upload filename (PocketBase never looks at the name).
+    #[test]
+    fn detects_zip_documents_from_content_only() {
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        let xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        let pptx = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            (
+                "docx",
+                zip_archive(&["[Content_Types].xml", "_rels/.rels", "word/document.xml"]),
+                docx,
+            ),
+            (
+                "docx after docProps",
+                zip_archive(&["docProps/app.xml", "word/document.xml"]),
+                docx,
+            ),
+            (
+                "xlsx",
+                zip_archive(&["[Content_Types].xml", "xl/workbook.xml"]),
+                xlsx,
+            ),
+            (
+                "pptx",
+                zip_archive(&["[Content_Types].xml", "ppt/presentation.xml"]),
+                pptx,
+            ),
+            (
+                "odt",
+                open_document_zip("application/vnd.oasis.opendocument.text"),
+                "application/vnd.oasis.opendocument.text",
+            ),
+            (
+                "ott",
+                open_document_zip("application/vnd.oasis.opendocument.text-template"),
+                "application/vnd.oasis.opendocument.text-template",
+            ),
+            (
+                "ods",
+                open_document_zip("application/vnd.oasis.opendocument.spreadsheet"),
+                "application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            (
+                "odp",
+                open_document_zip("application/vnd.oasis.opendocument.presentation"),
+                "application/vnd.oasis.opendocument.presentation",
+            ),
+            (
+                "epub",
+                open_document_zip("application/epub+zip"),
+                "application/epub+zip",
+            ),
+            (
+                "jar",
+                zip_archive(&["META-INF/", "META-INF/MANIFEST.MF"]),
+                "application/java-archive",
+            ),
+            (
+                "apk",
+                zip_archive(&["AndroidManifest.xml", "classes.dex"]),
+                "application/vnd.android.package-archive",
+            ),
+            (
+                "kmz",
+                zip_archive(&["doc.kml"]),
+                "application/vnd.google-earth.kmz",
+            ),
+        ];
+        for (label, bytes, expected) in cases {
+            assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
+        }
+
+        // A real docx upload keeps its content type even under a `.zip` name,
+        // and an ordinary ZIP named `.docx` stays a ZIP: the extension is not
+        // part of PocketBase's stored MIME decision.
+        let docx = zip_archive(&["[Content_Types].xml", "word/document.xml"]);
         assert_eq!(
-            detected,
+            detect_content_type_with_name(&docx, "report_ab12cd34ef.zip"),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         );
-
-        // ... but a mislabeled HTML upload is still detected as text.
+        let zip = zip_archive(&["hello.txt"]);
         assert_eq!(
-            detect_content_type_with_name(b"<html>hi</html>", "fake_ab12cd34ef.png"),
-            "text/html; charset=utf-8"
+            detect_content_type_with_name(&zip, "report_ab12cd34ef.docx"),
+            "application/zip"
         );
 
-        // ... and a textual extension is honored when no magic bytes exist.
-        assert_eq!(
-            detect_content_type_with_name(b"body { color: red }", "app_ab12cd34ef.css"),
-            "text/css"
-        );
-        assert_eq!(
-            detect_content_type_with_name(PNG_1X1, "logo_ab12cd34ef.png"),
-            "image/png"
-        );
-
-        // Binary data with no known magic signature is never trusted just
-        // because of its extension (Go's mimetype behaves the same way).
-        assert_eq!(
-            detect_content_type_with_name(&[0x00, 0xff, 0x01, 0x02], "fake_ab12cd34ef.png"),
-            "application/octet-stream"
-        );
-
-        // Go's Zipflinger special case: an "empty" local header is an APK,
-        // even when the filename says .zip.
-        let mut zipflinger = vec![0x50, 0x4b, 0x03, 0x04];
-        zipflinger.extend_from_slice(&[0u8; 40]);
+        // Go's Zipflinger special case: an "empty" local header is an APK, even
+        // when the filename says `.zip`.
+        let zipflinger = padded(b"PK\x03\x04", 44);
         assert_eq!(
             detect_content_type_with_name(&zipflinger, "fake_ab12cd34ef.zip"),
             "application/vnd.android.package-archive"
         );
+    }
+
+    /// The ported `mimetype` text subtree (types and charset parameters).
+    #[test]
+    fn detects_pocketbase_text_types_and_charsets() {
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            (
+                "svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#.to_vec(),
+                "image/svg+xml",
+            ),
+            (
+                "svg with xml declaration",
+                br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#.to_vec(),
+                "image/svg+xml",
+            ),
+            (
+                "svg without namespace",
+                br#"<svg width="1"></svg>"#.to_vec(),
+                "text/plain; charset=utf-8",
+            ),
+            (
+                "html doctype",
+                b"<!DOCTYPE html><p>x</p>".to_vec(),
+                "text/html; charset=utf-8",
+            ),
+            (
+                "html div",
+                b"<div class=\"x\">hi</div>".to_vec(),
+                "text/html; charset=utf-8",
+            ),
+            (
+                "html meta charset",
+                b"<!DOCTYPE html><html><head><meta charset=\"iso-8859-1\"></head><body>x</body></html>"
+                    .to_vec(),
+                "text/html; charset=iso-8859-1",
+            ),
+            (
+                "xml declaration charset",
+                br#"<?xml version="1.0" encoding="ISO-8859-1"?><root/>"#.to_vec(),
+                "text/xml; charset=ISO-8859-1",
+            ),
+            (
+                "xml without encoding",
+                br#"<?xml version="1.0"?><root/>"#.to_vec(),
+                "text/xml; charset=utf-8",
+            ),
+            (
+                "xhtml",
+                br#"<?xml version="1.0"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"></html>"#
+                    .to_vec(),
+                "application/xhtml+xml",
+            ),
+            ("csv", b"a,b,c\n1,2,3\n4,5,6\n".to_vec(), "text/csv"),
+            ("tsv", b"a\tb\n1\t2\n".to_vec(), "text/tab-separated-values"),
+            ("rtf", b"{\\rtf1\\ansi hello}".to_vec(), "text/rtf"),
+            ("vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n".to_vec(), "text/vtt"),
+            (
+                "vcard",
+                b"BEGIN:VCARD\nVERSION:3.0\nEND:VCARD\n".to_vec(),
+                "text/vcard",
+            ),
+            (
+                "icalendar",
+                b"BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR\n".to_vec(),
+                "text/calendar",
+            ),
+            (
+                "srt",
+                b"1\n00:02:16,612 --> 00:02:19,376\nhello\n".to_vec(),
+                "application/x-subrip",
+            ),
+            (
+                "ndjson",
+                b"{\"a\":1}\n{\"b\":2}\n".to_vec(),
+                "application/x-ndjson",
+            ),
+            (
+                "shell script",
+                b"#!/usr/bin/env bash\necho hi\n".to_vec(),
+                "text/x-shellscript",
+            ),
+            (
+                "python3 script",
+                b"#!/usr/bin/env python3\nprint(1)\n".to_vec(),
+                "text/x-python",
+            ),
+            (
+                "node script",
+                b"#!/usr/bin/env node\nconsole.log(1)\n".to_vec(),
+                "text/javascript",
+            ),
+            (
+                "php page",
+                b"<?php echo 'hi'; ?>".to_vec(),
+                "text/x-php",
+            ),
+            (
+                "css is plain text (PocketBase recovers text/css only when serving)",
+                b"body { color: red }".to_vec(),
+                "text/plain; charset=utf-8",
+            ),
+        ];
+        for (label, bytes, expected) in cases {
+            assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
+        }
+    }
+
+    /// Media/archive aliases where `infer` and `mimetype` spell the same
+    /// format differently, plus the signature checks Ferrobase ports itself.
+    #[test]
+    fn detects_pocketbase_media_and_archive_types() {
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("ico", padded(&[0x00, 0x00, 0x01, 0x00], 64), "image/x-icon"),
+            ("wav", wav(), "audio/wav"),
+            ("aiff", aiff(), "audio/aiff"),
+            ("flac", flac(), "audio/flac"),
+            ("ape", ape(), "audio/ape"),
+            ("m4a", m4a(), "audio/x-m4a"),
+            ("mp3", mp3(), "audio/mpeg"),
+            ("mp4", mp4(), "video/mp4"),
+            ("mkv", matroska("matroska"), "video/matroska"),
+            ("webm", matroska("webm"), "video/webm"),
+            ("avi", avi(), "video/x-msvideo"),
+            ("ogg opus", ogg(b"OpusHead"), "audio/ogg"),
+            ("ogg theora", ogg(b"\x80theora"), "video/ogg"),
+            ("ogg container", ogg(b""), "application/ogg"),
+            ("apng", apng(), "image/apng"),
+            ("eot", eot(), "application/vnd.ms-fontobject"),
+            ("woff", woff(&[0x00, 0x01, 0x00, 0x00]), "font/woff"),
+            ("woff2", woff2(), "font/woff2"),
+            ("ttf", ttf(), "font/ttf"),
+            ("otf", otf(), "font/otf"),
+            ("ttc", ttc(), "font/collection"),
+            ("bmp", padded(b"BM", 64), "image/bmp"),
+            ("tiff", padded(&[0x49, 0x49, 0x2A, 0x00], 64), "image/tiff"),
+            (
+                "sqlite",
+                padded(b"SQLite format 3\x00", 64),
+                "application/vnd.sqlite3",
+            ),
+            (
+                "wasm",
+                padded(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00], 64),
+                "application/wasm",
+            ),
+            ("psd", padded(b"8BPS", 64), "image/vnd.adobe.photoshop"),
+            (
+                "7z",
+                padded(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], 64),
+                "application/x-7z-compressed",
+            ),
+            (
+                "rar",
+                padded(b"Rar!\x1a\x07\x00", 64),
+                "application/vnd.rar",
+            ),
+            ("gzip", padded(&[0x1F, 0x8B, 0x08], 64), "application/gzip"),
+            ("bzip2", padded(b"BZh9", 64), "application/x-bzip2"),
+            (
+                "xz",
+                padded(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00], 64),
+                "application/x-xz",
+            ),
+            (
+                "zstd",
+                padded(&[0x28, 0xB5, 0x2F, 0xFD], 64),
+                "application/zstd",
+            ),
+        ];
+        for (label, bytes, expected) in cases {
+            assert_eq!(detect_content_type(&bytes), expected, "fixture {label}");
+        }
     }
 
     #[test]

@@ -42,16 +42,17 @@ pub const MAX_STORED_ORIGINAL_NAME_BYTES: usize = 255;
 
 /// The bytes and original filename of a new upload.
 ///
-/// The declared `content_type` is only used as a hint when content detection
-/// cannot classify the payload; PocketBase itself ignores the client-declared
-/// multipart content type and always uses detection.
+/// PocketBase decides the stored content type from the bytes alone
+/// (`mimetype.Detect`) and ignores the client-declared multipart type, so
+/// `content_type` is retained only for API compatibility with existing callers
+/// and does not affect the `.attrs` sidecar or the S3 object metadata.
 #[derive(Debug, Clone)]
 pub struct Upload {
     /// Raw uploaded bytes.
     pub bytes: Vec<u8>,
     /// Filename as sent by the client (unsanitized).
     pub original_name: String,
-    /// Optional client-declared content type.
+    /// Optional client-declared content type (ignored, like PocketBase).
     pub content_type: Option<String>,
 }
 
@@ -66,6 +67,10 @@ impl Upload {
     }
 
     /// Sets the client-declared content type hint.
+    ///
+    /// This is a no-op for detection: PocketBase stores the bytes-detected
+    /// type, so the hint is only carried through the public API for source
+    /// compatibility.
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
         self
@@ -768,17 +773,17 @@ impl Storage {
 
 /// Chooses the content type stored for an upload.
 ///
-/// Detection always wins; the client-declared type is only used when the bytes
-/// are unrecognizable (so a legacy client that uploads e.g. a proprietary
-/// format can still declare its type).
-///
-/// PocketBase stores the `mimetype` library's detection result verbatim, which
-/// means:
+/// PocketBase stores `mimetype.Detect(bytes).String()` verbatim: the upload
+/// filename and the client-declared `Content-Type` never influence the stored
+/// value. This function keeps that content-only contract:
 ///
 /// - a zero-byte upload is stored as plain `text/plain` (the library's
 ///   fallback for empty input, regardless of the client-declared type);
-/// - textual detection results carry an explicit `charset=utf-8` parameter
-///   (`text/plain; charset=utf-8`, `text/html; charset=utf-8`, ...).
+/// - textual detection results already carry the charset parameter the library
+///   decided (`text/plain; charset=iso-8859-1`, `text/html; charset=utf-8`,
+///   ...), so no charset is appended here;
+/// - unrecognizable binary data is `application/octet-stream`, even when the
+///   client declared something else.
 ///
 /// Keeping those exact values in the `.attrs` sidecar makes Ferrobase-written
 /// data directories byte-compatible with PocketBase-written ones (and keeps
@@ -787,19 +792,7 @@ pub fn effective_content_type(upload: &Upload) -> String {
     if upload.bytes.is_empty() {
         return mime::TEXT_PLAIN.to_string();
     }
-    let detected = mime::detect_content_type_with_name(&upload.bytes, &upload.original_name);
-    let content_type = if detected != mime::OCTET_STREAM {
-        detected
-    } else {
-        match upload.content_type.as_deref() {
-            Some(declared) if !declared.trim().is_empty() => mime::normalize_mime(declared),
-            _ => detected,
-        }
-    };
-    if content_type.starts_with("text/") && !content_type.contains("charset=") {
-        return format!("{content_type}; charset=utf-8");
-    }
-    content_type
+    mime::detect_content_type(&upload.bytes)
 }
 
 /// Truncates the original filename to [`MAX_STORED_ORIGINAL_NAME_BYTES`]

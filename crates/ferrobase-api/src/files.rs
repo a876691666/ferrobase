@@ -2237,6 +2237,108 @@ mod tests {
         );
     }
 
+    /// MIME fixtures through the real storage + serve path.
+    ///
+    /// PocketBase stores `mimetype.Detect(bytes).String()` in `.attrs` and
+    /// serves that string verbatim (plus the manual-extension override); the
+    /// disposition follows `inlineServeContentTypes`. These assertions pin the
+    /// stored content type, the served `Content-Type` and the
+    /// `Content-Disposition` for the reference formats.
+    #[tokio::test]
+    async fn served_headers_use_pocketbase_mime_detection() {
+        const DOCX: &str =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+        fn zip_entry(name: &str) -> Vec<u8> {
+            let name = name.as_bytes();
+            let mut entry = Vec::new();
+            entry.extend_from_slice(b"PK\x03\x04");
+            let mut header = [0u8; 22];
+            header[4] = 8; // compression method at the absolute offset 8
+            header[10] = 1; // non-zero CRC (not a Zipflinger entry)
+            entry.extend_from_slice(&header);
+            entry.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+            entry.extend_from_slice(&0u16.to_le_bytes());
+            entry.extend_from_slice(name);
+            entry
+        }
+
+        let server = test_server("mime").await;
+        let collection = create_collection(&server.app, "mime_fixture", false, false, &[]).await;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PNG_BASE64)
+            .unwrap();
+
+        let mut docx = zip_entry("[Content_Types].xml");
+        docx.extend_from_slice(&zip_entry("word/document.xml"));
+
+        let cases: Vec<(&str, Vec<u8>, &str, &str)> = vec![
+            ("image.png", png, "image/png", "inline"),
+            (
+                "doc.pdf",
+                b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".to_vec(),
+                "application/pdf",
+                "inline",
+            ),
+            (
+                "archive.zip",
+                zip_entry("hello.txt"),
+                "application/zip",
+                "attachment",
+            ),
+            ("report.docx", docx, DOCX, "attachment"),
+            (
+                "notes.txt",
+                b"hello world\n".to_vec(),
+                "text/plain; charset=utf-8",
+                "attachment",
+            ),
+            (
+                "data.json",
+                br#"{"a":1}"#.to_vec(),
+                "application/json",
+                "attachment",
+            ),
+            (
+                "blob.bin",
+                vec![0x00, 0x01, 0x02, 0xFF],
+                "application/octet-stream",
+                "attachment",
+            ),
+        ];
+
+        let storage = Storage::local(&server.data_dir).expect("storage");
+        for (index, (name, bytes, expected_type, disposition)) in cases.into_iter().enumerate() {
+            let record_id = format!("rec_mime_{index:07}");
+            let filename = save_file(&server, &collection, &record_id, name, &bytes);
+            seed_record(&server.app, &collection, &record_id, &filename, None).await;
+
+            // The `.attrs` sidecar is what PocketBase-written directories keep.
+            let attributes = storage
+                .attributes(&collection.id, &record_id, &filename)
+                .expect("stored attributes");
+            assert_eq!(attributes.content_type, expected_type, "attrs for {name}");
+
+            let response = send_get(
+                &server,
+                &format!("/api/files/{}/{record_id}/{filename}", collection.name),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                header(&response, header::CONTENT_TYPE),
+                Some(expected_type),
+                "content-type for {name}"
+            );
+            assert_eq!(
+                header(&response, header::CONTENT_DISPOSITION),
+                Some(format!("{disposition}; filename=\"{filename}\"").as_str()),
+                "content-disposition for {name}"
+            );
+            assert_eq!(read_body(response).await, bytes, "body for {name}");
+        }
+    }
+
     #[tokio::test]
     async fn if_modified_since_and_if_none_match_conditionals() {
         let server = test_server("conditional").await;
