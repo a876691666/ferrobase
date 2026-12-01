@@ -1942,40 +1942,80 @@ impl App {
     /// This is the generic counterpart of the record pipeline's model slots:
     /// it builds a [`ModelValue::Other`] and runs PocketBase's
     /// `OnModelCreate` → `OnModelValidate` → `OnModelCreateExecute` order.
-    /// The caller owns the SQL write and must call
-    /// [`Self::trigger_other_model_create_success`] after it commits (or
-    /// [`Self::trigger_other_model_create_error`] with the failure message).
-    ///
-    /// Internal tables that are written outside the record pipeline (currently
-    /// request activity logs) use this so `on_model_*` plugins observe them
-    /// with `table_name` set to `_logs`. A hook error aborts the write.
+    /// Prefer [`Self::write_other_model`], which wraps the SQL write and also
+    /// fires the after-success/after-error slots. Call this directly only when
+    /// the caller needs a custom write boundary; it must then call
+    /// [`Self::trigger_other_model_create_success`] or
+    /// [`Self::trigger_other_model_create_error`].
     pub async fn trigger_other_model_create(
         &self,
         table: impl Into<String>,
         value: serde_json::Value,
     ) -> Result<()> {
-        if self.hooks.on_model_create.is_empty()
-            && self.hooks.on_model_validate.is_empty()
-            && self.hooks.on_model_create_execute.is_empty()
-        {
-            return Ok(());
-        }
         let table = table.into();
-        for hook in [
-            &self.hooks.on_model_create,
-            &self.hooks.on_model_validate,
-            &self.hooks.on_model_create_execute,
-        ] {
-            let mut event = ModelEvent::new(
-                ModelValue::Other {
-                    table: table.clone(),
-                    value: value.clone(),
-                },
-                ModelAction::Create,
-            );
-            hook.trigger_tagged(&table, &mut event).await?;
+        self.trigger_other_model_before(&table, &value, ModelAction::Create)
+            .await
+    }
+
+    /// Fires the model before-update hooks for an arbitrary table row.
+    pub async fn trigger_other_model_update(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        let table = table.into();
+        self.trigger_other_model_before(&table, &value, ModelAction::Update)
+            .await
+    }
+
+    /// Fires the model before-delete hooks for an arbitrary table row.
+    pub async fn trigger_other_model_delete(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        let table = table.into();
+        self.trigger_other_model_before(&table, &value, ModelAction::Delete)
+            .await
+    }
+
+    /// Writes one row of an arbitrary table through the generic model pipeline.
+    ///
+    /// `write` owns the SQL statement and must not itself call the model
+    /// triggers. The helper fires the action's before/validate/execute hooks,
+    /// awaits the write, then fires the matching after-success or after-error
+    /// slot. A before-hook error aborts without running `write`.
+    ///
+    /// This is the extension point for compiled plugins and internal tables
+    /// that live outside the record pipeline; it mirrors PocketBase's
+    /// `OnModel*` family for a `core.Model` row without introducing a
+    /// reflection-based model trait.
+    pub async fn write_other_model<F, Fut>(
+        &self,
+        table: impl Into<String>,
+        value: serde_json::Value,
+        action: ModelAction,
+        write: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let table = table.into();
+        self.trigger_other_model_before(&table, &value, action)
+            .await?;
+        let result = write().await;
+        match &result {
+            Ok(()) => {
+                self.trigger_other_model_success(&table, &value, action)
+                    .await;
+            }
+            Err(error) => {
+                self.trigger_other_model_error(&table, &value, action, error.to_string())
+                    .await;
+            }
         }
-        Ok(())
+        result
     }
 
     /// Fires the model after-create-success hook for an arbitrary table row.
@@ -1986,25 +2026,9 @@ impl App {
         table: impl Into<String>,
         value: serde_json::Value,
     ) {
-        if self.hooks.on_model_after_create_success.is_empty() {
-            return;
-        }
         let table = table.into();
-        let mut event = ModelEvent::new(
-            ModelValue::Other {
-                table: table.clone(),
-                value,
-            },
-            ModelAction::Create,
-        );
-        if let Err(error) = self
-            .hooks
-            .on_model_after_create_success
-            .trigger_tagged(&table, &mut event)
-            .await
-        {
-            tracing::warn!(%error, table, "other model success hook failed");
-        }
+        self.trigger_other_model_success(&table, &value, ModelAction::Create)
+            .await;
     }
 
     /// Fires the model after-create-error hook for an arbitrary table row.
@@ -2014,24 +2038,113 @@ impl App {
         value: serde_json::Value,
         message: impl Into<String>,
     ) {
-        if self.hooks.on_model_after_create_error.is_empty() {
+        let table = table.into();
+        let message = message.into();
+        self.trigger_other_model_error(&table, &value, ModelAction::Create, message)
+            .await;
+    }
+
+    fn other_model_before_hooks(&self, action: ModelAction) -> [&AsyncHook<ModelEvent>; 3] {
+        match action {
+            ModelAction::Create => [
+                &self.hooks.on_model_create,
+                &self.hooks.on_model_validate,
+                &self.hooks.on_model_create_execute,
+            ],
+            ModelAction::Update => [
+                &self.hooks.on_model_update,
+                &self.hooks.on_model_validate,
+                &self.hooks.on_model_update_execute,
+            ],
+            ModelAction::Delete => [
+                &self.hooks.on_model_delete,
+                &self.hooks.on_model_validate,
+                &self.hooks.on_model_delete_execute,
+            ],
+        }
+    }
+
+    fn other_model_success_hook(&self, action: ModelAction) -> &AsyncHook<ModelEvent> {
+        match action {
+            ModelAction::Create => &self.hooks.on_model_after_create_success,
+            ModelAction::Update => &self.hooks.on_model_after_update_success,
+            ModelAction::Delete => &self.hooks.on_model_after_delete_success,
+        }
+    }
+
+    fn other_model_error_hook(&self, action: ModelAction) -> &AsyncHook<ModelErrorEvent> {
+        match action {
+            ModelAction::Create => &self.hooks.on_model_after_create_error,
+            ModelAction::Update => &self.hooks.on_model_after_update_error,
+            ModelAction::Delete => &self.hooks.on_model_after_delete_error,
+        }
+    }
+
+    async fn trigger_other_model_before(
+        &self,
+        table: &str,
+        value: &serde_json::Value,
+        action: ModelAction,
+    ) -> Result<()> {
+        let hooks = self.other_model_before_hooks(action);
+        if hooks.iter().all(|hook| hook.is_empty()) {
+            return Ok(());
+        }
+        for hook in hooks {
+            let mut event = ModelEvent::new(
+                ModelValue::Other {
+                    table: table.to_owned(),
+                    value: value.clone(),
+                },
+                action,
+            );
+            hook.trigger_tagged(table, &mut event).await?;
+        }
+        Ok(())
+    }
+
+    async fn trigger_other_model_success(
+        &self,
+        table: &str,
+        value: &serde_json::Value,
+        action: ModelAction,
+    ) {
+        let hook = self.other_model_success_hook(action);
+        if hook.is_empty() {
             return;
         }
-        let table = table.into();
+        let mut event = ModelEvent::new(
+            ModelValue::Other {
+                table: table.to_owned(),
+                value: value.clone(),
+            },
+            action,
+        );
+        if let Err(error) = hook.trigger_tagged(table, &mut event).await {
+            tracing::warn!(%error, table, "other model success hook failed");
+        }
+    }
+
+    async fn trigger_other_model_error(
+        &self,
+        table: &str,
+        value: &serde_json::Value,
+        action: ModelAction,
+        message: String,
+    ) {
+        let hook = self.other_model_error_hook(action);
+        if hook.is_empty() {
+            return;
+        }
         let mut event = ModelErrorEvent::new(
             ModelValue::Other {
-                table: table.clone(),
-                value,
+                table: table.to_owned(),
+                value: value.clone(),
             },
-            ModelAction::Create,
-            message.into(),
+            action,
+            message,
         );
-        if let Err(error) = self
-            .hooks
-            .on_model_after_create_error
-            .trigger_tagged(&table, &mut event)
-            .await
-        {
+        if let Err(error) = hook.trigger_tagged(table, &mut event).await {
             tracing::warn!(%error, table, "other model error hook failed");
         }
     }
