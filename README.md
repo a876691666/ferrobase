@@ -185,10 +185,10 @@ reverse direction with `npm run compat:go-boot`.
 crates/
   ferrobase-core        App lifecycle, config, typed hooks, plugin trait
   ferrobase-db          SQLite pool, pragmas, bootstrap schema
-  ferrobase-dbx         dbx-style expressions, params and query layer (in progress)
+  ferrobase-dbx         dbx-style expressions, queries, Model/derive, DDL and cancellation
   ferrobase-filter      PocketBase filter DSL (parser lands in M2)
   ferrobase-api         axum router, middlewares, ApiError envelope
-  ferrobase-plugin-api  Stable compile-time plugin/hook boundary
+  ferrobase-plugin-api  Stable compile-time plugin boundary (hook ABI v2 + public dbx subset)
   ferrobase-cli         `ferrobase` binary
 docs/
   architecture.md       Design and request pipeline
@@ -214,12 +214,12 @@ tools/ + website/
 | Phase | Scope | Status |
 |---|---|---|
 | M0 | Bootstrap, config, `_params/_collections/_migrations`, health/CORS/security headers, typed hooks, oracle harness | ✅ |
-| M1 | Collection models + physical table sync, settings, superuser CLI, embedded admin UI, dual SQLite pools | ⏳ |
-| M2 | Records CRUD, filter/sort/expand/fields, rules, view collections, batch, files | ⏳ |
-| M3 | Password/OTP/OAuth2/MFA auth, JWT, refresh, impersonation, rate limits | ⏳ |
-| M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ⏳ |
-| M5 | S3, thumbnails, long-tail parity, performance | ⏳ |
-| M6 | Full differential/UI/benchmark hardening | ⏳ |
+| M1 | Collection models + physical table sync, settings, superuser CLI, embedded admin UI, dual SQLite pools | ✅ |
+| M2 | Records CRUD, filter/sort/expand/fields, rules, view collections, batch, files | ✅ |
+| M3 | Password/OTP/OAuth2/MFA auth, JWT, refresh, impersonation, rate limits | ✅ |
+| M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
+| M5 | S3, thumbnails, long-tail parity, performance | ✅ |
+| M6 | Full differential/UI/benchmark hardening | ✅ (compat 283/283; remaining deviations in audit) |
 
 ## Compatibility contract
 
@@ -331,7 +331,8 @@ impl Plugin for DeptScope {
     fn name(&self) -> &'static str { "dept-scope" }
 
     fn register(&self, app: &mut App) -> Result<()> {
-        // M2+: bind typed record/query hooks here.
+        // Only bootstrap/terminate hooks are exposed; use ferrobase_plugin_api::dbx
+        // for typed record reads/writes.
         app.hooks_mut().on_bootstrap.bind(|_| Ok(()));
         Ok(())
     }
