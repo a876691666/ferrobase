@@ -1,0 +1,36 @@
+<h1>Rust Sending emails</h1>
+<p class="lede">Email delivery is a small trait with an SMTP implementation and
+a sendmail-compatible fallback. The transport follows PocketBase's connection
+rules.</p>
+<h2 id="send">Send a message</h2>
+<pre><code>use ferrobase_jobs::mailer::Message;
+
+let message = Message::new()
+    .with_from((&quot;Ferrobase&quot;, &quot;noreply@example.com&quot;))
+    .with_to(&quot;user@example.com&quot;)
+    .with_subject(&quot;Your export is ready&quot;)
+    .with_html(&quot;&lt;p&gt;The export finished.&lt;/p&gt;&quot;);
+
+app.mailer().send(&amp;message).await?;</code></pre>
+<p>The default mailer is chosen from <code>settings.smtp.enabled</code>: SMTP
+when enabled, otherwise the local sendmail fallback. Construction never touches
+the network; the connection is opened inside <code>send</code>.</p>
+<h2 id="trait">The trait</h2>
+<pre><code>pub trait Mailer: Send + Sync + Debug {
+    async fn send(&amp;self, message: &amp;Message) -&gt; Result&lt;()&gt;;
+    fn name(&amp;self) -&gt; &amp;&#x27;static str { &quot;mailer&quot; }
+}</code></pre>
+<p>Use <code>app.set_mailer_override</code> to install a test or custom transport
+and <code>app.clear_mailer_override</code> to restore the configured one:</p>
+<pre><code>app.set_mailer_override(std::sync::Arc::new(my_mailer));
+// ...
+app.clear_mailer_override();</code></pre>
+<h2 id="tls">TLS rules</h2>
+<ul>
+  <li><code>tls: true</code> uses implicit TLS (usually port 465), verified against the configured host.</li>
+  <li><code>tls: false</code> upgrades with <code>STARTTLS</code> when advertised; a failing upgrade aborts the send.</li>
+  <li>A non-localhost relay without <code>STARTTLS</code> is refused with Go's <code>unencrypted connection.</code> message.</li>
+  <li>The configured <code>authMethod</code> (<code>PLAIN</code>/<code>LOGIN</code>) is attempted even when not advertised, like Go's <code>net/smtp</code>.</li>
+</ul>
+<p>See <a href="/ferrobase/docs/going-to-production/#smtp">Going to production</a> for the
+settings keys and the test endpoint.</p>

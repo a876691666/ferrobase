@@ -2,7 +2,7 @@
   "captured_at": "2026-11-30T13:01:41Z",
   "case": "upload_bodies.file_size_error_shape",
   "description": "An oversize upload returns validation_file_size_limit with file/maxSize params and the original filename.",
-  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
   "oracle_label": "PocketBase Go oracle",
   "request": {
     "headers": {

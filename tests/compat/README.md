@@ -4,7 +4,7 @@ One command compares the Rust Ferrobase server against the Go PocketBase
 oracle over HTTP:
 
 ```bash
-./scripts/compat/oracle.sh
+npm run compat:oracle
 ```
 
 The script builds both binaries, starts them on **separate temporary data
@@ -13,7 +13,7 @@ replays the cases in [`cases/`](cases/), and prints a PASS/FAIL table. Exit
 code is `0` only when every case is either identical or an explicitly tracked
 `xfail`.
 
-Current coverage: **206 cases / 206 exact matches / 0 tracked differences**.
+Current coverage: **272 cases / 272 exact matches / 0 tracked differences**.
 The stateful cases (auth, relation expansion/joins, multipart upload, batch,
 file serving, backups, hidden fields, request macros, logs) seed their own
 fixtures twice — once per server — and do not depend on manually created data.
@@ -64,9 +64,9 @@ PASS    filters.relation_rule_restore    200/200     -
 
 | Path | Purpose |
 |---|---|
-| `scripts/compat/oracle.sh` | Build/start/stop both servers, run the diff, cleanup. |
-| `scripts/compat/go_boot_rust_dir.sh` | Reverse check: Go PocketBase boots, authenticates and restores a Ferrobase-created data dir. |
-| `tests/compat/diff_api.py` | Stdlib-only runner, normalizers and comparison logic. |
+| `tools/compat/oracle.mjs` | Build/start/stop both servers, run the diff, cleanup (`npm run compat:oracle`). |
+| `tools/compat/go-boot-rust-dir.mjs` | Reverse check: Go PocketBase boots, authenticates and restores a Ferrobase-created data dir (`npm run compat:go-boot`). |
+| `tests/compat/diff-api.mjs` | Dependency-free Node runner (built-in modules only), normalizers and comparison logic (`npm run compat:diff`). |
 | `tests/compat/cases/*.json` | Case definitions plus optional per-file `fixtures` (checked in; one file per feature area). |
 | `tests/compat/golden/*.json` | Captured Go responses for offline drift checks. |
 | `tests/compat/README.md` | This document. |
@@ -74,12 +74,12 @@ PASS    filters.relation_rule_restore    200/200     -
 
 ## 2. Requirements
 
-- `python3` (3.9+), `curl`, `bash`.
+- Node.js 22 or newer (the repo's `package.json` pins `engines.node >= 22`).
 - Go toolchain only when `target/oracle/pocketbase-go` is missing.
 - Rust toolchain (`cargo build -p ferrobase-cli`).
-- No network access and **no pip installs**: the runner uses only the Python
-  standard library.
-- `oracle.sh` seeds a superuser (default `compat@example.com` /
+- No network access and **no npm installs**: the runner uses only Node's
+  built-in modules (`node:http`, `node:sqlite`, `node:fs`, ...).
+- `tools/compat/oracle.mjs` seeds a superuser (default `compat@example.com` /
   `compat-pass-123`) into both fresh data dirs with `superuser upsert`, because
   the fixture setup creates collections and records through the API. Override
   the credentials with `COMPAT_SU_EMAIL` / `COMPAT_SU_PASSWORD`.
@@ -88,38 +88,45 @@ PASS    filters.relation_rule_restore    200/200     -
 
 ```bash
 # Normal parity run
-./scripts/compat/oracle.sh
+npm run compat:oracle
 
 # Show full unified body diffs / details for xfail cases
-./scripts/compat/oracle.sh --verbose
+npm run compat:oracle -- --verbose
 
 # Only cases whose name contains a string
-./scripts/compat/oracle.sh --only not_found
+npm run compat:oracle -- --only not_found
 
 # Keep the temp data dirs and server logs
-KEEP=1 ./scripts/compat/oracle.sh
+KEEP=1 npm run compat:oracle
 
 # Refresh golden files from the live Go oracle, then diff Ferrobase against
 # the freshly captured responses (a single process, so fixtures run once per side)
-CAPTURE_GOLDEN=1 ./scripts/compat/oracle.sh
+CAPTURE_GOLDEN=1 npm run compat:oracle
 
 # Reuse already-built binaries
-SKIP_BUILD=1 ./scripts/compat/oracle.sh
+SKIP_BUILD=1 npm run compat:oracle
+
+# Same harness without npm (arguments are passed through as-is)
+node tools/compat/oracle.mjs --only not_found --verbose
 ```
 
-Everything after `oracle.sh` is forwarded to `diff_api.py`; run
-`python3 tests/compat/diff_api.py --help` for the full flag list.
+Everything after `--` is forwarded to `tests/compat/diff-api.mjs`; run
+`node tests/compat/diff-api.mjs --help` for the full flag list (or
+`npm run compat:diff -- --help`), and `node tools/compat/oracle.mjs --help` for
+the orchestrator's environment variables.
 
 ### Reverse data-dir check (Go on a Ferrobase dir)
 
-`oracle.sh` always starts each server on its own fresh data dir, so it cannot
-catch a regression where the Go binary refuses to open a Ferrobase-created
-`pb_data`. Run the dedicated check separately:
+`tools/compat/oracle.mjs` always starts each server on its own fresh data dir, so
+it cannot catch a regression where the Go binary refuses to open a
+Ferrobase-created `pb_data`. Run the dedicated check separately:
 
 ```bash
-./scripts/compat/go_boot_rust_dir.sh
+npm run compat:go-boot
 # reuse binaries / keep the data dirs and logs
-SKIP_BUILD=1 KEEP=1 ./scripts/compat/go_boot_rust_dir.sh
+SKIP_BUILD=1 KEEP=1 npm run compat:go-boot
+# or run the script directly
+node tools/compat/go-boot-rust-dir.mjs
 ```
 
 It creates a Ferrobase data dir with a superuser, collection, record, changed
@@ -286,7 +293,7 @@ and later fixtures/cases reference them as `${name}` in `path`, `headers` and
 server resolves its own variables, so record ids and tokens differ per side
 while the compared responses stay identical. Two builtin variables are always
 available: `${su_email}` and `${su_password}` for the superuser seeded by
-`scripts/compat/oracle.sh`.
+`tools/compat/oracle.mjs`.
 
 ```json
 "fixtures": [
@@ -365,12 +372,12 @@ covered by the `crates/ferrobase-realtime` tests instead.
    (`compat_*` names/emails) and clean up fixed-name collections first.
 4. Capture the oracle response:
    ```bash
-   CAPTURE_GOLDEN=1 ./scripts/compat/oracle.sh
+   CAPTURE_GOLDEN=1 npm run compat:oracle
    ```
    This (re)writes every `golden` file and immediately diffs Ferrobase against
    the captured responses. New cases without a `golden` field get a slug
    derived from the name.
-5. Run `./scripts/compat/oracle.sh`, fix Ferrobase until the case passes.
+5. Run `npm run compat:oracle`, fix Ferrobase until the case passes.
 6. If the difference is deliberate/known, add an `xfail` with the reason and
    the exact diff kinds. Never weaken header/body comparison to hide it.
 7. Report the new case to the main agent so `docs/compat-matrix.md` can be
@@ -379,13 +386,13 @@ covered by the `crates/ferrobase-realtime` tests instead.
 To iterate on one case:
 
 ```bash
-./scripts/compat/oracle.sh --only records.list --verbose
+npm run compat:oracle -- --only records.list --verbose
 ```
 
 To run against servers you started yourself:
 
 ```bash
-python3 tests/compat/diff_api.py \
+node tests/compat/diff-api.mjs \
   --go http://127.0.0.1:8090 \
   --rust http://127.0.0.1:8091 \
   --verbose
@@ -409,7 +416,7 @@ a readable record of the expected wire response:
   },
   "captured_at": "2026-11-30T08:43:45Z",
   "oracle_label": "PocketBase v0.42.3-1-g022d53e",
-  "generated_by": "tests/compat/diff_api.py --capture-golden"
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden"
 }
 ```
 
@@ -420,6 +427,11 @@ capture and the comparison run in the same process when
 `CAPTURE_GOLDEN=1`: the freshly captured oracle responses are reused as the
 reference, so stateful fixtures are executed only once per server.
 
+`generated_by` names the Node runner. The checked-in goldens were updated once
+when the harness moved to Node, and re-capturing a case only rewrites the file
+when the request, response, description or oracle label actually changed, so
+unchanged goldens stay byte-for-byte identical.
+
 To compare Ferrobase against the saved responses instead of a live oracle:
 
 ```bash
@@ -427,7 +439,7 @@ rm -rf /tmp/fb-golden-data
 target/debug/ferrobase superuser --dir /tmp/fb-golden-data \
   upsert compat@example.com compat-pass-123
 target/debug/ferrobase serve --http 127.0.0.1:8091 --dir /tmp/fb-golden-data &
-python3 tests/compat/diff_api.py \
+node tests/compat/diff-api.mjs \
   --golden tests/compat/golden \
   --rust http://127.0.0.1:8091
 ```

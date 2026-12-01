@@ -3,7 +3,7 @@
 End-to-end coverage for the embedded, Ferrobase-branded PocketBase v0.42.3
 dashboard served at `/_/`. The suite logs in through the real UI as a superuser
 and exercises the core pages and write flows against a live Rust server. It is
-**not** wired into `scripts/compat/oracle.sh` and does not install browsers
+**not** wired into `tools/compat/oracle.mjs` and does not install browsers
 automatically.
 
 The tests only talk to the local Ferrobase instance; they do not depend on any
@@ -11,7 +11,7 @@ external network service.
 
 ## Quick run with a throwaway server (recommended)
 
-After a one-time `npm install`, `run-local.sh` builds Ferrobase, picks a free
+After a one-time `npm install`, `run-local.mjs` builds Ferrobase, picks a free
 loopback port, creates a unique temp data directory, creates the
 superuser, runs the suite, then removes the data directory and stops the
 server:
@@ -19,9 +19,9 @@ server:
 ```bash
 cd tests/playwright
 npm install                 # one-time
-./run-local.sh              # all tests
-./run-local.sh admin-records.spec.js
-KEEP=1 ./run-local.sh       # keep the temp dir/server log for debugging
+node run-local.mjs              # all tests
+node run-local.mjs admin-records.spec.js
+KEEP=1 node run-local.mjs       # keep the temp dir/server log for debugging
 ```
 
 The script never runs `npm install` itself and never downloads a browser. On
@@ -211,6 +211,6 @@ not.
 - The settings test mutates the global application name but restores it in
   `finally`.
 - The suite intentionally does not use Playwright's `webServer` option: the
-  Rust server lifecycle belongs to the caller (`run-local.sh`, CI, or a local
+  Rust server lifecycle belongs to the caller (`run-local.mjs`, CI, or a local
   shell), and CI should be able to point this suite at any already-running
   server.

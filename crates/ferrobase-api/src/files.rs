@@ -22,6 +22,171 @@ use crate::records::{
     REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, record_satisfies_rule,
 };
 
+/// Environment override for [`DEFAULT_THUMB_WORKER_FALLBACK`]:
+/// PocketBase's `PB_THUMBS_MAX_WORKERS` (`apis/file.go`).
+const THUMB_WORKERS_ENV: &str = "PB_THUMBS_MAX_WORKERS";
+
+/// Worker count used when the platform cannot report its parallelism.
+///
+/// Go's `runtime.NumCPU()` cannot fail, so this only covers exotic targets
+/// where [`std::thread::available_parallelism`] does; preferring a single
+/// worker keeps the gate bounded rather than falling back to "unlimited".
+const DEFAULT_THUMB_WORKER_FALLBACK: usize = 1;
+
+/// How long a request waits for a thumbnail worker before falling back to the
+/// original file (PocketBase's `PB_THUMBS_MAX_WAIT`, default 60s).
+const THUMB_WORKER_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Concurrency gate for lazy thumbnail generation (PocketBase's `thumbGenSem`
+/// + `thumbGenPending`).
+///
+/// PocketBase bounds the number of simultaneous thumbnail decodes with a
+/// weighted semaphore (`runtime.NumCPU()+2` permits configured through
+/// `PB_THUMBS_MAX_WORKERS`) and coalesces identical requests with a
+/// `singleflight` group. Without both, every concurrent `?thumb=` request
+/// decodes the full source image on its own
+/// (`crates/ferrobase-files/src/storage.rs`, `ensure_thumb_with_source`);
+/// decoding is bounded only by `DEFAULT_MAX_SOURCE_PIXELS` (100 MP) per
+/// request, so a burst of requests for one large image allocates hundreds of
+/// megabytes per request and can exhaust the process memory. The per-key
+/// singleflight slot is what makes identical bursts cheap: the first request
+/// decodes and writes the thumbnail, the followers then find it through the
+/// object store's attribute lookup and never decode. The semaphore bounds
+/// *distinct* concurrent decodes.
+#[derive(Debug)]
+struct ThumbWorkerGate {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// One async lock per in-flight thumbnail key (`singleflight`).
+    inflight: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Holds one singleflight slot and one worker permit for the duration of a
+/// thumbnail generation; both are released on drop.
+struct ThumbWorkerLease {
+    gate: Arc<ThumbWorkerGate>,
+    key: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _key: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl std::fmt::Debug for ThumbWorkerLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThumbWorkerLease")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ThumbWorkerLease {
+    fn drop(&mut self) {
+        // The fields are still alive here: this lease holds one `Arc` clone of
+        // the key lock and the map holds the other, so `strong_count() <= 2`
+        // means no other request is waiting on (or holding) it.
+        self.gate.forget(&self.key);
+    }
+}
+
+impl ThumbWorkerGate {
+    fn new(permits: usize) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Drops the map entry for `key` once nothing else is waiting on it, so the
+    /// map stays bounded by the number of in-flight thumbnails.
+    fn forget(&self, key: &str) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inflight
+            .get(key)
+            .is_some_and(|lock| Arc::strong_count(lock) <= 2)
+        {
+            inflight.remove(key);
+        }
+    }
+}
+
+/// Waits for the per-key singleflight slot (first) and a worker permit
+/// (second), or `None` when either wait timed out.
+///
+/// The key lock is taken before the permit so that requests for the same
+/// thumbnail queue behind it without consuming worker slots.
+async fn acquire_thumb_slot(gate: &Arc<ThumbWorkerGate>, key: String) -> Option<ThumbWorkerLease> {
+    let key_lock = {
+        let mut inflight = gate
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(inflight.entry(key.clone()).or_default())
+    };
+
+    let key_guard = match tokio::time::timeout(THUMB_WORKER_MAX_WAIT, key_lock.lock_owned()).await {
+        Ok(guard) => guard,
+        // A timed-out wait means "serve the original file" (PocketBase's thumb
+        // error path); the key lock itself is never closed.
+        Err(_) => {
+            gate.forget(&key);
+            return None;
+        }
+    };
+
+    let permit = match tokio::time::timeout(
+        THUMB_WORKER_MAX_WAIT,
+        Arc::clone(&gate.semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) | Err(_) => {
+            drop(key_guard);
+            gate.forget(&key);
+            return None;
+        }
+    };
+
+    Some(ThumbWorkerLease {
+        gate: Arc::clone(gate),
+        key,
+        _permit: permit,
+        _key: key_guard,
+    })
+}
+
+/// Returns the process-wide thumbnail worker gate.
+fn thumb_workers() -> Arc<ThumbWorkerGate> {
+    static GATE: std::sync::OnceLock<Arc<ThumbWorkerGate>> = std::sync::OnceLock::new();
+    Arc::clone(GATE.get_or_init(|| Arc::new(ThumbWorkerGate::new(thumb_worker_limit()))))
+}
+
+/// `PB_THUMBS_MAX_WORKERS`, defaulting to `NumCPU()+2` like
+/// PocketBase's `apis/file.go`.
+fn thumb_worker_limit() -> usize {
+    thumb_worker_limit_from(
+        std::thread::available_parallelism()
+            .map_or(DEFAULT_THUMB_WORKER_FALLBACK, |value| value.get()),
+        std::env::var(THUMB_WORKERS_ENV).ok().as_deref(),
+    )
+}
+
+/// Pure form of [`thumb_worker_limit`] for tests.
+///
+/// Go parses the environment value with `cast.ToInt64` and falls back to
+/// `NumCPU()+2` when it is missing, zero or negative.
+fn thumb_worker_limit_from(cpus: usize, env_value: Option<&str>) -> usize {
+    let parsed = env_value
+        .map(str::trim)
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0);
+    match parsed {
+        Some(workers) => usize::try_from(workers).unwrap_or(usize::MAX),
+        None => cpus.saturating_add(2).max(1),
+    }
+}
+
 /// `POST /api/files/token`
 pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Response {
     if request.method() == Method::OPTIONS {
@@ -228,22 +393,31 @@ pub(crate) async fn serve(
     if let Some(size) = &thumb_size
         && let Some(original) = &original
         && mime::is_image_content_type(&original.content_type)
-        // The original's attributes were just fetched above: hand their
-        // content type over so the thumbnail path does not issue a second
-        // metadata request for the same object (Go's `Thumb` receives it from
-        // `FileField`).
-        && let Ok(Some(info)) = storage
-            .ensure_thumb_with_source(
-                files_collection_id.clone(),
-                files_record_id.clone(),
-                filename.clone(),
-                *size,
-                Default::default(),
-                Some(original.content_type.clone()),
-            )
-            .await
     {
-        thumb_file = Some(info);
+        // Coalesce identical requests and bound the simultaneous decodes
+        // (PocketBase's `thumbGenPending` + `thumbGenSem`). A wait that times
+        // out only skips the thumbnail: the request falls back to the original
+        // file, exactly like Go's failed `createThumb`.
+        let key = format!("{files_collection_id}/{files_record_id}/{filename}/{size}");
+        if let Some(_lease) = acquire_thumb_slot(&thumb_workers(), key).await {
+            // The original's attributes were just fetched above: hand their
+            // content type over so the thumbnail path does not issue a second
+            // metadata request for the same object (Go's `Thumb` receives it
+            // from `FileField`).
+            if let Ok(Some(info)) = storage
+                .ensure_thumb_with_source(
+                    files_collection_id.clone(),
+                    files_record_id.clone(),
+                    filename.clone(),
+                    *size,
+                    Default::default(),
+                    Some(original.content_type.clone()),
+                )
+                .await
+            {
+                thumb_file = Some(info);
+            }
+        }
     }
 
     // Resolve the representation metadata before negotiating the response.
@@ -3201,5 +3375,127 @@ mod tests {
                 "ranges {ranges:?}"
             );
         }
+    }
+
+    /// `PB_THUMBS_MAX_WORKERS` parsing: a positive value wins, everything else
+    /// (missing, `0`, negative, not a number) falls back to `NumCPU()+2` like
+    /// PocketBase's `cast.ToInt64` + `maxWorkers <= 0` check.
+    #[test]
+    fn thumb_worker_limit_follows_pocketbase() {
+        assert_eq!(thumb_worker_limit_from(4, None), 6);
+        assert_eq!(thumb_worker_limit_from(4, Some("3")), 3);
+        assert_eq!(thumb_worker_limit_from(4, Some(" 12 ")), 12);
+        for invalid in ["", "0", "-1", "abc", "1.5"] {
+            assert_eq!(
+                thumb_worker_limit_from(4, Some(invalid)),
+                6,
+                "PB_THUMBS_MAX_WORKERS={invalid:?} must fall back to NumCPU()+2"
+            );
+        }
+        assert!(thumb_worker_limit_from(1, Some("1")) >= 1);
+    }
+
+    /// Regression test for the unbounded lazy-thumbnail decode: the gate must
+    /// never let more than its permit count decode at the same time, otherwise a
+    /// burst of `?thumb=` requests decodes the same (up to 100 MP) source image
+    /// once per request and can exhaust the process memory.
+    #[tokio::test]
+    async fn thumb_worker_gate_bounds_concurrent_decodes() {
+        let gate = Arc::new(ThumbWorkerGate::new(2));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let gate = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                let _lease = acquire_thumb_slot(
+                    &gate,
+                    format!("collection/record/photo.png/100x100{index}"),
+                )
+                .await
+                .expect("worker lease");
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                // Yield so the other tasks can attempt to acquire a lease.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("gate task");
+        }
+
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            2,
+            "exactly the two permits may run concurrently"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0, "all permits released");
+        assert!(
+            gate.inflight.lock().expect("inflight map").is_empty(),
+            "the singleflight map must not grow after the requests finish"
+        );
+    }
+
+    /// Regression test for the amplification this gate fixes: concurrent
+    /// requests for the *same* thumbnail must decode once, not once per
+    /// request. The followers re-check the stored object (the handler's
+    /// `ensure_thumb_with_source`) and find what the leader wrote.
+    #[tokio::test]
+    async fn thumb_worker_gate_coalesces_identical_requests() {
+        let gate = Arc::new(ThumbWorkerGate::new(16));
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let decodes = Arc::clone(&decodes);
+            let stored = Arc::clone(&stored);
+            let gate = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                let _lease =
+                    acquire_thumb_slot(&gate, "collection/record/photo.png/100x100".to_owned())
+                        .await
+                        .expect("worker lease");
+                // Mirrors `Storage::ensure_thumb_with_source`: the thumbnail is
+                // only generated when it is not stored yet.
+                if !stored.load(Ordering::SeqCst) {
+                    decodes.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    stored.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("gate task");
+        }
+
+        assert_eq!(
+            decodes.load(Ordering::SeqCst),
+            1,
+            "identical concurrent thumb requests must share one decode"
+        );
+        assert!(stored.load(Ordering::SeqCst));
+    }
+
+    /// A lease must release both the permit and the singleflight slot so the
+    /// next request and a later request for the same key proceed.
+    #[tokio::test]
+    async fn thumb_worker_gate_releases_its_slots() {
+        let gate = Arc::new(ThumbWorkerGate::new(1));
+        let first = acquire_thumb_slot(&gate, "k".to_owned())
+            .await
+            .expect("first lease");
+        assert_eq!(gate.semaphore.available_permits(), 0);
+        drop(first);
+        assert_eq!(gate.semaphore.available_permits(), 1);
+        assert!(gate.inflight.lock().expect("inflight map").is_empty());
+        let second = acquire_thumb_slot(&gate, "k".to_owned())
+            .await
+            .expect("second lease");
+        drop(second);
     }
 }

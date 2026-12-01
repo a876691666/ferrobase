@@ -2,7 +2,7 @@
   "captured_at": "2026-11-30T16:01:43Z",
   "case": "cascade.non_cascade_reference_unset",
   "description": "A non-cascade relation unset the id (empty single relation) instead of deleting the record.",
-  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
   "oracle_label": "pocketbase-go version (untracked)",
   "request": {
     "headers": {

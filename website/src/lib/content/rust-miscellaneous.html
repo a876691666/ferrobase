@@ -1,0 +1,33 @@
+<h1>Rust Miscellaneous</h1>
+<p class="lede">Smaller App surfaces that plugins commonly need.</p>
+<h2 id="settings">Settings</h2>
+<pre><code>let settings = app.settings();          // Arc&lt;Settings&gt; snapshot
+println!(&quot;{}&quot;, settings.meta.app_name);
+
+// Persist a change; validation runs before the row is written.
+let mut next = (*settings).clone();
+next.meta.app_name = &quot;My Box&quot;.into();
+app.save_settings(next).await?;</code></pre>
+<p><code>settings()</code> is lock-free: a save publishes a new snapshot, and
+caches that hold the old snapshot stay valid until replaced.</p>
+<h2 id="store">Expiring store</h2>
+<p><code>app.store()</code> is the in-memory expiring store used for OTP/MFA
+flows, OAuth2 state and short-lived tokens. It is not a general-purpose cache;
+use the database for anything that must survive a restart.</p>
+<h2 id="backups">Backups</h2>
+<p><code>app.backups()</code> exposes the backup manager: create, list, delete
+and stage/commit restores. Restore is split into a non-destructive stage
+(download/extract/validate) and a commit that runs after quiescing, so a failed
+download keeps the process serving.</p>
+<h2 id="restart">Restart handler</h2>
+<p>The CLI installs a restart handler so a successful restore can re-exec the
+process. Plugins embedding the App can provide their own:</p>
+<pre><code>app.set_restart_handler(Arc::new(|outcome| {
+    tracing::info!(?outcome, &quot;restarting after restore&quot;);
+    std::process::exit(0);
+}));</code></pre>
+<h2 id="version">Version constants</h2>
+<pre><code>ferrobase_core::VERSION                    // Ferrobase version
+ferrobase_core::COMPAT_POCKETBASE_VERSION   // &quot;0.42.3&quot;</code></pre>
+<p>Use them in health output, User-Agent strings and support bundles instead of
+hard-coding versions.</p>

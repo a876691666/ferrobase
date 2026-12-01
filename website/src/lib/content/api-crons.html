@@ -1,0 +1,17 @@
+<h1>API Crons</h1>
+<p class="lede">Cron jobs follow PocketBase's default jobs and expose list/run
+endpoints. Schedules use standard five-field cron expressions.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/crons</code></td><td>List registered jobs</td></tr><tr><td>POST</td><td><code>/api/crons/{id}</code></td><td>Run a job immediately</td></tr></tbody></table></div>
+<h2 id="default-jobs">Default jobs</h2>
+<div class="table-wrap"><table><thead><tr><th>Id</th><th>Schedule</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>SQLite optimize</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Remove expired MFA records</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Remove expired OTP records</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply log retention</td></tr><tr><td><code>__pbAutoBackup__</code></td><td>from settings</td><td>Only registered when <code>settings.backups.cron</code> is set</td></tr></tbody></table></div>
+<p>The list includes each job's id, expression and next run. Jobs with an
+internal <code>__pb</code> prefix cannot be removed through the API, matching
+PocketBase.</p>
+<h2 id="run">Run now</h2>
+<pre><code>POST /api/crons/__pbLogsCleanup__
+Authorization: &lt;superuser token&gt;
+
+# 204</code></pre>
+<p>A job runs once in the background; the response does not wait for it. Invalid
+or unknown ids answer <code>404</code>.</p>

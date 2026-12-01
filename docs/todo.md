@@ -1,16 +1,20 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-01  
-**HEAD:** `98f6cc7`  
+**HEAD:** `b55bafc` (plus the uncommitted Node tooling/`website` migration)  
 **Status:** core non-JS functionality complete; remaining work is release
-engineering, external certification and a small set of documented edge
-differences. The JS-migration path is **decided, not open**: no runner, new
-projects only ([ADR 0005](adr/0005-no-js-migrations.md)).
+engineering, public vendor certification and the 72-hour soak. The JS-migration
+path is **decided, not open**: no runner, new projects only
+([ADR 0005](adr/0005-no-js-migrations.md)).
 
 Related evidence:
 
 - [Audit scoreboard](audit/after.md)
 - [ADR 0005 — no JS migrations, no runner](adr/0005-no-js-migrations.md)
+- [Security review](audit/security-review.md)
+- [Backup/restore and DR drill](audit/backup-restore.md)
+- [Soak harness and 72-hour runbook](audit/soak.md)
+- [Rust dependency licenses](RUST_DEPENDENCIES.md)
 - [Query fuzz semantic report](audit/query-fuzz-semantic.md)
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
@@ -84,50 +88,70 @@ vendor, including at least one failure path.
 
 ### P0.4 Security review, soak and disaster recovery
 
-**Status:** functional tests and differential fuzzing only  
+**Status:** security review and restore drill complete (no open high/critical);
+72-hour soak harness ready and smoke-passing, full 72-hour run still pending  
 **Owner:** security / ops
 
-- [ ] Independent review of authentication, authorization/rules, file uploads,
-      S3 signing, SSRF surface, CORS, rate limits and secret storage.
+- [x] Independent review of authentication, authorization/rules, file uploads,
+      S3 signing, SSRF surface, CORS, rate limits and secret storage —
+      [security-review.md](audit/security-review.md); 1 high fixed with tests,
+      3 low and 6 info documented, 0 open high/critical.
 - [ ] 72-hour soak with concurrent reads/writes, realtime clients, file uploads
-      and cron.
-- [ ] Failure drills: disk full, SQLite lock contention, process crash, power
-      loss, interrupted restore, S3 outage, SMTP outage.
-- [ ] Restore a backup into a clean directory and verify records/files/settings.
-- [ ] Document RPO/RTO and the recovery commands.
+      and cron — harness, smoke runs and runbook in
+      [soak.md](audit/soak.md); requires a dedicated host and 72 h wall clock.
+- [x] Failure drills: process crash (kill -9), SQLite lock contention,
+      interrupted restore, S3 outage, SMTP outage, 1-minute cron backup.
+      Disk-full and power-loss were not physically simulated (documented).
+- [x] Restore a backup into a clean directory and verify
+      records/files/settings — 72/72 checks, plus API restore on a fresh
+      instance ([backup-restore.md](audit/backup-restore.md)).
+- [x] Document RPO/RTO and the recovery commands —
+      [backup-restore.md](audit/backup-restore.md) and
+      [production.md](production.md) §4.
 
 **Done when:** findings are triaged, no open high/critical issue remains, and a
-restore drill has a dated record.
+restore drill has a dated record — met; only the 72-hour soak remains.
 
 ### P0.5 Complete the Rust dependency license bundle
 
-**Status:** PocketBase, dashboard and bundled frontend libraries covered  
+**Status:** complete — generated from `Cargo.lock`, policy-gated and shipped  
 **Owner:** release / legal
 
-- [ ] Generate a third-party license report from `Cargo.lock`
-      (`cargo-about`, `cargo-deny`, or equivalent).
-- [ ] Include it in release archives and the Docker image.
-- [ ] Confirm all licenses are compatible with the chosen distribution model.
-- [ ] Keep [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
-      [licensing.md](licensing.md) in sync.
+- [x] Generate a third-party license report from `Cargo.lock`
+      (`node tools/gen-rust-licenses.mjs`) —
+      [RUST_DEPENDENCIES.md](RUST_DEPENDENCIES.md): 406 crates, 262 license
+      texts, policy PASS.
+- [x] Include it in release archives and the Docker image — release staging
+      copies `docs/RUST_DEPENDENCIES.md`; the image installs it under
+      `/usr/share/licenses/ferrobase/`.
+- [x] Confirm all licenses are compatible with the chosen distribution model —
+      permissive families only; the LGPL-2.1 branch of `r-efi` is unused
+      (MIT branch taken), documented in the report.
+- [x] Keep [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
+      [licensing.md](licensing.md) in sync, with
+      `node tools/gen-rust-licenses.mjs --check` in the release workflow.
 
 **Done when:** a formal distribution contains the complete Rust dependency
-notice bundle.
+notice bundle — met.
 
 ### P0.6 Resolve the SDK package name
 
-**Status:** dashboard examples use `ferrobase`; the package is not published  
+**Status:** resolved — examples use the upstream `pocketbase` package; CI
+enforces it  
 **Owner:** SDK / docs
 
-- [ ] Publish `ferrobase` on npm and pub.dev, **or**
-- [ ] change dashboard SDK examples back to the upstream `pocketbase` package
+- [x] Decision: do **not** publish; the examples use the upstream
+      `pocketbase` package (option B).
+- [x] change dashboard SDK examples back to the upstream `pocketbase` package
       until `ferrobase` exists.
-- [ ] Make the static site, README and dashboard examples agree.
-- [ ] Add a CI check that forbids importing an unpublished package name in
-      examples.
+- [x] Make the static site, README and dashboard examples agree — dashboard
+      JS/Dart samples, `website/`, README and docs all use `pocketbase`;
+      `tools/check-sdk-package.mjs` guards the rule.
+- [x] Add a CI check that forbids importing an unpublished package name in
+      examples — `sdk-package-name` job in `.github/workflows/ci.yml`.
 
 **Done when:** every documented import resolves from a public registry, or the
-examples clearly use the upstream package.
+examples clearly use the upstream package — met.
 
 ---
 
@@ -168,22 +192,19 @@ the current single-node BaaS target:
 
 ## Open product decisions
 
-1. **SDK identity**: publish `ferrobase`, or keep `pocketbase` imports until a
-   real package exists.
-2. **Windows**: in scope or not?
-3. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
+1. **Windows**: in scope or not?
+2. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
    “valid/restorable and normal ZIP byte-identical” sufficient?
 
 *(The JS-migration policy is no longer open: new projects only, no runner — see
-[ADR 0005](adr/0005-no-js-migrations.md).)*
+[ADR 0005](adr/0005-no-js-migrations.md). The SDK identity is resolved: the
+examples use the upstream `pocketbase` package and CI enforces it — see P0.6.)*
 
 ---
 
 ## Suggested order
 
 1. Docker + release archives (P0.1, P0.2).
-2. SDK package/name (P0.6).
-3. Real ACME/OAuth/SMTP/S3 certification (P0.3).
-4. Security review, soak and restore drill (P0.4).
-5. Rust dependency license bundle (P0.5).
-6. P1 items as needed; leave P2 excluded unless the product scope changes.
+2. Real ACME/OAuth/SMTP/S3 certification (P0.3).
+3. 72-hour soak on a dedicated host (P0.4 remaining item).
+4. P1 items as needed; leave P2 excluded unless the product scope changes.

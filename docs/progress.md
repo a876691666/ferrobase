@@ -2,6 +2,43 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — security review, DR drill, soak harness, license bundle and SDK name
+
+- **Security review** ([audit/security-review.md](audit/security-review.md)):
+  0 critical, 1 high, 0 medium, 3 low, 6 info. The high finding — unbounded
+  lazy thumbnail generation let an unauthenticated `?thumb=` burst decode the
+  source image once per request (measured 15 MB → 1508 MB RSS with 16 requests)
+  — is fixed in `crates/ferrobase-api/src/files.rs` with PocketBase's
+  singleflight + `PB_THUMBS_MAX_WORKERS` gate and four regression tests
+  (post-fix 132 MB peak, one decode, all 16 clients served). ZIP-slip restore,
+  path traversal, privilege checks, token revocation, CORS and secret
+  redaction were probed live and held. No open high/critical issue.
+- **Backup/restore and DR drill** ([audit/backup-restore.md](audit/backup-restore.md)):
+  72/72 checks pass with `tools/drills/backup-restore.mjs` — clean-directory and
+  API restore with byte-identical files, 25/25 records, schema/settings/auth
+  parity, RTO 0.50 s (clean dir) / 1.32 s (API) for 232 KB; kill -9 WAL
+  recovery, SQLite lock contention, truncated archive (no partial swap), S3 and
+  SMTP outages, and a 1-minute cron backup (RPO ≤ 60 s) all observed.
+- **Soak harness** ([audit/soak.md](audit/soak.md)): `tools/soak/soak.mjs` and
+  the `run-72h.mjs` launcher, resumable with JSONL metrics and acceptance
+  gates. Smoke run: 7,674 requests, 0 errors, p95 2 ms, realtime 9,024/9,024,
+  records 24 = API = SQLite, backup verified, RSS +0.40 %, fd −1 — PASS. The
+  72-hour run itself is pending a dedicated host; the runbook and thresholds
+  are recorded.
+- **Rust dependency licenses** ([RUST_DEPENDENCIES.md](RUST_DEPENDENCIES.md)):
+  406 registry crates, 262 deduplicated license texts, policy PASS (permissive
+  families only; `r-efi`'s LGPL branch unused). `--check` gates drift and
+  copyleft/unlicensed crates; the bundle ships in release tarballs and the
+  Docker image.
+- **SDK package name**: decision is to use the upstream `pocketbase` package,
+  not an unpublished `ferrobase` one. The dashboard JS/Dart samples were
+  restored through `tools/brand-ui.mjs`'s SDK exemption, `website/`, README and
+  docs agree, and `tools/check-sdk-package.mjs` plus a CI job forbid the
+  unpublished name in examples.
+- Tooling note: the repository moved from Python `scripts/`/`site/` to
+  Node.js `tools/` and the SvelteKit `website/` in the same window; the
+  commands above use the Node paths.
+
 ## 2026-12-01 — JS migration decided: not doing
 
 - Product decision recorded in [ADR 0005](adr/0005-no-js-migrations.md):

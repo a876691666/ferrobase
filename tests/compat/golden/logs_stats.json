@@ -2,7 +2,7 @@
   "captured_at": "2026-11-30T12:13:09Z",
   "case": "logs.stats",
   "description": "stats applies the same filter DSL and buckets by hour.",
-  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
   "oracle_label": "PocketBase v0.42.3-1-g022d53e",
   "request": {
     "headers": {

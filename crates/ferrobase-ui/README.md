@@ -24,7 +24,7 @@ let app = axum::Router::new()
 | `src/lib.rs` | crate docs, re-exports |
 | `src/assets.rs` | `rust-embed` store, MIME table, path normalization, inventory |
 | `src/router.rs` | `Ui`/`UiOptions`/`CachePolicy`, routes, cache + CSP headers, redirects, SPA fallback |
-| `assets/ui/` | Ferrobase-branded PocketBase v0.42.3 `ui/dist` (97 files, 3,042,315 bytes) |
+| `assets/ui/` | Ferrobase-branded PocketBase v0.42.3 `ui/dist` (97 files, 3,042,573 bytes) |
 | `tests/router.rs` | 24 contract tests over `tower::ServiceExt` |
 | `NOTICE.md` | upstream provenance + MIT / third-party licenses |
 
@@ -148,8 +148,8 @@ route-level differences are deliberate or transport-level:
 | | |
 |---|---|
 | Files | **97** |
-| Total size | **3,042,315 bytes** (2.90 MiB) |
-| Largest | `assets/index-C2y6DcSI.js` — 636,544 bytes |
+| Total size | **3,042,573 bytes** (2.90 MiB) |
+| Largest | `assets/index-C2y6DcSI.js` — 636,724 bytes |
 | By type | 45 `.js`, 32 `.svg`, 7 `.woff2`, 7 `.css`, 3 `.md`, 2 `.png`, 1 `.html` |
 | Source | PocketBase v0.42.3 (`022d53e`) `ui/dist` + Ferrobase brand layer |
 
@@ -159,7 +159,7 @@ the inventory at runtime; `index.html`, CSS and JS are served byte-for-byte from
 the embedded (branded) tree.
 
 Do not edit `assets/ui/` by hand — re-copy it from the matching upstream release,
-run `python3 scripts/brand-ui.py`, re-apply the tracked visual overrides, and
+run `npm run brand-ui`, re-apply the tracked visual overrides, and
 update `NOTICE.md` and the inventory guards if the upstream build changes. See
 [`docs/branding.md`](../../docs/branding.md).
 
@@ -199,4 +199,4 @@ serving, exact asset bytes, MIME types, all three cache policies, directory and
 `index.html` redirects, SPA fallback, JSON 404, traversal rejection, the
 extension endpoints, gzip, `HEAD`, `Range`/`If-Range`, `ETag`/
 `If-None-Match`, `Last-Modified`/`If-Modified-Since`, the manual-mount
-primitives and the asset inventory (97 files / 3,042,315 bytes).
+primitives and the asset inventory (97 files / 3,042,573 bytes).

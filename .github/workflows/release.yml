@@ -63,11 +63,14 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p ferrobase-cli --target "${{ matrix.target }}"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       # Fails if docs/RUST_DEPENDENCIES.md is stale or if a crate falls outside
-      # the permissive license policy. `python3` is preinstalled on the
-      # GitHub-hosted Linux and macOS runners used by this matrix.
+      # the permissive license policy.
       - name: Verify Rust dependency license bundle
-        run: python3 scripts/gen_rust_licenses.py --check
+        run: node tools/gen-rust-licenses.mjs --check
 
       - name: Package tarball
         shell: bash

@@ -1,0 +1,33 @@
+<h1>API Files</h1>
+<p class="lede">Files are uploaded through record requests and downloaded from
+<code>/api/files/...</code>, with optional short-lived tokens and thumbnails.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>POST</td><td><code>/api/files/token</code></td><td>Mint a short-lived file token</td></tr><tr><td>GET</td><td><code>/api/files/{collection}/{recordId}/{filename}</code></td><td>Download a file</td></tr></tbody></table></div>
+<h2 id="download">Download</h2>
+<pre><code>GET /api/files/posts/rec1/cover.jpg
+GET /api/files/posts/rec1/cover.jpg?download=1
+GET /api/files/posts/rec1/cover.jpg?thumb=100x300</code></pre>
+<p>Responses include the detected content type, <code>Accept-Ranges</code>,
+<code>ETag</code>/<code>Last-Modified</code> and conditional request handling.
+<code>?download=1</code> sets <code>Content-Disposition: attachment</code>.</p>
+<h2 id="tokens">File tokens</h2>
+<pre><code>POST /api/files/token
+Authorization: &lt;auth token&gt;
+
+{ &quot;token&quot;: &quot;&lt;file JWT&gt;&quot; }</code></pre>
+<p>Protected downloads append <code>?token=&lt;file JWT&gt;</code>. The token is
+scoped to the record and expires quickly. The same mechanism powers protected
+thumbnails.</p>
+<h2 id="thumbnails">Thumbnails</h2>
+<p>Thumbnails are requested with <code>?thumb=WxH</code> (or <code>WxHcrop</code>).
+They are generated once and cached. PNG, JPEG, GIF and alpha thumbnails are
+byte-identical to Go's output in the test suite.</p>
+<h2 id="rules">Access rules</h2>
+<p>File access follows the record's <code>viewRule</code>. A record that the
+requester cannot view answers the same protected behavior as PocketBase.
+View-collection files resolve through the underlying record
+(<code>FindRecordByViewFile</code>).</p>
+<h2 id="range">Ranges and streaming</h2>
+<p><code>HEAD</code>, <code>Range</code>, <code>If-Range</code>,
+<code>416</code> and <code>304</code> are supported for local and S3 files.
+Large S3 objects stream without buffering the whole body in memory.</p>

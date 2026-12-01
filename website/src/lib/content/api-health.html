@@ -1,0 +1,31 @@
+<h1>API Health</h1>
+<p class="lede">A tiny endpoint that returns the PocketBase health envelope and
+serves as a deployment smoke test.</p>
+<h2 id="request">Request</h2>
+<pre><code>GET /api/health
+
+{
+  &quot;message&quot;: &quot;API is healthy.&quot;,
+  &quot;code&quot;: 200,
+  &quot;data&quot;: {}
+}</code></pre>
+<p>The response is byte-identical to PocketBase v0.42.3 (50-byte body,
+<code>application/json</code>). It does not require authentication.</p>
+<h2 id="cors">CORS</h2>
+<p>Requests with an <code>Origin</code> header receive
+<code>Access-Control-Allow-Origin: *</code> and <code>Vary: Origin</code>.
+<code>OPTIONS</code> answers <code>204</code> with the allowed methods and
+headers; simple requests carry the same headers as Go.</p>
+<h2 id="security">Security headers</h2>
+<div class="table-wrap"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody><tr><td><code>X-XSS-Protection</code></td><td><code>1; mode=block</code></td></tr><tr><td><code>X-Content-Type-Options</code></td><td><code>nosniff</code></td></tr><tr><td><code>X-Frame-Options</code></td><td><code>SAMEORIGIN</code></td></tr><tr><td><code>Cross-Origin-Opener-Policy</code></td><td><code>same-origin</code></td></tr></tbody></table></div>
+<h2 id="errors">Errors and 404s</h2>
+<pre><code>GET /api/nope
+
+{
+  &quot;status&quot;: 404,
+  &quot;message&quot;: &quot;File not found.&quot;,
+  &quot;data&quot;: {}
+}</code></pre>
+<p>Unknown routes return the resource envelope, not an empty body. Wrong methods
+on known routes also map to the same 404 envelope (PocketBase behavior) rather
+than a 405 with an <code>Allow</code> header.</p>

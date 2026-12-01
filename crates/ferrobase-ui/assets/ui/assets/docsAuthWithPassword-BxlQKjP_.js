@@ -10,9 +10,9 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
                   }
                 }
             `}];return t.div({pbEvent:`apiPreviewAuthWithPassword`,className:`content`},t.p(null,`Authenticate with combination of `,t.strong(null,a.join(`/`)),` and `,t.strong(null,`password`),`.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import Ferrobase from 'ferrobase';
+                        import PocketBase from 'pocketbase';
 
-                        const pb = new Ferrobase('${i}');
+                        const pb = new PocketBase('${i}');
 
                         ...
 
@@ -29,9 +29,9 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
                         // "logout"
                         pb.authStore.clear();
                     `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:ferrobase/ferrobase.dart';
+                        import 'package:pocketbase/pocketbase.dart';
 
-                        final pb = Ferrobase('${i}');
+                        final pb = PocketBase('${i}');
 
                         ...
 

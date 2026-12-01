@@ -1,0 +1,230 @@
+<main class="landing">
+<section class="landing-hero">
+  <div class="wrapper">
+    <div class="hero-content">
+      <div class="content-row">Open source backend</div>
+      <div class="content-row highlight">in 1 file</div>
+    </div>
+    <p class="hero-sub">
+      Ferrobase is a PocketBase-compatible backend-as-a-service written in Rust:
+      one binary, one SQLite data directory, the same REST/SSE API and dashboard
+      workflows &mdash; without the JavaScript hook runtime.
+    </p>
+    <div class="hero-checks">
+      <span class="check-item"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 13 5 5L18 7"/><path d="m7.5 17.5 1 1L22 6"/></svg><span class="txt">Realtime database</span></span>
+      <span class="check-item"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 13 5 5L18 7"/><path d="m7.5 17.5 1 1L22 6"/></svg><span class="txt">Authentication</span></span>
+      <span class="check-item"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 13 5 5L18 7"/><path d="m7.5 17.5 1 1L22 6"/></svg><span class="txt">File storage</span></span>
+      <span class="check-item"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 13 5 5L18 7"/><path d="m7.5 17.5 1 1L22 6"/></svg><span class="txt">Admin dashboard</span></span>
+    </div>
+    <figure class="hero-preview">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/ferrobase/assets/dashboard-dark.png" />
+        <img src="/ferrobase/assets/dashboard-light.png" width="1440" height="1000"
+             alt="The Ferrobase superuser dashboard showing a collection list" />
+      </picture>
+    </figure>
+    <div class="hero-actions">
+      <a class="btn btn-lg" href="/ferrobase/docs/">Read the documentation</a>
+      <a class="btn btn-outline btn-lg" href="https://github.com/a876691666/ferrobase/releases">Download</a>
+    </div>
+  </div>
+</section>
+
+<section class="landing-section" id="features">
+  <div class="wrapper">
+    <h2 class="landing-title">Ready to use out of the box</h2>
+    <p class="landing-sub">
+      Drop in a PocketBase <code>pb_data</code> directory and keep your clients.
+      The runtime is Rust; the contract is PocketBase v0.42.3.
+    </p>
+    <div class="features-section">
+      <article class="feature">
+        <span class="ic"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></span>
+        <div>
+          <h3>Realtime database</h3>
+          <p>Embedded SQLite with a schema builder, validations and realtime
+             subscriptions over the same SSE topics and
+             <code>PB_CONNECT</code> handshake as PocketBase.</p>
+        </div>
+      </article>
+      <article class="feature">
+        <span class="ic"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M17 5.5a3 3 0 0 1 0 6M18 14.6c2.1.5 3.5 2.3 3.5 4.9"/></svg></span>
+        <div>
+          <h3>Authentication</h3>
+          <p>Email/password, OTP, MFA, refresh tokens and 32 OAuth2 providers.
+             Tokens, bcrypt hashes and auth rules stay PocketBase-compatible.</p>
+        </div>
+      </article>
+      <article class="feature">
+        <span class="ic"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5-5 4 4 3-3 4 4"/></svg></span>
+        <div>
+          <h3>File storage</h3>
+          <p>Store files locally or in an S3-compatible bucket, attach them to
+             records, generate thumbnails and protect downloads with short-lived
+             file tokens.</p>
+        </div>
+      </article>
+      <article class="feature">
+        <span class="ic"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4a2 2 0 1 1 4 0v2h3a1 1 0 0 1 1 1v3h2a2 2 0 1 1 0 4h-2v3a1 1 0 0 1-1 1h-3v2a2 2 0 1 1-4 0v-2H7a1 1 0 0 1-1-1v-3H4a2 2 0 1 1 0-4h2V7a1 1 0 0 1 1-1h3z"/></svg></span>
+        <div>
+          <h3>Extendable</h3>
+          <p>Use it as a standalone app or as a Rust framework. Compile typed
+             plugins and hooks into the binary &mdash; no goja, no
+             <code>pb_hooks</code>, no runtime scripts.</p>
+        </div>
+      </article>
+    </div>
+    <p class="landing-more">
+      <a class="btn btn-outline" href="/ferrobase/docs/collections/">Explore the documentation</a>
+    </p>
+  </div>
+</section>
+
+<section class="landing-section" id="sdk">
+  <div class="wrapper">
+    <h2 class="landing-title">One API, every client</h2>
+    <p class="landing-sub">
+      The official PocketBase SDKs work unchanged. The same endpoints, envelopes
+      and realtime topics are available to every language.
+    </p>
+    <div class="sdk-box">
+      <div class="tabs-header" role="tablist" aria-label="SDK examples">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true"
+                data-tab="js">JavaScript</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false"
+                data-tab="dart">Dart</button>
+      </div>
+      <div class="tab-panel" data-panel="js">
+        <pre><code><span class="tok-c">// JavaScript SDK (official pocketbase package)</span>
+<span class="tok-k">import</span> PocketBase <span class="tok-k">from</span> <span class="tok-s">'pocketbase'</span>;
+
+<span class="tok-k">const</span> pb = <span class="tok-k">new</span> PocketBase(<span class="tok-s">'http://127.0.0.1:8090'</span>);
+
+<span class="tok-c">// list and filter records</span>
+<span class="tok-k">const</span> list = <span class="tok-k">await</span> pb.collection(<span class="tok-s">'posts'</span>).getList(1, 50, {
+  filter: <span class="tok-s">'published = true &amp;&amp; created &gt; "2026-01-01"'</span>,
+  sort: <span class="tok-s">'-created'</span>,
+});
+
+<span class="tok-c">// create a record</span>
+<span class="tok-k">const</span> post = <span class="tok-k">await</span> pb.collection(<span class="tok-s">'posts'</span>).create({
+  title: <span class="tok-s">'The iron box'</span>,
+});
+
+<span class="tok-c">// subscribe to realtime changes</span>
+pb.collection(<span class="tok-s">'posts'</span>).subscribe(<span class="tok-s">'*'</span>, (e) =&gt; {
+  console.log(e.action, e.record);
+});</code></pre>
+      </div>
+      <div class="tab-panel" data-panel="dart" hidden>
+        <pre><code><span class="tok-c">// Dart SDK (official pocketbase package)</span>
+<span class="tok-k">import</span> <span class="tok-s">'package:pocketbase/pocketbase.dart'</span>;
+
+<span class="tok-k">final</span> pb = PocketBase(<span class="tok-s">'http://127.0.0.1:8090'</span>);
+
+<span class="tok-c">// authenticate a collection user</span>
+<span class="tok-k">await</span> pb.collection(<span class="tok-s">'users'</span>).authWithPassword(
+  <span class="tok-s">'user@example.com'</span>,
+  <span class="tok-s">'password'</span>,
+);
+
+<span class="tok-c">// fetch a filtered record list</span>
+<span class="tok-k">final</span> records = <span class="tok-k">await</span> pb.collection(<span class="tok-s">'posts'</span>).getList(
+  page: 1,
+  perPage: 50,
+  filter: <span class="tok-s">'published = true'</span>,
+);</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="landing-section" id="stack">
+  <div class="wrapper">
+    <h2 class="landing-title">Integrate nicely with your favorite stack</h2>
+    <p class="landing-sub">
+      Because the wire protocol is PocketBase's, existing SDKs, frontend
+      integrations and migration tooling keep working.
+    </p>
+    <div class="chips">
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>JavaScript</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>TypeScript</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Dart / Flutter</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>React</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Vue</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Svelte</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Angular</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Astro</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Next.js</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Nuxt</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>.NET</span></span>
+      <span class="chip"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span>Rust</span></span>
+    </div>
+  </div>
+</section>
+
+<section class="landing-section" id="compatibility">
+  <div class="wrapper">
+    <h2 class="landing-title">Compatible where it matters</h2>
+    <p class="landing-sub">
+      Verified against the Go implementation, not prose. The remaining
+      differences are documented instead of hidden behind a &ldquo;100%&rdquo; claim.
+    </p>
+    <div class="stats">
+      <div class="stat"><b>272/272</b><span>curated differential</span></div>
+      <div class="stat"><b>311/311</b><span>records, semantic</span></div>
+      <div class="stat"><b>10,900/10,900</b><span>query fuzz &middot; semantic</span></div>
+      <div class="stat"><b>19,947/19,947</b><span>schema fuzz &middot; semantic</span></div>
+    </div>
+    <div class="diffs">
+      <div>
+        <h3>What is inside</h3>
+        <ul>
+          <li>PocketBase v0.42.3 <code>pb_data</code> and REST/SSE contracts</li>
+          <li>Superuser dashboard at <code>/_/</code>, Ferrobase-branded</li>
+          <li>Auth, OAuth2, OTP, MFA, rules, batch and realtime</li>
+          <li>Local/S3 files, thumbnails, backups and restore</li>
+          <li>Rate limits, cron, logs, settings and the CLI</li>
+        </ul>
+      </div>
+      <div>
+        <h3>What is intentionally different</h3>
+        <ul>
+          <li class="no">No JS hooks, JSVM or <code>pb_hooks</code></li>
+          <li class="no">No JS migrations &mdash; no runner, new projects only</li>
+          <li class="no">No Go plugin ABI &mdash; Rust plugins instead</li>
+          <li class="no">No hosted demo; this is a static documentation site</li>
+        </ul>
+      </div>
+    </div>
+    <p class="landing-more">
+      <a class="btn btn-outline" href="/ferrobase/docs/#compatibility">Read the compatibility notes</a>
+    </p>
+  </div>
+</section>
+
+<section class="landing-section" id="start">
+  <div class="wrapper">
+    <h2 class="landing-title">Start in one command</h2>
+    <p class="landing-sub">
+      Build from source or grab a release binary. Data defaults to
+      <code>pb_data</code> next to the executable, exactly like PocketBase.
+    </p>
+    <div class="sdk-box">
+      <pre><code><span class="tok-c"># build</span>
+cargo build --release -p ferrobase-cli
+
+<span class="tok-c"># run</span>
+./target/release/ferrobase serve --http 127.0.0.1:8090
+
+<span class="tok-c"># health check</span>
+curl -s http://127.0.0.1:8090/api/health
+<span class="tok-s">{"message":"API is healthy.","code":200,"data":{}}</span></code></pre>
+    </div>
+    <p class="landing-more">
+      <a class="btn btn-lg" href="/ferrobase/docs/how-to-use/">Get started</a>
+      <a class="btn btn-outline btn-lg" href="https://github.com/a876691666/ferrobase/releases">Download a release</a>
+    </p>
+  </div>
+</section>
+</main>

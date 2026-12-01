@@ -1,0 +1,45 @@
+<h1>Rust Migrations</h1>
+<p class="lede">Migrations are Rust functions registered in the binary and
+recorded in <code>_migrations</code> with PocketBase's file naming.</p>
+<h2 id="register">Register a migration</h2>
+<pre><code>// crates/ferrobase-cli/src/migrations.rs
+let mut runner = ferrobase_db::MigrationsRunner::new();
+
+runner.register(ferrobase_db::Migration {
+    file: &quot;1796034486_add_widgets.rs&quot;,
+    up: |conn| {
+        conn.execute_batch(
+            &quot;CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL)&quot;,
+        )?;
+        Ok(())
+    },
+    down: |conn| {
+        conn.execute_batch(&quot;DROP TABLE widgets&quot;)?;
+        Ok(())
+    },
+});</code></pre>
+<p>Registration is explicit: the CLI registry lives in
+<code>crates/ferrobase-cli/src/migrations.rs</code>. A migration is pending
+until <code>migrate up</code> runs it; only then is the file name written to
+<code>_migrations</code>.</p>
+<h2 id="cli">CLI</h2>
+<pre><code>ferrobase migrate up                  # apply pending migrations
+ferrobase migrate down [steps]        # revert the last registered migrations
+ferrobase migrate history             # list the _migrations rows
+ferrobase migrate create add_widgets  # write a Rust stub to &lt;migrationsDir&gt;</code></pre>
+<p><code>migrate create</code> writes <code>&lt;unix&gt;_&lt;name&gt;.rs</code>
+under the global <code>--migrationsDir</code> (default
+<code>&lt;dataDir&gt;/../pb_migrations</code>). The stub is inert until it is
+registered and the binary is rebuilt. Existing files are never overwritten.</p>
+<h2 id="js">JavaScript migrations</h2>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations are rejected, not ignored.</strong> Any command that would apply migrations fails with exit code 1 when <code>--migrationsDir</code> is non-empty or the default directory contains <code>.js</code>/<code>.ts</code> files. Silently booting without them would serve a schema that was never applied.</p></div></div>
+<p>This is a product decision, not a gap: there is no JS&rarr;Rust migration
+runner and none is planned. A schema that exists only as JavaScript migration
+history is not adopted as-is &mdash; run PocketBase once for that step, then keep
+the schema as compiled Rust migrations.</p>
+<h2 id="history">History semantics</h2>
+<p>Bootstrap records PocketBase v0.42.3's eight built-in system migrations as
+already applied, because the schema is materialized directly. That keeps a
+Ferrobase-created <code>pb_data</code> openable by the Go binary without
+replaying <code>1640988000_init.go</code>. Existing Go histories are left
+untouched, and files under <code>pb_migrations/</code> are never marked applied.</p>

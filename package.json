@@ -1,0 +1,25 @@
+{
+  "name": "ferrobase-tooling",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Node.js tooling for Ferrobase. The server and CLI are Rust; no Python is used.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "site:dev": "npm --prefix website run dev",
+    "site:build": "npm --prefix website run build",
+    "brand-ui": "node tools/brand-ui.mjs",
+    "check-sdk": "node tools/check-sdk-package.mjs",
+    "compat:matrix": "node tools/gen-compat-matrix.mjs",
+    "licenses": "node tools/gen-rust-licenses.mjs",
+    "compat:diff": "node tests/compat/diff-api.mjs",
+    "compat:oracle": "node tools/compat/oracle.mjs",
+    "compat:go-boot": "node tools/compat/go-boot-rust-dir.mjs",
+    "test:playwright": "node tests/playwright/run-local.mjs",
+    "soak": "node tools/soak/soak.mjs",
+    "soak:72h": "node tools/soak/run-72h.mjs",
+    "drill:backup": "node tools/drills/backup-restore.mjs"
+  }
+}

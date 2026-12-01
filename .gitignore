@@ -6,3 +6,8 @@
 *.db-shm
 *.db-wal
 .DS_Store
+/node_modules
+/website/node_modules
+/website/build
+/website/.svelte-kit
+/.codegraph

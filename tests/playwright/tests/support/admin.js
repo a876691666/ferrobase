@@ -1,6 +1,6 @@
 // Shared helpers for the Ferrobase admin-UI Playwright suite.
 //
-// The helpers assume a live Ferrobase server (see run-local.sh) with the
+// The helpers assume a live Ferrobase server (see run-local.mjs) with the
 // PocketBase v0.42.3 dashboard at FERROBASE_UI_PATH and a superuser created
 // from FERROBASE_SUPERUSER_EMAIL/FERROBASE_SUPERUSER_PASSWORD.
 const { expect } = require('@playwright/test');

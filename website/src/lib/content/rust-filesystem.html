@@ -1,0 +1,35 @@
+<h1>Rust Filesystem</h1>
+<p class="lede"><code>ferrobase-files</code> abstracts local disk and S3 behind
+one <code>Storage</code> type used by the API and available to plugins.</p>
+<h2 id="save">Save and read</h2>
+<pre><code>use ferrobase_files::object_store::Upload;
+
+let storage = app.storage()?;
+
+// Save bytes under &lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/&lt;name&gt;.
+let stored = storage.save(
+    &amp;collection.id,
+    &quot;rec1&quot;,
+    Upload::new(&quot;cover.jpg&quot;, bytes),
+    &amp;Default::default(),
+)?;
+
+// Read or stream a stored file.
+let data = storage.read(&amp;collection.id, &quot;rec1&quot;, &quot;cover.jpg&quot;)?;
+let reader = storage.open(&amp;collection.id, &quot;rec1&quot;, &quot;cover.jpg&quot;)?;
+
+// Delete one file or a whole record directory.
+storage.delete(&amp;collection.id, &quot;rec1&quot;, &quot;cover.jpg&quot;)?;
+storage.delete_record_dir(&amp;collection.id, &quot;rec1&quot;)?;</code></pre>
+<p>Files are keyed by collection id and record id, so deleting a record or a
+collection can clean up exactly its blobs. Local writes go to a temp file and
+are renamed into place; <code>LocalOptions::fsync</code> opts into durability.</p>
+<h2 id="upload">Upload validation</h2>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Purpose</th></tr></thead><tbody><tr><td><code>Upload</code></td><td>Name, bytes and content type of a new file</td></tr><tr><td><code>SaveOptions</code></td><td>Max size and allowed MIME types</td></tr><tr><td><code>StoredFile</code></td><td>Saved name and metadata</td></tr><tr><td><code>StoredFileData</code> / <code>StoredFileReader</code></td><td>Buffered vs streaming reads</td></tr></tbody></table></div>
+<h2 id="thumbs">Thumbnails</h2>
+<p><code>Storage::ensure_thumb</code> produces and caches thumbnails for image
+files. PNG, JPEG, GIF and alpha thumbnails are byte-identical to Go's output in
+the test suite, including EXIF orientations.</p>
+<h2 id="async">Async handlers</h2>
+<p>For axum handlers use <code>app.async_storage()</code>: it wraps the blocking
+storage in <code>spawn_blocking</code> so file I/O does not block the runtime.</p>

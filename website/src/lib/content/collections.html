@@ -1,0 +1,30 @@
+<h1>Collections</h1>
+<p class="lede">Collections are the schema. PocketBase stores them as JSON in
+<code>_collections</code> and materializes physical SQLite tables; Ferrobase
+keeps that exact model.</p>
+<h2 id="types">Collection types</h2>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Physical</th><th>Notes</th></tr></thead><tbody><tr><td><code>base</code></td><td>Table</td><td>Records CRUD, files, relations and rules</td></tr><tr><td><code>auth</code></td><td>Table</td><td>Adds auth options: password, OTP, MFA, OAuth2, verification</td></tr><tr><td><code>view</code></td><td>SQLite view</td><td>Read-only. Fields are derived from the query; <code>id</code> must be selected</td></tr></tbody></table></div>
+<p>System collections (<code>_superusers</code>, <code>_authOrigins</code>,
+<code>_externalAuths</code>, <code>_mfas</code>, <code>_otps</code>) are marked
+<code>system: true</code> and cannot be renamed or deleted.</p>
+<h2 id="fields">Fields</h2>
+<p>All 14 PocketBase v0.42.3 field types are supported. A field is stored in the
+collection JSON and becomes a physical column (or a view expression).</p>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Storage / behavior</th></tr></thead><tbody><tr><td><code>text</code></td><td>TEXT; optional min/max length and pattern</td></tr><tr><td><code>editor</code></td><td>TEXT; rich text HTML</td></tr><tr><td><code>number</code></td><td>REAL/INTEGER; min/max and optional <code>onlyInt</code></td></tr><tr><td><code>bool</code></td><td>BOOLEAN</td></tr><tr><td><code>email</code></td><td>TEXT with email validation</td></tr><tr><td><code>url</code></td><td>TEXT with URL validation</td></tr><tr><td><code>date</code></td><td>TEXT in PocketBase's <code>YYYY-MM-DD HH:MM:SS.sssZ</code> format</td></tr><tr><td><code>select</code></td><td>TEXT; single or multiple values from a list</td></tr><tr><td><code>json</code></td><td>TEXT containing JSON</td></tr><tr><td><code>file</code></td><td>Filename(s) in the record; bytes live under <code>storage/</code></td></tr><tr><td><code>relation</code></td><td>Record id(s) from another collection; cascade delete and expand</td></tr><tr><td><code>password</code></td><td>bcrypt hash; never returned to clients</td></tr><tr><td><code>autodate</code></td><td><code>created</code>/<code>updated</code> timestamps maintained by the server</td></tr><tr><td><code>geoPoint</code></td><td>TEXT <code>{ lon: .., lat: .. }</code></td></tr></tbody></table></div>
+<h2 id="schema">Schema synchronization</h2>
+<p>Saving a collection writes the <code>_collections</code> row and, in the same
+transaction, adds/alters the physical columns and indexes. A failed sync rolls
+the metadata row back. Existing PocketBase tables are not recreated on first
+open, so an existing data directory keeps serving unchanged.</p>
+<p>View collections are different: Ferrobase validates the query, derives the
+fields (rejecting a query without an <code>id</code> column) and creates a
+SQLite view. The stored <code>viewQuery</code> remains the user-provided text.</p>
+<h2 id="rules">Rules and options</h2>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Meaning</th></tr></thead><tbody><tr><td><code>listRule</code></td><td>Who may list/search records</td></tr><tr><td><code>viewRule</code></td><td>Who may read a single record (also gates file access)</td></tr><tr><td><code>createRule</code></td><td>Who may create records</td></tr><tr><td><code>updateRule</code></td><td>Who may update records</td></tr><tr><td><code>deleteRule</code></td><td>Who may delete records</td></tr><tr><td><code>options</code></td><td>Type-specific: auth methods, relation cascade, file sizes, view query</td></tr></tbody></table></div>
+<p><code>null</code> means &ldquo;superusers only&rdquo;; an empty string means
+&ldquo;everyone&rdquo;. See <a href="/ferrobase/docs/api-rules-and-filters/">API rules
+and filters</a> for the expression language.</p>
+<h2 id="api">Collections API</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections</code></td><td>Paginated collection list</td></tr><tr><td>POST</td><td><code>/api/collections</code></td><td>Create a collection</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}</code></td><td>View one collection</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}</code></td><td>Update / rename / change schema</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}</code></td><td>Delete the collection and its records</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/truncate</code></td><td>Delete all records, keep the schema</td></tr><tr><td>PUT</td><td><code>/api/collections/import</code></td><td>Bulk upsert with <code>deleteMissing</code></td></tr><tr><td>GET</td><td><code>/api/collections/meta/scaffolds</code></td><td>Base/auth/view templates</td></tr><tr><td>GET</td><td><code>/api/collections/meta/oauth2-providers</code></td><td>32 providers with logos</td></tr><tr><td>POST</td><td><code>/api/collections/meta/dry-run-view</code></td><td>Validate a view query and sample fields</td></tr></tbody></table></div>
+<p>Collection mutations require a superuser token. Full request/response details
+are in <a href="/ferrobase/docs/api-collections/">API Collections</a>.</p>

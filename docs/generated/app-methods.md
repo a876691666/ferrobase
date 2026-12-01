@@ -1,7 +1,7 @@
 # App interface checklist
 
 Generated from `core/app.go` (interface `App`) by
-`scripts/gen_compat_matrix.py`. Tick a row when the Rust equivalent is
+`tools/gen-compat-matrix.mjs`. Tick a row when the Rust equivalent is
 implemented and covered by a differential test.
 
 Total: **199** methods.

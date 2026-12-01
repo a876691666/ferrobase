@@ -1,0 +1,32 @@
+<h1>API Settings</h1>
+<p class="lede">Settings live as one JSON row in <code>_params</code>. The API
+merges partial patches and redacts secrets on read.</p>
+<h2 id="read">Read settings</h2>
+<pre><code>GET /api/settings
+Authorization: &lt;superuser token&gt;</code></pre>
+<p>The response contains the nine top-level sections: <code>meta</code>,
+<code>smtp</code>, <code>s3</code>, <code>backups</code>,
+<code>rateLimits</code>, <code>trustedProxy</code>, <code>batch</code>,
+<code>logs</code> and <code>superuserIPs</code>. Secrets are returned as empty
+strings (redacted), matching PocketBase.</p>
+<h2 id="patch">Patch settings</h2>
+<pre><code>curl -s -X PATCH http://127.0.0.1:8090/api/settings \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;meta&quot;:{&quot;appName&quot;:&quot;My Box&quot;}}&#x27; </code></pre>
+<p>Only the supplied keys are merged. Invalid values answer a
+<code>400 validation_*</code> envelope. Changes that affect runtime behavior
+(rate limits, backups cron, S3) take effect on the next request; the settings
+snapshot is replaced atomically.</p>
+<h2 id="tests">Integration tests</h2>
+<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody><tr><td><code>POST /api/settings/test/email</code></td><td>Send a test email through the configured SMTP</td></tr><tr><td><code>POST /api/settings/test/s3</code></td><td>Probe the S3 bucket (signed PUT/LIST/DELETE)</td></tr><tr><td><code>POST /api/settings/apple/generate-client-secret</code></td><td>Build the Apple OAuth2 client secret</td></tr></tbody></table></div>
+<p>SMTP failures return PocketBase's messages, including
+<code>unencrypted connection.</code> for a non-localhost relay without
+STARTTLS. S3 probe errors carry the failing object key.</p>
+<h2 id="encryption">Settings encryption</h2>
+<p>When <code>--encryptionEnv NAME</code> is set and <code>NAME</code> holds a
+16, 24 or 32 character key, the settings row is stored as Go-compatible
+AES-GCM (<code>base64(nonce || ciphertext || tag)</code>). Plain JSON is tried
+first on load, so enabling encryption on an existing data directory keeps
+working. Settings written by PocketBase with any of the three key sizes decrypt
+in Ferrobase, and vice versa.</p>

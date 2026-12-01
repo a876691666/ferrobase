@@ -93,9 +93,9 @@ Before publishing a binary, container image, or hosted static build:
 - [ ] No PocketBase logo or name is used as the Ferrobase product identity.
 - [ ] Compatibility claims are accurate and not phrased as official endorsement.
 - [ ] [`docs/RUST_DEPENDENCIES.md`](RUST_DEPENDENCIES.md) is regenerated from
-      `Cargo.lock` (`python3 scripts/gen_rust_licenses.py`) and included in the
+      `Cargo.lock` (`npm run licenses`) and included in the
       archive/image.
-- [ ] `python3 scripts/gen_rust_licenses.py --check` passes — the
+- [ ] `npm run licenses -- --check` passes — the
       license-policy gate fails on a stale bundle or on any dependency outside
       the permissive allowlist. The release workflow runs it before packaging.
 
@@ -112,7 +112,7 @@ Before publishing a binary, container image, or hosted static build:
 - [`docs/RUST_DEPENDENCIES.md`](RUST_DEPENDENCIES.md) is the generated Rust
   dependency bundle: every crate pinned in `Cargo.lock`, its SPDX expression,
   upstream repository and deduplicated license texts, plus the policy verdict.
-- `python3 scripts/gen_rust_licenses.py --check` is the license-policy gate: it
+- `npm run licenses -- --check` is the license-policy gate: it
   fails on drift and on any dependency outside the permissive allowlist, and the
   release workflow runs it before packaging.
 - The static site links to the license and notices from its footer.

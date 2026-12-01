@@ -1,0 +1,50 @@
+<h1>Authentication</h1>
+<p class="lede">Auth collections and superusers share PocketBase's token format,
+bcrypt hashes and endpoint contract.</p>
+<h2 id="principals">Two kinds of principals</h2>
+<div class="table-wrap"><table><thead><tr><th>Principal</th><th>Stored in</th><th>Auth endpoints</th></tr></thead><tbody><tr><td>Application users</td><td>An <code>auth</code>-type collection (the default <code>users</code>)</td><td><code>/api/collections/{collection}/*</code></td></tr><tr><td>Superusers</td><td>The system <code>_superusers</code> collection</td><td><code>/api/collections/_superusers/*</code></td></tr></tbody></table></div>
+<p>Superusers bypass collection rules. Dashboard sessions are superuser sessions
+and use the <code>__pb_superusers__/&lt;mount&gt;</code> store.</p>
+<h2 id="methods">Authentication methods</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Endpoints</th></tr></thead><tbody><tr><td>Password</td><td><code>auth-with-password</code>, <code>auth-refresh</code></td></tr><tr><td>OTP</td><td><code>request-otp</code>, <code>auth-with-otp</code></td></tr><tr><td>OAuth2</td><td><code>auth-with-oauth2</code>, <code>/api/oauth2-redirect</code></td></tr><tr><td>MFA</td><td>Password login returns <code>mfaId</code>; finish with <code>auth-with-otp</code></td></tr><tr><td>Impersonation</td><td><code>impersonate/{id}</code> (superuser only, non-refreshable token)</td></tr></tbody></table></div>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-password \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;identity&quot;:&quot;user@example.com&quot;,&quot;password&quot;:&quot;secret&quot;}&#x27;
+
+# {
+#   &quot;token&quot;: &quot;&lt;JWT&gt;&quot;,
+#   &quot;record&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;email&quot;: &quot;user@example.com&quot;, ... }
+# }</code></pre>
+<p>Send the token as <code>Authorization: &lt;token&gt;</code> (the
+<code>Bearer</code> prefix is accepted too). Tokens are HS256 JWTs with
+PocketBase's five token types:</p>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Purpose</th></tr></thead><tbody><tr><td><code>auth</code></td><td>Record or superuser session</td></tr><tr><td><code>file</code></td><td>Short-lived protected-file access</td></tr><tr><td><code>verification</code></td><td>Email verification link</td></tr><tr><td><code>passwordReset</code></td><td>Password reset link</td></tr><tr><td><code>emailChange</code></td><td>Email change confirmation link</td></tr></tbody></table></div>
+<h2 id="options">Auth collection options</h2>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Effect</th></tr></thead><tbody><tr><td><code>passwordAuth</code></td><td>Enable email/password and optionally a second identity field</td></tr><tr><td><code>otp</code></td><td>Enable one-time-password login by email</td></tr><tr><td><code>mfa</code></td><td>Require a second factor for password logins</td></tr><tr><td><code>oauth2</code></td><td>Enable providers and their client ids/secrets</td></tr><tr><td><code>authRule</code></td><td>Restrict which records may authenticate</td></tr><tr><td><code>manageRule</code></td><td>Allow non-superusers to manage auth records</td></tr><tr><td><code>verificationTemplate</code></td><td>Email templates for verification, reset and OTP</td></tr></tbody></table></div>
+<h2 id="email-flows">Email flows</h2>
+<ul>
+  <li><code>request-verification</code> / <code>confirm-verification</code></li>
+  <li><code>request-password-reset</code> / <code>confirm-password-reset</code></li>
+  <li><code>request-email-change</code> / <code>confirm-email-change</code></li>
+  <li><code>request-otp</code> / <code>auth-with-otp</code></li>
+</ul>
+<p>Email delivery uses <code>settings.smtp</code>; the request endpoints apply
+PocketBase's two-minute resend limiter. See
+<a href="/ferrobase/docs/going-to-production/#smtp">Going to production</a> for SMTP
+setup and its STARTTLS rules.</p>
+<h2 id="oauth2">OAuth2</h2>
+<p>Configure providers in <em>Settings &rarr; Auth providers</em> or via the
+settings API. Redirect URIs are <code>{PUBLIC_URL}/api/oauth2-redirect</code>.
+Ferrobase implements the same state/PKCE flow, account linking and 32 provider
+metadata records (with logos) as PocketBase.</p>
+<h2 id="mfa">MFA and OTP</h2>
+<p>When MFA is enabled, a correct password login returns <code>401</code> with an
+<code>mfaId</code> instead of a token. The client then calls
+<code>auth-with-otp</code> with that <code>mfaId</code> and the OTP code to
+receive the auth token. MFA and OTP records are cleaned up by the built-in cron
+jobs (<code>__pbMFACleanup__</code>, <code>__pbOTPCleanup__</code>).</p>
+<h2 id="refresh">Refresh and expiry</h2>
+<p>Auth responses carry a refreshable token. Call <code>auth-refresh</code> with
+the current token to get a new one. Changing a password or email rotates the
+record's token key, so older auth tokens stop working (they answer
+<code>401</code>), matching PocketBase.</p>

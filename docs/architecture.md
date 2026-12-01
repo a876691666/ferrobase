@@ -225,18 +225,20 @@ keeps the database pools open and never invokes the restart handler.
 ## 9. Admin UI: vendored dashboard + brand layer
 
 Ferrobase does not reimplement the dashboard. `ferrobase-ui` embeds the
-PocketBase v0.42.3 Vite build (97 files, 3,042,315 bytes) and serves it at
+PocketBase v0.42.3 Vite build (97 files, 3,042,573 bytes) and serves it at
 `/_/` with PocketBase's routing, cache and `Range`/conditional behavior. The
 repository has no Svelte sources, so branding is a post-build layer over the
 shipped bundle:
 
-- **Text / URL / SDK rewrite.** `scripts/brand-ui.py` deterministically
+- **Text / URL / SDK rewrite.** `tools/brand-ui.mjs` deterministically
   rewrites `PocketBase` → `Ferrobase`, `pocketbase` → `ferrobase`,
   `https://pocketbase.io` and `https://ganigeorgiev.com/pocketbase` →
-  `https://a876691666.github.io/ferrobase`, the SDK example imports (`ferrobase`) and the
-  browser SDK default key (`ferrobase_auth`; dashboard superuser store keeps
-  `__pb_superusers__/`). It only touches `.html`, `.js`, `.css`,
-  `.json` and `.svg` files.
+  `https://a876691666.github.io/ferrobase`, the browser SDK default key
+  (`ferrobase_auth`; dashboard superuser store keeps `__pb_superusers__/`).
+  SDK example identifiers are exempt from the rename and are restored to the
+  published upstream `pocketbase` package (see
+  [branding.md](branding.md#publish-gate-package-name)). It only touches
+  `.html`, `.js`, `.css`, `.json` and `.svg` files.
 - **Visual overrides.** `index.html` carries an inline `#ferrobase-theme` CSS
   block with the indigo/cream tokens for the `light` and `dark` schemes;
   `images/logo.svg`, `images/logo_white.svg` and both favicons are replaced
@@ -248,16 +250,16 @@ shipped bundle:
   out once on first load.
 
 Refreshing the vendored UI is therefore: copy the new `ui/dist` into
-`crates/ferrobase-ui/assets/ui`, run `python3 scripts/brand-ui.py`, re-apply the
+`crates/ferrobase-ui/assets/ui`, run `npm run brand-ui`, re-apply the
 tracked theme/logo/favicon overrides, then run `cargo test -p ferrobase-ui`
-and the Playwright suite. The inventory guards assert 97 files / 3,042,315
+and the Playwright suite. The inventory guards assert 97 files / 3,042,573
 bytes. See [branding.md](branding.md) for the palette, logo concept, scope and
-the URL/package placeholders that need confirmation before publishing.
+the resolved package-name decision.
 
 ## 10. Verification strategy
 
 1. **Contract tests** (`cargo test`): status, headers, exact JSON.
-2. **Differential oracle** (`scripts/oracle.sh`): run Go PocketBase and
+2. **Differential oracle** (`npm run compat:oracle`): run Go PocketBase and
    Ferrobase on cloned data dirs, replay requests, normalize volatile fields
    (ids/timestamps), diff JSON and `sqlite_master`.
 3. **Official SDK**: `pocketbase` npm client as a black box.

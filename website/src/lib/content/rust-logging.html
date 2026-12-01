@@ -1,0 +1,20 @@
+<h1>Rust Logging</h1>
+<p class="lede">Diagnostics use the <code>tracing</code> crate; request and error
+logs are stored in the auxiliary database and exposed at <code>/api/logs</code>.</p>
+<h2 id="tracing">Use tracing</h2>
+<pre><code>tracing::debug!(user = %id, &quot;processing export&quot;);
+tracing::info!(rows = count, &quot;export finished&quot;);
+tracing::warn!(error = %err, &quot;falling back to local storage&quot;);
+tracing::error!(error = %err, &quot;backup failed&quot;);</code></pre>
+<p>Fields are structured, so the CLI log output and any JSON layer keep names
+and values. Avoid ad-hoc <code>println!</code> in server code.</p>
+<h2 id="log-store">Request logs</h2>
+<p>The API middleware records requests and errors into the logs database with
+PocketBase's entry shape: <code>level</code>, <code>message</code>,
+<code>created</code>, <code>data</code> and the <code>auth</code> identity. The
+dashboard and <code>/api/logs</code> read those rows, with filters and stats.</p>
+<h2 id="retention">Retention</h2>
+<p><code>settings.logs</code> controls retention and
+<code>__pbLogsCleanup__</code> applies it every six hours. Truncate on demand
+with <code>DELETE /api/logs</code>.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Logs can contain request metadata and user identifiers. Restrict log access to superusers and keep <code>/_/</code> behind your admin perimeter.</p></div></div>

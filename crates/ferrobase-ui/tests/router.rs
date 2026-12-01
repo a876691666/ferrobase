@@ -796,7 +796,7 @@ async fn pocketbase_policy_matches_go_without_validators() {
 #[tokio::test]
 async fn asset_inventory_is_the_full_pocketbase_build() {
     assert_eq!(Assets::count(), 97);
-    assert_eq!(Assets::total_bytes(), 3_042_315);
+    assert_eq!(Assets::total_bytes(), 3_042_573);
 
     let mut paths: Vec<&str> = Assets::paths().collect();
     let count = paths.len();

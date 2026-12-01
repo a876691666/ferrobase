@@ -21,7 +21,7 @@ parallel agents redefining `Collection`, `Record` or `App` in eight places.
 | 5 | files | `crates/ferrobase-files/**` | Local storage layout, atomic writes, path safety, thumbnails, token trait | image |
 | 6 | jobs | `crates/ferrobase-jobs/**` | Cron scheduler, backup zip/restore, mailer, log model | rusqlite/zip/lettre |
 | 7 | ui | `crates/ferrobase-ui/**` | Embedded `ui/dist`, `/_/` SPA serving, cache headers, tests | axum/rust-embed |
-| 8 | harness | `tests/compat/**`, `scripts/compat/**`, `tests/playwright/**` | Go-vs-Rust differential runner, normalization, case format, UI smoke skeleton | Go oracle |
+| 8 | harness | `tests/compat/**`, `tools/compat/**`, `tests/playwright/**` | Go-vs-Rust differential runner, normalization, case format, UI smoke skeleton | Go oracle |
 
 Integration (main agent): `ferrobase-core`, `ferrobase-db`, `ferrobase-api`,
 `ferrobase-cli`, `ferrobase-plugin-api`, root `Cargo.toml`, `docs/`.
@@ -70,7 +70,7 @@ Integration agents work on:
 - differential expansion and Playwright.
 
 The main agent owns the merge and runs `cargo test --workspace` plus
-`scripts/compat/oracle.sh` after every wave.
+`npm run compat:oracle` after every wave.
 
 ## 6. Definition of done for a lane
 

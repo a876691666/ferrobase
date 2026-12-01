@@ -5,17 +5,17 @@ import{t as e}from"./fieldsInfo-CiLcXgNq.js";function n(n){let r=app.utils.getAp
                           "data": {}
                         }
                     `}]}});async function a(){i.isLoading=!0;try{i.authMethods=await app.pb.collection(n.name).listAuthMethods(),i.isLoading=!1}catch(e){e?.isAbort||(app.checkApiError(e),i.isLoading=!1)}}return t.div({pbEvent:`apiPreviewListAuthMethods`,className:`content`,onmount:()=>{a()}},t.p(null,`Returns a public list with all allowed ${n.name} authentication methods.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import Ferrobase from 'ferrobase';
+                        import PocketBase from 'pocketbase';
 
-                        const pb = new Ferrobase('${r}');
+                        const pb = new PocketBase('${r}');
 
                         ...
 
                         const result = await pb.collection('${n.name}').listAuthMethods();
                     `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:ferrobase/ferrobase.dart';
+                        import 'package:pocketbase/pocketbase.dart';
 
-                        final pb = Ferrobase('${r}');
+                        final pb = PocketBase('${r}');
 
                         ...
 

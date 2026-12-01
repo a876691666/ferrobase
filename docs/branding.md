@@ -19,14 +19,16 @@ The embedded tree is `crates/ferrobase-ui/assets/ui/`, served at `/_/` by
 | | |
 |---|---:|
 | Files | **97** |
-| Total size | **3,042,315 bytes** |
-| `index.html` | **3,767 bytes** (upstream: 656 bytes) |
+| Total size | **3,042,573 bytes** |
+| `index.html` | **4,033 bytes** (upstream: 656 bytes) |
 | Title | `<title>Ferrobase</title>` |
 
 The asset count is unchanged from upstream (97 files), but the bytes are not:
-the title, visible strings, docs links, SDK examples, logos, favicons and an
-inline theme block all differ. The pre-branding "byte-identical UI" claim no
-longer applies; the dashboard API contract is unchanged.
+the title, visible strings, docs links, logos, favicons and an inline theme
+block all differ. SDK samples are exempt: they keep the published upstream
+`pocketbase` identifiers (see [Publish gate](#publish-gate-package-name)). The
+pre-branding "byte-identical UI" claim no longer applies; the dashboard API
+contract is unchanged.
 
 ## Theme
 
@@ -99,7 +101,7 @@ source or design-spec file in this repository.
 |---|---|
 | Visible product name | `PocketBase` → `Ferrobase` in `.html`/`.js`/`.css`/`.json`/`.svg` |
 | Docs URLs | `https://pocketbase.io`, `https://ganigeorgiev.com/pocketbase` → `https://a876691666.github.io/ferrobase` |
-| SDK examples | JavaScript import `ferrobase`; Dart `package:ferrobase/ferrobase` |
+| SDK examples | **exempt from rebranding**: JavaScript/Dart samples keep the published upstream `pocketbase` package (see [Publish gate](#publish-gate-package-name)) |
 | Dashboard title | `<title>Ferrobase</title>` |
 | Logo and favicons | iron-box “F” mark, light and white variants |
 | Theme | indigo/cream tokens for light and dark |
@@ -130,8 +132,9 @@ From the repository root, after copying a fresh upstream `ui/dist` into
 `crates/ferrobase-ui/assets/ui/`:
 
 ```bash
-# 1. Rewrite visible strings, docs URLs, SDK imports and the auth key.
-python3 scripts/brand-ui.py
+# 1. Rewrite visible strings, docs URLs and the auth key; SDK sample imports
+#    are restored to the published upstream `pocketbase` package.
+npm run brand-ui
 # prints: rebranded N file(s) under .../crates/ferrobase-ui/assets/ui
 
 # 2. Re-apply the tracked visual overrides that the script does not generate:
@@ -150,11 +153,11 @@ Then verify:
 cargo test -p ferrobase-ui
 # or the full dashboard suite against a live server (one-time `npm install`
 # in tests/playwright first):
-tests/playwright/run-local.sh
+npm run test:playwright
 ```
 
 Checks that should pass: `Assets::count() == 97`,
-`Assets::total_bytes() == 3_042_315`, `GET /_/` contains
+`Assets::total_bytes() == 3_042_573`, `GET /_/` contains
 `<title>Ferrobase</title>`, the SDK default store is `ferrobase_auth` (the dashboard superuser store keeps `__pb_superusers__/`), and Playwright
 stays at **23/23**. The rewrite script is idempotent: a second run reports
 `rebranded 0 file(s)`.
@@ -165,28 +168,50 @@ The project publishes **only a static site** at
 `https://a876691666.github.io/ferrobase/`. There is no hosted demo, no demo
 backend and no custom domain.
 
-- Source: `site/` (`index.html`, `docs/index.html`, `assets/`, `404.html`).
-- Deploy: `.github/workflows/pages.yml` uploads `site/` with
+- Source: the SvelteKit app in `website/` (content in
+  `website/src/lib/content/`, layouts/components in `website/src/lib/` and
+  `website/src/routes/`, static assets in `website/static/`).
+- Deploy: `.github/workflows/pages.yml` runs `npm ci` and
+  `npm run build --prefix website`, then uploads `website/build` with
   `actions/upload-pages-artifact` and deploys via GitHub Pages.
 - One-time repo setting: **Settings → Pages → Build and deployment → Source:
   GitHub Actions**.
-- Dashboard links point at `.../docs/#anchor`; all anchors are defined in
-  `site/docs/index.html`.
-- If a custom domain is added later, add `site/CNAME` and update `SITE`/`DOCS`
-  in `scripts/brand-ui.py`.
+- Dashboard links point at the relevant docs page (for example
+  `.../docs/authentication/#mfa`) or at the Introduction anchors `#js-sdk`,
+  `#dart-sdk` and `#auto-cancellation`. Update `PATH_MAP`/`LEGACY_ANCHORS` in
+  `tools/brand-ui.mjs` when the docs taxonomy changes.
+- If a custom domain is added later, add `website/static/CNAME` and update
+  `SITE`/`DOCS` in `tools/brand-ui.mjs` plus `kit.paths.base` in
+  `website/svelte.config.js`.
 
 ## Publish gate: package name
 
-One value introduced by the branding rewrite is still a **placeholder** and
-must be confirmed before a public release:
+**Resolved 2026-12-01: do not publish a Ferrobase SDK.** Every example uses the
+upstream `pocketbase` client, which is published on npm and pub.dev and exposes
+the same API.
 
-- **`ferrobase`** — the package name in the JavaScript/Dart SDK examples
-  (`import Ferrobase from 'ferrobase'`, `package:ferrobase/ferrobase`).
-  Confirm the package is actually owned/published on npm and pub.dev; until
-  then `site/docs/index.html` tells users to use the upstream `pocketbase`
-  package.
+- The vendored dashboard samples in `crates/ferrobase-ui/assets/ui/` were
+  restored to the upstream identifiers: `PocketBase` as the client class, the
+  `pocketbase` package for both the JavaScript import and the Dart import, and
+  the `pocketbase` install commands for npm and pub.
+- `tools/brand-ui.mjs` applies an explicit `SDK_RESTORE` map **after** the
+  blind `PocketBase`/`pocketbase` rename. SDK identifiers are exempt from
+  rebranding because `ferrobase` is not published: a rebranded sample would
+  document an import that cannot resolve. Restoring last keeps the script
+  idempotent (`rebranded 0 file(s)` on a second run).
+- `tools/check-sdk-package.mjs` enforces the rule in CI
+  (`.github/workflows/ci.yml`), scanning `README.md`, `docs/`, `website/`,
+  `crates/ferrobase-ui/assets/ui/` and the
+  dashboard/Playwright READMEs.
 
-The static site URL is fixed (`https://a876691666.github.io/ferrobase/`), not a
-placeholder. The rewrite is a blind string substitution, so it cannot
-distinguish a real product name from a placeholder; the SDK package needs an
-explicit release check rather than being trusted because the build is green.
+The guard fails with `file:line` when an example does any of the following:
+
+- imports from the bare package `ferrobase`, via an ES `from` clause or a
+  CommonJS `require` call;
+- imports a Dart package URI naming `ferrobase`;
+- installs it with npm, or adds it with `dart pub add`;
+- constructs the nonexistent `Ferrobase` SDK class (the `new` + `Ferrobase` +
+  `(` form) in a code sample.
+
+It deliberately ignores the project name, `ferrobase_auth`, and prose such as
+"a separate ferrobase SDK package is not published".

@@ -1,0 +1,55 @@
+<h1>API Records</h1>
+<p class="lede">The record endpoints are the most-used part of the API. Paths,
+pagination envelopes, filters and error codes follow PocketBase v0.42.3.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections/{collection}/records</code></td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/records</code></td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/records/{id}</code></td></tr><tr><td>POST</td><td><code>/api/batch</code></td></tr></tbody></table></div>
+<p>All access is filtered by the collection's rules. Superusers bypass them.
+Requests without a valid token for a rule-protected collection return
+<code>404</code> for single-record access and an empty/limited list for list
+access, matching PocketBase.</p>
+<h2 id="list">List and search</h2>
+<pre><code>curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records?page=1&amp;perPage=20&quot;
+
+{
+  &quot;page&quot;: 1,
+  &quot;perPage&quot;: 20,
+  &quot;totalItems&quot;: 2,
+  &quot;totalPages&quot;: 1,
+  &quot;items&quot;: [
+    { &quot;id&quot;: &quot;rec1&quot;, &quot;title&quot;: &quot;Hello&quot;, &quot;published&quot;: true },
+    { &quot;id&quot;: &quot;rec2&quot;, &quot;title&quot;: &quot;World&quot;, &quot;published&quot;: true }
+  ]
+}</code></pre>
+<div class="table-wrap"><table><thead><tr><th>Query</th><th>Notes</th></tr></thead><tbody><tr><td><code>page</code>, <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> max 500</td></tr><tr><td><code>filter</code></td><td>Filter expression combined with <code>listRule</code></td></tr><tr><td><code>sort</code></td><td>Comma-separated fields, <code>-</code> for descending</td></tr><tr><td><code>expand</code></td><td>Relation paths to inline (depth 6)</td></tr><tr><td><code>fields</code></td><td>Projection of returned fields</td></tr><tr><td><code>skipTotal</code></td><td>Omit <code>totalItems</code>/<code>totalPages</code></td></tr></tbody></table></div>
+<p>Multi-relation sorts can change page boundaries (documented edge). Append
+<code>id</code> to the sort for stable pagination.</p>
+<h2 id="create">Create</h2>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;title&quot;:&quot;Hello&quot;,&quot;published&quot;:true}&#x27;
+
+{ &quot;id&quot;: &quot;rec3&quot;, &quot;title&quot;: &quot;Hello&quot;, &quot;published&quot;: true, &quot;created&quot;: &quot;...&quot;, &quot;updated&quot;: &quot;...&quot; }</code></pre>
+<p>Create requests may be JSON, urlencoded or <code>multipart/form-data</code>
+when a file field is present. Validation failures use PocketBase's
+<code>{ "status": 400, "message": "...", "data": { ... } }</code> envelope.</p>
+<h2 id="crud">View, update, delete</h2>
+<div class="table-wrap"><table><thead><tr><th>Action</th><th>Response</th></tr></thead><tbody><tr><td>View</td><td><code>200</code> with the record, or <code>404</code> when the rule denies it</td></tr><tr><td>Update</td><td><code>200</code> with the updated record; partial JSON is merged</td></tr><tr><td>Delete</td><td><code>204</code> with an empty body</td></tr></tbody></table></div>
+<p>Updates re-run validation and token-key rotation for auth records (password or
+email changes). Deletes cascade through <code>cascadeDelete</code> relations and
+remove the record's files.</p>
+<h2 id="batch">Batch</h2>
+<p><code>POST /api/batch</code> executes up to the configured limit of record
+operations in a single transaction. Multipart bodies are supported.</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/batch \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;requests&quot;: [
+      {&quot;method&quot;:&quot;POST&quot;,&quot;url&quot;:&quot;/api/collections/posts/records&quot;,&quot;body&quot;:{&quot;title&quot;:&quot;A&quot;}},
+      {&quot;method&quot;:&quot;PATCH&quot;,&quot;url&quot;:&quot;/api/collections/posts/records/rec1&quot;,&quot;body&quot;:{&quot;title&quot;:&quot;B&quot;}}
+    ]
+  }&#x27; </code></pre>
+<p>Each result carries its own status; a failed operation rolls the whole batch
+back, matching PocketBase.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules, filters, sort and expand are documented in <a href='../api-rules-and-filters/'>API rules and filters</a>. The semantic fuzz suites cover 10,900 query cases and 19,947 schema cases.</p></div></div>

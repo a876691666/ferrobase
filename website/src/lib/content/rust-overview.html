@@ -1,0 +1,49 @@
+<h1>Rust Overview</h1>
+<p class="lede">Ferrobase's extension model is a compile-time trait, not a
+scripting runtime. A plugin is linked into the binary, gets the full typed
+<code>App</code> and never pays for a JavaScript VM.</p>
+<h2 id="plugin">The Plugin trait</h2>
+<pre><code>use ferrobase_core::{App, Plugin, Result};
+
+pub struct TenantScope;
+
+impl Plugin for TenantScope {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;tenant-scope&quot;
+    }
+
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        // Runs before on_bootstrap: bind handlers and prepare state here.
+        app.hooks_mut().on_bootstrap.bind(|_event| {
+            tracing::info!(&quot;tenant-scope ready&quot;);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+fn main() -&gt; Result&lt;()&gt; {
+    let config = ferrobase_core::Config::default();
+    let mut app = App::new(config);
+    app.use_plugin(TenantScope);
+    // ... hand `app` to the server bootstrap ...
+    Ok(())
+}</code></pre>
+<p><code>register</code> runs once during bootstrap, before the
+<code>on_bootstrap</code> hook and before the server starts listening. A plugin
+can bind hooks, read configuration, prepare state and register cron jobs. It
+must be <code>Send + Sync</code>.</p>
+<h2 id="abi">Hook ABI</h2>
+<p><code>ferrobase-plugin-api</code> defines the stable boundary:
+<code>ABI_VERSION</code> (currently <code>1</code>) and the non-exhaustive
+<code>HookKind</code> enum (<code>Bootstrap</code>, <code>Terminate</code>,
+<code>RecordCreate</code>, <code>RecordUpdate</code>, <code>RecordDelete</code>,
+<code>RecordsListQuery</code>). The enum is versioned independently so a future
+WASM or out-of-process host can be added without changing core semantics.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Current surface:</strong> <code>AppHooks</code> exposes <code>on_bootstrap</code> and <code>on_terminate</code>. The record/query hook kinds are declared for the next milestone; binding them through <code>AppHooks</code> is not available yet.</p></div></div>
+<h2 id="why">Why not Go plugins or JavaScript?</h2>
+<div class="table-wrap"><table><thead><tr><th>Model</th><th>Ferrobase</th></tr></thead><tbody><tr><td>goja / <code>pb_hooks/*.js</code></td><td>Not embedded; no scripting runtime</td></tr><tr><td>Go plugin ABI</td><td>Not supported</td></tr><tr><td>Dynamic native loading</td><td>Not supported; link the plugin at build time</td></tr><tr><td>Rust code in the binary</td><td>Supported first-class extension model</td></tr></tbody></table></div>
+<h2 id="app">App at a glance</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td>Configuration, listeners, data/public dirs</td></tr><tr><td><code>app.db()</code> / <code>try_db()</code></td><td>SQLite read pool, write connection, transactions</td></tr><tr><td><code>app.collections()</code> / <code>collection()</code></td><td>Cached schema</td></tr><tr><td><code>app.settings()</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code> / <code>async_storage()</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td>SMTP or sendmail transport</td></tr><tr><td><code>app.cron()</code></td><td>Cron scheduler</td></tr><tr><td><code>app.realtime_broker()</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td>Backup manager</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td>Typed hook registry</td></tr></tbody></table></div>
+<p>Continue with <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> and
+<a href="/ferrobase/docs/rust-database/">Database</a>.</p>

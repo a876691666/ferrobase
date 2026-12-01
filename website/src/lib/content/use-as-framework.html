@@ -1,0 +1,44 @@
+<h1>Extending Ferrobase</h1>
+<p class="lede">Ferrobase is also a Rust framework. Extensions are compiled into
+the binary through a typed plugin boundary &mdash; there is no goja, no
+<code>pb_hooks</code> and no dynamic loading.</p>
+<h2 id="plugin">The plugin boundary</h2>
+<p>Implement <code>ferrobase_core::Plugin</code> and register it with
+<code>App::use_plugin</code> before bootstrap:</p>
+<pre><code>use ferrobase_core::{App, Plugin, Result};
+
+struct AuditLog;
+
+impl Plugin for AuditLog {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;audit-log&quot;
+    }
+
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        app.hooks_mut().on_bootstrap.bind(|_event| {
+            tracing::info!(&quot;audit-log plugin ready&quot;);
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
+let mut app = App::new(config);
+app.use_plugin(AuditLog);
+app.bootstrap().await?;</code></pre>
+<p><code>register</code> runs before the bootstrap hook, so a plugin can bind
+handlers, inspect the configuration and prepare state. Plugins live in your own
+crate and are linked into the <code>ferrobase</code> binary at build time.</p>
+<h2 id="mapping">PocketBase concepts mapped to Rust</h2>
+<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods)</td><td>Grouped <code>App</code> methods: config, db, collections, storage, cron, mailer, realtime</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> trait</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
+<h2 id="app-api">App API at a glance</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Bind and trigger typed hooks</td></tr></tbody></table></div>
+<h2 id="limits">Extension limits</h2>
+<ul>
+  <li>No JavaScript evaluation anywhere in the server.</li>
+  <li>No dynamic/native plugin loading; the boundary is prepared for a future WASM or out-of-process host, not enabled.</li>
+  <li>Plugins cannot add HTTP routes yet; API routes are fixed to the PocketBase contract.</li>
+  <li>Record/query hook kinds are declared in <code>ferrobase-plugin-api</code>; the app currently exposes bootstrap and terminate handlers.</li>
+</ul>
+<p>Continue with the <a href="/ferrobase/docs/rust-overview/">Rust extension guide</a>
+for code-level details.</p>

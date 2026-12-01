@@ -1,7 +1,7 @@
 import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiLcXgNq.js";function r(e){let n=app.utils.getApiExampleURL(),r=[{title:`OTP request`,content:i},{title:`OTP auth`,content:a}],o=store({activeActionIndex:0});return t.div({pbEvent:`apiPreviewAuthWithOTP`,className:`content`},t.p(null,`Authenticate with an one-time/short-lived password (OTP).`),t.p(null,`On successful authentication the user will be also marked as verified (if the OTP source is email and the user is not verified already).`),t.p(null,`Note that when requesting an OTP we return an `,t.code(null,`otpId`),` even if a user with the provided email doesn't exist as a very basic enumeration protection.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import Ferrobase from 'ferrobase';
+                        import PocketBase from 'pocketbase';
 
-                        const pb = new Ferrobase('${n}');
+                        const pb = new PocketBase('${n}');
 
                         ...
 
@@ -24,9 +24,9 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
                         // "logout"
                         pb.authStore.clear();
                     `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:ferrobase/ferrobase.dart';
+                        import 'package:pocketbase/pocketbase.dart';
 
-                        final pb = Ferrobase('${n}');
+                        final pb = PocketBase('${n}');
 
                         ...
 

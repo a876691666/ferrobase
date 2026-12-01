@@ -1,7 +1,7 @@
 function e(e){let i=app.utils.getApiExampleURL(),a=[{title:`Request password reset`,content:n},{title:`Confirm password reset`,content:r}],o=store({activeActionIndex:0});return t.div({pbEvent:`apiPreviewPasswordReset`,className:`content`},t.p(null,`Sends ${e.name} password reset email request.`),t.p(null,`On successful password reset all previously issued auth tokens for the specific record will be invalidated (and the user will be marked as verified if not already).`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import Ferrobase from 'ferrobase';
+                        import PocketBase from 'pocketbase';
 
-                        const pb = new Ferrobase('${i}');
+                        const pb = new PocketBase('${i}');
 
                         ...
 
@@ -19,9 +19,9 @@ function e(e){let i=app.utils.getApiExampleURL(),a=[{title:`Request password res
                             'NEW_PASSWORD_CONFIRM',
                         );
                     `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:ferrobase/ferrobase.dart';
+                        import 'package:pocketbase/pocketbase.dart';
 
-                        final pb = Ferrobase('${i}');
+                        final pb = PocketBase('${i}');
 
                         ...
 

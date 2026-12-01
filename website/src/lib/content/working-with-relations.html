@@ -1,0 +1,62 @@
+<h1>Working with relations</h1>
+<p class="lede">Relation fields store record ids from another collection and
+can be expanded in API responses, used in filters, and cascaded on delete.</p>
+<h2 id="declare">Declaring a relation</h2>
+<pre><code>{
+  &quot;name&quot;: &quot;author&quot;,
+  &quot;type&quot;: &quot;relation&quot;,
+  &quot;collectionId&quot;: &quot;pbc_&lt;authors&gt;&quot;,
+  &quot;cascadeDelete&quot;: false,
+  &quot;minSelect&quot;: 0,
+  &quot;maxSelect&quot;: 1,
+  &quot;required&quot;: true
+}</code></pre>
+<p><code>maxSelect: 1</code> stores a single id; a higher value stores an array
+of ids. Relation values are validated on create and update and answer
+<code>validation_invalid_relation</code> when the target does not exist or the
+rule denies it.</p>
+<h2 id="expand">Expand</h2>
+<p>Ask the API to inline related records with <code>?expand=</code>:</p>
+<pre><code>GET /api/collections/posts/records?expand=author,comments.user
+
+# {
+#   &quot;items&quot;: [
+#     {
+#       &quot;id&quot;: &quot;post1&quot;,
+#       &quot;title&quot;: &quot;Hello&quot;,
+#       &quot;author&quot;: &quot;user1&quot;,
+#       &quot;expand&quot;: {
+#         &quot;author&quot;: { &quot;id&quot;: &quot;user1&quot;, &quot;name&quot;: &quot;Ada&quot; },
+#         &quot;comments&quot;: [{ &quot;id&quot;: &quot;c1&quot;, &quot;expand&quot;: { &quot;user&quot;: {...} } }]
+#       }
+#     }
+#   ]
+# }</code></pre>
+<ul>
+  <li>Nested paths are supported to a depth of <b>6</b>.</li>
+  <li>Every expanded record is checked against that collection's
+      <code>viewRule</code>; denied records are omitted.</li>
+  <li>Multiple-relation fields expand to arrays; single relations to objects.</li>
+  <li><code>expand</code> works on record lists, single records and auth
+      responses.</li>
+</ul>
+<h2 id="filters">Filtering through relations</h2>
+<p>Use dot paths to filter on related fields, or <code>@collection</code> for a
+joined lookup:</p>
+<pre><code>author.name ~ &quot;Ada&quot;
+comments.user.email = &quot;ada@example.com&quot;
+id ?= @collection.post_tags.post ?= &quot;tag1&quot;</code></pre>
+<p>Multi-value relation filters use <code>?=</code> (any-of) and
+<code>?!=</code> (none-of). Sorting/filtering on multiple relations can affect
+page boundaries because Go's row order is not deterministic; append
+<code>id</code> to <code>sort</code> for stable paging.</p>
+<h2 id="cascade">Cascade delete</h2>
+<p>With <code>cascadeDelete: true</code>, deleting a referenced record also
+deletes records that point at it. The cascade runs inside the delete
+transaction and removes file blobs of deleted records. The default is
+<code>false</code>; a relation pointing at a deleted record is cleared or
+rejects the delete, matching the field options.</p>
+<h2 id="back-relations">Back relations</h2>
+<p>There is no hidden reverse field: create a relation on the other collection
+or use an <code>@collection</code> filter. View collections can join relations
+in SQL, as long as the query exposes an <code>id</code> column.</p>

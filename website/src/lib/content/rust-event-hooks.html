@@ -1,0 +1,44 @@
+<h1>Rust Event hooks</h1>
+<p class="lede">Hooks are typed, ordered and explicit: handlers run in priority
+order and the first error stops the chain.</p>
+<h2 id="bind">Bind and trigger</h2>
+<pre><code>// Runs for every trigger, in registration order.
+app.hooks_mut().on_bootstrap.bind(|event| {
+    tracing::info!(at = %event.at, &quot;bootstrap finished&quot;);
+    Ok(())
+});
+
+// trigger_tagged(tag, ..) selects this handler (plus untagged ones).
+app.hooks_mut().on_terminate.bind_tagged(&quot;audit&quot;, -10, |_event| {
+    tracing::info!(&quot;audit cleanup&quot;);
+    Ok(())
+});
+
+// A failing handler stops the chain; the error is returned to the caller.
+app.hooks_mut().on_bootstrap.bind(|_| {
+    Err(ferrobase_core::Error::Hook(&quot;bootstrap rejected&quot;.into()))
+});</code></pre>
+<p><code>Hook::bind</code> registers an untagged handler at priority
+<code>0</code>. <code>bind_tagged(tag, priority, handler)</code> attaches a
+scope to the handler: <code>trigger</code> runs every handler, while
+<code>trigger_tagged(tag, ..)</code> runs the untagged handlers plus only the
+matching tag. Priorities sort ascending; equal priorities keep registration
+order.</p>
+<h2 id="apphooks">AppHooks</h2>
+<pre><code>pub struct AppHooks {
+    pub on_bootstrap: Hook&lt;BootstrapEvent&gt;,
+    pub on_terminate: Hook&lt;TerminateEvent&gt;,
+}</code></pre>
+<div class="table-wrap"><table><thead><tr><th>Hook</th><th>Event</th><th>When</th></tr></thead><tbody><tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td>After schema, settings and plugins are ready</td></tr><tr><td><code>on_terminate</code></td><td><code>TerminateEvent</code></td><td>During graceful shutdown</td></tr></tbody></table></div>
+<p><code>App::bootstrap()</code> and <code>App::shutdown()</code> call
+<code>trigger</code>, so every handler runs. Tagged selection is opt-in via
+<code>trigger_tagged</code> and is intended for collection-scoped or
+topic-scoped extensions once record hooks are exposed.</p>
+<h2 id="errors">Errors and ordering</h2>
+<ul>
+  <li>A handler returning <code>Err</code> stops the remaining handlers.</li>
+  <li>Bootstrap errors abort startup; terminate errors are logged and shutdown continues.</li>
+  <li>Handlers are synchronous; use <code>tokio::spawn</code> for background work.</li>
+  <li>Handlers are shared (<code>Arc</code>) and must be <code>Send + Sync</code>.</li>
+</ul>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>There is no JavaScript <code>e.Next()</code>: the chain is a normal Rust loop. Return <code>Ok(())</code> to continue, or an error to stop.</p></div></div>

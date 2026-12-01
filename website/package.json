@@ -1,0 +1,19 @@
+{
+  "name": "ferrobase-website",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "node tools/prepare.mjs && vite build && node tools/postbuild.mjs && node tools/check-links.mjs",
+    "preview": "vite preview",
+    "predev": "node tools/prepare.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "^3.0.8",
+    "@sveltejs/kit": "^2.8.0",
+    "@sveltejs/vite-plugin-svelte": "^3.1.2",
+    "svelte": "^4.2.19",
+    "vite": "^5.4.14"
+  }
+}

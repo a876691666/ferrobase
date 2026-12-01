@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://a876691666.github.io/ferrobase/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/how-to-use/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/collections/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-rules-and-filters/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/authentication/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/files-handling/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/working-with-relations/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/use-as-framework/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/going-to-production/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-records/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-realtime/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-files/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-collections/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-settings/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-logs/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-backups/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-crons/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-sql/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/api-health/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-overview/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-event-hooks/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-database/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-collections/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-migrations/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-jobs-scheduling/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-sending-emails/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-realtime/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-filesystem/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-logging/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-testing/</loc></url>
+  <url><loc>https://a876691666.github.io/ferrobase/docs/rust-miscellaneous/</loc></url>
+</urlset>

@@ -1,0 +1,61 @@
+<h1>Rust Database</h1>
+<p class="lede">Ferrobase keeps PocketBase's dual-pool design: a read pool and a
+single serialized writer, with WAL mode and foreign keys enabled.</p>
+<h2 id="read">Read</h2>
+<pre><code>let names: Vec&lt;String&gt; = app
+    .db()
+    .with_conn(|conn| {
+        let mut stmt = conn.prepare(&quot;SELECT name FROM _collections ORDER BY name&quot;)?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    })
+    .await?;
+
+println!(&quot;{} collections&quot;, names.len());</code></pre>
+<p><code>with_conn</code> borrows a pooled connection and applies the configured
+query deadline (<code>--queryTimeout</code>). <code>with_conn_unbounded</code>
+skips the deadline and is reserved for backups and the raw SQL endpoint.</p>
+<h2 id="write">Write and transactions</h2>
+<pre><code>app.db()
+    .with_write(|conn| {
+        conn.execute(
+            &quot;INSERT INTO posts (id, title) VALUES (?1, ?2)&quot;,
+            (&quot;rec1&quot;, &quot;Hello&quot;),
+        )?;
+        Ok(())
+    })
+    .await?;
+
+// One immediate transaction: commit on Ok, rollback on Err.
+app.db()
+    .transaction(|tx| {
+        tx.execute(&quot;UPDATE posts SET title = ?1 WHERE id = ?2&quot;, (&quot;Hello&quot;, &quot;rec1&quot;))?;
+        Ok(())
+    })
+    .await?;</code></pre>
+<p><code>with_write</code> runs on the single writer, so writes are serialized
+by construction. <code>transaction</code> wraps the closure in
+<code>BEGIN</code>/<code>COMMIT</code> and rolls back on error. A
+<code>TransactionScope</code> (used by batch and import) routes nested
+<code>with_conn</code>/<code>with_write</code> calls through the same
+transaction.</p>
+<h2 id="pragmas">Pragmas</h2>
+<div class="table-wrap"><table><thead><tr><th>Pragma</th><th>Value</th></tr></thead><tbody><tr><td><code>journal_mode</code></td><td>WAL</td></tr><tr><td><code>busy_timeout</code></td><td>PocketBase's default, configurable via the CLI</td></tr><tr><td><code>foreign_keys</code></td><td>ON</td></tr><tr><td><code>synchronous</code></td><td>NORMAL</td></tr></tbody></table></div>
+<p>The SQLite file lives at <code>&lt;dataDir&gt;/data.db</code>; the auxiliary
+logs database uses its own file. Keep both under the same durable volume.</p>
+<h2 id="scope">Transaction scope</h2>
+<pre><code>let scope = app.db().begin_transaction_scope().await?;
+
+let result = scope.run(async {
+    // Nested app.db() calls on this task reuse the scope&#x27;s connection.
+    app.db().with_write(|conn| {
+        conn.execute(&quot;UPDATE posts SET title = ?1 WHERE id = ?2&quot;, (&quot;Hi&quot;, &quot;rec1&quot;))?;
+        Ok(())
+    }).await
+}).await;
+
+result?;
+scope.commit()?;</code></pre>
+<p>Use a scope when several operations must commit together but are implemented
+by separate functions. This mirrors PocketBase's
+<code>RunInTransaction</code> for the batch endpoint.</p>

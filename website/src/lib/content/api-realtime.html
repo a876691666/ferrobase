@@ -1,0 +1,49 @@
+<h1>API Realtime</h1>
+<p class="lede">Realtime is server-sent events at <code>/api/realtime</code>,
+using PocketBase's client id, topics and <code>PB_CONNECT</code> frame.</p>
+<h2 id="connect">Connect</h2>
+<pre><code>GET /api/realtime
+Accept: text/event-stream
+
+event: PB_CONNECT
+data: {&quot;clientId&quot;:&quot;&lt;40-char id&gt;&quot;}</code></pre>
+<p>The first event is always <code>PB_CONNECT</code> with the generated client
+id. Sessions live for 5 minutes without an SSE connection at the end and 30
+minutes overall; an already connected client can keep its id.</p>
+<h2 id="subscribe">Subscribe</h2>
+<pre><code>POST /api/realtime
+Content-Type: application/json
+Authorization: &lt;optional token&gt;
+
+{
+  &quot;clientId&quot;: &quot;&lt;from PB_CONNECT&gt;&quot;,
+  &quot;subscriptions&quot;: [&quot;collections/posts/*&quot;, &quot;collections/posts/rec1&quot;]
+}</code></pre>
+<p>A <code>204</code> means the subscriptions were accepted. Options can be
+attached to a topic with <code>?filter=...&fields=...</code>. Repeat the POST to
+replace subscriptions, or send an empty list to clear them.</p>
+<div class="table-wrap"><table><thead><tr><th>Topic</th><th>Events</th></tr></thead><tbody><tr><td><code>collections/{collection}/*</code></td><td>Create/update/delete for every record in the collection</td></tr><tr><td><code>collections/{collection}/{id}</code></td><td>Changes to one record</td></tr><tr><td><code>PB_CONNECT</code></td><td>The initial connection event</td></tr><tr><td><code>@oauth2</code></td><td>OAuth2 completion events</td></tr></tbody></table></div>
+<h2 id="events">Event envelope</h2>
+<pre><code>event: collections/posts/rec1
+data: {&quot;action&quot;:&quot;update&quot;,&quot;record&quot;:{&quot;id&quot;:&quot;rec1&quot;,&quot;title&quot;:&quot;Hello&quot;}}</code></pre>
+<p>Subscription rules and filters are enforced per client: a record the client
+may not view under <code>viewRule</code> is not delivered.</p>
+<h2 id="javascript">JavaScript SDK</h2>
+<pre><code>import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+
+// the client id is negotiated on the first GET /api/realtime connection
+pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
+  console.log(event.action, event.record);
+});
+
+// filter the subscription
+pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, callback, {
+  filter: &#x27;published = true&#x27;,
+  fields: &#x27;id,title&#x27;,
+});</code></pre>
+<p>Call <code>unsubscribe()</code> to remove all subscriptions, or
+<code>unsubscribe(topic)</code> for one. The SDK reconnects and re-subscribes
+automatically.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Keep proxies from buffering SSE responses and allow long-lived connections. The transport edges (keep-alive, chunked bodies, generic 400 for oversized unsupported bodies) follow Go's <code>net/http</code> behavior.</p></div></div>

@@ -1,0 +1,29 @@
+<h1>Rust Realtime messaging</h1>
+<p class="lede">The SSE server is thin: the broker owns clients and
+subscriptions and lets the app broadcast typed messages.</p>
+<h2 id="broadcast">Broadcast</h2>
+<pre><code>use ferrobase_realtime::{Message, SlowClientPolicy};
+
+let payload = serde_json::json!({
+    &quot;action&quot;: &quot;update&quot;,
+    &quot;record&quot;: { &quot;id&quot;: &quot;rec1&quot;, &quot;title&quot;: &quot;Hello&quot; },
+});
+
+app.realtime_broker()
+    .broadcast_message(
+        &quot;collections/posts/*&quot;,
+        Message::json(&quot;collections/posts/rec1&quot;, &amp;payload)?,
+        SlowClientPolicy::Drop,
+    )
+    .await;</code></pre>
+<p><code>broadcast_message</code> delivers the same event name to every client
+whose subscription matches the prefix. For record events use the raw
+subscription string as the event name (PocketBase semantics); for
+administrative events a fixed name is fine.</p>
+<h2 id="clients">Clients and subscriptions</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>register</code> / <code>unregister</code></td><td>Attach or remove an SSE client</td></tr><tr><td><code>get</code> / <code>client_by_id</code></td><td>Look up a client</td></tr><tr><td><code>send_to</code></td><td>Send one message to one client</td></tr><tr><td><code>metrics()</code></td><td>Broadcast/delivery/drop counters</td></tr></tbody></table></div>
+<p>Slow clients are handled by <code>SlowClientPolicy</code>:
+<code>Drop</code>, <code>Disconnect</code> or <code>Wait</code>. Topic helpers
+(<code>collections/{collection}/*</code>, <code>records/{id}</code>) mirror the
+API surface.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules are enforced by the API layer before delivering an event: the client's auth identity and the record's <code>viewRule</code> decide visibility. The broker itself is a transport.</p></div></div>

@@ -20,3 +20,25 @@ checklist; the independent integrity audit's 92 cross-module probes passed
 69/92 (75%). Treat the "before fixes" score as roughly **60–65 / 100** overall.
 
 Fix branches are merged separately; rerun the audit probes after they land.
+
+## Security review
+
+Unlike the compatibility audits above, [security-review.md](security-review.md)
+reviews the *attack surface* — authentication and sessions, authorization and
+rules, file uploads and storage, S3 signing, SSRF, CORS/headers, rate limits,
+secret storage, backup-restore safety and TLS/CLI defaults — with `file:line`
+citations and live probes, and records which high/critical findings were fixed
+with regression tests. Current state: **no open high/critical issue**; one high
+finding (unbounded lazy thumbnail generation) is fixed in
+`crates/ferrobase-api/src/files.rs`, and the remaining low/info items are
+documented there with concrete proposals.
+
+## Release drills
+
+- [backup-restore.md](backup-restore.md) — dated backup/restore and
+  disaster-recovery drill (clean-directory and API restore, kill -9, SQLite
+  lock contention, truncated archive, S3/SMTP outage, 1-minute cron), with
+  RPO/RTO and 72/72 checks passing.
+- [soak.md](soak.md) — soak harness, measured smoke runs and the 72-hour
+  runbook/acceptance gates. The 72-hour run itself is still pending wall-clock
+  execution.

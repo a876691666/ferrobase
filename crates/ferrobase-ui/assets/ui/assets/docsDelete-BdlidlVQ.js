@@ -17,17 +17,17 @@ function e(e){let n=app.utils.getApiExampleURL(),r=e.deleteRule===null,i=[{title
               "data": {}
             }
         `}),t.div({pbEvent:`apiPreviewDelete`,className:`content`},t.p(null,`Delete a single ${e.name} record.`),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-                        import Ferrobase from 'ferrobase';
+                        import PocketBase from 'pocketbase';
 
-                        const pb = new Ferrobase('${n}');
+                        const pb = new PocketBase('${n}');
 
                         ...
 
                         await pb.collection('${e.name}').delete('RECORD_ID');
                     `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-                        import 'package:ferrobase/ferrobase.dart';
+                        import 'package:pocketbase/pocketbase.dart';
 
-                        final pb = Ferrobase('${n}');
+                        final pb = PocketBase('${n}');
 
                         ...
 

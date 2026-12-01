@@ -1,0 +1,41 @@
+<h1>Files upload and handling</h1>
+<p class="lede">A file field stores one or more filenames in the record; the
+bytes live in the data directory (or an S3 bucket) and are served by the API.</p>
+<h2 id="upload">Upload</h2>
+<p>Send record create/update requests as <code>multipart/form-data</code>. Each
+file field takes one or more parts named after the field:</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -F &#x27;title=Hello&#x27; \
+  -F &#x27;cover=@./cover.jpg&#x27;</code></pre>
+<p>Zero-byte uploads are stored and served like any other file. Upload
+validation (max size, MIME types, max files) comes from the field options and
+answers PocketBase's <code>400 validation_*</code> envelopes. Files that are not
+selected are never written, so rejected requests leave no orphan blobs.</p>
+<h2 id="urls">File URLs</h2>
+<pre><code>GET /api/files/{collection}/{recordId}/{filename}
+GET /api/files/{collection}/{recordId}/{filename}?thumb=100x300
+GET /api/files/{collection}/{recordId}/{filename}?download=1</code></pre>
+<p>File responses support <code>Range</code>, <code>HEAD</code>,
+<code>ETag</code>/<code>If-None-Match</code> and <code>304</code> handling.
+Thumbnails are generated on demand for image files and cached next to the
+original.</p>
+<h2 id="protected">Protected files</h2>
+<p>When a collection has a restrictive <code>viewRule</code>, file downloads
+require a short-lived file token. Fetch one with:</p>
+<pre><code>POST /api/files/token
+Authorization: &lt;auth token&gt;
+
+# { &quot;token&quot;: &quot;&lt;file JWT&gt;&quot; }</code></pre>
+<p>Then pass <code>?token=&lt;file JWT&gt;</code>. Do not expose storage
+credentials to clients. View collections resolve their files through the
+underlying record (<code>FindRecordByViewFile</code>), as in PocketBase.</p>
+<h2 id="storage">Local and S3 storage</h2>
+<div class="table-wrap"><table><thead><tr><th>Setting</th><th>Behavior</th></tr></thead><tbody><tr><td>Local (default)</td><td>Files under <code>&lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/</code></td></tr><tr><td><code>settings.s3</code></td><td>S3-compatible bucket; signed PUT/GET/LIST/DELETE, multipart for large files</td></tr><tr><td>Thumbnails</td><td>Generated for PNG/JPEG/GIF; byte-identical output to Go in the test suite</td></tr><tr><td>File cleanup</td><td>Replaced files and deleted records/collections remove their blobs</td></tr></tbody></table></div>
+<p>Setting <code>s3.enabled</code> switches the storage backend without changing
+the REST contract. The dashboard's file fields and protected URLs keep working.
+Thumbnail sizes are configured per file field (<code>thumbs</code>).</p>
+<h2 id="range">Range and caching</h2>
+<p>Downloads stream from disk or S3, with <code>Accept-Ranges</code>,
+<code>Content-Range</code> and conditional requests. Large S3 downloads stream
+with a bounded memory footprint instead of buffering the object in RAM.</p>

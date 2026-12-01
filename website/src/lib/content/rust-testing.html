@@ -1,0 +1,32 @@
+<h1>Rust Testing</h1>
+<p class="lede">The workspace tests run against real SQLite files and the same
+bootstrap path as production, so plugin tests can use the App directly.</p>
+<h2 id="plugin-test">A plugin test</h2>
+<pre><code>#[tokio::test]
+async fn plugin_binds_bootstrap_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ferrobase_core::Config::default();
+    config.data_dir = dir.path().join(&quot;pb_data&quot;);
+
+    let mut app = ferrobase_core::App::new(config);
+    app.use_plugin(TenantScope);
+    app.bootstrap().await.unwrap();
+
+    assert!(app.collection(&quot;users&quot;).is_some());
+    app.shutdown();
+}</code></pre>
+<p><code>Config::default()</code> uses the executable-relative data directory;
+assign <code>config.data_dir</code> to a temporary path in tests. Bootstrap
+creates the schema and the system collections, fires the plugin, then runs the
+bootstrap hook.</p>
+<h2 id="commands">Commands</h2>
+<pre><code>cargo test --workspace          # unit, integration and doctests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings</code></pre>
+<h2 id="patterns">Patterns</h2>
+<ul>
+  <li>Use <code>tempfile::tempdir()</code> for data directories; do not share a SQLite file between tests.</li>
+  <li>Use <code>#[tokio::test]</code> for async App and database tests.</li>
+  <li>Prefer asserting on wire behavior (status, body, headers) for API-adjacent code.</li>
+  <li>The differential oracle and fuzz suites live in <code>scripts/</code>; see <a href="https://github.com/a876691666/ferrobase/blob/master/docs/audit/after.md">the audit scoreboard</a>.</li>
+</ul>

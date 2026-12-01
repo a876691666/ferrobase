@@ -102,20 +102,26 @@ Ferrobase produces PocketBase-style zip archives through `BackupManager` (a
 also snapshot `auxiliary.db`).
 
 **Manual backup over HTTP** (superuser token in `Authorization`, no `Bearer`
-prefix):
+prefix; an optional `{"name":"..."}` body must be a lowercase `.zip` key):
 
 ```bash
 curl -s -X POST http://127.0.0.1:8090/api/backups \
   -H "Authorization: $SUPERUSER_TOKEN"
 curl -s http://127.0.0.1:8090/api/backups -H "Authorization: $SUPERUSER_TOKEN"
-curl -s -OJ http://127.0.0.1:8090/api/backups/pb_backup_acme_20260101000000.zip \
-  -H "Authorization: $SUPERUSER_TOKEN"
+
+# Downloads need a short-lived file token, not the Authorization header:
+FILE_TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/files/token \
+  -H "Authorization: $SUPERUSER_TOKEN" \
+  | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)')
+curl -s -o pb_backup_acme_20260101000000.zip \
+  "http://127.0.0.1:8090/api/backups/pb_backup_acme_20260101000000.zip?token=$FILE_TOKEN"
 ```
 
 `GET /api/backups` lists `{key, modified, size}`; `DELETE /api/backups/{key}`
 removes one; `POST /api/backups/upload` stores a zip uploaded as multipart
-(`backup` field). The HTTP handler builds the whole archive before responding,
-so very large data directories should use the scheduled path below.
+(`backup` field; the upload file name becomes the key). The HTTP handler builds
+the whole archive before responding, so very large data directories should use
+the scheduled path below.
 
 **Scheduled backups.** Set `backups.cron` (5-field cron, empty = disabled) and
 `backups.cronMaxKeep` in the settings — Admin UI → Settings → Backups, or
@@ -131,33 +137,65 @@ all).
 credentials) and the backup runner uploads every archive — manual, uploaded and
 `__pbAutoBackup__` — to the bucket root, keeping `cronMaxKeep` retention over
 the objects' `LastModified`. Without S3, download archives
-(`GET /api/backups/{key}`) or sync the `backups/` directory with
-restic/rclone/rsync. Include the data directory in host-level snapshots only if
-they are crash-consistent; the zip path is the supported one.
+(`GET /api/backups/{key}?token=$FILE_TOKEN`) or sync the `backups/` directory
+with restic/rclone/rsync. Include the data directory in host-level snapshots
+only if they are crash-consistent; the zip path is the supported one.
 
-**Restore.** `POST /api/backups/{key}/restore` (superuser token) restores either
-a local or an S3 archive and restarts the process; it answers `204` first, then
-stages the archive (download, extract, validate `data.db`) while the server
-keeps serving, quiesces the database pools, swaps `pb_data` and re-execs. A
-download or extraction failure is logged with Go's `[key: …]` prefix and the
-**process keeps running** with the previous data. Once the swap has started,
-the previous data directory is kept and the process restarts with it on
-failure. Keep a second copy of the archive anyway. For a stopped service (or
-to roll back an older instance) the manual steps still work:
+**Restore over the API (live).** Upload then restore; both need a superuser
+token. The upload field is `backup`:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  http://127.0.0.1:8090/api/backups/upload \
+  -H "Authorization: $SUPERUSER_TOKEN" \
+  -F "backup=@pb_backup_acme_20260101000000.zip;filename=drill_api_restore.zip"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  http://127.0.0.1:8090/api/backups/drill_api_restore.zip/restore \
+  -H "Authorization: $SUPERUSER_TOKEN"
+```
+
+`restore` answers `204` first, then stages the archive (download, extract,
+validate `data.db`) while the server keeps serving, quiesces the database pools,
+swaps `pb_data` and re-execs with the same arguments. A download or extraction
+failure is logged with Go's `[key: …]` prefix and the **process keeps running**
+with the previous data. Once the swap has started, the previous data directory
+is kept and the process restarts with it on failure. After the `204`, poll an
+authenticated data endpoint (login + expected collection/record count) until
+the restored data is visible — `/api/health` alone is also answered by the old
+process. Keep a second copy of the archive anyway.
+
+**Restore offline into a clean directory (verified).**
 
 ```bash
 systemctl stop ferrobase
 cd /var/lib/ferrobase
 mv pb_data pb_data.before-restore
 mkdir -m 0700 pb_data
-unzip /path/to/pb_backup_acme_....zip -d pb_data
+unzip -t /path/to/pb_backup_acme_....zip          # verify before extracting
+unzip -q /path/to/pb_backup_acme_....zip -d pb_data
 chown -R ferrobase:ferrobase pb_data
 systemctl start ferrobase
 curl -fsS http://127.0.0.1:8090/api/health
+# log in with a superuser and check the collection schema, record count,
+# one file sha256 and the settings before removing pb_data.before-restore
 ```
 
-Verify the archive before replacing a live directory (`unzip -l`), and keep the
-previous directory until the restored instance passes the health check.
+The archive's top level is the contents of `pb_data` (`data.db`,
+`auxiliary.db`, `storage/`, `types.d.ts`) — do not extract into a nested
+`pb_data/pb_data`. Keep the previous directory until the restored instance
+passes the checks.
+
+**RPO / RTO.** RPO is the `backups.cron` interval plus the time for the archive
+to reach its off-host copy (S3 upload or download). A one-minute cron produced a
+valid archive on the next minute (RPO ≤ 60 s); `0 3 * * *` gives RPO ≤ 24 h, and
+a 15-minute cron RPO ≤ 15 min. With `backups.s3.enabled`, a failed upload fails
+the backup, so an unavailable bucket directly extends RPO. Measured on
+2026-12-01 (232 KB archive, 25 records, 2 files): backup 0.015 s, download
+0.002 s, clean-directory restore **0.50 s** end to end, live API restore
+**1.32 s** after the restore call. RTO scales with archive size (extract +
+SQLite open) and must also budget host provisioning and archive transfer;
+rehearse against production-sized data. Full drill record:
+[audit/backup-restore.md](audit/backup-restore.md).
 
 ## 5. Settings encryption (`--encryptionEnv`)
 

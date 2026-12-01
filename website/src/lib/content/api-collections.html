@@ -1,0 +1,48 @@
+<h1>API Collections</h1>
+<p class="lede">Collection endpoints read and mutate the schema. Mutations
+require a superuser token.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections</code></td><td>Paginated list</td></tr><tr><td>POST</td><td><code>/api/collections</code></td><td>Create</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}</code></td><td>View</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}</code></td><td>Update</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}</code></td><td>Delete</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/truncate</code></td><td>Delete all records</td></tr><tr><td>PUT</td><td><code>/api/collections/import</code></td><td>Bulk upsert</td></tr><tr><td>GET</td><td><code>/api/collections/meta/scaffolds</code></td><td>Base/auth/view templates</td></tr><tr><td>GET</td><td><code>/api/collections/meta/oauth2-providers</code></td><td>Provider metadata</td></tr><tr><td>POST</td><td><code>/api/collections/meta/dry-run-view</code></td><td>Validate a view query</td></tr></tbody></table></div>
+<h2 id="create">Create</h2>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;name&quot;: &quot;posts&quot;,
+    &quot;type&quot;: &quot;base&quot;,
+    &quot;fields&quot;: [{&quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;text&quot;}]
+  }&#x27; </code></pre>
+<p>The response returns the stored collection with its generated id. The
+physical table is created in the same transaction; a failed table sync rolls
+the row back.</p>
+<h2 id="update">Update</h2>
+<p><code>PATCH /api/collections/{collection}</code> merges the supplied keys.
+Renaming a collection, changing rules, adding/removing fields and editing auth
+options are all supported. Existing records keep their data unless a field is
+removed.</p>
+<h2 id="import">Import</h2>
+<pre><code>PUT /api/collections/import
+Content-Type: application/json
+
+{
+  &quot;collections&quot;: [ { &quot;name&quot;: &quot;posts&quot;, &quot;type&quot;: &quot;base&quot;, &quot;fields&quot;: [] } ],
+  &quot;deleteMissing&quot;: false
+}
+
+# 204 No Content</code></pre>
+<p>The import runs in one transaction. <code>deleteMissing: true</code> removes
+collections that are not present in the payload.</p>
+<h2 id="truncate">Truncate</h2>
+<pre><code>DELETE /api/collections/posts/truncate
+Authorization: &lt;superuser token&gt;
+
+# 204: records and files deleted, collection kept</code></pre>
+<h2 id="meta">Meta endpoints</h2>
+<ul>
+  <li><code>meta/scaffolds</code> returns ready-to-edit base, auth and view
+      templates (ids differ only by random index suffixes from Go).</li>
+  <li><code>meta/oauth2-providers</code> returns 32 providers with logos,
+      deep-equal to PocketBase v0.42.3.</li>
+  <li><code>meta/dry-run-view</code> validates a view query and returns the
+      derived fields plus a sample row.</li>
+</ul>

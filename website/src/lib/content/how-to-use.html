@@ -1,0 +1,68 @@
+<h1>How to use Ferrobase</h1>
+<p class="lede">From a fresh binary to a running API and dashboard in a few
+commands &mdash; then point an existing PocketBase client at it.</p>
+<h2 id="serve">Run the server</h2>
+<pre><code>./ferrobase serve --http 127.0.0.1:8090 --dir pb_data</code></pre>
+<p>The defaults mirror PocketBase, including the <code>--dir</code> location
+next to the executable. Useful flags:</p>
+<div class="table-wrap"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--http ADDR</code></td><td>HTTP listener; default <code>127.0.0.1:8090</code></td></tr><tr><td><code>--https ADDR</code></td><td>HTTPS listener; self-signed for IP/localhost, ACME for a domain</td></tr><tr><td><code>--dir DIR</code></td><td>Data directory; default <code>&lt;exe dir&gt;/pb_data</code></td></tr><tr><td><code>--publicDir DIR</code></td><td>Static files directory; default <code>&lt;exe dir&gt;/pb_public</code></td></tr><tr><td><code>--dev</code></td><td>Development mode (verbose logs, development cache policy)</td></tr><tr><td><code>--encryptionEnv NAME</code></td><td>Encrypt the settings row with the key in this environment variable</td></tr></tbody></table></div>
+<h2 id="superuser">Create a superuser</h2>
+<p>A fresh instance creates the <code>__pbinstaller@example.com</code>
+placeholder so the dashboard installer can run. Replace it with a real account:</p>
+<pre><code>./ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;
+./ferrobase superuser create  admin@example.com &#x27;change-me-please&#x27;
+./ferrobase superuser update  admin@example.com &#x27;another-password&#x27;</code></pre>
+<p>Emails and passwords are validated with PocketBase's rules (8&ndash;71
+password characters). The last superuser cannot be deleted. The installer
+placeholder is removed as soon as a real superuser exists.</p>
+<h2 id="dashboard">Open the dashboard</h2>
+<p>Visit <code>http://127.0.0.1:8090/_/</code>. The dashboard is the PocketBase
+v0.42.3 bundle with Ferrobase branding: collections, records, logs, settings
+and backups use the same routes and API calls. Existing dashboard sessions keep
+working because the superuser store stays keyed
+<code>__pb_superusers__/&lt;mount&gt;</code>.</p>
+<h2 id="first-collection">Create your first collection</h2>
+<p>Use the dashboard, or call the collections API with a superuser token:</p>
+<pre><code>TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/collections/_superusers/auth-with-password \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;identity&quot;:&quot;admin@example.com&quot;,&quot;password&quot;:&quot;change-me-please&quot;}&#x27; | jq -r .token)
+
+curl -s -X POST http://127.0.0.1:8090/api/collections \
+  -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;name&quot;: &quot;posts&quot;,
+    &quot;type&quot;: &quot;base&quot;,
+    &quot;fields&quot;: [
+      {&quot;name&quot;:&quot;title&quot;,&quot;type&quot;:&quot;text&quot;,&quot;required&quot;:true},
+      {&quot;name&quot;:&quot;published&quot;,&quot;type&quot;:&quot;bool&quot;}
+    ],
+    &quot;listRule&quot;: &quot;published = true&quot;,
+    &quot;viewRule&quot;: &quot;published = true&quot;
+  }&#x27; </code></pre>
+<p>See <a href="/ferrobase/docs/collections/">Collections</a> for field types, rules and
+view collections.</p>
+<h2 id="connect">Connect an SDK</h2>
+<p>The official PocketBase SDKs work unchanged. Install the upstream package and
+point it at Ferrobase:</p>
+<pre><code>npm install pocketbase
+
+// app.js
+import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+
+const posts = await pb.collection(&#x27;posts&#x27;).getList(1, 50);
+await pb.collection(&#x27;posts&#x27;).subscribe(&#x27;*&#x27;, (event) =&gt; {
+  console.log(event.action, event.record);
+});</code></pre>
+<p>The Dart SDK uses the same endpoints. A separate <code>ferrobase</code> SDK
+package is not published yet; use the upstream <code>pocketbase</code> package.</p>
+<h2 id="migrating">Migrate a PocketBase project</h2>
+<p>Point <code>--dir</code> at a copy of the existing <code>pb_data</code> and
+start Ferrobase. The schema, records, files, settings and backups are read in
+place; a Ferrobase-created data directory can also be opened by PocketBase.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>JavaScript migrations and hooks are not executed.</strong> Ferrobase refuses to start when <code>pb_migrations/*.js</code> or <code>pb_migrations/*.ts</code> files are present instead of silently serving a schema that was never applied. There is no JS&rarr;Rust migration runner and none is planned: a project whose schema lives only in JavaScript migrations is not adopted as-is. Run PocketBase once for that migration step, then port the schema to compiled Rust migrations before switching.</p></div></div>
+<h2 id="cli">CLI reference</h2>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Behavior</th></tr></thead><tbody><tr><td><code>ferrobase</code></td><td>Prints root help, exits 0 (like PocketBase)</td></tr><tr><td><code>ferrobase serve</code></td><td>Starts HTTP/HTTPS listeners</td></tr><tr><td><code>ferrobase superuser create|update|upsert|delete|ips|otp</code></td><td>Manages superusers with Go-compatible validation and messages</td></tr><tr><td><code>ferrobase migrate up|down|history|create</code></td><td>Applies/reverts compiled migrations, lists history, writes a Rust stub</td></tr><tr><td><code>ferrobase update</code></td><td>Rejected: there is no online self-update channel; replace the binary</td></tr></tbody></table></div>
+<p><code>--hooksDir</code> is rejected on purpose: Ferrobase has no JavaScript
+hooks. Use the <a href="/ferrobase/docs/use-as-framework/">Rust plugin API</a>.</p>

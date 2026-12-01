@@ -9,7 +9,7 @@
 //   npx playwright test
 //
 // No webServer block on purpose: the Rust server lifecycle belongs to the
-// caller (scripts/compat/oracle.sh, CI, or a local shell), and CI should be able
+// caller (tools/compat/oracle.mjs, CI, or a local shell), and CI should be able
 // to point this suite at any already-running server.
 const { defineConfig, devices } = require('@playwright/test');
 

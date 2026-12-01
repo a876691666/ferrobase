@@ -1,0 +1,27 @@
+<h1>Rust Jobs scheduling</h1>
+<p class="lede">The scheduler is a tokio-driven, PocketBase-shaped cron with
+fire-and-forget job bodies.</p>
+<h2 id="register">Register a job</h2>
+<pre><code>// The scheduler is owned by the app; start() attaches it to the runtime.
+app.cron().add(&quot;nightlyReport&quot;, &quot;0 3 * * *&quot;, || async {
+    tracing::info!(&quot;nightly report&quot;);
+})?;
+
+app.cron().add(&quot;hourlyCleanup&quot;, &quot;0 * * * *&quot;, move || async move {
+    // job bodies are fire-and-forget and must not panic the ticker
+    let _ = tokio::task::spawn_blocking(|| {}).await;
+})?;
+
+app.start_cron()?;
+// app.stop_cron();</code></pre>
+<p>The expression is a standard five-field cron in the scheduler's timezone.
+Adding an id that already exists replaces the job and moves it to the end of
+the list, matching PocketBase's <code>Cron.Add</code>. Jobs whose id starts with
+<code>__pb</code> are reserved for system jobs.</p>
+<h2 id="run">Run now</h2>
+<pre><code>app.cron().run_now(&quot;nightlyReport&quot;)?;   // synchronously await one run
+app.cron().spawn_now(&quot;nightlyReport&quot;)?;  // fire and forget</code></pre>
+<h2 id="defaults">Default jobs</h2>
+<div class="table-wrap"><table><thead><tr><th>Id</th><th>Expression</th><th>Purpose</th></tr></thead><tbody><tr><td><code>__pbDBOptimize__</code></td><td><code>0 0 * * *</code></td><td>SQLite optimize</td></tr><tr><td><code>__pbMFACleanup__</code></td><td><code>0 * * * *</code></td><td>Expire MFA records</td></tr><tr><td><code>__pbOTPCleanup__</code></td><td><code>0 * * * *</code></td><td>Expire OTP records</td></tr><tr><td><code>__pbLogsCleanup__</code></td><td><code>0 */6 * * *</code></td><td>Apply log retention</td></tr><tr><td><code>__pbAutoBackup__</code></td><td><code>settings.backups.cron</code></td><td>Conditional auto backup (absent by default)</td></tr></tbody></table></div>
+<p>The API exposes the same list at <code>GET /api/crons</code> and runs a job
+with <code>POST /api/crons/{id}</code>.</p>

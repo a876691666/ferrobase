@@ -2,7 +2,7 @@
   "captured_at": "2026-11-30T09:31:52Z",
   "case": "records.multipart_file_get",
   "description": "GET the uploaded file: 200 with the exact uploaded bytes, an attachment content-disposition and the right content-type. The generated file name is volatile and masked.",
-  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
   "oracle_label": "PocketBase v0.42.3-1-g022d53e",
   "request": {
     "headers": {

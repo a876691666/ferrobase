@@ -1,0 +1,34 @@
+<h1>API Backups</h1>
+<p class="lede">Backups archive the SQLite database and uploaded files into a
+PocketBase-compatible ZIP, optionally uploaded to S3.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/backups</code></td><td>List backup files</td></tr><tr><td>POST</td><td><code>/api/backups</code></td><td>Create a new backup (204, asynchronous)</td></tr><tr><td>POST</td><td><code>/api/backups/upload</code></td><td>Upload an archive</td></tr><tr><td>GET</td><td><code>/api/backups/{key}</code></td><td>Download (supports <code>?token=</code>)</td></tr><tr><td>DELETE</td><td><code>/api/backups/{key}</code></td><td>Delete</td></tr><tr><td>POST</td><td><code>/api/backups/{key}/restore</code></td><td>Stage and restore</td></tr></tbody></table></div>
+<h2 id="create">Create</h2>
+<pre><code>POST /api/backups
+Authorization: &lt;superuser token&gt;
+
+# 204: the archive is written to pb_data/backups/</code></pre>
+<p>An automatic backup job exists when <code>settings.backups.cron</code> is
+set; <code>cronMaxKeep</code> controls how many archives are retained. Only one
+backup runs at a time (PocketBase's <code>@activeBackup</code> guard).</p>
+<h2 id="format">Archive format</h2>
+<ul>
+  <li>Normal (non-ZIP64) archives are byte-identical to Go's output.</li>
+  <li>Large ZIP64 archives are valid and restorable, but not byte-identical.</li>
+  <li>The layout includes <code>data.db</code>, <code>auxiliary.db</code>, uploaded
+      files, <code>types.d.ts</code> and the archive attribute files, as in PocketBase.</li>
+  <li>Restoring an archive created by either implementation works in both.</li>
+</ul>
+<h2 id="restore">Restore</h2>
+<pre><code>POST /api/backups/{key}/restore
+Authorization: &lt;superuser token&gt;
+
+# 204: the restore is staged and validated, then the process re-execs</code></pre>
+<p>The archive is downloaded, extracted and validated <em>before</em> the
+database is quiesced. On success the process swaps the data directory and
+re-execs. A failed download, extraction or invalid archive returns
+<code>204</code>, logs the driver error, keeps the pools open and does not
+restart &mdash; the server stays healthy.</p>
+<h2 id="downloading">Downloading</h2>
+<p>Downloads accept a short-lived <code>?token=</code> so the dashboard can use
+a plain link. S3 destinations upload the archive after it is produced locally.</p>

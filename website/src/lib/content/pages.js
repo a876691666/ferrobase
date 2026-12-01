@@ -1,0 +1,67 @@
+import body0 from './intro.html?raw';
+import body1 from './how-to-use.html?raw';
+import body2 from './collections.html?raw';
+import body3 from './api-rules-and-filters.html?raw';
+import body4 from './authentication.html?raw';
+import body5 from './files-handling.html?raw';
+import body6 from './working-with-relations.html?raw';
+import body7 from './use-as-framework.html?raw';
+import body8 from './going-to-production.html?raw';
+import body9 from './api-records.html?raw';
+import body10 from './api-realtime.html?raw';
+import body11 from './api-files.html?raw';
+import body12 from './api-collections.html?raw';
+import body13 from './api-settings.html?raw';
+import body14 from './api-logs.html?raw';
+import body15 from './api-backups.html?raw';
+import body16 from './api-crons.html?raw';
+import body17 from './api-sql.html?raw';
+import body18 from './api-health.html?raw';
+import body19 from './rust-overview.html?raw';
+import body20 from './rust-event-hooks.html?raw';
+import body21 from './rust-database.html?raw';
+import body22 from './rust-collections.html?raw';
+import body23 from './rust-migrations.html?raw';
+import body24 from './rust-jobs-scheduling.html?raw';
+import body25 from './rust-sending-emails.html?raw';
+import body26 from './rust-realtime.html?raw';
+import body27 from './rust-filesystem.html?raw';
+import body28 from './rust-logging.html?raw';
+import body29 from './rust-testing.html?raw';
+import body30 from './rust-miscellaneous.html?raw';
+
+export const pages = [
+  { slug: "", title: "Introduction", description: "Ferrobase documentation: a PocketBase-compatible backend in Rust. Install, start the server, and read the compatibility summary.", breadcrumb: "Introduction", body: body0 },
+  { slug: "how-to-use", title: "How to use Ferrobase", description: "Start Ferrobase, create the first superuser, open the dashboard, create a collection and connect an official PocketBase SDK.", breadcrumb: "How to use Ferrobase", body: body1 },
+  { slug: "collections", title: "Collections", description: "Collection types, the 14 field types, schema synchronization, rules and the collections API in Ferrobase.", breadcrumb: "Collections", body: body2 },
+  { slug: "api-rules-and-filters", title: "API rules and filters", description: "PocketBase filter expressions, API rule semantics and query parameters in Ferrobase.", breadcrumb: "API rules and filters", body: body3 },
+  { slug: "authentication", title: "Authentication", description: "Password, OTP, MFA and OAuth2 authentication for auth collections and superusers in Ferrobase.", breadcrumb: "Authentication", body: body4 },
+  { slug: "files-handling", title: "Files upload and handling", description: "Upload files with records, store them locally or in S3, serve thumbnails and protect downloads with file tokens.", breadcrumb: "Files upload and handling", body: body5 },
+  { slug: "working-with-relations", title: "Working with relations", description: "Relation fields, expand, relation filters, cascade delete and back relations in Ferrobase.", breadcrumb: "Working with relations", body: body6 },
+  { slug: "use-as-framework", title: "Extending Ferrobase", description: "Ferrobase replaces the JavaScript hook runtime with compile-time Rust plugins: the Plugin trait, typed hooks and the App API.", breadcrumb: "Extending Ferrobase", body: body7 },
+  { slug: "going-to-production", title: "Going to production", description: "TLS, reverse proxies, systemd, Docker, data persistence, SMTP, S3 and operations for a Ferrobase deployment.", breadcrumb: "Going to production", body: body8 },
+  { slug: "api-records", title: "API Records", description: "Records list, view, create, update, delete and batch endpoints in Ferrobase.", breadcrumb: "Web APIs reference - API Records", body: body9 },
+  { slug: "api-realtime", title: "API Realtime", description: "SSE realtime endpoint, PB_CONNECT handshake, subscriptions and topics in Ferrobase.", breadcrumb: "Web APIs reference - API Realtime", body: body10 },
+  { slug: "api-files", title: "API Files", description: "File token and file download endpoints, thumbnails and protected files in Ferrobase.", breadcrumb: "Web APIs reference - API Files", body: body11 },
+  { slug: "api-collections", title: "API Collections", description: "Collections CRUD, import, truncate, scaffolds and view validation endpoints in Ferrobase.", breadcrumb: "Web APIs reference - API Collections", body: body12 },
+  { slug: "api-settings", title: "API Settings", description: "Read and patch application settings, test mail/S3, and generate the Apple client secret in Ferrobase.", breadcrumb: "Web APIs reference - API Settings", body: body13 },
+  { slug: "api-logs", title: "API Logs", description: "Request and application log list, detail, stats and truncate endpoints in Ferrobase.", breadcrumb: "Web APIs reference - API Logs", body: body14 },
+  { slug: "api-backups", title: "API Backups", description: "Create, list, download, upload, delete and restore backups in Ferrobase.", breadcrumb: "Web APIs reference - API Backups", body: body15 },
+  { slug: "api-crons", title: "API Crons", description: "List and run the built-in cron jobs in Ferrobase.", breadcrumb: "Web APIs reference - API Crons", body: body16 },
+  { slug: "api-sql", title: "API SQL", description: "Run read-only SQL statements as a superuser in Ferrobase.", breadcrumb: "Web APIs reference - API SQL", body: body17 },
+  { slug: "api-health", title: "API Health", description: "Health check, CORS and security headers in Ferrobase.", breadcrumb: "Web APIs reference - API Health", body: body18 },
+  { slug: "rust-overview", title: "Rust Overview", description: "Compile-time Rust plugins, the Plugin trait, the hook ABI and the App surface in Ferrobase.", breadcrumb: "Extend with Rust - Overview", body: body19 },
+  { slug: "rust-event-hooks", title: "Rust Event hooks", description: "Typed hooks, priorities, tags and error propagation in Ferrobase.", breadcrumb: "Extend with Rust - Event hooks", body: body20 },
+  { slug: "rust-database", title: "Rust Database", description: "Read pool, serialized writer and transactions through app.db() in Ferrobase.", breadcrumb: "Extend with Rust - Database", body: body21 },
+  { slug: "rust-collections", title: "Rust Collections", description: "Read collections and the schema cache, and persist collection changes in Ferrobase.", breadcrumb: "Extend with Rust - Collections", body: body22 },
+  { slug: "rust-migrations", title: "Rust Migrations", description: "Compiled Rust schema migrations, the _migrations history and the migrate CLI in Ferrobase.", breadcrumb: "Extend with Rust - Migrations", body: body23 },
+  { slug: "rust-jobs-scheduling", title: "Rust Jobs scheduling", description: "The cron scheduler and custom job registration through app.cron() in Ferrobase.", breadcrumb: "Extend with Rust - Jobs scheduling", body: body24 },
+  { slug: "rust-sending-emails", title: "Rust Sending emails", description: "The Mailer trait, SMTP transport and override hook in Ferrobase.", breadcrumb: "Extend with Rust - Sending emails", body: body25 },
+  { slug: "rust-realtime", title: "Rust Realtime messaging", description: "The realtime broker: clients, subscriptions and broadcast delivery in Ferrobase.", breadcrumb: "Extend with Rust - Realtime messaging", body: body26 },
+  { slug: "rust-filesystem", title: "Rust Filesystem", description: "Storage, Upload, SaveOptions, thumbnails and streaming reads in Ferrobase.", breadcrumb: "Extend with Rust - Filesystem", body: body27 },
+  { slug: "rust-logging", title: "Rust Logging", description: "tracing, request logs and the logs database in Ferrobase.", breadcrumb: "Extend with Rust - Logging", body: body28 },
+  { slug: "rust-testing", title: "Rust Testing", description: "Unit, integration and differential tests for Ferrobase plugins.", breadcrumb: "Extend with Rust - Testing", body: body29 },
+  { slug: "rust-miscellaneous", title: "Rust Miscellaneous", description: "Settings, expiring store, backups, restart handler and version constants in Ferrobase.", breadcrumb: "Extend with Rust - Miscellaneous", body: body30 }
+];
+
+export const bySlug = Object.fromEntries(pages.map((p) => [p.slug, p]));

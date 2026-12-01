@@ -1,0 +1,49 @@
+<h1>Rust Collections</h1>
+<p class="lede">Collections are the application schema. The cache is an atomic
+snapshot; saving a collection syncs the physical table in the same
+transaction.</p>
+<h2 id="read">Read the schema</h2>
+<pre><code>let collections = app.collections();
+
+for collection in collections.iter() {
+    tracing::info!(
+        name = %collection.name,
+        kind = ?collection.collection_type,
+        fields = collection.fields.len(),
+    );
+}
+
+if let Some(posts) = app.collection(&quot;posts&quot;) {
+    println!(&quot;posts id = {}&quot;, posts.id);
+}</code></pre>
+<p><code>collections()</code> returns the cached snapshot without touching
+SQLite. The cache is replaced after a collection save, import or schema
+reload.</p>
+<h2 id="save">Save a collection</h2>
+<pre><code>let mut collection = ferrobase_schema::Collection {
+    id: String::new(),           // generated when empty
+    system: false,
+    collection_type: ferrobase_schema::CollectionType::Base,
+    name: &quot;widgets&quot;.into(),
+    fields: vec![],
+    indexes: vec![],
+    list_rule: None,
+    view_rule: None,
+    create_rule: None,
+    update_rule: None,
+    delete_rule: None,
+    options: Default::default(),
+    created: String::new(),
+    updated: String::new(),
+};
+
+ferrobase_core::collections::save(app.db(), app.collections().as_slice(), &amp;mut collection, None).await?;</code></pre>
+<p>The save normalizes ids, timestamps and rules, writes the
+<code>_collections</code> row and creates/alters the table and indexes inside
+one transaction. View collections additionally derive their fields from the
+query and reject a query without an <code>id</code> column.</p>
+<h2 id="rules">Rules and options</h2>
+<p>Rules are stored as <code>Option&lt;String&gt;</code>: <code>None</code> means
+superusers only, <code>Some("")</code> means everyone, and any other value is a
+filter expression. Type-specific options keep PocketBase's JSON shape in
+<code>collection.options</code>.</p>

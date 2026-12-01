@@ -40,6 +40,6 @@ URLs (https://a876691666.github.io/ferrobase), SDK example imports (`ferrobase`)
 inline indigo/cream light+dark theme. Routes, screens and the API contract are
 unchanged, so the dashboard remains the primary end-to-end acceptance test.
 
-Upgrading is now: copy the new `ui/dist`, run `python3 scripts/brand-ui.py`,
+Upgrading is now: copy the new `ui/dist`, run `npm run brand-ui`,
 re-apply the tracked visual overrides (theme block, logos, favicons), then run
 the UI and Playwright suites. See [../branding.md](../branding.md).

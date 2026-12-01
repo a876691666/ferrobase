@@ -1,0 +1,39 @@
+<h1>API rules and filters</h1>
+<p class="lede">Rules and filters use the same PocketBase expression language:
+a single parser powers collection rules, <code>?filter=</code> and realtime
+subscription filters.</p>
+<h2 id="rules">Rule semantics</h2>
+<p>Collection rules decide who can list, view, create, update or delete records.
+Each rule is either <code>null</code> (only superusers), an empty string
+(anyone) or a filter expression evaluated for the current request.</p>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Applied to</th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List/search; rows that do not match are omitted</td></tr><tr><td><code>viewRule</code></td><td>Single-record view and protected file access</td></tr><tr><td><code>createRule</code></td><td>Create; <code>@request.body</code> is available</td></tr><tr><td><code>updateRule</code></td><td>Update; the existing record fields are available</td></tr><tr><td><code>deleteRule</code></td><td>Delete</td></tr></tbody></table></div>
+<p>Superusers bypass collection rules. Auth collections additionally support
+<code>authRule</code> and <code>manageRule</code> inside their options.</p>
+<h2 id="syntax">Filter syntax</h2>
+<div class="table-wrap"><table><thead><tr><th>Operator</th><th>Meaning</th></tr></thead><tbody><tr><td><code>=</code>, <code>!=</code></td><td>Equality / inequality</td></tr><tr><td><code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code></td><td>Comparison (numbers and dates)</td></tr><tr><td><code>~</code>, <code>!~</code></td><td>Contains / does not contain (case-insensitive)</td></tr><tr><td><code>?=</code>, <code>?!=</code></td><td>Any-of / none-of for multiple values</td></tr><tr><td><code>&amp;&amp;</code>, <code>||</code></td><td>Logical and / or</td></tr><tr><td><code>( )</code></td><td>Grouping</td></tr></tbody></table></div>
+<pre><code>published = true &amp;&amp; created &gt; &quot;2026-01-01&quot;
+@request.auth.id != &quot;&quot; &amp;&amp; owner = @request.auth.id
+title ~ &quot;iron&quot; || tags ?= &quot;rust&quot;
+(price &gt;= 10 &amp;&amp; price &lt;= 100) || featured = true</code></pre>
+<h2 id="macros">Request macros</h2>
+<div class="table-wrap"><table><thead><tr><th>Macro</th><th>Value</th></tr></thead><tbody><tr><td><code>@request.auth.id</code></td><td>Authenticated record id, or empty</td></tr><tr><td><code>@request.auth.collectionName</code></td><td>Auth collection name</td></tr><tr><td><code>@request.body.*</code></td><td>Submitted body fields (create/update)</td></tr><tr><td><code>@request.query.*</code></td><td>Query string values</td></tr><tr><td><code>@request.headers.*</code></td><td>Request headers</td></tr><tr><td><code>@request.context</code></td><td>Request context, e.g. <code>list</code>, <code>view</code>, <code>realtime</code></td></tr><tr><td><code>@collection.*</code></td><td>Lookup another collection (joined filter)</td></tr><tr><td><code>@now</code>, <code>@todayStart</code>, <code>@todayEnd</code></td><td>Current date/time helpers</td></tr><tr><td><code>@monthStart</code>, <code>@monthEnd</code>, <code>@yearStart</code>, <code>@yearEnd</code></td><td>Period boundaries</td></tr><tr><td><code>@second</code>, <code>@minute</code>, <code>@hour</code>, <code>@day</code>, <code>@month</code>, <code>@weekday</code>, <code>@year</code></td><td>Date-part helpers</td></tr><tr><td><code>@random</code></td><td>Random order helper</td></tr></tbody></table></div>
+<h2 id="query-parameters">Query parameters</h2>
+<div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Applies to</th><th>Meaning</th></tr></thead><tbody><tr><td><code>page</code>, <code>perPage</code></td><td>List</td><td>Pagination (default 1 / 30, max 500)</td></tr><tr><td><code>sort</code></td><td>List</td><td>Comma-separated fields, <code>-</code> prefix for descending</td></tr><tr><td><code>filter</code></td><td>List</td><td>Filter expression, combined with the collection rule</td></tr><tr><td><code>expand</code></td><td>List/view</td><td>Comma-separated relation paths to expand</td></tr><tr><td><code>fields</code></td><td>List/view</td><td>Comma-separated response projection</td></tr><tr><td><code>skipTotal</code></td><td>List</td><td>Skip the total-items count for faster responses</td></tr></tbody></table></div>
+<pre><code>GET /api/collections/posts/records?page=2&amp;perPage=20
+  &amp;filter=published=true&amp;&amp;title~&quot;rust&quot;
+  &amp;sort=-created,title
+  &amp;expand=author
+  &amp;fields=id,title,author.name</code></pre>
+<h2 id="common-recipes">Common recipes</h2>
+<h3 id="owner-only">Owner-only records</h3>
+<pre><code>@request.auth.id != &quot;&quot; &amp;&amp; owner = @request.auth.id</code></pre>
+<h3 id="published">Public read, authenticated write</h3>
+<pre><code>listRule:   &quot;published = true&quot;
+viewRule:   &quot;published = true&quot;
+createRule: &#x27;@request.auth.id != &quot;&quot;&#x27;
+updateRule: &quot;owner = @request.auth.id&quot;</code></pre>
+<h3 id="date-window">Upcoming events</h3>
+<pre><code>startsAt &gt;= @now &amp;&amp; startsAt &lt;= @todayEnd</code></pre>
+<p>Filter, sort and expand behavior is covered by the semantic query fuzz suite
+(10,900/10,900). One edge is documented: multi-relation sorts can change page
+boundaries; add <code>id</code> to the sort for stable pagination.</p>

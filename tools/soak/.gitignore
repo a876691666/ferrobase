@@ -1,0 +1,8 @@
+# Soak run artifacts (JSONL, state, reports, logs) are intentionally kept out
+# of the repository. Use --jsonl/--report under /tmp or a run root such as
+# /var/lib/ferrobase-soak.
+*.jsonl
+*.jsonl.state.json
+*.jsonl.state.json.tmp
+*.report.json
+*.report.md

@@ -2,7 +2,7 @@
   "captured_at": "2026-11-30T10:50:56Z",
   "case": "batch.multipart_file_get",
   "description": "GET the first batch-uploaded file through /api/files: 200 with the exact uploaded bytes and the attachment content-disposition.",
-  "generated_by": "tests/compat/diff_api.py --capture-golden",
+  "generated_by": "tests/compat/diff-api.mjs --capture-golden",
   "oracle_label": "PocketBase v0.42.3-1-g022d53e",
   "request": {
     "headers": {},

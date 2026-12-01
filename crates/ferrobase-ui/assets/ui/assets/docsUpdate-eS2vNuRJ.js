@@ -21,10 +21,10 @@ import{fullDummyPayload as e,primitivesDummyPayload as n,replaceDummyPayloadPlac
               "message": "The requested resource wasn't found.",
               "data": {}
             }
-        `}),t.div({pbEvent:`apiPreviewUpdate`,className:`content`},t.p(null,`Updates an existing ${o.name} record.`),t.p(null,`Body parameters could be sent as `,t.code(null,`application/json`),` or `,t.code(null,`multipart/form-data`),`.`),t.p(null,`File upload is supported only via `,t.code(null,`multipart/form-data`),`. For more info and examples you could check the detailed `,t.a({href:`https://a876691666.github.io/ferrobase/docs/#files`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Files upload and handling docs`}),`.`),t.p(null,t.em(null,`Note that in case of a password change all previously issued tokens for the current record will be automatically invalidated and if you want your user to remain signed in you need to reauthenticate manually after the update call.`)),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
-import Ferrobase from 'ferrobase';
+        `}),t.div({pbEvent:`apiPreviewUpdate`,className:`content`},t.p(null,`Updates an existing ${o.name} record.`),t.p(null,`Body parameters could be sent as `,t.code(null,`application/json`),` or `,t.code(null,`multipart/form-data`),`.`),t.p(null,`File upload is supported only via `,t.code(null,`multipart/form-data`),`. For more info and examples you could check the detailed `,t.a({href:`https://a876691666.github.io/ferrobase/docs/files-handling/`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Files upload and handling docs`}),`.`),t.p(null,t.em(null,`Note that in case of a password change all previously issued tokens for the current record will be automatically invalidated and if you want your user to remain signed in you need to reauthenticate manually after the update call.`)),app.components.codeBlockTabs({className:`sdk-examples m-t-sm`,historyKey:`pbLastSDK`,tabs:[{title:`JS SDK`,language:`js`,value:`
+import PocketBase from 'pocketbase';
 
-const pb = new Ferrobase('${s}');
+const pb = new PocketBase('${s}');
 
 ...
 
@@ -33,9 +33,9 @@ const body = ${r(JSON.stringify(e(o,!0),null,2))};
 
 const record = await pb.collection('${o.name}').update('RECORD_ID', body);
 `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
-import 'package:ferrobase/ferrobase.dart';
+import 'package:pocketbase/pocketbase.dart';
 
-final pb = Ferrobase('${s}');
+final pb = PocketBase('${s}');
 
 ...
 

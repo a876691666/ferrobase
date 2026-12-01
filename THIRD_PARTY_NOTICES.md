@@ -59,11 +59,25 @@ are preserved under `crates/ferrobase-ui/assets/ui/libs/` and
 See [`crates/ferrobase-ui/NOTICE.md`](crates/ferrobase-ui/NOTICE.md) for paths
 and inventory details.
 
+## Static documentation site fonts
+
+The static site (built from `website/`) bundles the Source Sans Pro web font so the
+documentation matches its PocketBase-derived layout without a network
+dependency. The font files are not part of the server binary.
+
+| Component | License |
+|---|---|
+| Source Sans Pro (`website/static/assets/fonts/`) | SIL Open Font License 1.1 |
+
+Copyright 2010-2020 Adobe (http://www.adobe.com/), with Reserved Font Name
+"Source". The full license text is in
+[`website/static/assets/fonts/OFL.txt`](website/static/assets/fonts/OFL.txt).
+
 ## Rust dependencies
 
 The complete Rust dependency inventory is generated into
 [`docs/RUST_DEPENDENCIES.md`](docs/RUST_DEPENDENCIES.md) by
-[`scripts/gen_rust_licenses.py`](scripts/gen_rust_licenses.py) from `Cargo.lock`
+[`tools/gen-rust-licenses.mjs`](tools/gen-rust-licenses.mjs) from `Cargo.lock`
 (via `cargo metadata`). It lists every registry/git crate the workspace
 resolves — direct and transitive, including build-time and platform-specific
 crates — with its SPDX license expression, upstream repository and the
@@ -86,7 +100,7 @@ crate is used under an MIT/Apache-2.0-compatible branch, so the combined binary
 can be distributed under MIT, including inside closed-source products; the usual
 notice-retention obligations apply to the files listed in the report.
 
-`python3 scripts/gen_rust_licenses.py --check` regenerates the report in memory
+`npm run licenses -- --check` regenerates the report in memory
 and fails on drift or on a dependency outside the policy allowlist, so a new
 copyleft or unlicensed crate cannot reach a release unnoticed.
 

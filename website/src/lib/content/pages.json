@@ -1,0 +1,219 @@
+[
+  {
+    "slug": "",
+    "title": "Introduction",
+    "description": "Ferrobase documentation: a PocketBase-compatible backend in Rust. Install, start the server, and read the compatibility summary.",
+    "breadcrumb": "Introduction",
+    "name": "intro"
+  },
+  {
+    "slug": "how-to-use",
+    "title": "How to use Ferrobase",
+    "description": "Start Ferrobase, create the first superuser, open the dashboard, create a collection and connect an official PocketBase SDK.",
+    "breadcrumb": "How to use Ferrobase",
+    "name": "how-to-use"
+  },
+  {
+    "slug": "collections",
+    "title": "Collections",
+    "description": "Collection types, the 14 field types, schema synchronization, rules and the collections API in Ferrobase.",
+    "breadcrumb": "Collections",
+    "name": "collections"
+  },
+  {
+    "slug": "api-rules-and-filters",
+    "title": "API rules and filters",
+    "description": "PocketBase filter expressions, API rule semantics and query parameters in Ferrobase.",
+    "breadcrumb": "API rules and filters",
+    "name": "api-rules-and-filters"
+  },
+  {
+    "slug": "authentication",
+    "title": "Authentication",
+    "description": "Password, OTP, MFA and OAuth2 authentication for auth collections and superusers in Ferrobase.",
+    "breadcrumb": "Authentication",
+    "name": "authentication"
+  },
+  {
+    "slug": "files-handling",
+    "title": "Files upload and handling",
+    "description": "Upload files with records, store them locally or in S3, serve thumbnails and protect downloads with file tokens.",
+    "breadcrumb": "Files upload and handling",
+    "name": "files-handling"
+  },
+  {
+    "slug": "working-with-relations",
+    "title": "Working with relations",
+    "description": "Relation fields, expand, relation filters, cascade delete and back relations in Ferrobase.",
+    "breadcrumb": "Working with relations",
+    "name": "working-with-relations"
+  },
+  {
+    "slug": "use-as-framework",
+    "title": "Extending Ferrobase",
+    "description": "Ferrobase replaces the JavaScript hook runtime with compile-time Rust plugins: the Plugin trait, typed hooks and the App API.",
+    "breadcrumb": "Extending Ferrobase",
+    "name": "use-as-framework"
+  },
+  {
+    "slug": "going-to-production",
+    "title": "Going to production",
+    "description": "TLS, reverse proxies, systemd, Docker, data persistence, SMTP, S3 and operations for a Ferrobase deployment.",
+    "breadcrumb": "Going to production",
+    "name": "going-to-production"
+  },
+  {
+    "slug": "api-records",
+    "title": "API Records",
+    "description": "Records list, view, create, update, delete and batch endpoints in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Records",
+    "name": "api-records"
+  },
+  {
+    "slug": "api-realtime",
+    "title": "API Realtime",
+    "description": "SSE realtime endpoint, PB_CONNECT handshake, subscriptions and topics in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Realtime",
+    "name": "api-realtime"
+  },
+  {
+    "slug": "api-files",
+    "title": "API Files",
+    "description": "File token and file download endpoints, thumbnails and protected files in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Files",
+    "name": "api-files"
+  },
+  {
+    "slug": "api-collections",
+    "title": "API Collections",
+    "description": "Collections CRUD, import, truncate, scaffolds and view validation endpoints in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Collections",
+    "name": "api-collections"
+  },
+  {
+    "slug": "api-settings",
+    "title": "API Settings",
+    "description": "Read and patch application settings, test mail/S3, and generate the Apple client secret in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Settings",
+    "name": "api-settings"
+  },
+  {
+    "slug": "api-logs",
+    "title": "API Logs",
+    "description": "Request and application log list, detail, stats and truncate endpoints in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Logs",
+    "name": "api-logs"
+  },
+  {
+    "slug": "api-backups",
+    "title": "API Backups",
+    "description": "Create, list, download, upload, delete and restore backups in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Backups",
+    "name": "api-backups"
+  },
+  {
+    "slug": "api-crons",
+    "title": "API Crons",
+    "description": "List and run the built-in cron jobs in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Crons",
+    "name": "api-crons"
+  },
+  {
+    "slug": "api-sql",
+    "title": "API SQL",
+    "description": "Run read-only SQL statements as a superuser in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API SQL",
+    "name": "api-sql"
+  },
+  {
+    "slug": "api-health",
+    "title": "API Health",
+    "description": "Health check, CORS and security headers in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Health",
+    "name": "api-health"
+  },
+  {
+    "slug": "rust-overview",
+    "title": "Rust Overview",
+    "description": "Compile-time Rust plugins, the Plugin trait, the hook ABI and the App surface in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Overview",
+    "name": "rust-overview"
+  },
+  {
+    "slug": "rust-event-hooks",
+    "title": "Rust Event hooks",
+    "description": "Typed hooks, priorities, tags and error propagation in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Event hooks",
+    "name": "rust-event-hooks"
+  },
+  {
+    "slug": "rust-database",
+    "title": "Rust Database",
+    "description": "Read pool, serialized writer and transactions through app.db() in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Database",
+    "name": "rust-database"
+  },
+  {
+    "slug": "rust-collections",
+    "title": "Rust Collections",
+    "description": "Read collections and the schema cache, and persist collection changes in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Collections",
+    "name": "rust-collections"
+  },
+  {
+    "slug": "rust-migrations",
+    "title": "Rust Migrations",
+    "description": "Compiled Rust schema migrations, the _migrations history and the migrate CLI in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Migrations",
+    "name": "rust-migrations"
+  },
+  {
+    "slug": "rust-jobs-scheduling",
+    "title": "Rust Jobs scheduling",
+    "description": "The cron scheduler and custom job registration through app.cron() in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Jobs scheduling",
+    "name": "rust-jobs-scheduling"
+  },
+  {
+    "slug": "rust-sending-emails",
+    "title": "Rust Sending emails",
+    "description": "The Mailer trait, SMTP transport and override hook in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Sending emails",
+    "name": "rust-sending-emails"
+  },
+  {
+    "slug": "rust-realtime",
+    "title": "Rust Realtime messaging",
+    "description": "The realtime broker: clients, subscriptions and broadcast delivery in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Realtime messaging",
+    "name": "rust-realtime"
+  },
+  {
+    "slug": "rust-filesystem",
+    "title": "Rust Filesystem",
+    "description": "Storage, Upload, SaveOptions, thumbnails and streaming reads in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Filesystem",
+    "name": "rust-filesystem"
+  },
+  {
+    "slug": "rust-logging",
+    "title": "Rust Logging",
+    "description": "tracing, request logs and the logs database in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Logging",
+    "name": "rust-logging"
+  },
+  {
+    "slug": "rust-testing",
+    "title": "Rust Testing",
+    "description": "Unit, integration and differential tests for Ferrobase plugins.",
+    "breadcrumb": "Extend with Rust - Testing",
+    "name": "rust-testing"
+  },
+  {
+    "slug": "rust-miscellaneous",
+    "title": "Rust Miscellaneous",
+    "description": "Settings, expiring store, backups, restart handler and version constants in Ferrobase.",
+    "breadcrumb": "Extend with Rust - Miscellaneous",
+    "name": "rust-miscellaneous"
+  }
+]

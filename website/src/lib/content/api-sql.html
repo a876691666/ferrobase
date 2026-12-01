@@ -1,0 +1,23 @@
+<h1>API SQL</h1>
+<p class="lede">The SQL endpoint executes a single statement and returns the
+result shape of PocketBase (columns + rows for reads, affected/rows for writes).</p>
+<h2 id="request">Request</h2>
+<pre><code>POST /api/sql
+Authorization: &lt;superuser token&gt;
+Content-Type: application/json
+
+{ &quot;query&quot;: &quot;SELECT id, title FROM posts LIMIT 3&quot; }</code></pre>
+<h2 id="response">Response</h2>
+<pre><code>{
+  &quot;execTime&quot;: 0.0012,
+  &quot;affectedRows&quot;: 0,
+  &quot;columns&quot;: [
+    { &quot;name&quot;: &quot;id&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: false },
+    { &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;TEXT&quot;, &quot;nullable&quot;: true }
+  ],
+  &quot;rows&quot;: [[&quot;rec1&quot;, &quot;Hello&quot;], [&quot;rec2&quot;, &quot;World&quot;]]
+}</code></pre>
+<p>Superuser-only. The endpoint runs with a 3-minute budget and does not accept
+multiple statements. Use the record API for rule-aware access; SQL bypasses
+collection rules.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Treat SQL access as administrative. Restrict superuser accounts and expose <code>/api/sql</code> only to trusted operators.</p></div></div>

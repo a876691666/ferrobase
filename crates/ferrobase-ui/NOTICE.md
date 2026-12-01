@@ -11,14 +11,14 @@ dashboard build (`ui/dist`) from:
 | Copied | 2026-11-30 |
 | Branded | 2026-12-01 |
 | Files | 97 |
-| Bytes | 3,042,315 (≈ 2.9 MiB) |
+| Bytes | 3,042,573 (≈ 2.9 MiB) |
 
 The dashboard is **not a verbatim copy**: Ferrobase applies a brand layer to
 the shipped bundle (visible strings, docs URLs, SDK examples, `ferrobase_auth`
 storage key, logo/favicons and an inline light+dark theme). See
 [`docs/branding.md`](../../docs/branding.md) for the scope, palette and upgrade
 workflow. Do not edit these files by hand: re-copy them from the matching
-upstream release, run `python3 scripts/brand-ui.py`, and re-apply the tracked
+upstream release, run `npm run brand-ui`, and re-apply the tracked
 visual overrides (theme block, logos, favicons). Update the counts above if the
 upstream inventory changes.
 

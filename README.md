@@ -33,9 +33,23 @@ Documentation is published as a static GitHub Pages site — there is no hosted
 demo and no demo backend:
 
 - Site: https://a876691666.github.io/ferrobase/
-- Source: [`site/`](site/)
+- Source: [`website/`](website/), a SvelteKit app (Node.js), the same stack as
+  pocketbase.io
+- Build: `npm ci --prefix website && npm run build --prefix website` (static
+  output in `website/build/`)
 - Deploy: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on pushes
-  to `master` (enable **Settings → Pages → Source: GitHub Actions** once).
+  to `master` builds the site and uploads `website/build` (enable
+  **Settings → Pages → Source: GitHub Actions** once).
+
+The site follows pocketbase.io's page layout and documentation taxonomy
+(Introduction · Going to production · Web APIs reference · Extend with Rust)
+while keeping the Ferrobase indigo/cream theme, logo and dark mode. The
+`Extend with Rust` panel replaces PocketBase's Go/JavaScript tabs, because
+Ferrobase has no scripting runtime. Page content lives in
+`website/src/lib/content/`, layouts/components in `website/src/lib/components/`
+and `website/src/routes/`, and the build is plain SvelteKit + adapter-static.
+The repository uses Node.js only for tooling, Playwright and this site; the
+server, CLI and tests are Rust.
 
 ## Quick start
 
@@ -163,7 +177,7 @@ makes a Ferrobase-created `pb_data` — and its backups — openable by the Go
 binary; without those rows Go replays `1640988000_init.go` and fails with
 `table '_params' already exists`. Existing Go histories are left untouched, and
 files under `pb_migrations/` are never marked applied by bootstrap. Verify the
-reverse direction with `scripts/compat/go_boot_rust_dir.sh`.
+reverse direction with `npm run compat:go-boot`.
 
 ## Workspace
 
@@ -180,9 +194,11 @@ docs/
   compat-matrix.md      What “1:1” means and the current checklist
   branding.md           Dashboard palette, logo, scope and upgrade workflow
   generated/            Go-derived inventories (methods, hooks, routes, fields)
-scripts/
-  gen_compat_matrix.py  Rebuild docs/generated from the Go tree
-  oracle.sh             Start Go PocketBase + Ferrobase and diff them
+tools/ + website/
+  npm run compat:matrix   Rebuild docs/generated from the Go tree
+  npm run compat:oracle   Start Go PocketBase + Ferrobase and diff them
+  npm run site:dev        SvelteKit docs site (http://localhost:5173/ferrobase/)
+  npm run site:build      Static build in website/build/
 ```
 
 ## Roadmap
@@ -288,8 +304,8 @@ backups, reverse proxy, systemd and superuser IP allowlists.
 ### Differential oracle
 
 ```bash
-python3 scripts/gen_compat_matrix.py
-./scripts/oracle.sh          # requires Go and the PocketBase source tree
+npm run compat:matrix
+npm run compat:oracle        # requires Go and the PocketBase source tree
 ```
 
 The oracle script builds the Go reference binary from `../pocketbase`
