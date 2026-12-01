@@ -3,7 +3,15 @@
 //! Mirrors PocketBase's global `loadAuthToken` + `rejectUnknownToken` pair:
 //! - an empty `Authorization` header leaves the request as a guest;
 //! - a valid auth token is loaded into request extensions;
-//! - a non-empty invalid/expired token is rejected with a 401 envelope.
+//! - a non-empty invalid/expired token is *marked* and left for
+//!   [`reject_unknown_token`], which runs after the rate limiter exactly like
+//!   Go's priority ordering (`loadAuthToken` -1020, `rateLimit` -1000,
+//!   `rejectUnknownToken` 9999).
+//!
+//! The split matters for parity: upstream treats an invalid/expired token as a
+//! guest while the rate limiter runs, so the request still consumes a guest
+//! bucket before the 401 is produced. Rejecting from `load_auth` (before the
+//! limiter) skipped that consumption for every non-GET request.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +68,14 @@ pub fn token_from_headers(headers: &axum::http::HeaderMap) -> String {
     }
 }
 
+/// Marker inserted by [`load_auth`] when the request carried a non-empty token
+/// that could not be resolved to an auth record (invalid, expired or revoked).
+///
+/// Go's `loadAuthToken` keeps `e.Auth = nil` in that case and lets the request
+/// continue as a guest; the rejection happens later in `rejectUnknownToken`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnknownAuthToken;
+
 /// Global auth middleware.
 pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let token = token_from_headers(request.headers());
@@ -77,57 +93,105 @@ pub async fn load_auth(State(app): State<Arc<App>>, mut request: Request, next: 
             request.extensions_mut().insert(context);
             next.run(request).await
         }
-        // PocketBase's route auth middleware (priority 0) runs before the
-        // global `rejectUnknownToken` (priority 9999), so routes like
-        // `/api/settings` or `/auth-refresh` produce their own 401 message.
-        // Other routes fall back to the generic 401.
-        //
-        // Both classes run after `securityHeaders`, so the 401s produced here
-        // (outside the security-headers layer) must carry the headers
-        // explicitly; the superuser-IP 403 above intentionally does not
-        // (Go's `loadAuthToken` returns it before `securityHeaders`).
+        // PocketBase's `loadAuthToken` never errors on an unknown token: it
+        // logs and continues with `e.Auth = nil`, so the rate limiter still
+        // evaluates the request against the guest audience. The 401 is emitted
+        // later by `rejectUnknownToken` (priority 9999), which runs after the
+        // rate limiter but before the route action.
         Ok(None) | Err(_) => {
-            // Go's `RequireSameCollectionContextAuth` runs before the global
-            // unknown-token rejection for `auth-refresh`, so an invalid/revoked
-            // token gets the route-specific message. The handler performs no
-            // writes before that check, so it is safe to run.
-            if is_auth_refresh_path(request.uri().path()) {
-                return next.run(request).await;
-            }
-            // Reject before handlers that may write: running the handler first
-            // can persist a record and only then replace the response with 401.
-            if !matches!(
-                *request.method(),
-                axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-            ) {
-                return unauthorized_unknown_token();
-            }
-            let response = next.run(request).await;
-            if response.status() == axum::http::StatusCode::UNAUTHORIZED {
-                response
-            } else {
-                unauthorized_unknown_token()
-            }
+            request.extensions_mut().insert(UnknownAuthToken);
+            next.run(request).await
         }
     }
 }
 
-/// Go's `rejectUnknownToken` 401, including the security headers Go attaches
-/// (this middleware runs outside `security_headers`).
-fn unauthorized_unknown_token() -> Response {
-    let mut response = ApiError::unauthorized("Missing or invalid authentication.").into_response();
-    crate::router::apply_default_security_headers(&mut response, true);
-    response
+/// Go's `rejectUnknownToken` global middleware.
+///
+/// Runs after the rate limiter (see [`crate::router::router`]) but before the
+/// route handlers, so an invalid/expired token consumes a guest bucket first.
+/// Routes that Go guards with a priority-0 auth middleware (`RequireAuth`,
+/// `RequireSuperuserAuth`, `RequireSameCollectionContextAuth`) are delegated to
+/// their handler: that middleware runs *before* `rejectUnknownToken` upstream,
+/// so the route-specific 401/403/404 must win.
+pub async fn reject_unknown_token(request: Request, next: Next) -> Response {
+    if request.extensions().get::<UnknownAuthToken>().is_none() {
+        return next.run(request).await;
+    }
+
+    if route_has_auth_middleware(request.method().as_str(), request.uri().path()) {
+        return next.run(request).await;
+    }
+
+    unauthorized_unknown_token()
 }
 
-/// `/api/collections/{collection}/auth-refresh`.
-fn is_auth_refresh_path(path: &str) -> bool {
-    let mut segments = path.trim_matches('/').split('/');
-    matches!(segments.next(), Some("api"))
-        && matches!(segments.next(), Some("collections"))
-        && segments.next().is_some_and(|name| !name.is_empty())
-        && matches!(segments.next(), Some("auth-refresh"))
-        && segments.next().is_none()
+/// Go's `rejectUnknownToken` 401 envelope.
+///
+/// The security headers are added by the surrounding `security_headers` layer,
+/// exactly like Go's middleware chain (this layer sits inside it).
+fn unauthorized_unknown_token() -> Response {
+    ApiError::unauthorized("Missing or invalid authentication.").into_response()
+}
+
+/// Whether Go binds an auth middleware (priority 0) to this route.
+///
+/// `bindSettingsApi`/`bindCollectionApi`/`bindLogsApi`/`bindCronApi`/
+/// `bindSQLApi` bind `RequireSuperuserAuth`; `bindFileApi` binds `RequireAuth`
+/// on `POST /api/files/token`; the record auth routes bind
+/// `RequireSameCollectionContextAuth` (auth-refresh, request-email-change) and
+/// `RequireSuperuserAuth` (impersonate). Record CRUD and the remaining record
+/// auth routes have no route auth middleware, so `rejectUnknownToken` wins
+/// there.
+fn route_has_auth_middleware(method: &str, path: &str) -> bool {
+    let segments = split_path(path);
+
+    match segments.as_slice() {
+        ["api", "settings", ..] => true,
+        ["api", "collections", rest @ ..] => collection_route_has_auth_middleware(rest),
+        ["api", "logs", ..] => true,
+        ["api", "crons", ..] => true,
+        ["api", "sql"] => true,
+        ["api", "files", "token"] => method == "POST",
+        ["api", "backups", rest @ ..] => backup_route_has_auth_middleware(method, rest),
+        _ => false,
+    }
+}
+
+/// `/api/collections` and its superuser-guarded sub-routes.
+fn collection_route_has_auth_middleware(rest: &[&str]) -> bool {
+    match rest {
+        // `GET/POST /api/collections`.
+        [] => true,
+        // `PUT /api/collections/import` + `GET /api/collections/meta/*`.
+        ["import"] | ["meta", ..] => true,
+        // `GET/PATCH/DELETE /api/collections/{collection}`.
+        [_collection] => true,
+        // `DELETE /api/collections/{collection}/truncate`.
+        [_collection, "truncate"] => true,
+        // `POST /api/collections/{collection}/auth-refresh`,
+        // `.../request-email-change` and `.../impersonate/{id}`.
+        [_collection, "auth-refresh" | "request-email-change"] => true,
+        [_collection, "impersonate", _id] => true,
+        // Everything else (`.../records*`, the other auth routes) is handled by
+        // a route without a priority-0 auth middleware.
+        _ => false,
+    }
+}
+
+/// The backup routes that bind `RequireSuperuserAuth` (the download route
+/// relies on a superuser file token instead).
+fn backup_route_has_auth_middleware(method: &str, rest: &[&str]) -> bool {
+    matches!(
+        (method, rest),
+        ("GET" | "POST", []) | ("POST", ["upload"]) | ("DELETE", [_]) | ("POST", [_, "restore"])
+    )
+}
+
+/// Splits a request path into non-empty segments.
+fn split_path(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
 }
 
 async fn load_record(app: &App, token: &str) -> Result<Option<AuthContext>, String> {

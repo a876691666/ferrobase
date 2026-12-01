@@ -180,6 +180,12 @@ pub fn router_with_request_log(
         .fallback(public_or_not_found)
         .with_state(app.clone())
         .merge(ui)
+        // PocketBase's `rejectUnknownToken` (priority 9999): after the rate
+        // limiter and the body limit, before the route handlers. Keeping it
+        // innermost reproduces Go's ordering, so an invalid/expired token still
+        // consumes a guest rate-limit token (and is subject to the body limit)
+        // before the 401 is emitted.
+        .layer(middleware::from_fn(crate::auth::reject_unknown_token))
         // PocketBase's `pbBodyLimit` (-990): after the security, log, auth and
         // rate-limit layers, before every route handler. It owns the 32 MiB
         // global limit (with the batch/backup/record exceptions).

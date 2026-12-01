@@ -475,8 +475,12 @@ async fn create_otp(
     let collection_ref = collection.id.clone();
     let cutoff = cutoff_timestamp(duration);
 
-    if let Some(existing) =
-        latest_non_expired_otp(app, &collection_ref, &record_ref, &cutoff).await?
+    // Go applies the per-user creation limit only outside dev mode
+    // (`if !e.App.IsDev()`), so a development instance always issues a fresh
+    // OTP even with 10 pending rows.
+    if !app.config().dev
+        && let Some(existing) =
+            latest_non_expired_otp(app, &collection_ref, &record_ref, &cutoff).await?
     {
         return Ok(IssuedOtp {
             id: existing,
@@ -768,6 +772,17 @@ mod tests {
         axum::Router,
         Arc<ferrobase_jobs::mailer::MemoryMailer>,
     ) {
+        test_app_with_mailer_dev(enabled, true).await
+    }
+
+    async fn test_app_with_mailer_dev(
+        enabled: bool,
+        dev: bool,
+    ) -> (
+        Arc<App>,
+        axum::Router,
+        Arc<ferrobase_jobs::mailer::MemoryMailer>,
+    ) {
         let id = next_id();
         let dir = std::env::temp_dir().join(format!(
             "ferrobase-otp-test-{}-{}-{id}",
@@ -777,7 +792,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), dev);
         let mut app = App::new(config);
         app.bootstrap().await.expect("bootstrap");
         let app = Arc::new(app);
@@ -1048,7 +1063,8 @@ mod tests {
 
     #[tokio::test]
     async fn request_otp_reuses_the_latest_after_ten_recent_codes() {
-        let (app, router, mailer) = test_app_with_mailer(true).await;
+        // Go applies the per-user creation limit only outside dev mode.
+        let (app, router, mailer) = test_app_with_mailer_dev(true, false).await;
         let user_id = seed_user(&app, "test@example.com", false).await;
         let collection = app.collection("users").unwrap();
 
@@ -1075,6 +1091,68 @@ mod tests {
         assert_eq!(otp_count(&app).await, 10);
         // A reused OTP was already emailed; Go does not send it again.
         assert!(mailer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_otp_dev_mode_always_creates_a_new_code() {
+        // Go guards the "> 9 recent OTPs" reuse with `if !e.App.IsDev()`.
+        let (app, router, mailer) = test_app_with_mailer_dev(true, true).await;
+        let user_id = seed_user(&app, "test@example.com", false).await;
+        let collection = app.collection("users").unwrap();
+
+        let mut newest = String::new();
+        let now = ferrobase_auth::now_unix();
+        for index in 0..10 {
+            let created = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 9 + index, 0)
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S%.3fZ")
+                .to_string();
+            newest = seed_otp(&app, &collection.id, &user_id, "12345678", &created, "").await;
+        }
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(body["otpId"], newest);
+        assert_eq!(otp_count(&app).await, 11);
+        assert_eq!(mailer.count(), 1, "a fresh OTP is emailed in dev mode");
+    }
+
+    #[tokio::test]
+    async fn request_otp_has_no_resend_window_in_pocketbase_0423() {
+        // `apis/record_auth_otp_request.go` has no `@limit...Email_` store key;
+        // only `request-verification` and `request-password-reset` rate limit
+        // resends. Two immediate OTP requests must both create and email a new
+        // code (Go oracle probe: two distinct otpIds, two mails).
+        let (app, router, mailer) = test_app_with_mailer(true).await;
+        seed_user(&app, "test@example.com", false).await;
+
+        let (first_status, first) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+        let (second_status, second) = send(
+            &router,
+            Method::POST,
+            "/api/collections/users/request-otp",
+            r#"{"email":"test@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(second_status, StatusCode::OK);
+        assert_ne!(first["otpId"], second["otpId"]);
+        assert_eq!(otp_count(&app).await, 2);
+        assert_eq!(mailer.count(), 2);
     }
 
     #[tokio::test]

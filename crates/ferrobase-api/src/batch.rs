@@ -144,6 +144,45 @@ impl Target {
             } => format!("/api/collections/{collection}/records/{id}{query}"),
         }
     }
+
+    /// The synthetic internal request path (no query string).
+    fn path(&self) -> String {
+        match self {
+            Self::Create { collection, .. } => {
+                format!("/api/collections/{collection}/records")
+            }
+            Self::Update { collection, id, .. } | Self::Delete { collection, id, .. } => {
+                format!("/api/collections/{collection}/records/{id}")
+            }
+        }
+    }
+
+    /// The resolved collection name.
+    fn collection(&self) -> &str {
+        match self {
+            Self::Create { collection, .. }
+            | Self::Update { collection, .. }
+            | Self::Delete { collection, .. } => collection,
+        }
+    }
+
+    /// PocketBase's CRUD action tag (`create`, `update`, `delete`).
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create",
+            Self::Update { .. } => "update",
+            Self::Delete { .. } => "delete",
+        }
+    }
+
+    /// The normalized internal request method.
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "POST",
+            Self::Update { .. } => "PATCH",
+            Self::Delete { .. } => "DELETE",
+        }
+    }
 }
 
 async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -164,6 +203,11 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
     } else {
         config.timeout as u64
     };
+
+    // The inline collection checks use the base request's real IP (Go copies
+    // `RemoteAddr` onto every synthetic internal request); capture it before
+    // the request is split.
+    let client_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
 
     let (parts, body) = request.into_parts();
 
@@ -239,6 +283,12 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
     };
 
     let auth = parts.extensions.get::<AuthContext>().cloned();
+    // The rate-limit middleware exposes its shared store so the per-item
+    // collection checks can run like Go's inline `checkCollectionRateLimit`.
+    let rate_limit = parts
+        .extensions
+        .get::<crate::rate_limit::RateLimitState>()
+        .cloned();
     let base_headers = parts.headers.clone();
 
     let transaction = match app.db().begin_transaction_scope().await {
@@ -249,7 +299,14 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
-    let processed = transaction.run(process(&app, auth, &base_headers, &requests));
+    let processed = transaction.run(process(
+        &app,
+        auth,
+        &base_headers,
+        &requests,
+        rate_limit.as_ref(),
+        &client_ip,
+    ));
     // PocketBase defers the `OnModelAfter*Success` hooks (realtime broadcasts
     // and client-auth updates) to transaction completion, so a rolled-back
     // batch emits no events and does not detach live clients.
@@ -657,6 +714,19 @@ impl Failure {
         }
     }
 
+    /// Go's `TooManyRequestsError("")` surfaced for an item whose inline
+    /// collection-scoped rate-limit check failed.
+    fn rate_limited(index: usize) -> Self {
+        Self {
+            index,
+            response: json!({
+                "status": StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                "message": "Too Many Requests.",
+                "data": {},
+            }),
+        }
+    }
+
     fn from_response(index: usize, status: StatusCode, body: Value) -> Self {
         let response = match &body {
             Value::Object(object)
@@ -702,8 +772,15 @@ async fn process(
     auth: Option<AuthContext>,
     base_headers: &HeaderMap,
     requests: &[BatchRequest],
+    rate_limit: Option<&crate::rate_limit::RateLimitState>,
+    client_ip: &str,
 ) -> Result<Vec<Value>, Failure> {
     let mut results = Vec::with_capacity(requests.len());
+
+    // Go's `skipRateLimit` never counts superuser requests; regular auth
+    // records use the `@auth` audience instead.
+    let skip_rate_limit = auth.as_ref().is_some_and(|auth| auth.record.is_superuser());
+    let has_auth = auth.is_some() && !skip_rate_limit;
 
     for (index, item) in requests.iter().enumerate() {
         let target = match resolve_target(app, item).await {
@@ -713,6 +790,27 @@ async fn process(
                 return Err(Failure::missing_collection(index));
             }
         };
+
+        // The batch actions call the record handlers directly (bypassing the
+        // route middleware) and those handlers run Go's inline
+        // `checkCollectionRateLimit`. View collections are rejected by the
+        // handler with a 400 *before* that inline check, so they never consume
+        // a token here either.
+        if !skip_rate_limit
+            && let Some(state) = rate_limit
+            && let Some(collection) = app.collection(target.collection())
+            && !collection.is_view()
+            && !state.check_batch_item(
+                &collection,
+                target.action(),
+                target.method(),
+                &target.path(),
+                has_auth,
+                client_ip,
+            )
+        {
+            return Err(Failure::rate_limited(index));
+        }
 
         let body = internal_body(item);
         let mut headers = item_headers(base_headers, item);
@@ -1255,6 +1353,66 @@ mod tests {
         (status, value)
     }
 
+    /// Sends a batch request with a real client IP (the inline collection rate
+    /// limits are keyed by it, like Go's `e.RealIP()`).
+    async fn send_batch_from(
+        server: &TestServer,
+        body: Value,
+        token: Option<&str>,
+        address: std::net::SocketAddr,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/batch")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, token);
+        }
+        let mut request = builder.body(Body::from(body.to_string())).unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(address));
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("batch request");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json body")
+        };
+        (status, value)
+    }
+
+    async fn set_rate_limit_rules(
+        server: &TestServer,
+        rules: Vec<ferrobase_core::settings::RateLimitRule>,
+    ) {
+        let mut settings = (*server.app.settings()).clone();
+        settings.rate_limits.enabled = true;
+        settings.rate_limits.rules = rules;
+        settings.rate_limits.excluded_ips = Vec::new();
+        server
+            .app
+            .save_settings(settings)
+            .await
+            .expect("save rate limit settings");
+    }
+
+    fn limit_rule(label: &str, max_requests: i64) -> ferrobase_core::settings::RateLimitRule {
+        ferrobase_core::settings::RateLimitRule {
+            label: label.to_owned(),
+            audience: String::new(),
+            duration: 60,
+            max_requests,
+        }
+    }
+
     fn multipart_body(
         boundary: &str,
         fields: &[(&str, &str)],
@@ -1595,6 +1753,126 @@ mod tests {
             json!({"status": 403, "message": "Batch requests are not allowed.", "data": {}})
         );
         assert_eq!(count_records(&server.app, "batch_public", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn items_consume_collection_scoped_rate_limit_rules() {
+        let server = test_server().await;
+        set_rate_limit_rules(&server, vec![limit_rule("batch_public:create", 1)]).await;
+        let address = std::net::SocketAddr::from(([203, 0, 113, 21], 40000));
+
+        // Go's batch actions call `recordCreate` directly, and the handler runs
+        // the inline `checkCollectionRateLimit(...)`. The first item consumes
+        // the single token, the second is rejected with 429 and the transaction
+        // rolls back.
+        let (status, body) = send_batch_from(
+            &server,
+            json!({"requests": [
+                create_request("batch_public", "one"),
+                create_request("batch_public", "two"),
+            ]}),
+            None,
+            address,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["data"]["requests"]["1"]["response"],
+            json!({"status": 429, "message": "Too Many Requests.", "data": {}})
+        );
+        assert_eq!(
+            body["data"]["requests"]["1"]["code"],
+            "batch_request_failed"
+        );
+        assert_eq!(body["message"], "Batch transaction failed.");
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn items_consume_generic_internal_path_rate_limit_rules() {
+        let server = test_server().await;
+        // Go's `checkCollectionRateLimit` appends the internal request's
+        // `METHOD path` / `path` labels after the collection tags, so a rule on
+        // the synthetic path applies to batch items too.
+        set_rate_limit_rules(
+            &server,
+            vec![limit_rule("POST /api/collections/batch_public/records", 1)],
+        )
+        .await;
+        let address = std::net::SocketAddr::from(([203, 0, 113, 22], 40001));
+
+        let (status, body) = send_batch_from(
+            &server,
+            json!({"requests": [
+                create_request("batch_public", "one"),
+                create_request("batch_public", "two"),
+            ]}),
+            None,
+            address,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["requests"]["1"]["response"]["status"], 429);
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 0);
+    }
+
+    #[tokio::test]
+    async fn superuser_batch_items_skip_the_inline_collection_checks() {
+        let server = test_server().await;
+        set_rate_limit_rules(&server, vec![limit_rule("batch_public:create", 1)]).await;
+        let token = superuser_token(&server.app).await;
+        let address = std::net::SocketAddr::from(([203, 0, 113, 23], 40002));
+
+        // Go's `skipRateLimit` short-circuits for superusers (same as the REST
+        // CRUD handlers), so both items succeed.
+        let (status, body) = send_batch_from(
+            &server,
+            json!({"requests": [
+                create_request("batch_public", "one"),
+                create_request("batch_public", "two"),
+            ]}),
+            Some(&token),
+            address,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().map(Vec::len), Some(2));
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_share_one_inline_collection_bucket() {
+        let server = test_server().await;
+        set_rate_limit_rules(&server, vec![limit_rule("batch_public:create", 1)]).await;
+        let address = std::net::SocketAddr::from(([203, 0, 113, 24], 40003));
+        let body = json!({"requests": [create_request("batch_public", "once")]});
+
+        let (first, second) = tokio::join!(
+            send_batch_from(&server, body.clone(), None, address),
+            send_batch_from(&server, body.clone(), None, address),
+        );
+
+        // The shared fixed-window counter admits exactly one item across
+        // concurrent batch transactions.
+        let statuses = [first.0, second.0];
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == StatusCode::OK)
+                .count(),
+            1,
+            "{statuses:?}"
+        );
+        let failure = if first.0 == StatusCode::BAD_REQUEST {
+            first.1
+        } else {
+            second.1
+        };
+        assert_eq!(failure["data"]["requests"]["0"]["response"]["status"], 429);
+        assert_eq!(count_records(&server.app, "batch_public", None).await, 1);
     }
 
     #[tokio::test]

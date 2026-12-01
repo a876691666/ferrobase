@@ -32,12 +32,10 @@
 //!
 //! # Deviations
 //!
-//! - Invalid/expired tokens are rejected by Ferrobase's auth middleware before
-//!   this one runs; upstream loads `e.Auth = nil` and only rejects at the very
-//!   end (`rejectUnknownToken`), so upstream can still consume a guest bucket
-//!   for such requests.
-//! - Batch sub-requests do not run the per-collection CRUD checks that upstream
-//!   performs inline inside the shared CRUD handlers.
+//! None for the ordering contract: invalid/expired tokens are loaded as guests
+//! (and consume a guest bucket) before the 401 is produced, and batch
+//! sub-requests run the same inline collection-scoped checks as the CRUD
+//! handlers they invoke.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -50,6 +48,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ferrobase_core::App;
 use ferrobase_core::settings::{RateLimitRule, RateLimitsConfig, Settings};
+use ferrobase_schema::Collection;
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
@@ -237,6 +236,62 @@ impl RateLimitState {
         let settings = self.app.settings();
         let limiter_id = format!("@pb_otp_{record_id}");
         self.is_allowed(&settings, limiter_id, &OTP_ATTEMPT_RULE, client_ip, now)
+    }
+
+    /// Go's inline `checkCollectionRateLimit` for a batch sub-request.
+    ///
+    /// PocketBase's batch actions call `recordCreate`/`recordUpdate`/
+    /// `recordDelete` directly, bypassing the route middleware, and those
+    /// handlers perform the collection-scoped check inline. The internal
+    /// request has no `Pattern`, so the limiter id is
+    /// `collection.Id + <action> + audience` and the labels still include the
+    /// generic `METHOD path` / `path` entries (so a rule on the internal path
+    /// applies too).
+    ///
+    /// Returns `false` when the item has to be rejected with a 429.
+    pub(crate) fn check_batch_item(
+        &self,
+        collection: &Collection,
+        action: &str,
+        method: &str,
+        path: &str,
+        has_auth: bool,
+        client_ip: &str,
+    ) -> bool {
+        let settings = self.app.settings();
+
+        // Go's `skipRateLimit`: disabled limits, superusers (the caller filters
+        // them out) and excluded IPs.
+        if !settings.rate_limits.enabled {
+            return true;
+        }
+        if client_ip.is_empty() {
+            tracing::warn!("Empty rate limit client key");
+            return true;
+        }
+        if is_ip_in_list(&settings.rate_limits.excluded_ips, client_ip) {
+            return true;
+        }
+
+        let audiences: &[&str] = if has_auth {
+            &["", "@auth"]
+        } else {
+            &["", "@guest"]
+        };
+        let mut labels = Vec::with_capacity(2 + 2);
+        labels.push(format!("{}:{action}", collection.name));
+        labels.push(format!("*:{action}"));
+        labels.push(format!("{method} {path}"));
+        labels.push(path.to_owned());
+
+        let Some(rule) = find_rule(&settings.rate_limits, &labels, audiences) else {
+            return true;
+        };
+
+        // Go: `rtId := collection.Id + e.Request.Pattern` (empty for the
+        // synthetic internal request) + base tags + rule.Audience.
+        let limiter_id = format!("{}{}{}", collection.id, action, rule.audience);
+        self.is_allowed(&settings, limiter_id, rule, client_ip, now_unix())
     }
 }
 
@@ -851,6 +906,112 @@ mod tests {
                 StatusCode::OK
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_token_consumes_the_guest_bucket_before_the_401() {
+        let (_app, router) = app_with_rules(
+            vec![rule("POST /api/batch", "@guest", 60, 1)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+
+        // Go's `loadAuthToken` keeps `e.Auth = nil` for an invalid token, so
+        // the rate limiter evaluates the request as a guest and consumes its
+        // bucket before `rejectUnknownToken` answers 401.
+        let mut first = client_request(Method::POST, "/api/batch");
+        first.headers_mut().insert(
+            header::AUTHORIZATION,
+            "Bearer definitely-not-a-valid-jwt".parse().unwrap(),
+        );
+        first
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let response = router.clone().oneshot(first).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await,
+            json!({"status": 401, "message": "Missing or invalid authentication.", "data": {}})
+        );
+
+        // The guest bucket is now exhausted, so the anonymous follow-up is
+        // rejected by the limiter before the batch handler runs (the handler
+        // would answer 403 because batch requests are disabled).
+        let second = router
+            .clone()
+            .oneshot(client_request(Method::POST, "/api/batch"))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body_json(second).await,
+            json!({"status": 429, "message": "Too Many Requests.", "data": {}})
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_token_keeps_the_route_specific_401_on_guarded_routes() {
+        let (_app, router) =
+            app_with_rules(vec![rule("/never", "", 60, 1)], Vec::new(), Vec::new()).await;
+
+        // Go binds `RequireSuperuserAuth` (priority 0) to `/api/settings`,
+        // which runs before `rejectUnknownToken` (9999): the route-specific
+        // message must win for every method, including PATCH.
+        for method in [Method::GET, Method::PATCH] {
+            let mut request = client_request(method, "/api/settings");
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                "Bearer definitely-not-a-valid-jwt".parse().unwrap(),
+            );
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                body_json(response).await["message"],
+                "The request requires valid record authorization token."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_token_is_rejected_before_a_public_record_write() {
+        let (app, router) =
+            app_with_rules(vec![rule("/never", "", 60, 1)], Vec::new(), Vec::new()).await;
+
+        let mut collection = ferrobase_schema::Collection::new_base("rate_public");
+        collection.add_field(ferrobase_schema::Field::text("title"));
+        collection.create_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+
+        let mut request = client_request(Method::POST, "/api/collections/rate_public/records");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            "Bearer definitely-not-a-valid-jwt".parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        *request.body_mut() = Body::from(r#"{"title":"must-not-be-created"}"#);
+
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await,
+            json!({"status": 401, "message": "Missing or invalid authentication.", "data": {}})
+        );
+
+        // `rejectUnknownToken` runs before the action handler, so nothing was
+        // persisted (the previous implementation ran GET handlers first).
+        let count: i64 = app
+            .db()
+            .with_conn(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM rate_public", [], |row| row.get(0))
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
