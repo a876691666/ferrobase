@@ -23,17 +23,18 @@ use crate::value::Value;
 /// Template flavor.
 ///
 /// [`TemplateKind::Text`] renders Go's `text/template` semantics. [`TemplateKind::Html`]
-/// enables **text-context autoescaping**: every action result is HTML-escaped
-/// unless it is already [`Value::Html`] (from `raw` or the `html` builtin).
-/// Contextual escaping for attributes, JavaScript, CSS and URLs (Go's full
-/// `html/template` analyzer) is not implemented; use `js`/`urlquery` explicitly
-/// in those contexts.
+/// enables **basic contextual autoescaping**: action results are HTML-escaped
+/// in text/attribute contexts, JavaScript-escaped in event handlers and
+/// `<script>` bodies, and script URLs are replaced with `#ZgotmplZ`. Already
+/// safe [`Value::Html`] values (from `raw` or `html`) are emitted verbatim.
+/// This is not Go's full `html/template` parser: CSS contexts and nuanced URL
+/// normalization are not analyzed; use `js`/`urlquery` explicitly where needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateKind {
     /// Plain text; no escaping.
     #[default]
     Text,
-    /// HTML text-context autoescaping; see the type documentation.
+    /// Basic HTML contextual autoescaping; see the type documentation.
     Html,
 }
 
@@ -182,8 +183,8 @@ impl TemplateRegistry {
 
     /// Loads a template with an explicit [`TemplateKind`].
     ///
-    /// [`TemplateKind::Html`] enables text-context autoescaping; see the type
-    /// documentation.
+    /// [`TemplateKind::Html`] enables basic contextual autoescaping; see the
+    /// type documentation.
     pub fn load_string_with_kind(&self, source: &str, kind: TemplateKind) -> Renderer {
         let key = format!("source:{}:{source}", kind.tag());
         if let Some(renderer) = self.lock().cache.get(&key).cloned() {

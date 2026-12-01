@@ -6,7 +6,7 @@ use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
 use crate::error::TemplateError;
 use crate::func::FuncMap;
 use crate::registry::TemplateKind;
-use crate::value::{Value, escape_html};
+use crate::value::{Value, escape_html, escape_js};
 use crate::{MAX_OUTPUT_BYTES, MAX_RENDER_STEPS, MAX_TEMPLATE_DEPTH};
 
 /// Everything a renderer owns.
@@ -28,6 +28,7 @@ pub(crate) fn render(inner: &RendererInner, data: &Value) -> Result<String, Temp
         output: String::new(),
         steps: 0,
         template_depth: 0,
+        html: (inner.kind == TemplateKind::Html).then(HtmlState::default),
     };
     let mut env = Env::new(data.clone());
     execution.exec_nodes(&inner.program.root, data, &mut env)?;
@@ -39,6 +40,8 @@ struct Execution<'a> {
     output: String,
     steps: u64,
     template_depth: usize,
+    /// Context for [`TemplateKind::Html`]; `None` for text templates.
+    html: Option<HtmlState>,
 }
 
 impl Execution<'_> {
@@ -78,18 +81,25 @@ impl Execution<'_> {
         for node in nodes {
             self.tick()?;
             match node {
-                Node::Text { text, .. } => self.write(text)?,
+                Node::Text { text, .. } => {
+                    if let Some(state) = &mut self.html {
+                        state.observe(text);
+                    }
+                    self.write(text)?;
+                }
                 Node::Action { pipe, line } => {
                     let value = self.eval_pipeline(pipe, dot, env)?;
                     if let Some(decl) = &pipe.decl {
                         env.bind(&decl.name, value, decl.assign, *line)?;
                     } else {
                         let text = value.to_output_string();
-                        if self.inner.kind == TemplateKind::Html && !matches!(value, Value::Html(_))
-                        {
-                            self.write(&escape_html(&text))?;
-                        } else {
-                            self.write(&text)?;
+                        let emitted = match &self.html {
+                            Some(state) => html_action_text(state, &text, &value),
+                            None => text,
+                        };
+                        self.write(&emitted)?;
+                        if let Some(state) = &mut self.html {
+                            state.observe(&emitted);
                         }
                     }
                 }
@@ -427,4 +437,195 @@ impl Env {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HtmlMode {
+    #[default]
+    Text,
+    Tag,
+    AttrValue,
+    Script,
+    Style,
+    Comment,
+}
+
+/// Minimal HTML context tracker for `html/template`-style escaping.
+///
+/// It recognizes text, tag names, attribute values, comments and raw
+/// `<script>`/`<style>` bodies. It is deliberately not Go's full contextual
+/// analyzer (no CSS/JS parser); it selects the appropriate escaper for the
+/// current syntactic position and rejects `javascript:`/`vbscript:` URLs.
+#[derive(Debug, Default)]
+struct HtmlState {
+    mode: HtmlMode,
+    quote: Option<char>,
+    tag: String,
+    attr: String,
+    in_tag_name: bool,
+    comment_dashes: u8,
+    closing: String,
+}
+
+impl HtmlState {
+    fn observe(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.advance(ch);
+        }
+    }
+
+    fn advance(&mut self, ch: char) {
+        match self.mode {
+            HtmlMode::Text => {
+                if ch == '<' {
+                    self.mode = HtmlMode::Tag;
+                    self.tag.clear();
+                    self.attr.clear();
+                    self.in_tag_name = true;
+                    self.quote = None;
+                }
+            }
+            HtmlMode::Tag => self.advance_tag(ch),
+            HtmlMode::AttrValue => self.advance_attr(ch),
+            HtmlMode::Script => self.advance_raw(ch, HtmlMode::Script, "script"),
+            HtmlMode::Style => self.advance_raw(ch, HtmlMode::Style, "style"),
+            HtmlMode::Comment => {
+                if ch == '-' {
+                    self.comment_dashes = self.comment_dashes.saturating_add(1);
+                } else if ch == '>' && self.comment_dashes >= 2 {
+                    self.mode = HtmlMode::Text;
+                    self.comment_dashes = 0;
+                } else {
+                    self.comment_dashes = 0;
+                }
+            }
+        }
+    }
+
+    fn advance_tag(&mut self, ch: char) {
+        if self.in_tag_name {
+            if ch == '!' && self.tag.is_empty() {
+                self.mode = HtmlMode::Comment;
+                self.comment_dashes = 0;
+                self.in_tag_name = false;
+            } else if ch.is_whitespace() {
+                self.in_tag_name = false;
+            } else if ch == '>' {
+                self.finish_tag();
+            } else {
+                self.tag.push(ch.to_ascii_lowercase());
+            }
+            return;
+        }
+
+        match ch {
+            '>' => self.finish_tag(),
+            '=' => {
+                self.mode = HtmlMode::AttrValue;
+                self.quote = None;
+            }
+            '"' | '\'' => {
+                self.mode = HtmlMode::AttrValue;
+                self.quote = Some(ch);
+            }
+            _ if ch.is_whitespace() => self.attr.clear(),
+            '/' => {}
+            _ => self.attr.push(ch.to_ascii_lowercase()),
+        }
+    }
+
+    fn advance_attr(&mut self, ch: char) {
+        if let Some(quote) = self.quote {
+            if ch == quote {
+                self.mode = HtmlMode::Tag;
+                self.quote = None;
+                self.attr.clear();
+            }
+        } else if ch == '"' || ch == '\'' {
+            self.quote = Some(ch);
+        } else if ch == '>' {
+            self.finish_tag();
+        } else if ch.is_whitespace() {
+            self.mode = HtmlMode::Tag;
+            self.attr.clear();
+        }
+    }
+
+    fn advance_raw(&mut self, ch: char, mode: HtmlMode, tag: &str) {
+        if self.closing.is_empty() {
+            if ch == '<' {
+                self.closing.push('<');
+            }
+            return;
+        }
+        self.closing.push(ch.to_ascii_lowercase());
+        if ch != '>' {
+            return;
+        }
+        let closing = self.closing.to_ascii_lowercase();
+        if closing.starts_with("</") && closing[2..].starts_with(tag) {
+            self.mode = HtmlMode::Text;
+        } else {
+            self.mode = mode;
+        }
+        self.closing.clear();
+    }
+
+    fn finish_tag(&mut self) {
+        self.mode = match self.tag.as_str() {
+            "script" => HtmlMode::Script,
+            "style" => HtmlMode::Style,
+            _ => HtmlMode::Text,
+        };
+        self.tag.clear();
+        self.attr.clear();
+        self.quote = None;
+        self.in_tag_name = false;
+        self.closing.clear();
+    }
+
+    fn is_url_attribute(&self) -> bool {
+        matches!(
+            self.attr.as_str(),
+            "href"
+                | "src"
+                | "action"
+                | "formaction"
+                | "poster"
+                | "cite"
+                | "background"
+                | "data"
+                | "srcset"
+        )
+    }
+
+    fn is_event_attribute(&self) -> bool {
+        self.attr.len() > 2 && self.attr.starts_with("on")
+    }
+}
+
+fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
+    if matches!(value, Value::Html(_)) {
+        return text.to_owned();
+    }
+    match state.mode {
+        HtmlMode::Script => escape_js(text),
+        HtmlMode::Style => escape_html(text),
+        HtmlMode::AttrValue if state.is_event_attribute() => escape_js(text),
+        HtmlMode::AttrValue if state.is_url_attribute() => safe_url(text),
+        _ => escape_html(text),
+    }
+}
+
+/// Rejects script URLs (Go's `#ZgotmplZ` placeholder) and HTML-escapes the rest.
+fn safe_url(text: &str) -> String {
+    let compact: String = text
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") {
+        return "#ZgotmplZ".to_owned();
+    }
+    escape_html(text)
 }

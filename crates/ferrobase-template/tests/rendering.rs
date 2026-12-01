@@ -553,3 +553,43 @@ fn text_kind_keeps_verbatim_interpolation() {
     assert_eq!(plain.render(&data).unwrap(), "<b>");
     assert_eq!(html.render(&data).unwrap(), "&lt;b&gt;");
 }
+
+#[test]
+fn html_kind_escapes_attribute_and_event_contexts() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        "<a title=\"{{.Name}}\" href=\"{{.Url}}\">x</a>",
+        TemplateKind::Html,
+    );
+    let data = map(&[
+        ("Name", Value::Str("<q>\"&".into())),
+        ("Url", Value::Str("javascript:alert(1)".into())),
+    ]);
+    assert_eq!(
+        renderer.render(&data).unwrap(),
+        "<a title=\"&lt;q&gt;&#34;&amp;\" href=\"#ZgotmplZ\">x</a>"
+    );
+
+    let event = registry.load_string_with_kind(
+        "<button onclick=\"{{.Code}}\">x</button>",
+        TemplateKind::Html,
+    );
+    let rendered = event
+        .render(&map(&[("Code", Value::Str("alert(\"x\")".into()))]))
+        .unwrap();
+    assert!(rendered.contains("alert(\\\"x\\\")"), "{rendered}");
+}
+
+#[test]
+fn html_kind_script_body_uses_javascript_escaping() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        "<script>const x = \"{{.Name}}\";</script>",
+        TemplateKind::Html,
+    );
+    let rendered = renderer
+        .render(&map(&[("Name", Value::Str("</script><b>".into()))]))
+        .unwrap();
+    assert!(!rendered.contains("</script><b>"), "{rendered}");
+    assert!(rendered.contains(r"\u003C/script\u003E"), "{rendered}");
+}
