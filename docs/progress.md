@@ -1587,8 +1587,8 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
 ## 2026-12-01 — Ferrobase dashboard branding
 
 - **Brand layer**: the vendored PocketBase v0.42.3 dashboard is now served as a
-  Ferrobase-branded build (97 files / 3,041,528 B). Visible strings, docs URLs
-  (`https://ferrobase.dev`) and SDK examples (`ferrobase`) are rewritten by
+  Ferrobase-branded build (97 files / 3,042,264 B). Visible strings, docs URLs
+  (`https://ferrobase.github.io/ferrobase`) and SDK examples (`ferrobase`) are rewritten by
   `scripts/brand-ui.py`; the SDK default auth store (`ferrobase_auth`) is part
   of the bundle, while the dashboard superuser store keeps
   `__pb_superusers__/<mount>`. The iron-box “F”
@@ -1604,4 +1604,31 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   after-action report, README and UI notice/provenance; added the branding
   guide and light/dark/login screenshots.
 - **Verification**: `cargo test -p ferrobase-ui` inventory guards (97 files /
-  3,041,528 B); Playwright **23/23** on the branded build.
+  3,042,264 B); Playwright **23/23** on the branded build.
+
+## 2026-12-01 — static GitHub Pages site, no hosted demo
+
+- **Decision**: Ferrobase publishes a **static site only** at
+  `https://ferrobase.github.io/ferrobase/`. There is no hosted demo, no demo
+  backend and no custom domain. The dashboard's docs/API-reference links now
+  point at that site (deep links resolve to anchors on `site/docs/index.html`).
+- **Site source**: `site/index.html` (landing), `site/docs/index.html` (docs
+  hub with anchors for REST, auth/OAuth2/MFA, rules, collections, files,
+  realtime, admin, backups, production, migrations, jobs and SDKs),
+  `site/assets/` and `site/404.html`. It is responsive at 390 px with no
+  horizontal overflow; light/dark follow `prefers-color-scheme`.
+- **Deploy**: `.github/workflows/pages.yml` uploads `site/` with
+  `actions/upload-pages-artifact` and deploys with `actions/deploy-pages` on
+  pushes to `master` (or manual dispatch). One-time repository setting:
+  **Settings → Pages → Source: GitHub Actions**.
+- **Branding script**: `scripts/brand-ui.py` now maps both upstream
+  `pocketbase.io` links and the old `ferrobase.dev` links to the GitHub Pages
+  URLs; deep paths map to stable docs anchors. Re-running the script remains
+  idempotent (`rebranded 0 file(s)`).
+- **UI inventory**: 97 files / **3,042,264 B** after the URL rewrite;
+  `cargo test -p ferrobase-ui` passes and Playwright remains **23/23**.
+- **Public URL caveat**: the site is ready for GitHub Pages, but Pages must be
+  enabled once in the repository settings; until the repository is pushed and
+  Pages deploys, the URL returns 404. The `ferrobase` SDK package name remains
+  a placeholder; the docs tell users to use the upstream `pocketbase` package
+  until it is published.

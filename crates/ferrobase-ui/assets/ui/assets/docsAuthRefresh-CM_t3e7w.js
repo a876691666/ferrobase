@@ -29,7 +29,7 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
                         console.log(pb.authStore.isValid);
                         console.log(pb.authStore.token);
                         console.log(pb.authStore.record.id);
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
                         import 'package:ferrobase/ferrobase.dart';
 
                         final pb = Ferrobase('${i}');
@@ -42,7 +42,7 @@ import{t as e}from"./expandInfo-CJ9aeAaN.js";import{t as n}from"./fieldsInfo-CiL
                         print(pb.authStore.isValid);
                         print(pb.authStore.token);
                         print(pb.authStore.record.id);
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         curl -X POST \\
                           -H 'Authorization:TOKEN' \\
                           '${i}/api/collections/${r.name}/auth-refresh'

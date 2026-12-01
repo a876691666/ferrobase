@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Docs · Ferrobase</title>
+  <meta name="description" content="Ferrobase documentation: quick start, compatibility, REST/SSE, auth, files, realtime, admin UI, backups and production notes." />
+  <link rel="icon" href="../assets/favicon.png" />
+  <link rel="stylesheet" href="../assets/site.css" />
+</head>
+<body>
+<header class="site">
+  <div class="wrap nav">
+    <a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" /><span>Ferrobase<small>The iron box</small></span></a>
+    <nav class="links">
+      <a href="../index.html">Home</a>
+      <a href="#compatibility">Compatibility</a>
+      <a class="hide-sm" href="https://github.com/ferrobase/ferrobase">GitHub</a>
+      <a class="btn" href="https://github.com/ferrobase/ferrobase/releases">Download</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-nav">
+    <h3>Start</h3>
+    <a href="#overview">Overview</a>
+    <a href="#quickstart">Quick start</a>
+    <a href="#compatibility">Compatibility</a>
+    <h3>Build</h3>
+    <a href="#rest">REST API</a>
+    <a href="#auth">Authentication</a>
+    <a href="#rules">Rules &amp; filters</a>
+    <a href="#collections">Collections</a>
+    <a href="#files">Files</a>
+    <a href="#realtime">Realtime</a>
+    <a href="#admin">Admin UI</a>
+    <h3>Operate</h3>
+    <a href="#backups">Backups</a>
+    <a href="#production">Production</a>
+    <a href="#migrations">Migrations</a>
+    <a href="#jobs">Jobs</a>
+    <h3>SDKs</h3>
+    <a href="#js-sdk">JavaScript</a>
+    <a href="#dart-sdk">Dart</a>
+    <h3>Source</h3>
+    <a href="https://github.com/ferrobase/ferrobase/blob/master/docs/architecture.md">Architecture</a>
+    <a href="https://github.com/ferrobase/ferrobase/blob/master/docs/compat-matrix.md">Compatibility matrix</a>
+  </aside>
+
+  <main class="docs-body">
+    <h1>Ferrobase documentation</h1>
+    <p class="lede" style="font-size:18px">A PocketBase-compatible BaaS in Rust. This is a static documentation site — there is no hosted demo and no backend attached to these pages.</p>
+
+    <section id="overview">
+      <h2>Overview</h2>
+      <p>Ferrobase is a single-binary backend-as-a-service. It reads and writes the same <code>pb_data</code> layout as PocketBase v0.42.3, serves the same REST/SSE APIs and ships a branded admin dashboard at <code>/_/</code>.</p>
+      <p>The project deliberately does <strong>not</strong> embed a JavaScript runtime. There is no goja, no <code>pb_hooks</code>, no JSVM and no JavaScript migration execution. Extensions are written in Rust and compiled into the binary.</p>
+      <table>
+        <tr><th>Surface</th><th>Status</th></tr>
+        <tr><td>Data directory / schema</td><td>PocketBase v0.42.3 compatible</td></tr>
+        <tr><td>REST, SSE, JWT, bcrypt</td><td>Compatible; curated differential 272/272</td></tr>
+        <tr><td>Admin UI</td><td>PocketBase v0.42.3 bundle, Ferrobase-branded</td></tr>
+        <tr><td>JS hooks / JSVM / JS migrations</td><td>Not implemented, by design</td></tr>
+        <tr><td>Hosted demo</td><td>Not provided; static site only</td></tr>
+      </table>
+    </section>
+
+    <section id="quickstart">
+      <h2>Quick start</h2>
+      <p>Build the CLI from source, or download a release binary from GitHub. Data defaults to <code>pb_data</code> next to the executable.</p>
+      <pre><code>cargo build --release -p ferrobase-cli
+./target/release/ferrobase serve --http 127.0.0.1:8090
+
+# dashboard
+open http://127.0.0.1:8090/_/</code></pre>
+      <p>Health check:</p>
+      <pre><code>curl http://127.0.0.1:8090/api/health
+{"message":"API is healthy.","code":200,"data":{}}</code></pre>
+      <div class="callout"><p><strong>No hosted demo.</strong> This site is static: it is documentation and project information, not a running Ferrobase instance. Run the binary locally to use the API or dashboard.</p></div>
+    </section>
+
+    <section id="compatibility">
+      <h2>Compatibility</h2>
+      <p>The honest summary: core non-JS behavior is close, but the project does not claim byte-for-byte parity everywhere.</p>
+      <ul>
+        <li><strong>Curated differential:</strong> 272/272 cases.</li>
+        <li><strong>Workspace tests:</strong> 55 groups / 1502 passing.</li>
+        <li><strong>Records:</strong> 311/311 semantic; raw id sample differs due anonymous test-created collections.</li>
+        <li><strong>Query fuzz:</strong> 10,894/10,900 (99.94%); remaining diffs are relation-order only.</li>
+        <li><strong>Schema fuzz:</strong> 19,940/19,941 (99.995%); one keep-alive transport reset, no semantic diff.</li>
+        <li><strong>Admin UI:</strong> Playwright 23/23; branding is intentionally not byte-identical to upstream.</li>
+      </ul>
+      <h3>Known non-JS differences</h3>
+      <ul>
+        <li>Five relation-order cases can change page boundaries by a few records; Go itself is not deterministic there.</li>
+        <li>One schema case closes a keep-alive connection where Go keeps it open; status and body match.</li>
+        <li>Two SMTP error strings differ; the diagnostic prefix is stable.</li>
+        <li>A panic log omits Go's goroutine stack.</li>
+        <li>ZIP64 archives are valid but not byte-identical to Go's layout.</li>
+      </ul>
+      <p>Full evidence: <a href="https://github.com/ferrobase/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.</p>
+    </section>
+
+    <section id="rest">
+      <h2>REST API</h2>
+      <p>Routes and envelopes follow PocketBase v0.42.3: <code>{ "status", "message", "data" }</code>, HS256 access tokens, refresh tokens and bcrypt password hashes. Standard resources include records, collections, auth, files, batch, backups, settings, logs and crons.</p>
+      <pre><code>GET  /api/health
+GET  /api/collections
+GET  /api/collections/{collection}/records
+POST /api/collections/{collection}/records
+POST /api/collections/{collection}/auth-with-password
+GET  /api/realtime</code></pre>
+      <p>See the <a href="https://github.com/ferrobase/ferrobase/tree/master/docs">repository docs</a> for the full route table and compatibility notes.</p>
+    </section>
+
+    <section id="auth">
+      <h2>Authentication</h2>
+      <p>Collection auth, superuser auth, OAuth2, OTP, MFA, Apple sign-in, refresh tokens and auth rules are supported with PocketBase-compatible contracts.</p>
+      <h3 id="oauth2">OAuth2</h3>
+      <p>Configure providers under <em>Settings → Auth providers</em> or via the settings API. Redirect URIs are <code>{PUBLIC_URL}/api/oauth2-redirect</code>. Ferrobase uses the same state/PKCE flow and account-linking behavior as PocketBase.</p>
+      <h3 id="mfa">Multi-factor authentication</h3>
+      <p>MFA is enabled per auth collection. The second factor is an OTP; the login flow returns <code>mfaId</code> and requires a follow-up <code>auth-with-otp</code> call, matching the upstream API.</p>
+    </section>
+
+    <section id="rules">
+      <h2>Rules &amp; filters</h2>
+      <p>Collection list/view/create/update/delete rules use PocketBase's filter expression language, including <code>@request</code>, relation traversal, macros and superuser bypass. The same parser is used by the REST API and realtime subscriptions.</p>
+      <pre><code>@request.auth.id != "" &amp;&amp; owner = @request.auth.id</code></pre>
+      <p>Filter syntax, sort and expand are compatible with the upstream query parameters.</p>
+    </section>
+
+    <section id="collections">
+      <h2>Collections</h2>
+      <p>Base, auth, view and auth-view collections are supported. Fields, indexes, rules, auth options and view queries are stored in the same SQLite schema as PocketBase v0.42.3.</p>
+      <h3>Fields</h3>
+      <p>Text, number, bool, email, URL, date, select, JSON, file, relation, user, password, autodate and geoPoint are available. The schema editor in the branded dashboard writes the same metadata.</p>
+    </section>
+
+    <section id="files">
+      <h2>Files</h2>
+      <p>Files can live on local disk or an S3-compatible bucket. Thumbnails, protected files, range requests, streaming downloads and tokenized file URLs follow the upstream behavior.</p>
+      <h3 id="protected-files">Protected files</h3>
+      <p>Protected file URLs require a short-lived file token. The dashboard and SDKs obtain it through the file-token endpoint; do not expose storage credentials to clients.</p>
+    </section>
+
+    <section id="realtime">
+      <h2>Realtime</h2>
+      <p><code>GET /api/realtime</code> is an SSE endpoint with the same topic model, auth handling and event envelope as PocketBase. Subscribe with <code>clientId</code> and a list of topics such as <code>collections/{name}/*</code> or <code>records/{id}</code>.</p>
+      <p>Transport edges (keep-alive, chunked bodies, TLS, unsupported content types) are aligned with Go's <code>net/http</code> behavior, including the generic 400 for oversized unsupported bodies.</p>
+    </section>
+
+    <section id="admin">
+      <h2>Admin UI</h2>
+      <p>The dashboard is served at <code>/_/</code>. It is the PocketBase v0.42.3 bundle with Ferrobase branding: title, logo, favicons, docs links, indigo/cream light and dark themes.</p>
+      <p>Existing dashboard sessions keep working because the superuser store remains keyed <code>__pb_superusers__/&lt;mount&gt;</code>. The bundled SDK's default auth store is <code>ferrobase_auth</code>; that only affects SDK users, not the dashboard session.</p>
+    </section>
+
+    <section id="backups">
+      <h2>Backups</h2>
+      <p>Create, download, restore and delete backups from the dashboard or API. Normal ZIP archives are byte-identical to Go's output; large ZIP64 archives are valid and restorable but not byte-identical.</p>
+      <p>Backups can also be uploaded to S3. A failed restore re-executes the server after staging the archive, so the process comes back even when restore fails.</p>
+    </section>
+
+    <section id="production">
+      <h2>Production</h2>
+      <ul>
+        <li>Run behind TLS. <code>serve --https</code> supports local certificates and ACME; public CA issuance should be validated for your domain.</li>
+        <li>Persist <code>pb_data</code> (SQLite plus uploaded files) on durable storage.</li>
+        <li>Set <code>--publicUrl</code> / proxy headers correctly so OAuth redirects and file URLs are absolute.</li>
+        <li>Use a reverse proxy for request limits, access logs and TLS termination if you already have one.</li>
+        <li>Test restore, S3 permissions and SMTP delivery in staging before relying on them.</li>
+      </ul>
+      <h3 id="limit-superusers">Limit superusers to specific IPs/subnets</h3>
+      <p>Put <code>/_/</code> behind a reverse proxy or network policy that allows only your admin network. Ferrobase does not add a separate IP allowlist beyond the deployment perimeter.</p>
+    </section>
+
+    <section id="migrations">
+      <h2>Migrations</h2>
+      <p>Ferrobase uses compiled Rust schema migrations bundled into the binary. It does <strong>not</strong> execute <code>pb_migrations/*.js</code>.</p>
+      <div class="callout"><p><strong>Migrating from PocketBase?</strong> Copy <code>pb_data</code> directly. If the project depends on JavaScript migrations or hooks, run those once with PocketBase (or port them to Rust) before switching. Ferrobase refuses to start when JS migrations are present, rather than silently skipping them.</p></div>
+    </section>
+
+    <section id="jobs">
+      <h2>Jobs</h2>
+      <p>Four built-in <code>__pb*</code> cron jobs run when the server starts, and <code>POST /api/crons/{id}</code> fires a job on demand. Custom jobs are implemented as Rust plugins compiled into the binary; JavaScript job scheduling is not available.</p>
+    </section>
+
+    <section id="js-sdk">
+      <h2>JavaScript SDK</h2>
+      <p>The official PocketBase JavaScript SDK works against Ferrobase's REST/SSE API. The SDK examples in the dashboard use the <code>ferrobase</code> package name; until that package is published, use the upstream <code>pocketbase</code> package or a local build.</p>
+      <pre><code>import PocketBase from 'pocketbase';
+const pb = new PocketBase('http://127.0.0.1:8090');</code></pre>
+      <h3 id="auto-cancellation">Auto-cancellation</h3>
+      <p>SDK auto-cancellation is client-side and depends only on the SDK version; the server does not need a special mode. Use the same <code>requestKey</code> semantics as upstream.</p>
+      <h3 id="dart-sdk">Dart SDK</h3>
+      <p>The Dart SDK uses the same REST/SSE endpoints. Set the base URL to your Ferrobase instance and use the normal PocketBase Dart client. A separate <code>ferrobase</code> Dart package is not published yet.</p>
+    </section>
+
+    <section id="limits">
+      <h2>Scope &amp; limits</h2>
+      <ul>
+        <li>No JavaScript hooks, JSVM, <code>pb_hooks</code> or JS migrations.</li>
+        <li>No Go plugin ABI; Rust plugins replace it.</li>
+        <li>No self-update command; replace the binary and restart.</li>
+        <li>No hosted demo; this GitHub Pages site is static.</li>
+        <li>Single-node SQLite architecture, like PocketBase. No built-in clustering.</li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<footer class="site">
+  <div class="wrap row">
+    <span>© 2026 Ferrobase · The iron box for your data.</span>
+    <span><a href="../index.html">Home</a> · <a href="https://github.com/ferrobase/ferrobase">GitHub</a> · <a href="https://github.com/ferrobase/ferrobase/releases">Releases</a></span>
+  </div>
+</footer>
+</body>
+</html>

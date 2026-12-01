@@ -24,7 +24,7 @@ function e(e){let n=app.utils.getApiExampleURL(),r=e.deleteRule===null,i=[{title
                         ...
 
                         await pb.collection('${e.name}').delete('RECORD_ID');
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
                         import 'package:ferrobase/ferrobase.dart';
 
                         final pb = Ferrobase('${n}');
@@ -32,7 +32,7 @@ function e(e){let n=app.utils.getApiExampleURL(),r=e.deleteRule===null,i=[{title
                         ...
 
                         await pb.collection('${e.name}').delete('RECORD_ID');
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         curl -X DELETE \\
                           -H 'Authorization:TOKEN' \\
                           '${n}/api/collections/${e.name}/records/RECORD_ID'

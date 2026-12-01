@@ -26,6 +26,16 @@ hook runtime. It keeps PocketBase v0.42.3's screens, routes and API calls but
 ships Ferrobase branding (indigo/cream light+dark theme, iron-box “F” logo and
 favicons); see [docs/branding.md](docs/branding.md).
 
+## Static site
+
+Documentation is published as a static GitHub Pages site — there is no hosted
+demo and no demo backend:
+
+- Site: https://ferrobase.github.io/ferrobase/
+- Source: [`site/`](site/)
+- Deploy: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on pushes
+  to `master` (enable **Settings → Pages → Source: GitHub Actions** once).
+
 ## Quick start
 
 ```bash

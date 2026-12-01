@@ -19,7 +19,7 @@ The embedded tree is `crates/ferrobase-ui/assets/ui/`, served at `/_/` by
 | | |
 |---|---:|
 | Files | **97** |
-| Total size | **3,041,528 bytes** |
+| Total size | **3,042,264 bytes** |
 | `index.html` | **3,767 bytes** (upstream: 656 bytes) |
 | Title | `<title>Ferrobase</title>` |
 
@@ -98,7 +98,7 @@ source or design-spec file in this repository.
 | Area | Treatment |
 |---|---|
 | Visible product name | `PocketBase` → `Ferrobase` in `.html`/`.js`/`.css`/`.json`/`.svg` |
-| Docs URLs | `https://pocketbase.io`, `https://ganigeorgiev.com/pocketbase` → `https://ferrobase.dev` |
+| Docs URLs | `https://pocketbase.io`, `https://ganigeorgiev.com/pocketbase` → `https://ferrobase.github.io/ferrobase` |
 | SDK examples | JavaScript import `ferrobase`; Dart `package:ferrobase/ferrobase` |
 | Dashboard title | `<title>Ferrobase</title>` |
 | Logo and favicons | iron-box “F” mark, light and white variants |
@@ -154,24 +154,39 @@ tests/playwright/run-local.sh
 ```
 
 Checks that should pass: `Assets::count() == 97`,
-`Assets::total_bytes() == 3_041_528`, `GET /_/` contains
+`Assets::total_bytes() == 3_042_264`, `GET /_/` contains
 `<title>Ferrobase</title>`, the SDK default store is `ferrobase_auth` (the dashboard superuser store keeps `__pb_superusers__/`), and Playwright
 stays at **23/23**. The rewrite script is idempotent: a second run reports
 `rebranded 0 file(s)`.
 
-## Publish gate: URL and package placeholders
+## Static site (GitHub Pages)
 
-Two values introduced by the branding rewrite are **placeholders** and must be
-confirmed before a public release:
+The project publishes **only a static site** at
+`https://ferrobase.github.io/ferrobase/`. There is no hosted demo, no demo
+backend and no custom domain.
 
-- **`https://ferrobase.dev`** — used by the dashboard's docs/API-reference
-  links. Confirm domain ownership, DNS/TLS and that the linked pages exist (or
-  replace it with the real documentation host).
+- Source: `site/` (`index.html`, `docs/index.html`, `assets/`, `404.html`).
+- Deploy: `.github/workflows/pages.yml` uploads `site/` with
+  `actions/upload-pages-artifact` and deploys via GitHub Pages.
+- One-time repo setting: **Settings → Pages → Build and deployment → Source:
+  GitHub Actions**.
+- Dashboard links point at `.../docs/#anchor`; all anchors are defined in
+  `site/docs/index.html`.
+- If a custom domain is added later, add `site/CNAME` and update `SITE`/`DOCS`
+  in `scripts/brand-ui.py`.
+
+## Publish gate: package name
+
+One value introduced by the branding rewrite is still a **placeholder** and
+must be confirmed before a public release:
+
 - **`ferrobase`** — the package name in the JavaScript/Dart SDK examples
   (`import Ferrobase from 'ferrobase'`, `package:ferrobase/ferrobase`).
-  Confirm the package is actually owned/published on npm and pub.dev; otherwise
-  point the examples at the real package name.
+  Confirm the package is actually owned/published on npm and pub.dev; until
+  then `site/docs/index.html` tells users to use the upstream `pocketbase`
+  package.
 
-The rewrite is a blind string substitution, so it cannot distinguish a real
-product name from a placeholder. These two values need an explicit release
-check rather than being trusted because the build is green.
+The static site URL is fixed (`https://ferrobase.github.io/ferrobase/`), not a
+placeholder. The rewrite is a blind string substitution, so it cannot
+distinguish a real product name from a placeholder; the SDK package needs an
+explicit release check rather than being trusted because the build is green.

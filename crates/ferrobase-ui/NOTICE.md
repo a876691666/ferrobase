@@ -11,7 +11,7 @@ dashboard build (`ui/dist`) from:
 | Copied | 2026-11-30 |
 | Branded | 2026-12-01 |
 | Files | 97 |
-| Bytes | 3,041,528 (≈ 2.9 MiB) |
+| Bytes | 3,042,264 (≈ 2.9 MiB) |
 
 The dashboard is **not a verbatim copy**: Ferrobase applies a brand layer to
 the shipped bundle (visible strings, docs URLs, SDK examples, `ferrobase_auth`

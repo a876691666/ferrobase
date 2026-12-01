@@ -22,7 +22,7 @@ function e(e){let i=app.utils.getApiExampleURL(),a=[{title:`Request email change
                             'EMAIL_CHANGE_TOKEN',
                             'YOUR_PASSWORD',
                         );
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
                         import 'package:ferrobase/ferrobase.dart';
 
                         final pb = Ferrobase('${i}');
@@ -46,7 +46,7 @@ function e(e){let i=app.utils.getApiExampleURL(),a=[{title:`Request email change
                           'EMAIL_CHANGE_TOKEN',
                           'YOUR_PASSWORD',
                         );
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.dev/dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         # Request email change
                         curl -X POST \\
                           -H 'Authorization:TOKEN' \\
