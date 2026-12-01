@@ -32,6 +32,11 @@ pub const ABI_VERSION: u32 = 2;
 pub enum HookKind {
     /// Fired once after the app finished bootstrapping.
     Bootstrap,
+    /// Fired when the current bootstrap state is released: explicitly through
+    /// `App::clear_bootstrap`, after `OnTerminate` during a graceful stop, or
+    /// before a re-bootstrap. It does not fire when the process exits without a
+    /// terminate sequence.
+    BootstrapClear,
     /// Fired when the process is shutting down.
     Terminate,
 }
@@ -44,7 +49,21 @@ mod tests {
     #[test]
     fn only_triggered_lifecycle_hooks_are_exposed() {
         assert_eq!(format!("{:?}", HookKind::Bootstrap), "Bootstrap");
+        assert_eq!(format!("{:?}", HookKind::BootstrapClear), "BootstrapClear");
         assert_eq!(format!("{:?}", HookKind::Terminate), "Terminate");
+    }
+
+    /// `BootstrapClear` is a real lifecycle trigger: `AppHooks` in
+    /// `ferrobase-core` has a matching `on_bootstrap_clear` hook that
+    /// `App::clear_bootstrap` fires.
+    #[test]
+    fn bootstrap_clear_is_a_serializable_lifecycle_kind() {
+        let json = serde_json::to_string(&HookKind::BootstrapClear).unwrap();
+        assert_eq!(json, "\"BootstrapClear\"");
+        assert_eq!(
+            serde_json::from_str::<HookKind>("\"BootstrapClear\"").unwrap(),
+            HookKind::BootstrapClear
+        );
     }
 }
 

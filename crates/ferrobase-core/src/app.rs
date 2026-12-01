@@ -6,6 +6,7 @@
 //! collection cache reload, settings load and system migrations in the same
 //! order as `core/base.go`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
@@ -43,10 +44,14 @@ fn view_fields_match(existing: &[Field], derived: &[Field]) -> bool {
         })
 }
 
-/// Event fired once after bootstrap completes.
+/// Lifecycle event shared by bootstrap and bootstrap-clear.
+///
+/// `on_bootstrap` receives it once initialization finishes;
+/// `on_bootstrap_clear` receives the same shape when that state is released
+/// (PocketBase uses a single `BootstrapEvent` for both hooks).
 #[derive(Debug, Clone)]
 pub struct BootstrapEvent {
-    /// Timestamp of completion.
+    /// Timestamp of the hook.
     pub at: DateTime<Utc>,
 }
 
@@ -62,6 +67,13 @@ pub struct TerminateEvent {
 pub struct AppHooks {
     /// Runs after the database and plugins are ready.
     pub on_bootstrap: Hook<BootstrapEvent>,
+    /// Runs before the current bootstrap state is released.
+    ///
+    /// Fired by [`App::clear_bootstrap`] (and therefore by [`App::terminate`],
+    /// following PocketBase's `App.Terminate` → `ClearBootstrap` order). A
+    /// re-bootstrap fires it too, because [`App::bootstrap`] clears the
+    /// previous state first, exactly like `core/base.go`.
+    pub on_bootstrap_clear: Hook<BootstrapEvent>,
     /// Runs during graceful shutdown.
     pub on_terminate: Hook<TerminateEvent>,
 }
@@ -114,6 +126,17 @@ pub struct App {
     notify_instance_id: String,
     /// Cross-process `.notify/` watcher, started by `serve`.
     notify_watcher: RwLock<Option<NotifyWatcher>>,
+    /// Whether [`App::bootstrap`] completed and the resources are live.
+    ///
+    /// Mirrors PocketBase's `IsBootstrapped()`: `clear_bootstrap` is a no-op
+    /// when this is `false`, so the hook only fires for an actual bootstrap
+    /// state (including the initial bootstrap's implicit clear, which does
+    /// nothing).
+    bootstrapped: AtomicBool,
+    /// Whether [`App::terminate`] already ran, making the terminate sequence
+    /// exactly-once even when several `Arc<App>` holders release the app in
+    /// arbitrary order.
+    terminated: AtomicBool,
     started_at: DateTime<Utc>,
 }
 
@@ -144,6 +167,8 @@ impl App {
             storage_cache: RwLock::new(None),
             notify_instance_id: crate::notify_watcher::new_instance_id(),
             notify_watcher: RwLock::new(None),
+            bootstrapped: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
             started_at: Utc::now(),
         }
     }
@@ -259,10 +284,18 @@ impl App {
     }
 
     /// Bootstraps the app (idempotent).
+    ///
+    /// Following PocketBase's `App.Bootstrap`, the previous bootstrap state is
+    /// released with [`App::clear_bootstrap`] first (a no-op before the first
+    /// bootstrap), which fires `on_bootstrap_clear` on re-bootstrap but never
+    /// `on_terminate`.
     pub async fn bootstrap(&mut self) -> Result<()> {
-        if self.db.is_some() {
-            self.shutdown();
-        }
+        self.clear_bootstrap().await;
+        // `clear_bootstrap` is `&self`, so the closed handles are still stored;
+        // drop them before opening the new ones.
+        self.db = None;
+        self.aux_db = None;
+        self.terminated.store(false, Ordering::SeqCst);
 
         tokio::fs::create_dir_all(&self.config.data_dir).await?;
 
@@ -383,13 +416,108 @@ impl App {
             sqlite = %sqlite_version,
             "Ferrobase bootstrapped"
         );
+        self.bootstrapped.store(true, Ordering::SeqCst);
         Ok(())
     }
 
+    /// Runs PocketBase's terminate sequence exactly once.
+    ///
+    /// Works through `&self` so callers do not need to own the app: holding
+    /// another `Arc<App>` (the request-log writer, a watcher task, the router)
+    /// no longer suppresses the hook. The sequence mirrors `core/base.go`'s
+    /// `App.Terminate` → `ClearBootstrap` order:
+    ///
+    /// 1. stop/join the `.notify` watcher,
+    /// 2. stop the cron ticker,
+    /// 3. fire every [`AppHooks::on_terminate`] handler,
+    /// 4. remove this instance's notify markers,
+    /// 5. [`App::clear_bootstrap`], which fires `on_bootstrap_clear`, stops the
+    ///    cron again and quiesces the SQLite handles.
+    ///
+    /// Idempotent: later calls (and [`App::shutdown`]) are no-ops.
+    pub async fn terminate(&self) {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        // Stop the watcher first: its reload task uses the database, so it must
+        // not race `clear_bootstrap`'s close step.
+        self.stop_notify_watcher().await;
+        self.cron.stop();
+        let mut event = TerminateEvent { at: Utc::now() };
+        if let Err(err) = self.hooks.on_terminate.trigger(&mut event) {
+            tracing::warn!(error = %err, "terminate hook failed");
+        }
+        self.remove_notify_markers();
+        self.clear_bootstrap().await;
+    }
+
+    /// Releases one bootstrap state and fires `on_bootstrap_clear`.
+    ///
+    /// No-op when the app is not bootstrapped (PocketBase's `ClearBootstrap`
+    /// checks `IsBootstrapped`), so the initial [`App::bootstrap`] does not
+    /// fire the hook, while a re-bootstrap does. The request-log flush stays
+    /// outside core (it depends on the API crate); the server calls
+    /// [`crate::App::terminate`] only after flushing it.
+    ///
+    /// [`Database::close`] takes `&self`, so the stored handles are
+    /// **quiesced** rather than dropped: `try_db()` still returns the closed
+    /// handle until the next bootstrap replaces it or the process exits.
+    pub async fn clear_bootstrap(&self) {
+        if !self.trigger_bootstrap_clear() {
+            return;
+        }
+
+        // A direct caller may still have the cross-process watcher running;
+        // join its reload task before the database is quiesced. `terminate`
+        // already stopped it, in which case this is a no-op.
+        self.stop_notify_watcher().await;
+        if let Some(db) = self.db.as_ref() {
+            db.close().await;
+        }
+        if let Some(aux_db) = self.aux_db.as_ref() {
+            aux_db.close().await;
+        }
+    }
+
+    /// Shared synchronous part of [`App::clear_bootstrap`].
+    ///
+    /// Returns `false` when there was nothing to clear (or it was already
+    /// cleared), which makes the hook exactly-once per bootstrap state.
+    ///
+    /// The hook runs before the cron stop, mirroring PocketBase where the core
+    /// `__pbCronStop__` handler is just another (priority 999) clear handler.
+    /// Cleanup continues even if a handler returns an error, unlike Go's chain,
+    /// so a bad hook cannot leak SQLite handles.
+    fn trigger_bootstrap_clear(&self) -> bool {
+        if !self.bootstrapped.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+
+        let mut event = BootstrapEvent { at: Utc::now() };
+        if let Err(err) = self.hooks.on_bootstrap_clear.trigger(&mut event) {
+            tracing::warn!(error = %err, "bootstrap clear hook failed");
+        }
+        self.cron.stop();
+        self.remove_notify_markers();
+        true
+    }
+
     /// Releases resources and fires the terminate hook.
+    ///
+    /// Synchronous compatibility wrapper for non-runtime callers (the
+    /// `superuser` commands and tests). The server's serve path uses
+    /// [`App::terminate`], which also awaits [`Database::close`]. Both share
+    /// the exactly-once guard, so calling them in any order fires
+    /// `on_terminate` at most once.
     pub fn shutdown(&mut self) {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
         // PocketBase's notify watcher closes before the app releases the
-        // database and removes its marker files on terminate.
+        // database. The watcher task holds only a Weak app reference, so
+        // aborting it here cannot keep the database or the app alive.
         self.stop_notify_watcher_now();
         self.cron.stop();
         let mut event = TerminateEvent { at: Utc::now() };
@@ -397,6 +525,9 @@ impl App {
             tracing::warn!(error = %err, "terminate hook failed");
         }
         self.remove_notify_markers();
+        // `App.Terminate` calls `ClearBootstrap`; outside async context fire the
+        // hook and drop the handles instead of awaiting `Database::close`.
+        self.trigger_bootstrap_clear();
         self.aux_db = None;
         self.db = None;
     }
@@ -431,6 +562,16 @@ impl App {
     #[must_use]
     pub fn try_db(&self) -> Option<&Database> {
         self.db.as_ref()
+    }
+
+    /// Returns `true` while one bootstrap state is live.
+    ///
+    /// Mirrors PocketBase's `IsBootstrapped()`: it becomes `false` as soon as
+    /// [`App::clear_bootstrap`] starts (before the hook runs), and `true` again
+    /// only after a successful [`App::bootstrap`].
+    #[must_use]
+    pub fn is_bootstrapped(&self) -> bool {
+        self.bootstrapped.load(Ordering::SeqCst)
     }
 
     /// Returns a snapshot of all collections.
@@ -1323,5 +1464,143 @@ mod tests {
         assert_eq!(log_messages(&app), vec!["old info"]);
 
         let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    // ---------------------------------------------------------------
+    // Lifecycle: terminate / clear_bootstrap hook order and idempotency.
+    // ---------------------------------------------------------------
+
+    fn lifecycle_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ferrobase-core-lifecycle-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            label
+        ))
+    }
+
+    fn count_terminate_hook(app: &mut App) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        app.hooks_mut().on_terminate.bind(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        calls
+    }
+
+    fn count_clear_hook(app: &mut App) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        app.hooks_mut().on_bootstrap_clear.bind(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        calls
+    }
+
+    #[tokio::test]
+    async fn terminate_fires_terminate_then_bootstrap_clear_exactly_once() {
+        let dir = lifecycle_dir("terminate");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+        let terminate_calls = count_terminate_hook(&mut app);
+        let clear_calls = count_clear_hook(&mut app);
+
+        app.bootstrap().await.expect("bootstrap");
+        assert!(app.is_bootstrapped());
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            0,
+            "the initial bootstrap must not fire bootstrap_clear"
+        );
+
+        // An extra Arc is exactly what made the old `Arc::try_unwrap` gate skip
+        // `App::shutdown`; `terminate(&self)` must not care.
+        let app = Arc::new(app);
+        let extra_holder = Arc::clone(&app);
+        app.terminate().await;
+        app.clear_bootstrap().await; // serve calls it explicitly; idempotent
+        app.terminate().await; // repeated terminate is a no-op
+
+        assert_eq!(terminate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(clear_calls.load(Ordering::SeqCst), 1);
+        assert!(!app.is_bootstrapped());
+        assert!(
+            app.try_db()
+                .expect("handle is kept until drop")
+                .is_closed()
+                .await,
+            "terminate must quiesce the data.db handle"
+        );
+        assert!(
+            app.aux_db().is_closed().await,
+            "terminate must quiesce the auxiliary.db handle"
+        );
+
+        drop(extra_holder);
+        drop(app);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn clear_bootstrap_fires_bootstrap_clear_and_is_idempotent() {
+        let dir = lifecycle_dir("clear");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+        let terminate_calls = count_terminate_hook(&mut app);
+        let clear_calls = count_clear_hook(&mut app);
+        app.bootstrap().await.expect("bootstrap");
+
+        app.clear_bootstrap().await;
+        app.clear_bootstrap().await;
+
+        assert_eq!(clear_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            terminate_calls.load(Ordering::SeqCst),
+            0,
+            "clear_bootstrap must never fire on_terminate"
+        );
+        assert!(!app.is_bootstrapped());
+
+        app.shutdown();
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            1,
+            "shutdown after an async clear must not fire the clear hook again"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn re_bootstrap_fires_bootstrap_clear_not_terminate() {
+        let dir = lifecycle_dir("rebootstrap");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut app = App::new(Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true));
+        let terminate_calls = count_terminate_hook(&mut app);
+        let clear_calls = count_clear_hook(&mut app);
+
+        app.bootstrap().await.expect("first bootstrap");
+        app.bootstrap().await.expect("second bootstrap");
+
+        assert_eq!(
+            terminate_calls.load(Ordering::SeqCst),
+            0,
+            "re-bootstrap must not run the terminate sequence"
+        );
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            1,
+            "re-bootstrap must clear the previous bootstrap state"
+        );
+        assert!(app.is_bootstrapped());
+        assert!(!app.try_db().expect("re-bootstrapped db").is_closed().await);
+
+        app.shutdown();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

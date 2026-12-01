@@ -21,9 +21,11 @@
 //! * reload failures are logged and do not stop the watcher or the server.
 //!
 //! The watcher task keeps only a [`Weak`] reference to the app: the app can be
-//! dropped while the task is parked, which is what lets `serve` keep using
-//! `Arc::try_unwrap` during shutdown. [`crate::App::stop_notify_watcher`] closes
-//! the watcher and joins the task before the database is released.
+//! dropped while the task is parked, and `serve` can stop the watcher without
+//! owning the last `Arc`. [`crate::App::stop_notify_watcher`] closes the
+//! watcher and joins the task before the database is released. The same stop
+//! runs from [`crate::App::terminate`], which works through `&self` and then
+//! fires the terminate/bootstrap-clear hooks.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};

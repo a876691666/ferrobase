@@ -528,35 +528,69 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
         ferrobase_api::request_log::LOG_FLUSH_INTERVAL,
     );
 
-    match tls_plan {
-        Some(plan) => serve_tls(plan, &data_dir, router).await?,
-        None => {
-            let listener = tokio::net::TcpListener::bind(http_addr).await?;
-            let local_addr = listener.local_addr()?;
-            tracing::info!(address = %local_addr, "Server started");
+    // The server loop is wrapped in one function so every exit -- SIGTERM,
+    // server error and bind failure -- runs the same teardown path. The
+    // listeners return their result instead of bailing out with `?`.
+    run_until_shutdown(&app, &request_log, http_addr, &data_dir, tls_plan, router).await
+}
 
-            // Expose the peer address so request logs can record `remoteIP`
-            // like PocketBase does, plus the per-connection abort handle the
-            // realtime transport boundary needs (Go's unread-body RST).
-            axum::serve(listener, ferrobase_api::abort_aware_make_service(router))
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
-        }
-    }
+/// Runs the selected listener and always tears the app down afterwards.
+///
+/// This is the single exit path for `serve`: the listener result is captured
+/// (never `?`) and [`teardown`] runs before it is returned, so a bind failure
+/// still fires the lifecycle hooks. Request logs are flushed before the app
+/// teardown, matching PocketBase's `OnBootstrapClear` -> `ClearBootstrap`
+/// order.
+async fn run_until_shutdown(
+    app: &App,
+    request_log: &ferrobase_api::request_log::RequestLogState,
+    http_addr: SocketAddr,
+    data_dir: &std::path::Path,
+    tls_plan: Option<tls::TlsPlan>,
+    router: axum::Router,
+) -> anyhow::Result<()> {
+    let result = match tls_plan {
+        Some(plan) => serve_tls(plan, data_dir, router).await,
+        None => serve_http(http_addr, router).await,
+    };
 
-    // PocketBase's `OnBootstrapClear` flushes the batch handler (`WriteAll` with
-    // `BlockKey`) before stopping the ticker and releasing the app; do the same
-    // so the last queued activity logs are durable when `stop_cron`/`shutdown`
-    // run.
-    request_log.shutdown().await;
-    app.stop_cron();
-    // Join the watcher task before releasing the app: the watcher borrows the
-    // database and caches for a reload.
-    app.stop_notify_watcher().await;
-    if let Ok(mut app) = Arc::try_unwrap(app) {
-        app.shutdown();
-    }
+    teardown(app, request_log).await;
+    result
+}
+
+/// Runs the plain HTTP listener until a shutdown signal or a server error.
+async fn serve_http(http_addr: SocketAddr, router: axum::Router) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(http_addr).await?;
+    let local_addr = listener.local_addr()?;
+    tracing::info!(address = %local_addr, "Server started");
+
+    // Expose the peer address so request logs can record `remoteIP`
+    // like PocketBase does, plus the per-connection abort handle the
+    // realtime transport boundary needs (Go's unread-body RST).
+    axum::serve(listener, ferrobase_api::abort_aware_make_service(router))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
+}
+
+/// The one shutdown path shared by the HTTP and HTTPS servers.
+///
+/// Order matters and mirrors PocketBase's `OnBootstrapClear` handler:
+///
+/// 1. flush the request-log batch writer (cannot live in core because the API
+///    crate owns it),
+/// 2. `App::terminate`, which stops the notify watcher and cron, fires
+///    `on_terminate`, removes the notify markers and closes the databases,
+/// 3. `App::clear_bootstrap` (already done by `terminate`; idempotent, called
+///    explicitly so the `Terminate` -> `BootstrapClear` order stays visible).
+///
+/// This works through `&App`, so another live `Arc<App>` holder (the router or
+/// the log writer) can no longer suppress the hooks the way `Arc::try_unwrap`
+/// did.
+async fn teardown(app: &App, request_log: &ferrobase_api::request_log::RequestLogState) {
+    request_log.shutdown().await;
+    app.terminate().await;
+    app.clear_bootstrap().await;
 }
 
 /// Starts the HTTPS listener plus PocketBase's plain HTTP redirect listener.
@@ -1674,5 +1708,71 @@ mod tests {
             }) => assert_eq!(email, None),
             other => panic!("expected otp, got {other:?}"),
         }
+    }
+
+    /// A bind failure must still run the lifecycle teardown.
+    ///
+    /// This is the regression that `Arc::try_unwrap(app)` caused: the router
+    /// (and the request-log writer) keep an `Arc`, so the old serve path
+    /// skipped `App::shutdown` and `on_terminate` never fired. The test drives
+    /// `run_until_shutdown` -- the exact wrapper the server uses -- with an
+    /// already-occupied port, so the listener bind fails and the wrapper must
+    /// still flush, terminate and clear.
+    #[tokio::test]
+    async fn bind_failure_fires_lifecycle_with_an_extra_app_holder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Occupy a port so `serve_http` fails before serving anything.
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy an ephemeral port");
+        let busy_addr = occupied.local_addr().expect("busy port address");
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-cli-teardown-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        let terminated = Arc::new(AtomicUsize::new(0));
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let terminated_counter = Arc::clone(&terminated);
+        app.hooks_mut().on_terminate.bind(move |_| {
+            terminated_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let cleared_counter = Arc::clone(&cleared);
+        app.hooks_mut().on_bootstrap_clear.bind(move |_| {
+            cleared_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        app.bootstrap().await.expect("bootstrap");
+
+        let app = Arc::new(app);
+        let (router, request_log) =
+            ferrobase_api::router_with_request_log(Arc::clone(&app), Duration::from_millis(20));
+        // The router and this explicit holder both keep `Arc<App>` alive, which
+        // is the production situation that made `try_unwrap` fail.
+        let extra_holder = Arc::clone(&app);
+
+        let result = run_until_shutdown(&app, &request_log, busy_addr, &dir, None, router).await;
+
+        assert!(result.is_err(), "a busy port must fail the serve command");
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(cleared.load(Ordering::SeqCst), 1);
+        assert!(!app.is_bootstrapped());
+        assert!(app.try_db().expect("handle kept").is_closed().await);
+
+        drop(extra_holder);
+        drop(occupied);
+        drop(app);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
