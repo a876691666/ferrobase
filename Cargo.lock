@@ -1140,6 +1140,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "jsonwebtoken",
+ "libc",
  "mime_guess",
  "percent-encoding",
  "regex",
