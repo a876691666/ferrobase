@@ -515,6 +515,13 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     }
 
     let app = Arc::new(app);
+    // PocketBase starts its `.notify` watcher from `OnBootstrap`; Ferrobase
+    // needs the `Arc` first because the reload task only holds a weak app
+    // reference. A watcher failure is non-fatal, exactly like Go (it logs a
+    // warning and keeps serving).
+    if let Err(error) = app.start_notify_watcher() {
+        tracing::warn!(%error, "Notify dir watcher failure.");
+    }
     let (router, request_log) = ferrobase_api::router_with_request_log(
         Arc::clone(&app),
         ferrobase_api::request_log::LOG_FLUSH_INTERVAL,
@@ -542,6 +549,9 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     // run.
     request_log.shutdown().await;
     app.stop_cron();
+    // Join the watcher task before releasing the app: the watcher borrows the
+    // database and caches for a reload.
+    app.stop_notify_watcher().await;
     if let Ok(mut app) = Arc::try_unwrap(app) {
         app.shutdown();
     }

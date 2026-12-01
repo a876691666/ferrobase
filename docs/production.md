@@ -249,6 +249,23 @@ superuser. Two caveats:
   allowlisted jump host, and use the local CLI (`ferrobase superuser ...`) for
   recovery — it bypasses HTTP entirely.
 
+## 6b. TLS and the ACME cache
+
+`ferrobase serve example.com` and `--https` keep TLS state in
+`<dataDir>/.autocert_cache`, the same directory PocketBase uses. Ferrobase
+reads and writes Go `autocert.DirCache` entries, so switching between a
+PocketBase and a Ferrobase binary against the same data directory does not
+force a new certificate: the existing certificate and account key are reused.
+
+- Cache files are private (`0600`) and the directory is `0700`.
+- A cache written by another ACME client with an unsupported format is
+  reported at startup instead of silently triggering a re-issuance.
+- IP addresses and local names use a cached self-signed certificate
+  (`<dataDir>/.autocert_cache/local-*`), because public ACME cannot issue for
+  them. This is the documented local-TLS improvement over PocketBase v0.42.3.
+- Set `FERROBASE_ACME_DIRECTORY` to point at a private ACME directory; it
+  defaults to Let's Encrypt production.
+
 ## 7. Reverse proxy (nginx / Caddy)
 
 Terminate TLS at the proxy and forward to Ferrobase on loopback. Requirements:

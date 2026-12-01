@@ -17,6 +17,7 @@ ferrobase-db.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 axum.workspace = true
 axum-server.workspace = true
@@ -32,5 +33,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 time.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]

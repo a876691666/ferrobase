@@ -42,6 +42,7 @@ ferrobase-ui = { path = "crates/ferrobase-ui" }
 aes-gcm = "0.10"
 anyhow = "1"
 arc-swap = "1"
+async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "multipart"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
@@ -63,6 +64,7 @@ lettre = { version = "0.11", default-features = false, features = [
     "tokio1-rustls-tls",
     "rustls-native-certs",
 ] }
+notify = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots", "axum", "tokio"] }
@@ -98,6 +100,7 @@ tower-http = { version = "0.6", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+x509-parser = "0.18"
 
 # Production release profile for the shipped `ferrobase` binary.
 #

@@ -30,17 +30,24 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use base64::Engine as _;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use rustls::ServerConfig;
-use rustls_acme::{AcmeConfig, ResolvesServerCertAcme, UseChallenge, caches::DirCache};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_acme::{
+    AccountCache, AcmeConfig, CertCache, ResolvesServerCertAcme, UseChallenge, caches::DirCache,
+};
+use rustls_pemfile::Item;
+use x509_parser::extensions::GeneralName;
 
 /// Directory (inside `--dir`) where TLS state is cached, exactly like
 /// PocketBase's `core.LocalAutocertCacheDirName`.
@@ -365,7 +372,13 @@ fn create_private_dir(path: &Path) -> Result<()> {
 }
 
 fn write_private_file(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // Keep the whole file name intact: Go cache entries have no extension
+    // (`example.com`), so `with_extension` would rewrite it to `example.tmpN`.
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".to_owned());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -430,6 +443,529 @@ pub fn acme_directory() -> String {
         .unwrap_or_else(|| LETS_ENCRYPT_PRODUCTION_DIRECTORY.to_owned())
 }
 
+// ---------------------------------------------------------------------------
+// Go autocert.DirCache interoperability
+// ---------------------------------------------------------------------------
+
+/// Go `autocert.DirCache` file holding the ACME account private key.
+const GO_ACCOUNT_KEY_FILE: &str = "acme_account+key";
+
+/// Older Go releases used this account-key file name; `autocert` still reads it.
+const GO_LEGACY_ACCOUNT_KEY_FILE: &str = "acme_account.key";
+
+/// DER prefix for a PKCS#8-wrapped ECDSA P-256 private key: version 0, the
+/// `id-ecPublicKey`/`prime256v1` algorithm identifier. Go's `autocert` stores
+/// account and certificate keys as SEC1 (`EC PRIVATE KEY`), which rustls-acme
+/// cannot read, so imports re-wrap the SEC1 bytes below this prefix.
+const PKCS8_ECDSA_P256_PREFIX: &[u8] = b"\x02\x01\x00\
+      \x30\x13\
+      \x06\x07\x2a\x86\x48\xce\x3d\x02\x01\
+      \x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+
+/// What an existing Go-format certificate entry in the cache directory looks
+/// like. Computed once at startup so the operator sees the decision before the
+/// first ACME order runs.
+#[derive(Debug)]
+enum GoCertScan {
+    /// No Go-format certificate file for the configured hosts.
+    Absent,
+    /// One Go-format file holds a valid certificate/key covering every host;
+    /// it can be imported without contacting the CA.
+    Importable {
+        /// File the certificate was read from.
+        path: PathBuf,
+        /// Native rustls-acme PEM (PKCS#8 key followed by the chain).
+        pem: Vec<u8>,
+    },
+    /// Go-format files exist but cannot be represented as Ferrobase's single
+    /// multi-host certificate. A new certificate is required; the reason is
+    /// logged at startup instead of being silently ignored.
+    Unusable {
+        /// Files that were considered.
+        files: Vec<PathBuf>,
+        /// Human-readable reasons, one per rejected file.
+        reason: String,
+    },
+}
+
+/// Same classification for Go's account-key file.
+#[derive(Debug)]
+enum GoAccountScan {
+    /// No Go-format account key.
+    Absent,
+    /// A Go-format account key that can be imported (native PKCS#8 DER).
+    Importable {
+        /// File the account key was read from.
+        path: PathBuf,
+        /// PKCS#8 DER, the format rustls-acme's account cache expects.
+        key_pkcs8: Vec<u8>,
+    },
+    /// Account key files exist but are not usable by rustls-acme.
+    Unusable {
+        /// Files that were considered.
+        files: Vec<PathBuf>,
+        /// Human-readable reasons, one per rejected file.
+        reason: String,
+    },
+}
+
+/// ACME cache that reads and writes both the native rustls-acme entries and
+/// Go `autocert.DirCache` entries in the shared `<dataDir>/.autocert_cache`.
+///
+/// Mapping (Go `autocert.DirCache` uses the cache key as the file name):
+///
+/// | Purpose | Go file | Go content | Native file | Native content |
+/// |---|---|---|---|---|
+/// | Account key | `acme_account+key` (legacy `acme_account.key`) | PEM `EC PRIVATE KEY` | `cached_account_<sha256>` | raw PKCS#8 DER |
+/// | Certificate | `<domain>` | PEM key then chain (one cert per host) | `cached_cert_<sha256>` | PEM PKCS#8 key then chain (one cert for all hosts) |
+///
+/// Writes always mirror the native entry into Go's format, so a Ferrobase
+/// deployment can be switched back to PocketBase without re-issuance. Reads
+/// prefer the native entry; when it is missing, a Go-format certificate that
+/// covers *all* configured hosts is converted and imported. Go's per-host
+/// certificates cannot be merged into one multi-host certificate, so that case
+/// is reported explicitly and the server asks the CA for a new certificate.
+pub struct GoCompatibleDirCache {
+    dir: PathBuf,
+    native: DirCache<PathBuf>,
+    cert: GoCertScan,
+    account: GoAccountScan,
+}
+
+impl GoCompatibleDirCache {
+    /// Scans `dir` for Go-format entries and reports what will happen to them.
+    #[must_use]
+    pub fn new(dir: PathBuf, domains: &[String]) -> Self {
+        let cert = scan_go_cert(&dir, domains);
+        let account = scan_go_account(&dir);
+        match &cert {
+            GoCertScan::Importable { path, .. } => tracing::info!(
+                path = %path.display(),
+                "found a Go autocert.DirCache certificate covering every host; importing it instead of re-issuing"
+            ),
+            GoCertScan::Unusable { files, reason } => tracing::warn!(
+                files = %display_paths(files),
+                domains = %domains.join(","),
+                reason = %reason,
+                "existing Go autocert.DirCache certificate is not reusable; a new certificate will be requested from the CA. \
+                 Go autocert stores one certificate per host while Ferrobase orders one certificate covering every configured host, \
+                 so per-host Go entries cannot be merged without re-issuance"
+            ),
+            GoCertScan::Absent => {}
+        }
+        match &account {
+            GoAccountScan::Importable { path, .. } => tracing::info!(
+                path = %path.display(),
+                "found a Go autocert.DirCache account key; importing it"
+            ),
+            GoAccountScan::Unusable { files, reason } => tracing::warn!(
+                files = %display_paths(files),
+                reason = %reason,
+                "existing Go autocert.DirCache account key is not usable; a new ACME account will be registered"
+            ),
+            GoAccountScan::Absent => {}
+        }
+        Self {
+            native: DirCache::new(dir.clone()),
+            dir,
+            cert,
+            account,
+        }
+    }
+
+    /// Whether a Go-format certificate can be imported (test/diagnostic hook).
+    #[must_use]
+    pub fn has_importable_certificate(&self) -> bool {
+        matches!(&self.cert, GoCertScan::Importable { .. })
+    }
+
+    /// Whether a Go-format account key can be imported (test/diagnostic hook).
+    #[must_use]
+    pub fn has_importable_account(&self) -> bool {
+        matches!(&self.account, GoAccountScan::Importable { .. })
+    }
+
+    fn mirror_certificate(&self, domains: &[String], pem: &[u8]) {
+        for domain in domains {
+            let Some(name) = go_cache_file_name(domain) else {
+                tracing::warn!(
+                    domain = %domain,
+                    "not mirroring the ACME certificate into Go autocert.DirCache: invalid host name"
+                );
+                continue;
+            };
+            let path = self.dir.join(name);
+            if let Err(err) = write_private_file(&path, pem, 0o600) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to mirror the ACME certificate into the Go autocert.DirCache format"
+                );
+            }
+        }
+    }
+
+    fn mirror_account(&self, key_pkcs8: &[u8]) {
+        let path = self.dir.join(GO_ACCOUNT_KEY_FILE);
+        let pem = encode_pem("PRIVATE KEY", key_pkcs8);
+        if let Err(err) = write_private_file(&path, pem.as_bytes(), 0o600) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to mirror the ACME account key into the Go autocert.DirCache format"
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl CertCache for GoCompatibleDirCache {
+    type EC = std::io::Error;
+
+    async fn load_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EC> {
+        if let Some(pem) = self.native.load_cert(domains, directory_url).await? {
+            return Ok(Some(pem));
+        }
+        if let GoCertScan::Importable { path, pem } = &self.cert {
+            self.native.store_cert(domains, directory_url, pem).await?;
+            tracing::info!(
+                path = %path.display(),
+                "imported the Go autocert.DirCache certificate; no re-issuance needed"
+            );
+            return Ok(Some(pem.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn store_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+        cert: &[u8],
+    ) -> Result<(), Self::EC> {
+        self.native.store_cert(domains, directory_url, cert).await?;
+        self.mirror_certificate(domains, cert);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AccountCache for GoCompatibleDirCache {
+    type EA = std::io::Error;
+
+    async fn load_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EA> {
+        if let Some(key) = self.native.load_account(contact, directory_url).await? {
+            return Ok(Some(key));
+        }
+        if let GoAccountScan::Importable { path, key_pkcs8 } = &self.account {
+            self.native
+                .store_account(contact, directory_url, key_pkcs8)
+                .await?;
+            tracing::info!(
+                path = %path.display(),
+                "imported the Go autocert.DirCache account key"
+            );
+            return Ok(Some(key_pkcs8.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn store_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+        account: &[u8],
+    ) -> Result<(), Self::EA> {
+        self.native
+            .store_account(contact, directory_url, account)
+            .await?;
+        self.mirror_account(account);
+        Ok(())
+    }
+}
+
+/// A host name may be used as a Go cache file name only when it cannot escape
+/// the cache directory (Go joins the raw cache key, so it has no traversal
+/// protection beyond `filepath.Clean("/"+name)`).
+fn go_cache_file_name(domain: &str) -> Option<String> {
+    let domain = domain.trim();
+    if domain.is_empty() || domain == "." || domain == ".." || domain.len() > 255 {
+        return None;
+    }
+    if !domain
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(domain.to_owned())
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn scan_go_cert(dir: &Path, domains: &[String]) -> GoCertScan {
+    let mut files = Vec::new();
+    let mut reasons = Vec::new();
+    for domain in domains {
+        let Some(domain_name) = go_cache_file_name(domain) else {
+            continue;
+        };
+        // `+rsa` is Go's legacy RSA variant. rustls-acme is ECDSA-only, so it
+        // is reported as unusable rather than ignored.
+        for suffix in ["", "+rsa"] {
+            let path = dir.join(format!("{domain_name}{suffix}"));
+            if !path.is_file() {
+                continue;
+            }
+            files.push(path.clone());
+            match fs::read(&path)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| parse_go_cert_entry(&bytes, domains))
+            {
+                Ok(pem) => return GoCertScan::Importable { path, pem },
+                Err(reason) => reasons.push(format!("{}: {reason}", path.display())),
+            }
+        }
+    }
+    if files.is_empty() {
+        GoCertScan::Absent
+    } else {
+        GoCertScan::Unusable {
+            files,
+            reason: reasons.join("; "),
+        }
+    }
+}
+
+fn scan_go_account(dir: &Path) -> GoAccountScan {
+    let mut files = Vec::new();
+    let mut reasons = Vec::new();
+    for name in [GO_ACCOUNT_KEY_FILE, GO_LEGACY_ACCOUNT_KEY_FILE] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        files.push(path.clone());
+        match fs::read(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| parse_go_private_key(&bytes))
+        {
+            Ok(key_pkcs8) => {
+                return GoAccountScan::Importable { path, key_pkcs8 };
+            }
+            Err(reason) => reasons.push(format!("{}: {reason}", path.display())),
+        }
+    }
+    if files.is_empty() {
+        GoAccountScan::Absent
+    } else {
+        GoAccountScan::Unusable {
+            files,
+            reason: reasons.join("; "),
+        }
+    }
+}
+
+/// Parses a Go certificate entry: a private key PEM block followed by the
+/// certificate chain, converted to the native rustls-acme PEM.
+fn parse_go_cert_entry(pem: &[u8], domains: &[String]) -> Result<Vec<u8>, String> {
+    let items = pem_items(pem)?;
+    let mut key: Option<Vec<u8>> = None;
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    for item in items {
+        match item {
+            Item::Pkcs8Key(item) => key = Some(item.secret_pkcs8_der().to_vec()),
+            Item::Sec1Key(item) => key = Some(sec1_to_pkcs8(item.secret_sec1_der())),
+            Item::Pkcs1Key(_) => {
+                return Err("RSA private keys are not supported by rustls-acme".to_owned());
+            }
+            Item::X509Certificate(cert) => certs.push(cert),
+            // `Item` is non-exhaustive; unknown PEM labels are ignored.
+            _ => {}
+        }
+    }
+    let key = key.ok_or_else(|| "no private key found in the cached PEM".to_owned())?;
+    if certs.is_empty() {
+        return Err("no certificate found in the cached PEM".to_owned());
+    }
+    let signing_key = ecdsa_signing_key(&key)?;
+    check_leaf_covers(&certs[0], domains)?;
+    let certified = rustls::sign::CertifiedKey::new(certs.clone(), signing_key);
+    certified
+        .keys_match()
+        .map_err(|err| format!("private key does not match certificate: {err}"))?;
+    Ok(native_cert_pem(&key, &certs))
+}
+
+/// Parses a Go account-key entry (SEC1 or PKCS#8 PEM) into PKCS#8 DER.
+fn parse_go_private_key(pem: &[u8]) -> Result<Vec<u8>, String> {
+    for item in pem_items(pem)? {
+        match item {
+            Item::Pkcs8Key(item) => {
+                let der = item.secret_pkcs8_der().to_vec();
+                ecdsa_signing_key(&der)?;
+                return Ok(der);
+            }
+            Item::Sec1Key(item) => {
+                let der = sec1_to_pkcs8(item.secret_sec1_der());
+                ecdsa_signing_key(&der)?;
+                return Ok(der);
+            }
+            Item::Pkcs1Key(_) => {
+                return Err("RSA account keys are not supported by rustls-acme".to_owned());
+            }
+            // `Item` is non-exhaustive; unknown PEM labels are ignored.
+            _ => {}
+        }
+    }
+    Err("no private key found in the cached PEM".to_owned())
+}
+
+fn pem_items(pem: &[u8]) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    let mut rest = pem;
+    loop {
+        match rustls_pemfile::read_one_from_slice(rest) {
+            Ok(Some((item, remainder))) => {
+                items.push(item);
+                rest = remainder;
+            }
+            Ok(None) => return Ok(items),
+            Err(err) => return Err(format!("invalid PEM: {err:?}")),
+        }
+    }
+}
+
+/// Native rustls-acme certificate PEM: PKCS#8 key first, then the chain.
+fn native_cert_pem(key_pkcs8: &[u8], certs: &[CertificateDer<'static>]) -> Vec<u8> {
+    let mut pem = encode_pem("PRIVATE KEY", key_pkcs8);
+    for cert in certs {
+        pem.push('\n');
+        pem.push_str(&encode_pem("CERTIFICATE", cert.as_ref()));
+    }
+    pem.into_bytes()
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::with_capacity(encoded.len() + 80);
+    pem.push_str("-----BEGIN ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(chunk));
+        pem.push('\n');
+    }
+    pem.push_str("-----END ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    pem
+}
+
+fn ecdsa_signing_key(
+    key_pkcs8: &[u8],
+) -> Result<std::sync::Arc<dyn rustls::sign::SigningKey>, String> {
+    rustls::crypto::ring::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        key_pkcs8.to_vec(),
+    )))
+    .map_err(|err| format!("unsupported private key (ECDSA P-256 required): {err}"))
+}
+
+/// Wraps SEC1 (`EC PRIVATE KEY`) DER in PKCS#8 with the P-256 algorithm OID.
+fn sec1_to_pkcs8(sec1: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(PKCS8_ECDSA_P256_PREFIX.len() + sec1.len() + 8);
+    body.extend_from_slice(PKCS8_ECDSA_P256_PREFIX);
+    body.push(0x04);
+    write_der_length(&mut body, sec1.len());
+    body.extend_from_slice(sec1);
+
+    let mut pkcs8 = Vec::with_capacity(body.len() + 4);
+    pkcs8.push(0x30);
+    write_der_length(&mut pkcs8, body.len());
+    pkcs8.extend_from_slice(&body);
+    pkcs8
+}
+
+fn write_der_length(out: &mut Vec<u8>, length: usize) {
+    if length < 0x80 {
+        out.push(length as u8);
+        return;
+    }
+    let bytes = length.to_be_bytes();
+    let first = bytes.iter().take_while(|byte| **byte == 0).count();
+    let significant = &bytes[first..];
+    out.push(0x80 | significant.len() as u8);
+    out.extend_from_slice(significant);
+}
+
+/// Verifies the cached leaf is currently valid and covers every configured
+/// host, like Go's `autocert.validCert` (which calls `VerifyHostname`).
+fn check_leaf_covers(leaf: &CertificateDer<'static>, domains: &[String]) -> Result<(), String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|err| format!("failed to parse certificate: {err}"))?;
+    let now = time::OffsetDateTime::now_utc();
+    let validity = cert.validity();
+    if now < validity.not_before.to_datetime() {
+        return Err("cached certificate is not valid yet".to_owned());
+    }
+    if now > validity.not_after.to_datetime() {
+        return Err("cached certificate has expired".to_owned());
+    }
+    let names = cert
+        .subject_alternative_name()
+        .map_err(|err| format!("invalid subjectAltName extension: {err}"))?
+        .map(|extension| extension.value.general_names.clone())
+        .unwrap_or_default();
+    for domain in domains {
+        if !host_matches_san(&names, domain) {
+            return Err(format!("cached certificate does not cover {domain:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn host_matches_san(names: &[GeneralName<'_>], domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = domain.parse::<IpAddr>() {
+        let raw = match ip {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        return names
+            .iter()
+            .any(|name| matches!(name, GeneralName::IPAddress(bytes) if *bytes == raw.as_slice()));
+    }
+    names.iter().any(|name| match name {
+        GeneralName::DNSName(pattern) => dns_name_matches(pattern, &domain),
+        _ => false,
+    })
+}
+
+fn dns_name_matches(pattern: &str, domain: &str) -> bool {
+    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return domain
+            .split_once('.')
+            .is_some_and(|(label, rest)| !label.is_empty() && rest == suffix);
+    }
+    pattern == domain
+}
+
 /// Creates the ACME state and its rustls acceptor/HTTP-01 lookup table.
 ///
 /// The returned state must be polled (see [`spawn_acme_state`]) for
@@ -452,9 +988,12 @@ pub fn acme_state(
         "ACME certificate management enabled"
     );
 
+    // The same directory holds native rustls-acme entries and, for
+    // interoperability with PocketBase, Go `autocert.DirCache` entries.
+    let cache = GoCompatibleDirCache::new(cache_dir, domains);
     let state = AcmeConfig::new(domains)
         .directory(&directory)
-        .cache(DirCache::new(cache_dir))
+        .cache(cache)
         .challenge_type(UseChallenge::Http01)
         .state();
     let resolver = state.resolver();
@@ -860,5 +1399,240 @@ mod tests {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -- Go autocert.DirCache interoperability ------------------------------
+
+    const TEST_ACME_DIRECTORY: &str = "https://acme.example.test/directory";
+
+    /// Synthetic certificate/key material in both native and Go formats.
+    struct SyntheticMaterial {
+        key_pkcs8: Vec<u8>,
+        cert_der: Vec<u8>,
+        cert_pem: String,
+        /// PKCS#8 key + chain, the rustls-acme cache content.
+        native_pem: Vec<u8>,
+        /// SEC1 `EC PRIVATE KEY` PEM, what Go's autocert cachePut writes.
+        sec1_pem: String,
+    }
+
+    fn synthetic_material(domains: &[&str]) -> SyntheticMaterial {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(
+            domains
+                .iter()
+                .map(|domain| (*domain).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        params.not_before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(90);
+        let cert = params.self_signed(&key).unwrap();
+
+        let key_pkcs8 = key.serialize_der();
+        let sec1_der = pkcs8_to_sec1_der(&key_pkcs8);
+        let cert_pem = cert.pem();
+        let native_pem = format!("{}\n{cert_pem}", key.serialize_pem()).into_bytes();
+
+        SyntheticMaterial {
+            key_pkcs8,
+            cert_der: cert.der().to_vec(),
+            cert_pem,
+            native_pem,
+            sec1_pem: encode_pem("EC PRIVATE KEY", &sec1_der),
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn der_take<'a>(input: &'a [u8], tag: u8) -> (&'a [u8], &'a [u8]) {
+        assert_eq!(input[0], tag, "unexpected DER tag");
+        let (length, header) = der_length(&input[1..]);
+        let start = 1 + header;
+        (&input[start..start + length], &input[start + length..])
+    }
+
+    fn der_length(input: &[u8]) -> (usize, usize) {
+        if input[0] < 0x80 {
+            return (usize::from(input[0]), 1);
+        }
+        let count = usize::from(input[0] & 0x7f);
+        let mut length = 0usize;
+        for byte in &input[1..1 + count] {
+            length = (length << 8) | usize::from(*byte);
+        }
+        (length, 1 + count)
+    }
+
+    /// Extracts the SEC1 `ECPrivateKey` wrapped inside a PKCS#8 key.
+    fn pkcs8_to_sec1_der(pkcs8: &[u8]) -> Vec<u8> {
+        let (sequence, _) = der_take(pkcs8, 0x30);
+        let (_, rest) = der_take(sequence, 0x02);
+        let (_, rest) = der_take(rest, 0x30);
+        let (sec1, _) = der_take(rest, 0x04);
+        sec1.to_vec()
+    }
+
+    fn pem_key_and_chain(pem: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut key = None;
+        let mut chain = Vec::new();
+        for item in pem_items(pem).unwrap() {
+            match item {
+                Item::Pkcs8Key(item) => key = Some(item.secret_pkcs8_der().to_vec()),
+                Item::X509Certificate(cert) => chain.push(cert.to_vec()),
+                other => panic!("unexpected PEM item in native cache: {other:?}"),
+            }
+        }
+        (key.expect("native PEM must start with a PKCS#8 key"), chain)
+    }
+
+    fn cache_entries_with_prefix(dir: &Path, prefix: &str) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(prefix))
+            .collect()
+    }
+
+    fn remove_native_cache_entries(dir: &Path) {
+        for name in cache_entries_with_prefix(dir, "cached_") {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn acme_cache_round_trip_through_go_dir_cache_does_not_reissue() {
+        let dir = tmpdir("acme-interop");
+        let _ = fs::remove_dir_all(&dir);
+        let domains = vec!["example.test".to_owned(), "www.example.test".to_owned()];
+        let material = synthetic_material(&["example.test", "www.example.test"]);
+        let runtime = runtime();
+
+        let cache = GoCompatibleDirCache::new(dir.clone(), &domains);
+        assert!(!cache.has_importable_certificate());
+        assert!(!cache.has_importable_account());
+        runtime
+            .block_on(cache.store_cert(&domains, TEST_ACME_DIRECTORY, &material.native_pem))
+            .unwrap();
+        runtime
+            .block_on(cache.store_account(&[], TEST_ACME_DIRECTORY, &material.key_pkcs8))
+            .unwrap();
+
+        // Every configured host gets a Go-format file named after the host,
+        // holding the PKCS#8 key first and the chain after it, which Go's
+        // autocert cacheGet accepts.
+        for domain in &domains {
+            let bytes = fs::read(dir.join(domain)).unwrap();
+            assert_eq!(bytes, material.native_pem);
+            let first = rustls_pemfile::read_one_from_slice(&bytes)
+                .unwrap()
+                .unwrap()
+                .0;
+            assert!(matches!(first, Item::Pkcs8Key(_)));
+        }
+        let account = fs::read(dir.join(GO_ACCOUNT_KEY_FILE)).unwrap();
+        assert!(account.starts_with(b"-----BEGIN PRIVATE KEY-----"));
+
+        // Only the Go-format files remain: this is the observable state after
+        // running PocketBase over the same data directory.
+        remove_native_cache_entries(&dir);
+
+        let imported = GoCompatibleDirCache::new(dir.clone(), &domains);
+        assert!(imported.has_importable_certificate());
+        assert!(imported.has_importable_account());
+        let loaded = runtime
+            .block_on(imported.load_cert(&domains, TEST_ACME_DIRECTORY))
+            .unwrap()
+            .expect("the Go cache certificate must load without re-issuance");
+        assert_eq!(
+            pem_key_and_chain(&loaded),
+            (material.key_pkcs8.clone(), vec![material.cert_der.clone()])
+        );
+        let loaded_account = runtime
+            .block_on(imported.load_account(&[], TEST_ACME_DIRECTORY))
+            .unwrap()
+            .expect("the Go cache account key must load without re-registration");
+        assert_eq!(loaded_account, material.key_pkcs8);
+
+        // The import is persisted, so later restarts hit the native entry.
+        assert!(!cache_entries_with_prefix(&dir, "cached_cert_").is_empty());
+        assert!(!cache_entries_with_prefix(&dir, "cached_account_").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_go_style_sec1_certificate_and_reports_incompatible_cache() {
+        let dir = tmpdir("acme-go-sec1");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let domains = vec!["example.test".to_owned(), "www.example.test".to_owned()];
+        let material = synthetic_material(&["example.test", "www.example.test"]);
+        // Go writes `EC PRIVATE KEY` (SEC1) followed by the chain.
+        let go_pem = format!("{}\n{}", material.sec1_pem, material.cert_pem);
+        fs::write(dir.join("example.test"), go_pem.as_bytes()).unwrap();
+
+        let runtime = runtime();
+        let cache = GoCompatibleDirCache::new(dir.clone(), &domains);
+        assert!(cache.has_importable_certificate());
+        let loaded = runtime
+            .block_on(cache.load_cert(&domains, TEST_ACME_DIRECTORY))
+            .unwrap()
+            .expect("a SEC1 Go cache entry must be converted and imported");
+        assert_eq!(
+            pem_key_and_chain(&loaded),
+            (material.key_pkcs8.clone(), vec![material.cert_der.clone()])
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // A Go cache with a single-host certificate cannot cover the implicit
+        // `www.` host: detection must reject it and say why.
+        let other = tmpdir("acme-go-single-host");
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        let single = synthetic_material(&["example.test"]);
+        fs::write(other.join("example.test"), single.native_pem).unwrap();
+        fs::write(other.join(GO_ACCOUNT_KEY_FILE), b"not a PEM key").unwrap();
+
+        let cache = GoCompatibleDirCache::new(other.clone(), &domains);
+        assert!(!cache.has_importable_certificate());
+        assert!(!cache.has_importable_account());
+        match &cache.cert {
+            GoCertScan::Unusable { files, reason } => {
+                assert_eq!(files.len(), 1);
+                assert!(
+                    reason.contains("does not cover"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected an unusable Go cache, got {other:?}"),
+        }
+        assert!(
+            runtime
+                .block_on(cache.load_cert(&domains, TEST_ACME_DIRECTORY))
+                .unwrap()
+                .is_none(),
+            "an incomplete Go cache must not be served for every host"
+        );
+        let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn go_cache_file_names_and_san_matching_are_safe() {
+        assert!(go_cache_file_name("example.test").is_some());
+        assert!(go_cache_file_name("www.example.test").is_some());
+        assert!(go_cache_file_name("../../etc/passwd").is_none());
+        assert!(go_cache_file_name("..").is_none());
+        assert!(go_cache_file_name("example.test/other").is_none());
+
+        assert!(dns_name_matches("*.example.test", "www.example.test"));
+        assert!(!dns_name_matches("*.example.test", "example.test"));
+        assert!(!dns_name_matches("*.example.test", "a.b.example.test"));
+        assert!(dns_name_matches("example.test", "EXAMPLE.test."));
     }
 }
