@@ -20,6 +20,12 @@
 
 use std::ops::Deref;
 
+use ferrobase_dbx::{
+    ColumnDef, Ddl, add_column as dbx_add_column, create_table as dbx_create_table,
+    create_unique_index as dbx_create_unique_index, drop_column as dbx_drop_column,
+    drop_index as dbx_drop_index, drop_table as dbx_drop_table, rename_column as dbx_rename_column,
+    rename_table as dbx_rename_table, truncate_table as dbx_truncate_table,
+};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::collection::{Collection, CollectionType};
@@ -307,6 +313,270 @@ pub fn validate_identifier(name: &str) -> Result<(), SchemaError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// dbx DDL rendering
+// ---------------------------------------------------------------------------
+//
+// The physical sync uses the T05 `ferrobase-dbx` DDL helpers for every
+// statement they can express (create/drop/rename table/column, add column,
+// create/drop index, truncate). Two behaviours of the helpers would otherwise
+// change the emitted SQL:
+//
+// 1. The helpers quote identifiers with `"..."`, while PocketBase's `dbx` uses
+//    backticks. The exact statement text is observable through `sqlite_master`
+//    and the raw SQLite errors the collections API forwards, so
+//    [`pocketbase_ddl`] translates the helper output back to backticks.
+// 2. The helpers trim an identifier's surrounding whitespace (and reject empty
+//    names), while PocketBase quotes the stored value verbatim. The small
+//    `*_sql` wrappers below therefore fall back to the previous hand-rendered
+//    statement for non-verbatim names.
+//
+// SQLite forms the helpers explicitly cannot express keep their raw SQL:
+// `DROP ... IF EXISTS` (the helpers have no `IF EXISTS` variant, so the clause
+// is added to the helper-rendered statement), `CREATE VIEW`/`DROP VIEW` (views
+// are not part of the T05 surface), table rebuilds/column-type changes (the
+// sync never performs those), and full `CREATE INDEX` expressions with
+// `COLLATE`/`WHERE`/expression columns (see [`create_indexes`]).
+
+/// Renders a T05 dbx DDL statement with PocketBase's backtick quoting.
+///
+/// The helper output only contains double-quoted identifiers outside
+/// single-quoted SQL literals — column types and defaults are trusted raw SQL
+/// owned by this crate — so [`requote_identifiers`] is byte-preserving.
+fn pocketbase_ddl(ddl: &Ddl) -> String {
+    requote_identifiers(&ddl.sql)
+}
+
+/// Rewrites dbx's `"identifier"` quoting to PocketBase's backticks.
+///
+/// SQLite string literals are copied verbatim, including the doubled `''`
+/// escape, so defaults such as the GeoPoint `'{"lon":0,"lat":0}'` keep their
+/// embedded double quotes. Inside an identifier, `""` is decoded to `"` and an
+/// embedded backtick is doubled the way [`quote_identifier`] does it.
+fn requote_identifiers(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                out.push('\'');
+                while let Some(inner) = chars.next() {
+                    out.push(inner);
+                    if inner == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            chars.next();
+                            out.push('\'');
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '"' => {
+                out.push('`');
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                            out.push('"');
+                        } else {
+                            break;
+                        }
+                    } else {
+                        if inner == '`' {
+                            out.push('`');
+                        }
+                        out.push(inner);
+                    }
+                }
+                out.push('`');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Returns `true` when the T05 helpers render every name unchanged.
+///
+/// The helpers trim surrounding whitespace and reject empty names; PocketBase
+/// quotes the stored name verbatim. Non-verbatim names therefore use the
+/// pre-migration hand-rendered statement.
+fn names_are_verbatim<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    names
+        .into_iter()
+        .all(|name| !name.is_empty() && name.trim() == name)
+}
+
+/// `ALTER TABLE <old> RENAME TO <new>` (collection rename).
+fn rename_table_sql(old: &str, new: &str) -> String {
+    if names_are_verbatim([old, new]) {
+        return pocketbase_ddl(&dbx_rename_table(old, new));
+    }
+    format!(
+        "ALTER TABLE {} RENAME TO {}",
+        quote_identifier(old),
+        quote_identifier(new)
+    )
+}
+
+/// `ALTER TABLE <table> DROP COLUMN <column>`.
+fn drop_column_sql(table: &str, column: &str) -> String {
+    if names_are_verbatim([table, column]) {
+        return pocketbase_ddl(&dbx_drop_column(table, column));
+    }
+    format!(
+        "ALTER TABLE {} DROP COLUMN {}",
+        quote_identifier(table),
+        quote_identifier(column)
+    )
+}
+
+/// `ALTER TABLE <table> RENAME COLUMN <old> TO <new>`.
+fn rename_column_sql(table: &str, old: &str, new: &str) -> String {
+    if names_are_verbatim([table, old, new]) {
+        return pocketbase_ddl(&dbx_rename_column(table, old, new));
+    }
+    format!(
+        "ALTER TABLE {} RENAME COLUMN {} TO {}",
+        quote_identifier(table),
+        quote_identifier(old),
+        quote_identifier(new)
+    )
+}
+
+/// `ALTER TABLE <table> ADD COLUMN <definition>`.
+///
+/// The column constraints stay in `column_type` (the schema model's raw SQL
+/// fragment), so the helper sees a plain type and only contributes quoting;
+/// `add_column`'s SQLite validation still runs and an unsupported definition
+/// falls back to the raw statement so SQLite reports the original error text.
+fn add_column_sql(table: &str, column: &str, column_type: &str) -> String {
+    if names_are_verbatim([table, column])
+        && let Ok(ddl) = dbx_add_column(table, ColumnDef::new(column, column_type))
+    {
+        return pocketbase_ddl(&ddl);
+    }
+    format!(
+        "ALTER TABLE {} ADD COLUMN {} {}",
+        quote_identifier(table),
+        quote_identifier(column),
+        column_type
+    )
+}
+
+/// `CREATE UNIQUE INDEX` for the optional `unique` field flag.
+fn create_unique_index_sql(name: &str, table: &str, column: &str) -> String {
+    if names_are_verbatim([name, table, column])
+        && let Ok(ddl) = dbx_create_unique_index(name, table, &[column])
+    {
+        return pocketbase_ddl(&ddl);
+    }
+    format!(
+        "CREATE UNIQUE INDEX {} ON {} ({})",
+        quote_identifier(name),
+        quote_identifier(table),
+        quote_identifier(column)
+    )
+}
+
+/// `DELETE FROM <table>` (PocketBase's `truncate_table`).
+fn truncate_table_sql(table: &str) -> String {
+    if names_are_verbatim([table]) {
+        return pocketbase_ddl(&dbx_truncate_table(table));
+    }
+    format!("DELETE FROM {}", quote_identifier(table))
+}
+
+/// `DROP TABLE IF EXISTS <table>`.
+///
+/// dbx has no `IF EXISTS` drop variant; the helper renders the quoted table and
+/// the clause is added to its statement.
+fn drop_table_if_exists_sql(table: &str) -> String {
+    if names_are_verbatim([table]) {
+        let ddl = pocketbase_ddl(&dbx_drop_table(table));
+        return ddl.replacen("DROP TABLE ", "DROP TABLE IF EXISTS ", 1);
+    }
+    format!("DROP TABLE IF EXISTS {}", quote_identifier(table))
+}
+
+/// `DROP INDEX IF EXISTS <index>`.
+///
+/// dbx has no `IF EXISTS` drop variant; the helper renders the quoted index and
+/// the clause is added to its statement.
+fn drop_index_if_exists_sql(name: &str) -> String {
+    if names_are_verbatim([name]) {
+        let ddl = pocketbase_ddl(&dbx_drop_index(name));
+        return ddl.replacen("DROP INDEX ", "DROP INDEX IF EXISTS ", 1);
+    }
+    format!("DROP INDEX IF EXISTS {}", quote_identifier(name))
+}
+
+/// Sorted `(column name, raw column type)` pairs for a records table.
+///
+/// PocketBase sorts the columns alphabetically when it creates the table.
+fn sorted_columns(collection: &Collection) -> Result<Vec<(String, String)>, SchemaError> {
+    let mut columns = Vec::with_capacity(collection.fields.len());
+    for field in &collection.fields {
+        columns.push((field.name.clone(), field.column_type()?));
+    }
+    columns.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(columns)
+}
+
+/// The table name the T05 create-table builder may quote directly.
+///
+/// [`quote_table_name`] splits a dot into `schema.table` (so `pdot.` fails with
+/// PocketBase's `unknown database \`pdot\``), while dbx would quote the whole
+/// name. Dotted names therefore keep the pre-migration statement; every other
+/// name is safe to hand to the builder.
+fn helper_create_table_name(name: &str) -> Option<&str> {
+    if name.contains('.') && !name.contains('(') && !name.contains("{{") {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Renders the `CREATE TABLE` statement shared by [`sync_table`] and
+/// [`create_table_sql`].
+///
+/// `legacy_table_sql` is the pre-quoted table reference: `sync_table` uses
+/// [`quote_table_name`], while [`create_table_sql`] has always quoted the name
+/// as a single identifier. `helper_table` is the raw name when the builder may
+/// render it.
+///
+/// The T05 builder rejects an empty column list and duplicate names before
+/// emitting SQL. PocketBase instead executes the invalid statement and lets
+/// SQLite report `near ")": syntax error` / `duplicate column name`, so a
+/// builder error falls back to the hand-rendered statement.
+fn create_table_statement(
+    columns: &[(String, String)],
+    legacy_table_sql: &str,
+    helper_table: Option<&str>,
+) -> String {
+    if let Some(table) = helper_table
+        && names_are_verbatim(
+            std::iter::once(table).chain(columns.iter().map(|(name, _)| name.as_str())),
+        )
+    {
+        let mut builder = dbx_create_table(table);
+        for (name, column_type) in columns {
+            builder = builder.column(ColumnDef::new(name, column_type));
+        }
+        if let Ok(ddl) = builder.build() {
+            return pocketbase_ddl(&ddl);
+        }
+    }
+
+    let definitions = columns
+        .iter()
+        .map(|(name, column_type)| format!("{} {}", quote_identifier(name), column_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("CREATE TABLE {legacy_table_sql} ({definitions})")
+}
+
 /// Synchronizes the physical table/view backing `new` with the previously
 /// persisted `old` collection.
 ///
@@ -375,11 +645,7 @@ pub fn sync_table(
     }
 
     if !old.name.eq_ignore_ascii_case(&new.name) {
-        let sql = format!(
-            "ALTER TABLE {} RENAME TO {}",
-            quote_identifier(&old.name),
-            quote_identifier(&new.name)
-        );
+        let sql = rename_table_sql(&old.name, &new.name);
         tx.execute_batch(&sql)?;
         report.push(SyncOperation::RenameTable {
             from: old.name.clone(),
@@ -392,11 +658,7 @@ pub fn sync_table(
         if new.field_by_id(&old_field.id).is_some() {
             continue;
         }
-        let sql = format!(
-            "ALTER TABLE {} DROP COLUMN {}",
-            quote_identifier(&new.name),
-            quote_identifier(&old_field.name)
-        );
+        let sql = drop_column_sql(&new.name, &old_field.name);
         tx.execute_batch(&sql).map_err(SchemaError::Sqlite)?;
         report.push(SyncOperation::DropColumn {
             table: new.name.clone(),
@@ -413,12 +675,7 @@ pub fn sync_table(
             None => {
                 let temp_name = format!("{}{}", field.name, pseudorandom_string(5));
                 let column_type = field.column_type()?;
-                let sql = format!(
-                    "ALTER TABLE {} ADD COLUMN {} {}",
-                    quote_identifier(&new.name),
-                    quote_identifier(&temp_name),
-                    column_type
-                );
+                let sql = add_column_sql(&new.name, &temp_name, &column_type);
                 tx.execute_batch(&sql)?;
                 report.push(SyncOperation::AddColumn {
                     table: new.name.clone(),
@@ -429,12 +686,7 @@ pub fn sync_table(
             }
             Some(old_field) if old_field.name != field.name => {
                 let temp_name = format!("{}{}", field.name, pseudorandom_string(5));
-                let sql = format!(
-                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                    quote_identifier(&new.name),
-                    quote_identifier(&old_field.name),
-                    quote_identifier(&temp_name)
-                );
+                let sql = rename_column_sql(&new.name, &old_field.name, &temp_name);
                 tx.execute_batch(&sql)?;
                 renames.push((temp_name, field.name.clone()));
             }
@@ -443,12 +695,7 @@ pub fn sync_table(
     }
 
     for (temp_name, actual_name) in renames {
-        let sql = format!(
-            "ALTER TABLE {} RENAME COLUMN {} TO {}",
-            quote_identifier(&new.name),
-            quote_identifier(&temp_name),
-            quote_identifier(&actual_name)
-        );
+        let sql = rename_column_sql(&new.name, &temp_name, &actual_name);
         tx.execute_batch(&sql)?;
         report.push(SyncOperation::RenameColumn {
             table: new.name.clone(),
@@ -474,32 +721,23 @@ fn create_table(
     collection: &Collection,
     report: &mut SyncReport,
 ) -> Result<(), SchemaError> {
-    let mut columns: Vec<(&str, String)> = Vec::with_capacity(collection.fields.len());
-    for field in &collection.fields {
-        columns.push((field.name.as_str(), field.column_type()?));
-    }
-    columns.sort_by(|left, right| left.0.cmp(right.0));
-
-    let definitions = columns
-        .iter()
-        .map(|(name, column_type)| format!("{} {}", quote_identifier(name), column_type))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let columns = sorted_columns(collection)?;
 
     // Go builds `CREATE TABLE <quoted> (<columns>)` even when the collection
     // has no fields (e.g. an unknown type without the `id` scaffold field),
-    // which SQLite rejects with `near ")": syntax error`. Executing the same
-    // statement keeps the raw import error identical.
-    let sql = format!(
-        "CREATE TABLE {} ({})",
-        quote_table_name(&collection.name),
-        definitions
+    // which SQLite rejects with `near ")": syntax error`. `create_table_statement`
+    // falls back to the same hand-rendered statement when the dbx builder
+    // refuses the definition, so the raw import error stays identical.
+    let sql = create_table_statement(
+        &columns,
+        &quote_table_name(&collection.name),
+        helper_create_table_name(&collection.name),
     );
     tx.execute_batch(&sql)?;
 
     report.push(SyncOperation::CreateTable {
         table: collection.name.clone(),
-        columns: columns.iter().map(|(name, _)| (*name).to_owned()).collect(),
+        columns: columns.iter().map(|(name, _)| name.clone()).collect(),
     });
 
     Ok(())
@@ -569,12 +807,7 @@ fn create_indexes(
         if name.len() > MAX_INDEX_NAME_LENGTH {
             name.truncate(MAX_INDEX_NAME_LENGTH);
         }
-        let sql = format!(
-            "CREATE UNIQUE INDEX {} ON {} ({})",
-            quote_identifier(&name),
-            quote_identifier(&collection.name),
-            quote_identifier(&field.name)
-        );
+        let sql = create_unique_index_sql(&name, &collection.name, &field.name);
         tx.execute_batch(&sql)?;
         report.push(SyncOperation::CreateIndex { name, sql });
     }
@@ -596,10 +829,7 @@ fn drop_collection_indexes(
         if parsed.index_name.is_empty() {
             return Err(SchemaError::InvalidIndex(raw.clone()));
         }
-        let sql = format!(
-            "DROP INDEX IF EXISTS {}",
-            quote_identifier(&parsed.index_name)
-        );
+        let sql = drop_index_if_exists_sql(&parsed.index_name);
         tx.execute_batch(&sql)?;
         report.push(SyncOperation::DropIndex {
             name: parsed.index_name,
@@ -615,7 +845,7 @@ fn drop_collection_indexes(
         if name.len() > MAX_INDEX_NAME_LENGTH {
             name.truncate(MAX_INDEX_NAME_LENGTH);
         }
-        let sql = format!("DROP INDEX IF EXISTS {}", quote_identifier(&name));
+        let sql = drop_index_if_exists_sql(&name);
         tx.execute_batch(&sql)?;
         report.push(SyncOperation::DropIndex { name });
     }
@@ -671,21 +901,11 @@ fn normalize_single_vs_multiple(
         let column = &new_field.name;
         let temp_name = format!("_{}{}", new_field.name, pseudorandom_string(5));
 
-        let sql = format!(
-            "ALTER TABLE {} RENAME COLUMN {} TO {}",
-            quote_identifier(&new.name),
-            quote_identifier(column),
-            quote_identifier(&temp_name)
-        );
+        let sql = rename_column_sql(&new.name, column, &temp_name);
         tx.execute_batch(&sql)?;
 
         let column_type = new_field.column_type()?;
-        let sql = format!(
-            "ALTER TABLE {} ADD COLUMN {} {}",
-            quote_identifier(&new.name),
-            quote_identifier(column),
-            column_type
-        );
+        let sql = add_column_sql(&new.name, column, &column_type);
         tx.execute_batch(&sql)?;
 
         let copy_sql = if !old_multiple && new_multiple {
@@ -737,11 +957,7 @@ fn normalize_single_vs_multiple(
         };
         let rows_affected = tx.execute(&copy_sql, [])?;
 
-        let sql = format!(
-            "ALTER TABLE {} DROP COLUMN {}",
-            quote_identifier(&new.name),
-            quote_identifier(&temp_name)
-        );
+        let sql = drop_column_sql(&new.name, &temp_name);
         tx.execute_batch(&sql)?;
 
         report.push(SyncOperation::NormalizeValues {
@@ -819,8 +1035,9 @@ pub fn delete_table(conn: &Connection, name: &str) -> Result<(), SchemaError> {
         .optional()?;
 
     let sql = match kind.as_deref() {
+        // Views are not part of the T05 DDL surface; only tables use dbx.
         Some("view") => format!("DROP VIEW IF EXISTS {}", quote_identifier(name)),
-        _ => format!("DROP TABLE IF EXISTS {}", quote_identifier(name)),
+        _ => drop_table_if_exists_sql(name),
     };
     conn.execute_batch(&sql)?;
     Ok(())
@@ -829,7 +1046,7 @@ pub fn delete_table(conn: &Connection, name: &str) -> Result<(), SchemaError> {
 /// Deletes all rows from the collection table (`DELETE FROM`).
 pub fn truncate_table(conn: &Connection, name: &str) -> Result<usize, SchemaError> {
     validate_identifier(name)?;
-    let sql = format!("DELETE FROM {}", quote_identifier(name));
+    let sql = truncate_table_sql(name);
     Ok(conn.execute(&sql, [])?)
 }
 
@@ -977,20 +1194,11 @@ pub fn create_table_sql(collection: &Collection) -> Result<String, SchemaError> 
         ));
     }
 
-    let mut columns: Vec<(&str, String)> = Vec::with_capacity(collection.fields.len());
-    for field in &collection.fields {
-        columns.push((field.name.as_str(), field.column_type()?));
-    }
-    columns.sort_by(|left, right| left.0.cmp(right.0));
-    let definitions = columns
-        .iter()
-        .map(|(name, column_type)| format!("{} {}", quote_identifier(name), column_type))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(format!(
-        "CREATE TABLE {} ({})",
-        quote_identifier(&collection.name),
-        definitions
+    let columns = sorted_columns(collection)?;
+    Ok(create_table_statement(
+        &columns,
+        &quote_identifier(&collection.name),
+        Some(&collection.name),
     ))
 }
 
@@ -1021,4 +1229,74 @@ pub fn has_records_table(collection: &Collection) -> bool {
         collection.collection_type,
         CollectionType::Base | CollectionType::Auth
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every migrated statement keeps its pre-migration text byte for byte.
+    #[test]
+    fn dbx_helpers_render_pocketbase_backticks() {
+        assert_eq!(
+            rename_table_sql("posts", "articles"),
+            "ALTER TABLE `posts` RENAME TO `articles`"
+        );
+        assert_eq!(
+            drop_column_sql("posts", "title"),
+            "ALTER TABLE `posts` DROP COLUMN `title`"
+        );
+        assert_eq!(
+            rename_column_sql("posts", "title", "name"),
+            "ALTER TABLE `posts` RENAME COLUMN `title` TO `name`"
+        );
+        assert_eq!(
+            add_column_sql("posts", "body", "TEXT DEFAULT '' NOT NULL"),
+            "ALTER TABLE `posts` ADD COLUMN `body` TEXT DEFAULT '' NOT NULL"
+        );
+        assert_eq!(
+            create_unique_index_sql("idx_posts_slug", "posts", "slug"),
+            "CREATE UNIQUE INDEX `idx_posts_slug` ON `posts` (`slug`)"
+        );
+        assert_eq!(truncate_table_sql("posts"), "DELETE FROM `posts`");
+        assert_eq!(
+            drop_table_if_exists_sql("posts"),
+            "DROP TABLE IF EXISTS `posts`"
+        );
+        assert_eq!(
+            drop_index_if_exists_sql("idx_posts_title"),
+            "DROP INDEX IF EXISTS `idx_posts_title`"
+        );
+    }
+
+    /// The helper output can contain quoted identifiers and single-quoted
+    /// literals; only the identifiers are re-quoted.
+    #[test]
+    fn requoting_keeps_literals_and_escapes_identifiers() {
+        let ddl = Ddl {
+            sql: r#"ALTER TABLE "a""b" ADD COLUMN "c`d" JSON DEFAULT '{"x":1}'"#.to_owned(),
+        };
+        assert_eq!(
+            pocketbase_ddl(&ddl),
+            r#"ALTER TABLE `a"b` ADD COLUMN `c``d` JSON DEFAULT '{"x":1}'"#
+        );
+    }
+
+    /// Non-verbatim names keep the pre-migration quoting instead of the helper
+    /// trimming them (PocketBase quotes the stored name as-is).
+    #[test]
+    fn non_verbatim_names_fall_back_to_verbatim_quoting() {
+        assert_eq!(
+            rename_table_sql(" posts", "articles"),
+            "ALTER TABLE ` posts` RENAME TO `articles`"
+        );
+        assert_eq!(
+            drop_column_sql("posts", "title "),
+            "ALTER TABLE `posts` DROP COLUMN `title `"
+        );
+        assert_eq!(
+            drop_index_if_exists_sql("idx "),
+            "DROP INDEX IF EXISTS `idx `"
+        );
+    }
 }

@@ -1,4 +1,8 @@
-//! Physical schema synchronization tests against an in-memory SQLite database.
+//! Physical schema synchronization tests against in-memory and temporary
+//! file-backed SQLite databases.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrobase_schema::{
     Collection, Field, SyncOperation, create_table_sql, delete_table, materialize_view_fields,
@@ -9,6 +13,18 @@ use serde_json::json;
 
 fn conn() -> Connection {
     Connection::open_in_memory().expect("in-memory sqlite")
+}
+
+/// A unique database path under the system temp directory.
+fn temp_database(label: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "ferrobase-schema-sync-{label}-{}-{unique}.sqlite",
+        std::process::id()
+    ))
 }
 
 fn base_collection(name: &str) -> Collection {
@@ -509,4 +525,206 @@ fn normalizing_values_restores_dependent_views() {
         })
         .unwrap();
     assert_eq!(title, "hello");
+}
+
+/// End-to-end DDL migration check against a real (temporary) SQLite file: the
+/// sync creates, alters, renames and drops tables/columns/indexes through the
+/// dbx helpers and the text stored in `sqlite_master` stays PocketBase's.
+#[test]
+fn syncs_create_alter_rename_drop_and_indexes_on_a_temp_database() {
+    let path = temp_database("ddl");
+    let conn = Connection::open(&path).expect("temp sqlite database");
+
+    // Create the records table and its collection index.
+    let mut old = base_collection("posts");
+    old.add_field(Field::text("legacy"));
+    let report = sync_table(&conn, None, &old).unwrap();
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::CreateTable { table, .. } if table == "posts"
+    )));
+
+    let create_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        create_sql.starts_with("CREATE TABLE `posts` ("),
+        "dbx helpers must keep PocketBase's backtick quoting: {create_sql}"
+    );
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_title'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        index_sql,
+        "CREATE INDEX `idx_posts_title` ON `posts` (`title`)"
+    );
+
+    conn.execute(
+        "INSERT INTO posts (id, title, legacy) VALUES ('r1', 'hello', 'x')",
+        [],
+    )
+    .unwrap();
+
+    // Alter: add a column, rename a column, drop a column and rename the table.
+    let mut new = old.clone();
+    new.add_field(Field::text("body"));
+    new.field_mut("title").unwrap().name = "name".to_owned();
+    new.remove_field("legacy");
+    new.name = "articles".to_owned();
+    new.indexes = vec!["CREATE INDEX `idx_posts_title` ON `articles` (`name`)".to_owned()];
+    let report = sync_table(&conn, Some(&old), &new).unwrap();
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::RenameTable { from, to } if from == "posts" && to == "articles"
+    )));
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::AddColumn { column, .. } if column == "body"
+    )));
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::RenameColumn { to, .. } if to == "name"
+    )));
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::DropColumn { column, .. } if column == "legacy"
+    )));
+
+    // Reopen the file to prove the changes were committed.
+    drop(conn);
+    let conn = Connection::open(&path).expect("reopen temp sqlite database");
+    assert!(!table_exists(&conn, "posts").unwrap());
+    let names = column_names(&conn, "articles");
+    assert!(names.contains(&"name".to_owned()));
+    assert!(names.contains(&"body".to_owned()));
+    assert!(!names.contains(&"title".to_owned()));
+    assert!(!names.contains(&"legacy".to_owned()));
+    let value: String = conn
+        .query_row("SELECT name FROM articles WHERE id = 'r1'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(value, "hello");
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_title'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        index_sql,
+        "CREATE INDEX `idx_posts_title` ON `articles` (`name`)"
+    );
+
+    // Drop the collection index.
+    let mut no_index = new.clone();
+    no_index.indexes.clear();
+    let report = sync_table(&conn, Some(&new), &no_index).unwrap();
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::DropIndex { name } if name == "idx_posts_title"
+    )));
+    let indexes: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_title'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0);
+
+    // Create the unique-field index through the dbx unique-index helper.
+    let mut with_unique = no_index.clone();
+    with_unique.add_field(Field::text("slug").with_option("unique", json!(true)));
+    let report = sync_table(&conn, Some(&no_index), &with_unique).unwrap();
+    let unique_name = report
+        .operations
+        .iter()
+        .find_map(|operation| match operation {
+            SyncOperation::CreateIndex { name, .. } if name.starts_with("idx_slug_") => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .expect("unique field index");
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            [&unique_name],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        index_sql,
+        format!("CREATE UNIQUE INDEX `{unique_name}` ON `articles` (`slug`)")
+    );
+
+    // Removing the unique field drops its index before the column.
+    let report = sync_table(&conn, Some(&with_unique), &no_index).unwrap();
+    assert!(report.operations.iter().any(|operation| matches!(
+        operation,
+        SyncOperation::DropIndex { name } if *name == unique_name
+    )));
+    assert!(!column_names(&conn, "articles").contains(&"slug".to_owned()));
+
+    // Drop the table.
+    delete_table(&conn, "articles").unwrap();
+    assert!(!table_exists(&conn, "articles").unwrap());
+
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The dbx helper output is re-quoted to backticks without touching SQL string
+/// literals: an identifier with quotes/backticks round-trips and the GeoPoint
+/// default keeps its JSON double quotes.
+#[test]
+fn create_table_sql_keeps_backticks_and_literal_defaults() {
+    let mut collection = Collection::new_base("odd`\"t");
+    collection.add_field(Field::text("ti`\"tle"));
+    collection.add_field(Field::geo_point("point"));
+    collection.prepare_for_save();
+
+    let expected = "CREATE TABLE `odd``\"t` (\
+         `id` TEXT PRIMARY KEY DEFAULT ('r'||lower(hex(randomblob(7)))) NOT NULL, \
+         `point` JSON DEFAULT '{\"lon\":0,\"lat\":0}' NOT NULL, \
+         `ti``\"tle` TEXT DEFAULT '' NOT NULL)";
+    let sql = create_table_sql(&collection).unwrap();
+    assert_eq!(sql, expected);
+
+    // The statement executes, so the literal default survived the re-quoting.
+    let conn = conn();
+    conn.execute_batch(&sql).unwrap();
+    conn.execute("INSERT INTO `odd``\"t` (`id`) VALUES ('r1')", [])
+        .unwrap();
+    let point: String = conn
+        .query_row(
+            "SELECT `point` FROM `odd``\"t` WHERE `id` = 'r1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(point, r#"{"lon":0,"lat":0}"#);
+}
+
+/// Dotted names keep PocketBase's `schema.table` semantics: the raw fallback
+/// fails with `unknown database` instead of creating a table literally named
+/// `pdot.` (covered end-to-end by the collections import API test too).
+#[test]
+fn dotted_table_names_keep_pocketbase_schema_quoting() {
+    let conn = conn();
+    let mut collection = Collection::new_base("pdot.");
+    collection.prepare_for_save();
+
+    assert!(sync_table(&conn, None, &collection).is_err());
+    assert!(!table_exists(&conn, "pdot.").unwrap());
 }
