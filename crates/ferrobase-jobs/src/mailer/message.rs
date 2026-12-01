@@ -338,14 +338,14 @@ impl Message {
     }
 }
 
-/// Converts HTML to a rough plain text representation.
+/// Converts HTML to the same plain-text representation as PocketBase.
 ///
-/// This is a small, dependency-free approximation of PocketBase's `html2Text`
-/// helper (`tools/mailer/html2text.go`): `<script>`/`<style>` blocks are
-/// dropped, block elements become line breaks, links are rendered as
-/// `[text](href)` (so verification/reset/email-change URLs survive the
-/// text/plain part), tags are stripped, the usual entities (plus numeric
-/// references) are decoded and whitespace is normalized.
+/// This is a faithful port of Go's `tools/mailer/html2text.go`: it walks the
+/// parsed HTML tree, collapses runs of whitespace, preserves the trailing
+/// spaces PocketBase produces after block elements, formats links as
+/// `[label](href)`, prefixes list items with `- ` and drops the contents of
+/// `style`/`script`/`iframe`/`object`/`svg`/`img`/`button`/`form`/`textarea`/
+/// `input`/`select`/`option`/`template` elements.
 ///
 /// ```
 /// use ferrobase_jobs::mailer::html_to_text;
@@ -354,203 +354,316 @@ impl Message {
 /// assert_eq!(html_to_text("<div>a</div><div>b</div>"), "a\nb");
 /// ```
 pub fn html_to_text(html: &str) -> String {
-    let linked = replace_links(html);
-    let without_scripts = strip_script_style(&linked);
-    let mut text = String::with_capacity(without_scripts.len());
-    let mut tag = String::new();
-    let mut in_tag = false;
-
-    for ch in without_scripts.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag.clear();
-            }
-            '>' if in_tag => {
-                in_tag = false;
-                append_tag_break(&tag, &mut text);
-            }
-            _ if in_tag => tag.push(ch),
-            _ => text.push(ch),
-        }
-    }
-
-    let decoded = decode_entities(&text);
-    normalize_whitespace(&decoded)
+    let document = parse_html(html);
+    let mut builder = String::with_capacity(html.len());
+    let mut can_add_new_line = false;
+    walk_html(&document, &mut builder, &mut can_add_new_line);
+    builder.trim().to_string()
 }
 
-/// Rewrites every `<a href="...">inner</a>` as `[inner](href)` like Go.
-///
-/// Nested tags inside the anchor are flattened with the plain-text converter;
-/// an empty label becomes `LINK` and a missing href drops the parentheses.
-fn replace_links(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut result = String::with_capacity(html.len());
-    let mut cursor = 0usize;
-
-    while let Some(open_start) = find_anchor_open(&lower, cursor) {
-        result.push_str(&html[cursor..open_start]);
-
-        let Some(open_end) = lower[open_start..].find('>') else {
-            result.push_str(&html[open_start..]);
-            return result;
-        };
-        let open_end = open_start + open_end;
-        let attributes = &html[open_start + 2..open_end];
-        let Some(close_offset) = lower[open_end..].find("</a") else {
-            // Unterminated anchor: keep the original markup and let the tag
-            // stripper drop it.
-            result.push_str(&html[open_start..]);
-            return result;
-        };
-        let close_start = open_end + close_offset;
-        let inner = &html[open_end + 1..close_start];
-        let label = plain_fragment(inner);
-
-        result.push('[');
-        result.push_str(if label.is_empty() { "LINK" } else { &label });
-        result.push(']');
-        if let Some(href) = href_attribute(attributes) {
-            result.push('(');
-            result.push_str(&href);
-            result.push(')');
-        }
-
-        cursor = match lower[close_start..].find('>') {
-            Some(end) => close_start + end + 1,
-            None => return result,
-        };
-    }
-
-    result.push_str(&html[cursor..]);
-    result
+/// A minimal HTML node tree (only what the text conversion needs).
+enum HtmlNode {
+    Text(String),
+    Element {
+        name: String,
+        attributes: Vec<(String, String)>,
+        children: Vec<HtmlNode>,
+    },
 }
 
-/// Finds the next real `<a` element start (ignoring `<abbr>`, `<area>`...).
-fn find_anchor_open(lower: &str, from: usize) -> Option<usize> {
-    let mut cursor = from;
-    while let Some(offset) = lower[cursor..].find("<a") {
-        let start = cursor + offset;
-        match lower.as_bytes().get(start + 2) {
-            None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r') => return Some(start),
-            _ => cursor = start + 2,
+/// Elements whose contents Go's html2text skips entirely.
+const TAGS_TO_SKIP: &[&str] = &[
+    "style", "script", "iframe", "applet", "object", "svg", "img", "button", "form", "textarea",
+    "input", "select", "option", "template",
+];
+
+/// Elements that do not force a line break when text precedes them.
+const INLINE_TAGS: &[&str] = &[
+    "a", "span", "small", "strike", "strong", "sub", "sup", "em", "b", "u", "i",
+];
+
+/// HTML void elements (`<br>`, `<meta>` ...): never pushed on the open stack.
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Walks the parsed tree exactly like Go's recursive `html2text` visitor.
+fn walk_html(node: &HtmlNode, active: &mut String, can_add_new_line: &mut bool) {
+    match node {
+        HtmlNode::Text(text) => {
+            let collapsed = collapse_whitespace(text);
+            let trimmed = if *can_add_new_line {
+                collapsed.as_str()
+            } else {
+                collapsed.trim_start_matches(' ')
+            };
+            if !trimmed.is_empty() {
+                active.push_str(trimmed);
+                *can_add_new_line = true;
+            }
         }
-    }
-    None
-}
+        HtmlNode::Element {
+            name,
+            attributes,
+            children,
+        } => {
+            let is_link = name == "a";
+            let mut link = String::new();
+            let target: &mut String = if is_link { &mut link } else { active };
 
-/// Extracts the `href` value from an anchor's attribute string.
-fn href_attribute(attributes: &str) -> Option<String> {
-    let lower = attributes.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(offset) = lower[search_from..].find("href") {
-        let start = search_from + offset + "href".len();
-        let rest = &attributes[start..];
-        let trimmed = rest.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('=') {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('"') {
-                return rest.split('"').next().map(str::to_owned);
+            if name == "br" || (*can_add_new_line && !INLINE_TAGS.contains(&name.as_str())) {
+                target.push('\n');
+                *can_add_new_line = false;
             }
-            if let Some(rest) = rest.strip_prefix('\'') {
-                return rest.split('\'').next().map(str::to_owned);
+            if name == "li" {
+                target.push_str("- ");
             }
-            let value = rest
-                .split(|ch: char| ch.is_whitespace() || ch == '>')
-                .next()
-                .unwrap_or_default();
-            return Some(value.to_owned());
-        }
-        search_from = start;
-    }
-    None
-}
 
-/// Flattens a small HTML fragment to text (used for anchor labels).
-fn plain_fragment(html: &str) -> String {
-    let without_scripts = strip_script_style(html);
-    let mut text = String::new();
-    let mut tag = String::new();
-    let mut in_tag = false;
-    for ch in without_scripts.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag.clear();
+            for child in children {
+                if let HtmlNode::Element { name, .. } = child
+                    && TAGS_TO_SKIP.contains(&name.as_str())
+                {
+                    continue;
+                }
+                walk_html(child, target, can_add_new_line);
             }
-            '>' if in_tag => {
-                in_tag = false;
-                append_tag_break(&tag, &mut text);
-            }
-            _ if in_tag => tag.push(ch),
-            _ => text.push(ch),
-        }
-    }
-    normalize_whitespace(&decode_entities(&text))
-}
 
-/// Removes `<script>` and `<style>` blocks (case-insensitive).
-fn strip_script_style(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut result = String::with_capacity(html.len());
-    let mut cursor = 0usize;
-
-    while cursor < html.len() {
-        let rest = &lower[cursor..];
-        let open = ["<script", "<style"]
-            .iter()
-            .filter_map(|needle| rest.find(needle).map(|index| (index, *needle)))
-            .min_by_key(|(index, _)| *index);
-
-        let Some((offset, needle)) = open else {
-            result.push_str(&html[cursor..]);
-            break;
-        };
-
-        result.push_str(&html[cursor..cursor + offset]);
-        let content_start = cursor + offset;
-        let closing = format!("</{}", &needle[1..]);
-        match lower[content_start..].find(&closing) {
-            Some(close_offset) => {
-                let close_start = content_start + close_offset;
-                match lower[close_start..].find('>') {
-                    Some(tag_end) => cursor = close_start + tag_end + 1,
-                    None => break,
+            if is_link {
+                let label = link.trim();
+                active.push('[');
+                active.push_str(if label.is_empty() { "LINK" } else { label });
+                active.push(']');
+                if let Some((_, href)) =
+                    attributes.iter().find(|(attribute, _)| attribute == "href")
+                    && !href.is_empty()
+                {
+                    active.push('(');
+                    active.push_str(href);
+                    active.push(')');
                 }
             }
-            None => break,
         }
     }
-
-    result
 }
 
-/// Appends the newline/prefix a tag implies in the text output.
-fn append_tag_break(tag: &str, output: &mut String) {
-    let trimmed = tag.trim();
-    let closing = trimmed.starts_with('/');
-    let name = trimmed
-        .trim_start_matches('/')
-        .split(|ch: char| ch.is_whitespace() || ch == '/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    match name.as_str() {
-        "br" => output.push('\n'),
-        "li" if !closing => {
-            output.push('\n');
-            output.push_str("- ");
+/// Collapses every run of HTML whitespace into a single space (Go's `\s+`).
+fn collapse_whitespace(value: &str) -> String {
+    let mut collapsed = String::with_capacity(value.len());
+    let mut in_whitespace = false;
+    for ch in value.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\x0c' | '\r') {
+            if !in_whitespace {
+                collapsed.push(' ');
+                in_whitespace = true;
+            }
+        } else {
+            collapsed.push(ch);
+            in_whitespace = false;
         }
-        // Closing list items need no separator: the next `<li>` opens a line.
-        "li" => {}
-        "p" | "div" | "section" | "article" | "tr" | "table" | "ul" | "ol" | "blockquote"
-        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            output.push('\n');
-        }
-        "td" | "th" => output.push(' '),
-        _ => {}
     }
+    collapsed
+}
+
+/// Parses the HTML subset used by PocketBase's mail templates.
+///
+/// PocketBase parses mails with `golang.org/x/net/html`; this parser builds the
+/// same shape for well-formed documents (templates, user-provided bodies with
+/// balanced tags and the usual void elements). Comments and doctypes are
+/// dropped, entities are decoded in text and attribute values, and tag/attribute
+/// names are lowercased, mirroring the HTML tokenizer.
+fn parse_html(input: &str) -> HtmlNode {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let bytes = normalized.as_bytes();
+    let root = HtmlNode::Element {
+        name: "#document".to_string(),
+        attributes: Vec::new(),
+        children: Vec::new(),
+    };
+    let mut stack: Vec<HtmlNode> = vec![root];
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'<' {
+            let end = find_byte(bytes, cursor, b'<').unwrap_or(bytes.len());
+            let text = decode_entities(&normalized[cursor..end]);
+            if !text.is_empty() {
+                push_child(&mut stack, HtmlNode::Text(text));
+            }
+            cursor = end;
+            continue;
+        }
+
+        if bytes[cursor..].starts_with(b"<!--") {
+            cursor = find_sequence(bytes, cursor + 4, b"-->")
+                .map(|end| end + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if bytes[cursor..].starts_with(b"<!") || bytes[cursor..].starts_with(b"<?") {
+            cursor = find_byte(bytes, cursor + 2, b'>')
+                .map(|end| end + 1)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if bytes[cursor..].starts_with(b"</") {
+            let Some(close) = find_byte(bytes, cursor + 2, b'>') else {
+                break;
+            };
+            let name = normalized[cursor + 2..close]
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            close_element(&mut stack, &name);
+            cursor = close + 1;
+            continue;
+        }
+
+        let Some(tag_end) = find_tag_end(bytes, cursor + 1) else {
+            break;
+        };
+        let raw = &normalized[cursor + 1..tag_end];
+        let self_closing = raw.trim_end().ends_with('/');
+        let raw = raw.trim_end().trim_end_matches('/');
+        let (name, attributes) = parse_tag(raw);
+        if name.is_empty() {
+            cursor = tag_end + 1;
+            continue;
+        }
+
+        let element = HtmlNode::Element {
+            name: name.clone(),
+            attributes,
+            children: Vec::new(),
+        };
+        push_child(&mut stack, element);
+        if !self_closing && !VOID_TAGS.contains(&name.as_str()) {
+            // The element was just pushed; take it back out of its parent and
+            // put it on the open-element stack.
+            if let Some(HtmlNode::Element { children, .. }) = stack.last_mut()
+                && let Some(HtmlNode::Element {
+                    name, attributes, ..
+                }) = children.pop()
+            {
+                stack.push(HtmlNode::Element {
+                    name,
+                    attributes,
+                    children: Vec::new(),
+                });
+            }
+        }
+        cursor = tag_end + 1;
+    }
+
+    while stack.len() > 1 {
+        let node = stack.pop().unwrap();
+        push_child(&mut stack, node);
+    }
+    stack.pop().unwrap()
+}
+
+fn push_child(stack: &mut [HtmlNode], node: HtmlNode) {
+    if let Some(HtmlNode::Element { children, .. }) = stack.last_mut() {
+        children.push(node);
+    }
+}
+
+fn close_element(stack: &mut Vec<HtmlNode>, name: &str) {
+    let Some(index) = stack
+        .iter()
+        .rposition(|node| matches!(node, HtmlNode::Element { name: open, .. } if open == name))
+    else {
+        return;
+    };
+    while stack.len() > index {
+        let node = stack.pop().unwrap();
+        push_child(stack, node);
+    }
+}
+
+fn find_byte(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
+    bytes[from..]
+        .iter()
+        .position(|byte| *byte == needle)
+        .map(|offset| from + offset)
+}
+
+fn find_sequence(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if from > bytes.len() {
+        return None;
+    }
+    bytes[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| from + offset)
+}
+
+/// Finds the closing `>` of a tag, skipping quoted attribute values.
+fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) if byte == active => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Splits the inside of an opening tag into its lowercased name and attributes.
+fn parse_tag(raw: &str) -> (String, Vec<(String, String)>) {
+    let raw = raw.trim_start();
+    let name_end = raw
+        .find(|ch: char| ch.is_ascii_whitespace() || ch == '/' || ch == '>')
+        .unwrap_or(raw.len());
+    let name = raw[..name_end].to_ascii_lowercase();
+    let mut attributes = Vec::new();
+    let mut rest = raw[name_end..].trim_start();
+
+    while !rest.is_empty() {
+        if rest.starts_with('/') {
+            break;
+        }
+        let attribute_end = rest
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == '=' || ch == '/')
+            .unwrap_or(rest.len());
+        if attribute_end == 0 {
+            break;
+        }
+        let attribute = rest[..attribute_end].to_ascii_lowercase();
+        rest = rest[attribute_end..].trim_start();
+        let mut value = String::new();
+        if let Some(after_equal) = rest.strip_prefix('=') {
+            rest = after_equal.trim_start();
+            if let Some(stripped) = rest.strip_prefix('"') {
+                let end = stripped.find('"').unwrap_or(stripped.len());
+                value = decode_entities(&stripped[..end]);
+                rest = stripped[end..].strip_prefix('"').unwrap_or("").trim_start();
+            } else if let Some(stripped) = rest.strip_prefix('\'') {
+                let end = stripped.find('\'').unwrap_or(stripped.len());
+                value = decode_entities(&stripped[..end]);
+                rest = stripped[end..]
+                    .strip_prefix('\'')
+                    .unwrap_or("")
+                    .trim_start();
+            } else {
+                let end = rest
+                    .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+                    .unwrap_or(rest.len());
+                value = decode_entities(&rest[..end]);
+                rest = rest[end..].trim_start();
+            }
+        }
+        attributes.push((attribute, value));
+    }
+
+    (name, attributes)
 }
 
 /// Decodes the common HTML entities and numeric character references.
@@ -604,54 +717,6 @@ fn decode_entities(input: &str) -> String {
     }
 
     output
-}
-
-/// Collapses runs of spaces, trims lines and limits blank lines.
-fn normalize_whitespace(input: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-
-    for raw_line in input.split('\n') {
-        let mut line = String::with_capacity(raw_line.len());
-        let mut previous_was_space = false;
-
-        for ch in raw_line.chars() {
-            if ch == ' ' || ch == '\t' || ch == '\u{00a0}' {
-                if !previous_was_space && !line.is_empty() {
-                    line.push(' ');
-                    previous_was_space = true;
-                }
-            } else if ch == '\r' {
-                continue;
-            } else {
-                line.push(ch);
-                previous_was_space = false;
-            }
-        }
-
-        lines.push(line.trim_end().to_string());
-    }
-
-    let mut output = String::new();
-    let mut blank_run = 0usize;
-    for line in lines {
-        if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run > 1 {
-                continue;
-            }
-            if !output.is_empty() {
-                output.push('\n');
-            }
-        } else {
-            blank_run = 0;
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(&line);
-        }
-    }
-
-    output.trim().to_string()
 }
 
 #[cfg(test)]

@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(message.from.name, "Support");
         assert_eq!(message.from.address, "support@example.com");
         assert_eq!(message.subject, "OTP for Acme");
-        assert!(message.html.starts_with("<!DOCTYPE html"));
+        assert!(message.html.starts_with("\n<!DOCTYPE html"));
         assert!(!message.html.contains("{OTP}"), "{}", message.html);
 
         // The plaintext code from the email matches the stored bcrypt hash.

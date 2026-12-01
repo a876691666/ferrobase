@@ -36,6 +36,7 @@
 
 mod memory;
 mod message;
+mod mime;
 mod sendmail;
 mod smtp;
 

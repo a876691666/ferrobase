@@ -17,7 +17,7 @@ use tokio::process::Command;
 use crate::error::{JobsError, Result};
 use crate::mailer::Mailer;
 use crate::mailer::message::Message;
-use crate::mailer::smtp::build_lettre_message;
+use crate::mailer::mime;
 
 /// Sends messages by piping a MIME body into `sendmail -i -t`.
 ///
@@ -70,7 +70,7 @@ impl SendmailMailer {
 #[async_trait]
 impl Mailer for SendmailMailer {
     async fn send(&self, message: &Message) -> Result<()> {
-        let built = build_lettre_message(message)?;
+        let built = mime::build(message)?;
         let executable = self.resolve_executable().ok_or_else(|| {
             JobsError::Mail("failed to locate a sendmail executable path".to_string())
         })?;
@@ -89,10 +89,7 @@ impl Mailer for SendmailMailer {
                 "failed to open the sendmail stdin pipe".to_string(),
             ));
         };
-        stdin
-            .write_all(&built.formatted())
-            .await
-            .map_err(JobsError::mail)?;
+        stdin.write_all(&built).await.map_err(JobsError::mail)?;
         drop(stdin);
 
         let output = child.wait_with_output().await.map_err(JobsError::mail)?;

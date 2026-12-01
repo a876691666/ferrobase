@@ -107,8 +107,8 @@ fn smtp_mailer_builds_messages_without_connecting() {
             Attachment::new("invoice.txt", b"total: 10".to_vec()).with_content_type("text/plain"),
         );
 
-    let built = mailer.build_message(&message).unwrap();
-    let formatted = String::from_utf8_lossy(&built.formatted()).to_string();
+    let built = mailer.build_mime(&message).unwrap();
+    let formatted = String::from_utf8(built).unwrap();
 
     assert!(formatted.contains("Subject: Welcome"));
     assert!(formatted.contains("hello@example.com") || formatted.contains("support@example.com"));
@@ -117,7 +117,7 @@ fn smtp_mailer_builds_messages_without_connecting() {
     assert!(formatted.contains("Message-ID:"));
     // Bcc must not be written into the encoded headers.
     assert!(!formatted.contains("bcc@example.com"));
-    assert!(built.headers().get_raw("Bcc").is_none());
+    assert!(!formatted.contains("Bcc:"));
 }
 
 #[tokio::test]
@@ -141,5 +141,17 @@ fn addresses_and_html_helpers() {
     assert_eq!(
         html_to_text("<b>bold</b> &amp; <i>italic</i>"),
         "bold & italic"
+    );
+}
+
+#[test]
+fn html_to_text_matches_go_template_output() {
+    // PocketBase's html2Text keeps one trailing space before every block
+    // line break and two after a block-level link (the space before `</p>`
+    // plus the newline separator that follows it).
+    let html = "\n<!DOCTYPE html>\n<html>\n<body>\n    <p>Hello,</p>\n<p>Click the button.</p>\n<p>\n  <a class=\"btn\" href=\"https://example.com/x\">Verify</a>\n</p>\n<p><i>Ignore this.</i></p>\n<p>\n  Thanks,<br/>\n  Acme team\n</p>\n</body>\n</html>\n";
+    assert_eq!(
+        html_to_text(html),
+        "Hello, \nClick the button. \n[Verify](https://example.com/x)  \nIgnore this. \nThanks,\nAcme team"
     );
 }
