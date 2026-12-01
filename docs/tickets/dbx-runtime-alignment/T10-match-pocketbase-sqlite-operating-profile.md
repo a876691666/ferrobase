@@ -1,6 +1,6 @@
 # T10 — Match PocketBase SQLite operating profile
 
-- **Status:** in progress — DB layer/core wiring done; aux pool + request-path retry adoption remaining.
+- **Status:** done (2026-12-01) — aux pool, logs/retention, record read retry; direct-connection and write-path exceptions documented.
 - **Blocked by:** none
 - **Blocks:** T15
 

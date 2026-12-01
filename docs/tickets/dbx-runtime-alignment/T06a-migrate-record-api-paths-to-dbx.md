@@ -1,6 +1,6 @@
 # T06a — Migrate record API paths to dbx
 
-- **Status:** done (2026-12-01) — list/read/delete slice merged; remaining production record/cascade categories migrated in `t06a2-work` (pending merge)
+- **Status:** done (2026-12-01) — production record/cascade SQL migrated; trusted structural skeletons inventoried below.
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
