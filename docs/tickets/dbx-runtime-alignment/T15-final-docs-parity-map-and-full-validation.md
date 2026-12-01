@@ -1,6 +1,6 @@
 # T15 — Final docs, parity map and full validation
 
-- **Status:** done (2026-12-01)
+- **Status:** in progress (2026-12-01) — awaiting T06a/T10 completion + Rust vs PB benchmark
 - **Blocked by:** T00, T06, T07, T08, T09, T10, T11, T12, T13, T14
 - **Blocks:** none
 

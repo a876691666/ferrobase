@@ -1,6 +1,6 @@
 # T06a — Migrate record API paths to dbx
 
-- **Status:** done (2026-12-01) — list/read/delete slice; remaining raw paths inventoried
+- **Status:** in progress — list/read/delete slice done; remaining production categories being migrated
 - **Blocked by:** T03, T04, T05
 - **Blocks:** T08, T15
 
