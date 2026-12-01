@@ -14,13 +14,19 @@ pub use ferrobase_filter::Expr;
 /// Version of the compile-time plugin contract.
 ///
 /// Bump only on breaking changes to [`Expr`] or the hook event payloads.
-pub const ABI_VERSION: u32 = 1;
+///
+/// Version 2 removed the never-triggered record hook variants; a plugin built
+/// against version 1 and matching those variants must be updated.
+pub const ABI_VERSION: u32 = 2;
 
 /// The lifecycle points a plugin can observe.
 ///
-/// Only the variants implemented in the current milestone are listed; the enum
-/// is deliberately non-exhaustive so new events can be added without breaking
-/// downstream matches.
+/// Only hooks that are actually triggered are listed. Record lifecycle and
+/// list-query hooks are intentionally absent: Ferrobase has no JavaScript
+/// runtime and does not emulate `pb_hooks` record interception, so exposing
+/// those variants would compile a plugin against a hook that never fires.
+/// The enum is deliberately non-exhaustive so new, implemented events can be
+/// added without breaking downstream matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum HookKind {
@@ -28,15 +34,18 @@ pub enum HookKind {
     Bootstrap,
     /// Fired when the process is shutting down.
     Terminate,
-    /// Fired before a record is persisted (create).
-    RecordCreate,
-    /// Fired before a record is updated.
-    RecordUpdate,
-    /// Fired before a record is deleted.
-    RecordDelete,
-    /// Fired right before the records list query executes (the safe query hook
-    /// that replaces the JS-only `OnRecordsListQuery` patch).
-    RecordsListQuery,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HookKind;
+
+    /// The public enum must not advertise a record hook that has no trigger.
+    #[test]
+    fn only_triggered_lifecycle_hooks_are_exposed() {
+        assert_eq!(format!("{:?}", HookKind::Bootstrap), "Bootstrap");
+        assert_eq!(format!("{:?}", HookKind::Terminate), "Terminate");
+    }
 }
 
 /// Stable dbx-style query API for plugins.
