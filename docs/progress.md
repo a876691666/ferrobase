@@ -1587,18 +1587,21 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
 ## 2026-12-01 — Ferrobase dashboard branding
 
 - **Brand layer**: the vendored PocketBase v0.42.3 dashboard is now served as a
-  Ferrobase-branded build (97 files / 3,041,284 B). Visible strings, docs URLs
-  (`https://ferrobase.dev`), SDK examples (`ferrobase`) and the browser auth key
-  (`ferrobase_auth`) are rewritten by `scripts/brand-ui.py`; the iron-box “F”
+  Ferrobase-branded build (97 files / 3,041,528 B). Visible strings, docs URLs
+  (`https://ferrobase.dev`) and SDK examples (`ferrobase`) are rewritten by
+  `scripts/brand-ui.py`; the SDK default auth store (`ferrobase_auth`) is part
+  of the bundle, while the dashboard superuser store keeps
+  `__pb_superusers__/<mount>`. The iron-box “F”
   logo/favicons and the inline indigo/cream light+dark theme are tracked
   overrides. `index.html` is 3,767 B with `<title>Ferrobase</title>` (upstream
   656 B).
 - **Contract**: routes, JSON/SSE/JWT and dashboard→API calls are unchanged. The
   UI is intentionally no longer byte-identical to upstream; current docs no
   longer claim byte-identical UI assets. Existing PocketBase dashboard sessions
-  log out once because of the `ferrobase_auth` key. See `docs/branding.md`.
+  survive because the dashboard superuser store is unchanged. See
+  `docs/branding.md`.
 - **Docs**: updated compat matrix, architecture, production notes, audit
   after-action report, README and UI notice/provenance; added the branding
   guide and light/dark/login screenshots.
 - **Verification**: `cargo test -p ferrobase-ui` inventory guards (97 files /
-  3,041,284 B); Playwright **23/23** on the branded build.
+  3,041,528 B); Playwright **23/23** on the branded build.

@@ -28,7 +28,7 @@ execution are **excluded by design**, so their probes are not part of the score.
 | Coverage gap suite | **273 checkpoints, 1 timing diff** | 42/42 Go-parity paths exercised live |
 
 The admin UI is the Ferrobase-branded build described in
-[../branding.md](../branding.md): 97 files / 3,041,284 bytes, indigo/cream
+[../branding.md](../branding.md): 97 files / 3,041,528 bytes, indigo/cream
 light+dark theme, new iron-box “F” logo and favicons. Its bytes are
 intentionally **not** identical to PocketBase's `ui/dist`; routes, API calls
 and the 23/23 Playwright result are unchanged. Branding is a presentation-layer
@@ -119,11 +119,11 @@ divergence, not a compatibility defect.
 15. **`--automigrate`/`migrate collections`/`history-sync`/`update`** remain
     unimplemented (JS migration or online self-update surfaces).
 16. **Admin UI branding.** The dashboard is a rebranded copy of the v0.42.3
-    bundle (strings, docs URLs, SDK examples, logo/favicons, inline theme,
-    `ferrobase_auth`). Routes and API calls are unchanged, so byte-identical
-    asset parity no longer applies; an existing PocketBase dashboard session
-    logs out once. This is intentional and excluded from the compatibility
-    score.
+    bundle (strings, docs URLs, SDK examples, logo/favicons, inline theme).
+    Routes and API calls are unchanged, so byte-identical asset parity no longer
+    applies. The SDK default store is `ferrobase_auth`; the dashboard superuser
+    store stays `__pb_superusers__/<mount>`, so existing sessions survive. This
+    is intentional and excluded from the compatibility score.
 
 ## Verdict
 

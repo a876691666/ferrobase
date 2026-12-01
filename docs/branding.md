@@ -19,7 +19,7 @@ The embedded tree is `crates/ferrobase-ui/assets/ui/`, served at `/_/` by
 | | |
 |---|---:|
 | Files | **97** |
-| Total size | **3,041,425 bytes** |
+| Total size | **3,041,528 bytes** |
 | `index.html` | **3,767 bytes** (upstream: 656 bytes) |
 | Title | `<title>Ferrobase</title>` |
 
@@ -154,7 +154,7 @@ tests/playwright/run-local.sh
 ```
 
 Checks that should pass: `Assets::count() == 97`,
-`Assets::total_bytes() == 3_041_425`, `GET /_/` contains
+`Assets::total_bytes() == 3_041_528`, `GET /_/` contains
 `<title>Ferrobase</title>`, the SDK default store is `ferrobase_auth` (the dashboard superuser store keeps `__pb_superusers__/`), and Playwright
 stays at **23/23**. The rewrite script is idempotent: a second run reports
 `rebranded 0 file(s)`.

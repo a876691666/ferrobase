@@ -16,7 +16,7 @@
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ✅ auth/file/MFA tokens |
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ connect, subscribe options, rules, filters, visibility |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ✅ local/S3, conditional responses, protected `viewRule`, view-collection file resolution (`FindRecordByViewFile`) |
-| Admin UI assets (embedded dashboard) | Same dashboard features, routes and API calls | ✅ Ferrobase-branded build: 97 files / 3,041,425 B, **not byte-identical by design**; 23/23 Playwright |
+| Admin UI assets (embedded dashboard) | Same dashboard features, routes and API calls | ✅ Ferrobase-branded build: 97 files / 3,041,528 B, **not byte-identical by design**; 23/23 Playwright |
 | CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir` accepted (empty/non-JS), `.js`/`.ts` migrations rejected loudly |
 | TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |
@@ -121,11 +121,12 @@ Known deviations (none block normal BaaS/dashboard use):
 - **Admin UI branding** is Ferrobase-specific: the vendored PocketBase v0.42.3
   dashboard is string-rebranded and ships an indigo/cream light+dark theme, a
   new iron-box “F” logo and favicons. Asset and HTML bytes are therefore not
-  identical to upstream (97 files / 3,041,425 B; `/_/` HTML 3,767 B vs 656 B),
+  identical to upstream (97 files / 3,041,528 B; `/_/` HTML 3,767 B vs 656 B),
   but routes, cache behavior, SPA fallback and every dashboard→API call are
-  unchanged. The `localStorage` auth key is `ferrobase_auth`, so an existing
-  PocketBase dashboard session logs out once. This is presentation-layer
-  divergence, not a compatibility defect; see [branding.md](branding.md).
+  unchanged. The SDK default store is `ferrobase_auth`; the dashboard superuser
+  store stays keyed `__pb_superusers__/<mount>`, so existing dashboard sessions
+  keep working. This is presentation-layer divergence, not a compatibility
+  defect; see [branding.md](branding.md).
 - **Rate limiting** and the **cron scheduler** are implemented (fixed-window
   `settings.rateLimits` rules, 429 envelope without `Retry-After` like Go;
   four default `__pb*` jobs run when `serve` starts, `POST /api/crons/{id}`

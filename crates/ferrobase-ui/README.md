@@ -24,7 +24,7 @@ let app = axum::Router::new()
 | `src/lib.rs` | crate docs, re-exports |
 | `src/assets.rs` | `rust-embed` store, MIME table, path normalization, inventory |
 | `src/router.rs` | `Ui`/`UiOptions`/`CachePolicy`, routes, cache + CSP headers, redirects, SPA fallback |
-| `assets/ui/` | Ferrobase-branded PocketBase v0.42.3 `ui/dist` (97 files, 3,041,425 bytes) |
+| `assets/ui/` | Ferrobase-branded PocketBase v0.42.3 `ui/dist` (97 files, 3,041,528 bytes) |
 | `tests/router.rs` | 24 contract tests over `tower::ServiceExt` |
 | `NOTICE.md` | upstream provenance + MIT / third-party licenses |
 
@@ -148,7 +148,7 @@ route-level differences are deliberate or transport-level:
 | | |
 |---|---|
 | Files | **97** |
-| Total size | **3,041,425 bytes** (2.90 MiB) |
+| Total size | **3,041,528 bytes** (2.90 MiB) |
 | Largest | `assets/index-C2y6DcSI.js` — 636,544 bytes |
 | By type | 45 `.js`, 32 `.svg`, 7 `.woff2`, 7 `.css`, 3 `.md`, 2 `.png`, 1 `.html` |
 | Source | PocketBase v0.42.3 (`022d53e`) `ui/dist` + Ferrobase brand layer |
@@ -199,4 +199,4 @@ serving, exact asset bytes, MIME types, all three cache policies, directory and
 `index.html` redirects, SPA fallback, JSON 404, traversal rejection, the
 extension endpoints, gzip, `HEAD`, `Range`/`If-Range`, `ETag`/
 `If-None-Match`, `Last-Modified`/`If-Modified-Since`, the manual-mount
-primitives and the asset inventory (97 files / 3,041,425 bytes).
+primitives and the asset inventory (97 files / 3,041,528 bytes).
