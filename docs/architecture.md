@@ -55,10 +55,12 @@ ensure data dir
 → ensure bootstrap schema (_params, _collections, _migrations)
 → create system collections / sync tables
 → record PocketBase v0.42.3 built-in migration history (_migrations)
+→ load or create settings, publish the snapshot and apply log retention
+→ remove the restore scratch directory
+→ register the default cron jobs (ticker not started)
 → register compile-time plugins
+→ fire on_settings_reload (source = Bootstrap)
 → fire on_bootstrap hooks
-→ reload cached collections
-→ reload settings
 ```
 
 `App::shutdown()` fires `on_terminate` and releases the pool.
@@ -168,12 +170,19 @@ pub trait Plugin: Send + Sync {
 - optional collection tag;
 - first error aborts the chain (no `next()` ambiguity).
 
+Settings-reload, backup, collection and record hooks are `AsyncHook<E>` and
+follow the same priority/tag/error rules. The current plugin ABI is **v3**:
+`HookKind` lists only the kinds core actually triggers (lifecycle,
+settings/backup/collection and record kinds). Record hooks fire through the
+public `RecordService`, not the HTTP handlers yet.
+
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can
 run untrusted extensions without changing the core.
 
-The reference tree's custom `OnRecords*Query` hooks are kept as typed Rust
-hooks (`RecordsListQuery` etc.) with the same “safe query builder” constraint.
+The reference tree's custom `OnRecords*Query` hooks are **not** kept: there is
+no JavaScript request interception, so those never-wired variants were removed
+rather than exposed as silent no-ops.
 
 ## 8. SQLite strategy
 

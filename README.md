@@ -134,7 +134,9 @@ ferrobase migrate create add_widgets  # write a Rust stub to <dir>/../pb_migrati
 
 `--dir` is global, so `ferrobase migrate up --dir pb_data` and
 `ferrobase --dir pb_data migrate up` both work. `ferrobase migrate` without an
-action runs `up`, matching PocketBase.
+action runs `up`, matching PocketBase. `serve` also applies the registered
+migrations after bootstrap and before it binds the listener (one transaction per
+migration), so a pending migration never gets served half-applied.
 
 `migrate create` generates `<unix>_<name>.rs` under the global
 `--migrationsDir` (default `<dataDir>/../pb_migrations`, matching Go's
@@ -189,7 +191,7 @@ crates/
   ferrobase-dbx         dbx-style expressions, queries, Model/derive, DDL and cancellation
   ferrobase-filter      PocketBase filter DSL (parser lands in M2)
   ferrobase-api         axum router, middlewares, ApiError envelope
-  ferrobase-plugin-api  Stable compile-time plugin boundary (hook ABI v2 + public dbx subset)
+  ferrobase-plugin-api  Stable compile-time plugin boundary (hook ABI v3 + public dbx subset)
   ferrobase-cli         `ferrobase` binary
 docs/
   architecture.md       Design and request pipeline

@@ -1,28 +1,47 @@
 # RFC 0003 — An authoritative Record model, RecordService and the W23 proxy
 
-- **Status:** Accepted design (2026-12-02); foundation implemented, staged work
-  in progress (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
+- **Status:** Accepted design (2026-12-02); model, proxy, `RecordService` and
+  record hooks implemented, plugin ABI re-export and the derive macro still
+  pending (updated 2026-12-02).
+- **Baseline:** Ferrobase `feat/docs2` (from `integration/pb-core-alignment`,
+  `4474902`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md) W22/W23,
   [`../PARITY_STATUS.md`](../PARITY_STATUS.md).
 - **Scope:** design record plus an implementation status note. The design text
-  below is unchanged; it is not a completion claim.
+  is annotated where the landed implementation deviates; it is not a completion
+  claim.
 
 ## Implementation status (2026-12-02)
 
-- **Landed:** `ferrobase-record` with `Record`, `RecordData`, typed accessors,
-  `RecordProxy` and `ProxyRecord` (Rust-native, no Go reflection). The public
-  `RecordService` in `ferrobase-api` implements `find_by_id`,
-  `find_by_id_with_expand`, `save` and `delete` over the shared HTTP pipeline;
-  `save_proxy_record`/`delete_proxy_record` are the proxy helpers.
+- **Landed — model and proxy:** `ferrobase-record` with `Record`, `RecordData`,
+  typed accessors, `RecordProxy` and `ProxyRecord` (Rust-native, no Go
+  reflection).
+- **Landed — `RecordService`:** public `find_by_id`, `find_by_id_with_expand`,
+  `save` and `delete` in `ferrobase-api::record_service`, over the shared HTTP
+  pipeline; `save_proxy_record`/`delete_proxy_record` are the proxy helpers.
+  `find_by_id` is a raw point read that bypasses `viewRule` (Go's
+  `FindRecordById`); staged files are rejected with `400`; custom data is not
+  persisted because `save` serialises through `Record::json`.
+- **Landed — hooks and ABI v3:** `AppHooks` now has `on_record_create` /
+  `_success` / `_error`, `on_record_update*` and `on_record_delete*`
+  (`AsyncHook`). `ferrobase-plugin-api` `ABI_VERSION` is **3** and `HookKind`
+  includes `RecordCreate`, `RecordUpdate`, `RecordDelete` (plus
+  `SettingsReload`, `BackupCreate`, `BackupRestore` and the three
+  `Collection*` kinds). The hooks fire **only through `RecordService`**: the
+  HTTP create/update/delete handlers still bypass them and keep their
+  byte-identical behavior.
 - **Not landed:** a `RecordProxy` derive macro, staged-file support in `save`,
-  public record hooks/`HookKind` variants, the ABI-v3 re-export and a
-  transaction/batch handle. Record lifecycle/hooks remain in progress.
+  a public transaction/batch handle, an ABI-v3 re-export of
+  `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
+  frozen plugin surface still re-exports only dbx plus the event kinds), and
+  HTTP record-hook wiring.
 - **Evidence:** `crates/ferrobase-api/tests/record_service.rs`,
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. No new
-  differential rerun is claimed by this note.
+  differential rerun is claimed by this note; the integration branch reported
+  1,977 workspace tests passed and the curated oracle 537/537 after the hooks
+  landing.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
 
@@ -45,7 +64,10 @@ PocketBase references are `path:line` in the v0.42.3 tree.
 6. The extraction is staged and must keep the HTTP contract byte-identical at
    every stage. No big-bang rewrite.
 7. Public plugin record hooks and the pipeline are a later phase and require
-   an ABI version bump; hooks are added only when they actually fire.
+   an ABI version bump; hooks are added only when they actually fire. **Landed:**
+   ABI v3 and the `RecordCreate`/`RecordUpdate`/`RecordDelete` kinds fire
+   through `RecordService`. **Still pending:** the plugin-visible
+   `Record`/`RecordService` re-export.
 
 ## Context and current state
 
@@ -53,19 +75,19 @@ PocketBase's record path is a real model plus an event pipeline:
 
 | Concern | PocketBase v0.42.3 | Ferrobase today |
 |---|---|---|
-| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | no `Record` type; `serde_json::Map<String, Value>` built by `row_to_record` (`crates/ferrobase-api/src/records.rs:3184-3260`) |
-| Dynamic field access | `Record.Get` / `Record.Set` with field normalization (`core/record_model.go:895-948`) | ad-hoc `Map` indexing plus per-handler coercion in `records.rs` |
-| Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `row_to_record`; no proxy |
-| Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | none |
-| Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | inline functions: `create_record_internal` (`records.rs:1186`), `update_record_internal` (`:1461`), `cascade::delete_record` (`:1760`, `:1822`) |
-| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `HookKind` is `Bootstrap`/`Terminate` only; record variants were removed in ABI v2 (`crates/ferrobase-plugin-api/src/lib.rs:20-37`) |
+| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | `ferrobase_record::Record` (collection, id, sorted data, original snapshot, expand, staged-file metadata). The HTTP read path still builds a `serde_json::Map` in `row_to_record` (`crates/ferrobase-api/src/records.rs:3245+`) |
+| Dynamic field access | `Record.Get` / `Record.Set` with field normalization (`core/record_model.go:895-948`) | `Record::get`/`set` with collection-field normalization plus typed accessors; HTTP handlers still use `Map` indexing with per-handler coercion |
+| Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `RecordProxy` trait and generic `ProxyRecord`; no reflection, no derive macro yet; HTTP still uses `row_to_record` |
+| Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | `ferrobase_record::{RecordProxy, ProxyRecord, TableName}` |
+| Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | public `RecordService` reuses `create_record_internal`, `update_record_with_rules` and `delete_record_with_rules`/cascade; the HTTP handlers still call those internals directly |
+| Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`); `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete` in ABI v3. They fire only through `RecordService` — the HTTP path bypasses them |
 | Realtime effects | emitted after successful persistence | `PendingRecordEvent` + `RealtimeEffectQueue` (`records.rs:4268-4368`) |
 
-The current Ferrobase implementation is correct but not reusable: the model,
-validation, rules, file handling and realtime effects only exist inside
-`ferrobase-api`, and a plugin cannot create or save a record with the same
-semantics (W22). Adding a public pipeline on top of `Map<String, Value>` would
-create a second, divergent implementation.
+The HTTP implementation is correct but was not reusable: before this work the
+model, validation, rules, file handling and realtime effects only existed inside
+`ferrobase-api`, and a plugin could not create or save a record with the same
+semantics (W22). `RecordService` is the reusable seam; the read path and the
+HTTP handler cut-over are the remaining extraction work.
 
 ## Design
 
@@ -197,40 +219,62 @@ HTTP handlers keep their binding, auth and error-envelope code; they call the
 service instead of duplicating the pipeline. `cascade::delete_record` becomes
 a service operation so truncate and collection delete share it (RFC 0004).
 
-### 5. Hooks and ABI
+### 5. Hooks and ABI (landed for `RecordService`)
 
-- **Internal first.** `ferrobase-record` defines typed Rust hooks with the
-  same event payloads (`app`, `record`, `context`, `type`) and collection tags.
-  Hook ordering follows the existing `Hook<E>` priority + registration order
-  (`crates/ferrobase-core/src/hooks.rs:95-102`).
-- **Proxy bridge.** Model events remain the persistence source; record events
-  are derived from them at the same point PocketBase does
-  (`core/record_model.go:57-230`, priority `-99`). This avoids two pipelines
-  that can disagree.
-- **After-hook timing.** When inside a transaction, after-success/after-error
-  fire on commit/rollback, never before (`core/db.go:343-363`, `:427-447`;
-  delete equivalent at `:152-168`). A rollback must emit no after-success
-  hook and no realtime event.
-- **Public ABI.** `HookKind` gains record variants only in phase 5, with
-  `ABI_VERSION` bumped to 3. The invariant from `CONTEXT.md` — never expose a
-  hook that cannot fire — applies. The existing v2 enum is `#[non_exhaustive]`
-  (`crates/ferrobase-plugin-api/src/lib.rs:30-36`), so adding variants is not
-  a source break, but the version/announcement is still required.
+- **Typed Rust hooks.** `AppHooks` exposes `on_record_create`,
+  `on_record_create_success`, `on_record_create_error` and the matching update
+  and delete slots as `AsyncHook<RecordEvent>` / `AsyncHook<RecordErrorEvent>`.
+  Ordering follows the existing priority + registration-order contract, and the
+  first error stops the chain.
+- **Trigger seam.** The before slot runs after the service's type/staged-file
+  checks but before the pipeline's rules and validation (PocketBase's
+  `OnRecordCreate`/`OnRecordUpdate` stage); the success slot runs after the row
+  and realtime broadcast exist; the error slot runs for every failure after the
+  before hook. **Only `RecordService` fires them** — the HTTP create/update/
+  delete handlers still bypass them and keep byte-identical behavior (HTTP
+  wiring is in progress separately).
+- **Public ABI.** `ferrobase-plugin-api` `ABI_VERSION` is **3** and the
+  `#[non_exhaustive]` `HookKind` now lists the record, collection, settings and
+  backup kinds. The record variants are additive; the version was bumped
+  because a plugin may want to assert the new events exist. The invariant from
+  `CONTEXT.md` still applies: no hook is exposed that cannot fire.
+- **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
+  through `ferrobase-plugin-api` (a plugin still cannot call the service
+  through the frozen ABI), and the `RecordProxy` derive macro.
 
 ### 6. Staged extraction
 
-| Stage | Change | Exit gate |
-|---|---|---|
-| 0 | This RFC | docs accepted |
-| 1 | Create `ferrobase-record`: `Record`, `RecordData`, typed accessors, `public_export`, projection traits; no call-site changes | crate unit/property tests; workspace green |
-| 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests |
-| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites |
-| 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged |
-| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged |
-| 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build |
+| Stage | Change | Exit gate | Status |
+|---|---|---|---|
+| 0 | This RFC | docs accepted | done |
+| 1 | Create `ferrobase-record`: `Record`, `RecordData`, typed accessors, `public_export`, projection traits; no call-site changes | crate unit/property tests; workspace green | done |
+| 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | **not done** — the HTTP read path still builds `Map<String, Value>` |
+| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial — `RecordService` reuses the shared internals; the HTTP handlers were not converted |
+| 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — service and hooks landed; handlers still call the internals directly |
+| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | partial — ABI v3 and the hook kinds landed; the record-type re-export and a public transaction handle did not |
+| 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | in progress (this pass) |
 
 A stage is not merged unless the full differential suite is green. The HTTP
 contract is the invariant; internal call graphs may change freely.
+
+Status caveat: the gates below are the design's acceptance list. What is
+actually pinned today:
+
+- model/proxy: get/set normalization, deterministic export, proxy table
+  mismatch and expand access in the `ferrobase-record` unit tests;
+- service: `crates/ferrobase-api/tests/record_service.rs` covers save, find,
+  delete, rules, staged-file rejection, custom data and the HTTP envelope;
+- hooks: `record_hooks_run_before_then_after_success_and_filter_by_collection`
+  and `record_create_error_path_fires_the_error_hook_not_success` (in-module in
+  `record_service.rs`);
+- truncate via cascade:
+  `truncate_pages_cascades_children_files_and_realtime` and
+  `truncate_required_reference_rolls_back_everything`
+  (`crates/ferrobase-api/tests/collection_semantics.rs`).
+
+Not pinned by a dedicated named test: `after_success_hooks_fire_only_after_commit`
+(an injected-rollback hook test) and `hook_order_matches_pb` as a full
+priority-order matrix. Do not read this RFC as evidence that they exist.
 
 ## Compatibility invariants
 

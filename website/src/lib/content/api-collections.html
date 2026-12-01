@@ -434,32 +434,41 @@ HTTP/1.1 204 No Content</code></pre>
 <p>The delete drops the records table (or the SQLite view), removes the
 <code>_collections</code> row, evicts the collection from the cache, deletes
 the collection's upload directory and detaches the realtime clients that
-authenticated against it. A system collection answers <code>400</code> with
-<code>Failed to delete collection.</code>; an unknown name answers
-<code>404</code>.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Ferrobase does not run PocketBase's pre-delete reference scan. Deleting a collection that is still the target of a <code>relation</code> field succeeds and leaves the referencing field with a dangling <code>collectionId</code>; the next save of the referencing collection then fails with <code>validation_field_relation_missing_collection</code> until the field is re-pointed or removed. Remove or re-point relation fields first. PocketBase v0.42.3 refuses the delete instead and appends <code>probably due to existing reference in &lt;names&gt;</code> to its 400 message — Ferrobase's message does not include that suffix.</p></div></div>
+authenticated against it. It pre-scans relation references <strong>before</strong>
+the write transaction; if any collection still points at the target, the delete
+is refused. A system collection answers <code>400</code> with
+<code>Failed to delete collection.</code>; a referenced collection answers
+<code>400</code> with
+<code>Failed to delete collection probably due to existing reference in &lt;names&gt;.</code>
+(names sorted by collection name); an unknown name answers <code>404</code>.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Reference pre-scan landed.</strong> The check runs outside the write transaction (SQLite's <code>SQLITE_LOCKED</code> reason), matches PocketBase's wording and ordering, and the collection cache is only reloaded after the transaction commits. Remove or re-point relation fields first; there is no force-delete.</p></div></div>
 
 <h2 id="truncate">Truncate</h2>
 <pre><code>curl -s -i -X DELETE http://127.0.0.1:8090/api/collections/posts/truncate \
   -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
 
 HTTP/1.1 204 No Content</code></pre>
-<p>Truncate issues one <code>DELETE FROM</code> against the collection's records
-table inside a write transaction. The collection, its schema, its rules and its
-indexes are untouched, and the response is <code>204</code> with an empty body.
-The table's rowid sequence restarts, so the next record gets rowid 1 again.</p>
+<p>Truncate pages records (500 at a time, matching PocketBase) and deletes each
+one through the record delete/cascade path inside a single write transaction.
+The collection, its schema, its rules and its indexes are untouched, and the
+response is <code>204</code> with an empty body. Because the deletes are real
+record deletes:</p>
 <ul>
-  <li>Because the statement is a bulk delete, no per-record hook runs and no
-      record-level cascade is performed: rows in child collections that pointed
-      at the deleted records are left in place.</li>
-  <li>Uploaded files are not removed either. The blobs stay in the collection's
-      storage directory, which is only reclaimed when the collection itself is
-      deleted. Budget for that difference if truncate is part of your data
-      retention story.</li>
+  <li>relation cascade deletes run, so child rows that only referenced the
+      truncated records are removed in PocketBase's post-order;</li>
+  <li>uploaded files for the deleted records are cleaned up;</li>
+  <li>realtime delete events are emitted for the removed records;</li>
+  <li>the record hooks are <strong>not</strong> fired here: they are wired
+      through the public <code>RecordService</code> only, and truncate uses the
+      cascade path directly;</li>
+  <li>the first failure rolls the whole truncate back — no partial truncate.</li>
+</ul>
+<ul>
   <li>A view collection answers <code>400</code> with
       <code>View collections cannot be truncated since they don't store their
       own records.</code></li>
-  <li>If SQLite rejects the delete, the response is <code>400</code> with
+  <li>If a required (non-cascading) reference blocks the deletes, the response
+      is <code>400</code> with
       <code>Failed to truncate collection (most likely due to required cascade
       delete record references).</code> — PocketBase's wording for the same
       situation.</li>
@@ -906,7 +915,7 @@ and by the Rust tests in <code>crates/ferrobase-api/src/collections.rs</code>.
 The table below compares this implementation with the pinned PocketBase v0.42.3
 source; only the rows whose columns describe different behaviour need client
 handling, while the rest record checks that match or are easy to misread.</p>
-<div class="table-wrap"><table><thead><tr><th>Area</th><th>Ferrobase</th><th>PocketBase v0.42.3</th></tr></thead><tbody><tr><td>Bad token on write methods</td><td>The route's auth middleware returns <code>The request requires valid record authorization token.</code></td><td>Same route-level <code>401</code> message.</td></tr><tr><td>Delete with live references</td><td>Delete succeeds; a referencing <code>relation</code> field keeps a dangling <code>collectionId</code></td><td>400, with <code>probably due to existing reference in &lt;names&gt;</code> appended</td></tr><tr><td><code>?fields=</code> projection</td><td>Not applied on collection list/view; the parameter is ignored</td><td>Supported, including <code>:excerpt()</code></td></tr><tr><td>List parse errors (not a difference)</td><td>Generic 400 <code>Something went wrong while processing your request.</code> with empty <code>data</code>; the parse error is raw log data</td><td>Same generic 400 and empty <code>data</code>; the parse error is not embedded</td></tr><tr><td>Token lifetimes (not a difference)</td><td>5-day auth token, 1-day verification (432000/86400 seconds)</td><td>Same defaults in the pinned v0.42.3 tree (<code>collection_model_auth_options.go</code>)</td></tr><tr><td>Scaffold index names (not a difference)</td><td>Random 10-character suffix regenerated per request</td><td>Same random suffix generation; names never match between calls</td></tr><tr><td>Collection ids (not a difference)</td><td><code>pbc_&lt;crc32(type+name)&gt;</code>; <code>base</code> + <code>posts</code> is <code>pbc_1125843985</code>, and the bootstrap <code>users</code> keeps <code>_pb_users_auth_</code></td><td>Same in v0.42.3, including the legacy <code>_pb_users_auth_</code> bootstrap id</td></tr><tr><td>Truncate cleanup</td><td><code>DELETE FROM</code> only: records go, uploaded files and child-collection references stay; no record hooks or cascades</td><td><code>TruncateCollection</code> deletes records in batches through <code>App.Delete</code>, so record hooks, cascade deletes and file cleanup run</td></tr><tr><td>Coverage</td><td colspan="2">Covered by the 537-case differential suite, including <code>103_collections_api.json</code> and <code>zz_125_collection_bind.json</code>; collections CRUD is ✅ in <code>docs/compat-matrix.md</code>.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Area</th><th>Ferrobase</th><th>PocketBase v0.42.3</th></tr></thead><tbody><tr><td>Bad token on write methods</td><td>The route's auth middleware returns <code>The request requires valid record authorization token.</code></td><td>Same route-level <code>401</code> message.</td></tr><tr><td>Delete with live references</td><td>400, with <code>probably due to existing reference in &lt;names&gt;</code> appended (the pre-scan runs before the write transaction)</td><td>Same message; relation references are pre-scanned outside the transaction</td></tr><tr><td><code>?fields=</code> projection</td><td>Not applied on collection list/view; the parameter is ignored</td><td>Supported, including <code>:excerpt()</code></td></tr><tr><td>List parse errors (not a difference)</td><td>Generic 400 <code>Something went wrong while processing your request.</code> with empty <code>data</code>; the parse error is raw log data</td><td>Same generic 400 and empty <code>data</code>; the parse error is not embedded</td></tr><tr><td>Token lifetimes (not a difference)</td><td>5-day auth token, 1-day verification (432000/86400 seconds)</td><td>Same defaults in the pinned v0.42.3 tree (<code>collection_model_auth_options.go</code>)</td></tr><tr><td>Scaffold index names (not a difference)</td><td>Random 10-character suffix regenerated per request</td><td>Same random suffix generation; names never match between calls</td></tr><tr><td>Collection ids (not a difference)</td><td><code>pbc_&lt;crc32(type+name)&gt;</code>; <code>base</code> + <code>posts</code> is <code>pbc_1125843985</code>, and the bootstrap <code>users</code> keeps <code>_pb_users_auth_</code></td><td>Same in v0.42.3, including the legacy <code>_pb_users_auth_</code> bootstrap id</td></tr><tr><td>Truncate cleanup</td><td>Pages records (500) and deletes each through the record delete/cascade path in one transaction, so cascade deletes, file cleanup and realtime delete events run; the first failure rolls the whole truncate back</td><td><code>TruncateCollection</code> deletes records in batches through <code>App.Delete</code>, so record hooks, cascade deletes and file cleanup run</td></tr><tr><td>Coverage</td><td colspan="2">Covered by the 537-case differential suite, including <code>103_collections_api.json</code> and <code>zz_125_collection_bind.json</code>; collections CRUD is ✅ in <code>docs/compat-matrix.md</code>.</td></tr></tbody></table></div>
 <p>Two behaviours that look like differences but are not: the collection list
 returns rowid order when no <code>sort</code> is given (so bootstrap order, not
 alphabetical), and a base collection created with only user fields carries no

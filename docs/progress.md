@@ -2,7 +2,61 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — status refresh for the landed core-alignment work
+
+- **Landed on `integration/pb-core-alignment` and now reflected in the RFCs and
+  status docs.** `feat/core-serve`: `ServerBuilder` owns
+  bind → `OnServe` → freeze → accept → terminate, with `ServeEvent`,
+  `ServeTls`, `ServeError`, `on_serve`, a listener factory and `bind_addr`; the
+  plain HTTP CLI path uses `ServerBuilder::serve()`, while the HTTPS path keeps
+  its own TLS listener and **does not run `OnServe`** (`serve_lifecycle.rs`).
+  `feat/router-api`: `RouteContext` json/form/query/multipart/path/auth helpers,
+  `Response` json/text/bytes/redirect/sse/no_content, `RouteTable`
+  any/method-set/`body_limit`/`layer` (tests in `server_router_api.rs`).
+- `feat/core-hooks`: `AsyncHook`, settings/backup/collection/record event slots
+  and `HookKind` for all of them; `ABI_VERSION = 3`. Record hooks fire **only
+  through `RecordService`**; the HTTP handlers still bypass them (separate
+  wiring in progress). The auto-backup cron does not fire `on_backup_create`.
+- `feat/mail-template`: the fixed mail layout renders through
+  `ferrobase-template` with byte-identical golden fixtures; per-collection
+  bodies remain literal placeholder substitution. `feat/core-migrate` + CLI:
+  `serve` applies compiled Rust migrations after bootstrap and before listen
+  (one `transaction_immediate` transaction per migration); JS migrations stay
+  rejected. `feat/record-service`: public find/save/delete, W23 `ProxyRecord`,
+  staged uploads rejected `400`, custom data not persisted, `find_by_id`
+  bypasses `viewRule`.
+- **Still not complete:** HTTP record hooks, mailer/file/realtime hooks,
+  auto-backup hook, CLI command registry, plugin `RouteSpec`/`on_serve` ABI, TLS
+  `OnServe`, Go `html/template` autoescaping and the W23 derive macro. Product
+  boundaries (JS runtime, Go plugin ABI, self-update, Windows, hosted demo) are
+  unchanged and are not work items.
+- **Suite evidence:** the integration branch reported **1,977 workspace tests
+  passed** and the curated oracle **537/537 exact** after the hooks landing.
+  Those are reported results, not re-run for this docs-only pass; the historical
+  merged-tree gates remain **1,790** and **537/537**. No release certification
+  is claimed.
+- **Site verification:** `npm run site:build` passes on the final content —
+  40 HTML pages checked for links, anchors and required files, and
+  `website/static/assets/search-index.js` regenerated (37 indexed pages,
+  including the new `rust-routing` lifecycle/route-api sections and the
+  `rust-event-hooks` record-hooks section).
+- Files touched: `docs/rfc/0002`, `0003`, `0004`,
+  [`REMAINING_ALIGNMENT.md`](REMAINING_ALIGNMENT.md),
+  [`PARITY_STATUS.md`](PARITY_STATUS.md), [`DOCS_PARITY.md`](DOCS_PARITY.md),
+  [`todo.md`](todo.md), [`release-readiness.md`](release-readiness.md),
+  [`architecture.md`](architecture.md),
+  [`audit/low-level-alignment.md`](audit/low-level-alignment.md) and the
+  website extension pages (`rust-routing`, `rust-event-hooks`,
+  `rust-templates`, `rust-console`, `rust-record-proxy`,
+  `rust-record-operations`, `rust-overview`, `use-as-framework`,
+  `rust-sending-emails`, `rust-migrations`) plus the collection pages
+  (`api-collections`, `collections`, `rust-collections`).
+
 ## 2026-12-02 — core-alignment foundations landed; W22/W23 in progress
+
+> Superseded in part by the status-refresh entry above: the hook ABI is now v3
+> with record/collection/settings/backup kinds, and the host `OnServe`
+> lifecycle has landed. The "still in progress" list below is updated there.
 
 - Implementation landed on `integration/pb-core-alignment`:
   `ferrobase-record` with the authoritative `Record`, `RecordProxy` and

@@ -11,8 +11,8 @@
 |---|---|
 | Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
-| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no Go plugin ABI; Rust compile-time `Plugin` is the extension model. The public record pipeline/proxy foundation is implemented as a Rust API (W22/W23) but is not yet re-exported through the frozen plugin ABI (ABI v3). |
-| Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v2), see T07. |
+| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no Go plugin ABI; Rust compile-time `Plugin` is the extension model. The record model/proxy/service (W22/W23) and record hooks are implemented as a Rust API and the hook kinds are in ABI v3, but the record types/service are not re-exported through the frozen plugin ABI. |
+| Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v3), see T07. |
 | Is performance identical? | **Measured, not assumed.** See [`bench/`](bench/) and the summary below; results are machine- and workload-specific. |
 | Are all internal Go implementation details identical? | **No.** The contract is replicated; internal library choices differ where they are not observable. |
 | Is it ready for GA? | **Release candidate only.** Real vendor certification (P0.3) and the 72-hour soak (P0.4) are still open; see [`release-readiness.md`](release-readiness.md). |
@@ -32,7 +32,7 @@
 | Migrations (`_migrations`, Go history) | ✅ | ✅ Go baseline accepted, Rust migrations compile-time | compat go-boot + CLI tests |
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ replaced by Rust `Plugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 foundation implemented / in progress (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord` and public `RecordService` find/save/delete exist in `ferrobase-api`; plugin-ABI re-export, record hooks and staged uploads pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete and ABI-v3 record hooks exist; HTTP hook wiring, the plugin-ABI re-export, staged uploads and the derive macro are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
@@ -41,34 +41,54 @@ itemized backlog with acceptance criteria is
 
 ### Core-alignment design records
 
-Foundations have landed; the remaining staged work is in progress:
+Landed pieces and remaining work per RFC:
 
-- [RFC 0002](rfc/0002-core-server-lifecycle.md) — the
-  `ServerBuilder`/`RouteTable` custom-route foundation is implemented; the
-  plugin `RouteSpec`, `ServeEvent`/`OnServe` lifecycle and CLI adoption remain.
+- [RFC 0002](rfc/0002-core-server-lifecycle.md) — the host `ServerBuilder`
+  lifecycle (bind → `OnServe` → freeze → accept → terminate), `ServeEvent`/
+  `ServeTls`/`ServeError`, `bind_addr`/listener factory and the expanded
+  `RouteContext`/`Response`/`RouteTable` API are implemented, and the plain HTTP
+  CLI path uses `ServerBuilder::serve()`. The plugin `RouteSpec`/`on_serve` ABI,
+  hook priority ordering and TLS `OnServe` (the HTTPS path does not run it)
+  remain.
 - [RFC 0003](rfc/0003-record-service-and-proxy.md) — the authoritative
-  `ferrobase-record` model and Rust-native proxy (no Go reflection) plus the
-  public `RecordService` find/save/delete facade are implemented; record hooks,
-  staged uploads and the ABI-v3 re-export remain.
-- [RFC 0004](rfc/0004-extension-surfaces.md) — the Rust `text/template` subset,
-  collection-delete reference pre-scan and truncate-via-cascade are implemented;
-  mail integration and the two-phase CLI registry remain.
+  `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
+  `RecordService` find/save/delete facade and the record hooks (ABI v3) are
+  implemented. HTTP hook wiring, the ABI re-export, staged uploads, a
+  transaction handle and the derive macro remain.
+- [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
+  through `ferrobase-template`, startup-applied Rust migrations, the
+  collection-delete reference pre-scan and truncate-via-cascade are
+  implemented. The two-phase CLI registry and `html/template` autoescaping
+  remain (the latter is a deliberate limit, not planned parity).
+
+Product boundaries (JS runtime/migrations, Go plugin ABI, self-update, Windows,
+hosted demo) and accepted non-byte-alignable residuals are listed in
+[REMAINING_ALIGNMENT.md](REMAINING_ALIGNMENT.md) and are not counted as
+remaining work.
 
 ## Verification gates
 
-Final gates on the merged tree (`2e9519e`):
+Historical gates on the earlier merged tree (`2e9519e`), kept as the baseline of
+record. The later `integration/pb-core-alignment` branch reported **1,977
+workspace tests passed** and the curated oracle still **537/537 exact** after
+the hooks landing; neither was re-run for the docs-only change that updated this
+page.
 
-| Gate | Command | Current result |
+| Gate | Command | Recorded result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | **1,790 passed / 0 failed** (3 `#[ignore]` slow runs: two zip64 archives + a store microbenchmark) |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) |
+| Workspace tests (historical) | `cargo test --workspace` | **1,790 passed / 0 failed** (3 `#[ignore]` slow runs: two zip64 archives + a store microbenchmark) |
+| Workspace tests (integration report) | `cargo test --workspace` on `integration/pb-core-alignment` | **1,977 passed** — reported by the integration run, not re-run for these docs |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail); reported green after the hooks landing |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
 | Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | 4/4 targets PASS (checksum, members, payload, `--version`, health/dashboard smoke) — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local PASS; clean CI unverified** (P0.1) |
-| Site/link check | `npm run site:build` | 40 HTML pages OK |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| Format | `cargo fmt --all -- --check` | clean |
+| Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean on the last recorded tree; not re-run here |
+| Format | `cargo fmt --all -- --check` | clean on the last recorded tree; not re-run here |
+
+These are compatibility and content gates, not a release certification. GA is
+still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
 
 ## Performance
 
@@ -111,10 +131,11 @@ For normal PocketBase use — existing clients, REST/SSE, `pb_data`, dashboard,
 files, auth, logs, backups — Ferrobase has the same tested capabilities, with
 documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
-the supported equivalent. The public record model, Rust-native proxy and
-find/save/delete service are implemented in `ferrobase-api` (W22/W23,
-[RFC 0003](rfc/0003-record-service-and-proxy.md)), but they are not yet
-re-exported through the frozen plugin ABI; plugin-ABI record hooks, staged
-uploads and lifecycle plumbing are still in progress. Release-readiness is a
+the supported equivalent. The public record model, Rust-native proxy,
+find/save/delete service and record hooks are implemented in `ferrobase-api`
+(demonstrated through `RecordService`) and the hook kinds are in ABI v3
+([RFC 0003](rfc/0003-record-service-and-proxy.md)), but the record types/service
+are not yet re-exported through the frozen plugin ABI; HTTP record-hook wiring,
+staged uploads and the derive macro are still open. Release-readiness is a
 separate question: the RC is buildable and smoke-tested, but GA still requires
 P0.3/P0.4 — see [`release-readiness.md`](release-readiness.md).

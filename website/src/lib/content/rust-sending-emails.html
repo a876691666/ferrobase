@@ -111,7 +111,10 @@ sending. Substituted placeholders are <code>{APP_NAME}</code>,
 <code>{APP_URL}</code>, <code>{RECORD:&lt;field&gt;}</code> for each visible
 field, and one flow-specific value: <code>{TOKEN}</code> for verification, reset
 and email change, <code>{OTP}</code>/<code>{OTP_ID}</code> for OTP, and
-<code>{ALERT_INFO}</code> for the login alert. The sender comes from
+<code>{ALERT_INFO}</code> for the login alert. The fixed HTML layout is rendered
+through the Rust <code>ferrobase-template</code> subset with byte-identical
+output, and the substituted collection body is inserted into it as raw HTML
+(never parsed). The sender comes from
 <code>settings.meta.senderName</code> and <code>senderAddress</code>. Auth mail
 is sent inline before the request answers, so a transport failure is visible to
 the caller. The superuser test endpoint previews a template and returns
@@ -129,7 +132,7 @@ the template, then sends through the currently configured transport.</p>
 <h2 id="limits">Unsupported PocketBase mail surface</h2>
 <ul>
   <li><strong>Mailer hooks:</strong> no <code>OnMailerRecordPasswordResetSend</code> or any other mailer hook, so a subject or body cannot be rewritten at send time; install a <code>Mailer</code> override instead.</li>
-  <li><strong>Template engine:</strong> no Go <code>text/template</code>/<code>html/template</code> execution and no arbitrary template files; only the fixed placeholders above.</li>
+  <li><strong>Template engine:</strong> no arbitrary Go templates and no <code>html/template</code> contextual autoescaping. The fixed mail layout is rendered by the Rust <code>ferrobase-template</code> subset with byte-identical fixtures, but per-collection subjects/bodies are still literal <code>{PLACEHOLDER}</code> substitution — Go template actions inside them are not executed. See <a href="/ferrobase/docs/rust-templates/">Rendering templates</a>.</li>
   <li><strong>Queueing:</strong> <code>send</code> is one awaited call — no retry, backoff, spool, rate limit or delivery log; a failure is returned to the caller.</li>
   <li><strong>Per-message transport settings:</strong> no per-message TLS, credentials or sender; those live in <code>settings.smtp</code> or a <code>SmtpConfig</code>.</li>
   <li><strong>Message extras:</strong> attachments are in-memory byte buffers only (no paths or streams), and there is no DKIM signing or bounce handling.</li>

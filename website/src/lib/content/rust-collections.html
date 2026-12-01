@@ -102,8 +102,8 @@ verbatim, so a round-trip through Ferrobase does not drop future PocketBase
 settings.</p>
 <h2 id="operations">Delete, truncate and views</h2>
 <ul>
-  <li><code>delete_collection</code> refuses system collections and drops the table or view with the <code>_collections</code> row.</li>
-  <li><code>truncate_collection</code> refuses views and returns the number of removed rows.</li>
+  <li><code>delete_collection</code> refuses system collections, pre-scans relation references (returning <code>Error::CollectionReferences</code> with the sorted names before the write transaction) and drops the table or view with the <code>_collections</code> row.</li>
+  <li><code>truncate_collection</code> refuses views and pages records (500) through the record delete/cascade path in one transaction, returning the number of removed rows; the first error rolls it back.</li>
   <li><code>save_collection_without_cache</code> and <code>delete_collection_without_cache</code> are the transactional variants: call <code>reload_collections()</code> yourself after commit or rollback.</li>
   <li><code>save_collection_with_schema</code> saves against an explicit schema snapshot, which is how the import resolves a view whose source collection is created in the same transaction.</li>
   <li><code>resync_view_fields(exclude_ids)</code> re-derives view fields and returns how many views changed.</li>

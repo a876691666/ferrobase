@@ -1,26 +1,64 @@
 # RFC 0002 — Core server lifecycle, route table and plugin route bridge
 
-- **Status:** Accepted design (2026-12-02); route-table foundation implemented,
-  lifecycle/plugin bridge in progress (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
+- **Status:** Accepted design (2026-12-02); host lifecycle, route table and
+  request/response API implemented, plugin route bridge in progress (updated
+  2026-12-02).
+- **Baseline:** Ferrobase `feat/docs2` (from `integration/pb-core-alignment`,
+  `4474902`); PocketBase v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
   [`../PARITY_STATUS.md`](../PARITY_STATUS.md).
-- **Scope:** design record plus an implementation status note. This RFC is not a
+- **Scope:** design record plus an implementation status note. The design text
+  is annotated where the landed implementation deviates. This RFC is not a
   completion claim; the gates below still apply.
 
 ## Implementation status (2026-12-02)
 
-- **Landed:** `ferrobase-api::server` exposes `ServerBuilder`, `RouteTable`,
-  `RouteGroup`, `MethodSet`, `RouteAuth`, `RouteContext`, `RouteManifest` and
-  typed `BuildError`; custom routes merge before the global layers and the
-  legacy `router()` shims are unchanged. Coverage is in
-  `crates/ferrobase-api/tests/server_builder.rs`.
-- **Not landed:** the axum-free plugin `RouteSpec`, `ServeEvent` and the
-  `OnServe` trigger, the bind → OnServe → freeze lifecycle, listener/TLS
-  adoption and the CLI wiring. A compiled `Plugin` still cannot register a
-  route.
+- **Landed — host lifecycle:** `ServerBuilder` owns
+  **bind → `OnServe` → freeze → accept → graceful shutdown → terminate** via
+  `serve()` / `serve_with_shutdown()`. `ServeEvent` exposes the already-bound
+  listener, the mutable `RouteTable`, `ServeTls`, installer state and the
+  banner; `ServeTls` has `Local` and `Acme` variants. `on_serve` hooks are
+  synchronous, run in registration order after bind and before freeze, and an
+  error aborts startup. `listener(factory)` and `bind_addr(...)` let embedders
+  supply a pre-bound socket or an explicit address. `ServeError` distinguishes
+  `Build`, `Bind`, `ListenerFactory`, `Listener`, `OnServe` and `Server`
+  failures. Coverage is
+  `crates/ferrobase-api/tests/serve_lifecycle.rs` (six tests:
+  `on_serve_runs_after_bind_and_before_accept`,
+  `on_serve_routes_inherit_global_layers`,
+  `on_serve_error_prevents_accept_releases_port_and_terminates`,
+  `graceful_shutdown_drains_in_flight_and_terminates_once`,
+  `bind_failure_returns_typed_error_and_does_not_leak_port`,
+  `listener_factory_error_is_typed_and_terminates`).
+- **Landed — CLI wiring:** the plain HTTP `serve` path uses
+  `ServerBuilder::serve()`. The HTTPS path deliberately keeps its own TLS
+  listener/redirect/ACME plumbing and only reuses the router composition via
+  `build_with_request_log()`, so **`OnServe` does not run on the HTTPS path**.
+  That asymmetry is a known gap, not a design goal.
+- **Landed — route/request API:** `ferrobase-api::server` exposes
+  `ServerBuilder`, `RouteTable`, `RouteGroup`, `MethodSet`, `RouteAuth`,
+  `RouteContext`, `Response`, `ServeEvent`, `ServeTls`, `RouteManifest` and
+  typed `BuildError`; custom routes merge before the global layers. `RouteTable`
+  has `any` + method sets, per-route `body_limit` and `layer`, groups, `mount`,
+  reserved built-in paths and fallbacks. `RouteContext` provides
+  `json`/`form`/`query`/`multipart` binding, path and wildcard params, headers,
+  cookies and auth helpers (`auth`, `is_superuser`, `require_auth`,
+  `require_superuser`). `Response` has `json`/`text`/`bytes`/`redirect`/`sse`/
+  `no_content`/`header` helpers. Coverage:
+  `crates/ferrobase-api/tests/server_router_api.rs`,
+  `server_builder.rs`. The legacy `router()` shims are unchanged.
+- **Not landed:** the axum-free plugin `RouteSpec` and its `OnServe`/plugin ABI
+  (a compiled `Plugin` still cannot register a route), hook priority ordering
+  on `OnServe` (hooks run in registration order; PocketBase priorities
+  `0/999/9999` are not reproduced), adopting a caller-supplied TLS listener on
+  the HTTPS path (the CLI keeps its own), and an explicit frozen-table marker
+  (the table is consumed at build time, so post-build mutation is impossible by
+  ownership rather than by a `freeze()` flag). The implemented `RouteAuth` also
+  has three variants — `None`, `Record`, `Superuser` — rather than the design's
+  four-way `Public`/`Optional`/`Auth`/`Superuser` split; there is no
+  `Optional`-token route policy yet.
 
 PocketBase file references are `path:line` in the v0.42.3 tree used for the
 audit (`CHANGELOG.md` starts at `## v0.42.3`). Ferrobase references are the
@@ -44,9 +82,13 @@ current worktree.
    ones.
 6. Ownership is explicit: the builder owns one strong `Arc<App>`;
    `RouteContext` holds a `Weak<App>` and upgrades per request. Shutdown calls
-   `App::shutdown()` directly instead of `Arc::try_unwrap`.
-7. The server accepts a pre-bound listener and a TLS configuration from
-   OnServe, covering custom hosts, mTLS terminators and tests that bind `:0`.
+   `App::shutdown()` directly instead of `Arc::try_unwrap`. (Implemented
+   deviation: `RouteContext` keeps a strong app handle for the request;
+   shutdown no longer depends on uniqueness, and teardown takes `&App`.)
+7. The server accepts a pre-bound listener (via `ServerBuilder::listener`) and
+   reports a `ServeTls` description to OnServe, covering custom hosts, mTLS
+   terminators (metadata) and tests that bind `:0`. Adopting a caller-supplied
+   TLS configuration is not landed.
 
 ## Context and current state
 
@@ -54,24 +96,26 @@ PocketBase's lifecycle is split across three places:
 
 | Concern | PocketBase v0.42.3 | Ferrobase today |
 |---|---|---|
-| Event definition | `core/events.go:106-147` (`ServeEvent` with `Router`, `Server`, `CertManager`, `Listener`, `InstallerFunc`) | `ferrobase-core::AppHooks` has only `on_bootstrap` / `on_terminate` (`crates/ferrobase-core/src/app.rs:62-67`); no `on_serve` |
-| Hook accessor | `core/base.go:884-886` | none |
-| Route building | `apis/base.go:19-57` builds the router, binds global middleware at `:29-37`, then registers API groups at `:40-52` | one large builder in `crates/ferrobase-api/src/router.rs` with axum `State<Arc<App>>` handlers |
-| Migration + serve order | `apis/serve.go:61-75` runs all migrations, builds the router, binds CORS at `:77-80`; `OnServe` triggers at `:220-272`; `BuildMux` at `:224`; listener at `:252-259` | `crates/ferrobase-cli/src/main.rs:505-535`: bootstrap, cron, installer, `Arc::new`, build router, bind, serve |
-| Plugin integration | JSVM binds an OnServe middleware at `plugins/jsvm/jsvm.go:299-303`; Go plugins mutate `Router`/`ServeEvent` directly | no plugin route registry; `Plugin` only has `register(&mut App)` (`crates/ferrobase-core/src/app.rs:75-84`) |
-| Default cron start | OnServe handler with priority `999` (`core/base.go:1433-1440`) | `app.start_cron()` called directly in `serve` (`main.rs:509`) |
+| Event definition | `core/events.go:106-147` (`ServeEvent` with `Router`, `Server`, `CertManager`, `Listener`, `InstallerFunc`) | `ferrobase-api::server::ServeEvent` (`routes`, `listener`, `tls`, `installer`, `banner`); `ferrobase-core::AppHooks` still has no `on_serve` (`crates/ferrobase-core/src/app.rs:82-171`) — the host hook lives on `ServerBuilder` |
+| Hook accessor | `core/base.go:884-886` | `ServerBuilder::on_serve` |
+| Route building | `apis/base.go:19-57` builds the router, binds global middleware at `:29-37`, then registers API groups at `:40-52` | built-in routes stay in `crates/ferrobase-api/src/router.rs`; `ServerBuilder` merges a custom `RouteTable` before the global layers (`freeze_router`) |
+| Migration + serve order | `apis/serve.go:61-75` runs all migrations, builds the router, binds CORS at `:77-80`; `OnServe` triggers at `:220-272`; `BuildMux` at `:224`; listener at `:252-259` | `crates/ferrobase-cli/src/main.rs:485-560`: bootstrap, compiled migrations, installer, `Arc::new`, `ServerBuilder::serve()` (bind → OnServe → freeze → accept → terminate) |
+| Plugin integration | JSVM binds an OnServe middleware at `plugins/jsvm/jsvm.go:299-303`; Go plugins mutate `Router`/`ServeEvent` directly | embedders can add routes through `ServerBuilder`; a compiled `Plugin` still has only `register(&mut App)` (`crates/ferrobase-core/src/app.rs:178-189`) — plugin `RouteSpec` not landed |
+| Default cron start | OnServe handler with priority `999` (`core/base.go:1433-1440`) | `app.start_cron()` is still called directly in `serve` before bind; no priority-ordered OnServe hook |
 | UI extension routes | OnServe handler priority `9999` (`apis/extensions.go:22-30`) | compiled into the axum router |
 
-The current Ferrobase order has three consequences:
+The pre-lifecycle implementation had three consequences. Two are addressed and
+one is still open for the plugin ABI:
 
-1. A plugin cannot add a route, so the public extension contract stops at
-   bootstrap/terminate hooks.
-2. The router is built before the listener exists, so a handler cannot learn
-   the bound address (`:0` in tests) and a custom listener/TLS terminator cannot
-   be injected.
-3. `serve` ends with `Arc::try_unwrap(app)` (`main.rs:551-558`). Any route
-   handler, watcher or request task holding an `Arc<App>` clone makes that fail
-   silently, skipping `App::shutdown()` and therefore the terminate hook.
+1. A compiled `Plugin` still cannot add a route, so the public extension
+   contract stops at bootstrap/terminate hooks; embedders that own the binary
+   can use `ServerBuilder`.
+2. Fixed: the listener is bound before `OnServe`, so a handler can read the
+   actual address (`:0` in tests), and a bind failure never runs user hooks.
+3. Fixed: shutdown no longer ends with `Arc::try_unwrap(app)`. Teardown takes
+   `&App` (`teardown` flushes request logs → `App::terminate` →
+   `App::clear_bootstrap`), so a live `Arc<App>` holder can no longer skip
+   `App::shutdown()` and the terminate hook.
 
 ## Design
 
@@ -97,19 +141,28 @@ pub struct RouteContext { app: Weak<App>, request: Request, params: Params, auth
 pub enum RouteAuth { Public, Optional, Auth, Superuser }
 ```
 
-- `RouteTable::add(RouteSpec)` validates method, path, duplicate
-  `(method, path)` and conflicting wildcard shapes. It returns
-  `Result<&mut Self>`; adding after `freeze()` is an error, not a no-op.
-- `freeze()` consumes the table, sorts routes deterministically for logs, and
-  builds the axum `Router`. No code path may retain `&mut RouteTable` after
-  this point.
-- `RouteContext` is **internal** to `ferrobase-api`. It exposes the app, the
-  parsed path params, the authenticated principal and the request. It is not
-  re-exported from `ferrobase-plugin-api`.
-- `ServeEvent` (Ferrobase) mirrors the useful parts of PB's event:
-  `app: Arc<App>`, `routes: &mut RouteTable`, `local_addr: SocketAddr`,
-  `listener: Option<BoundListener>`, `tls: Option<TlsConfig>`,
-  `shutdown: CancellationToken`.
+The implemented types (2026-12-02) keep the same shape except for the event:
+`ServeEvent<'a>` is `{ routes: &mut RouteTable, listener: Option<&TcpListener>,
+tls: Option<&ServeTls>, installer: bool, banner: &mut String }` with
+`local_addr()` / `route_table()` / `tls()` accessors. It deliberately does not
+expose `Arc<App>` or a `CancellationToken`; shutdown is driven by the builder's
+signal future. `RouteContext` is public in `ferrobase-api::server` for host
+routes and remains outside `ferrobase-plugin-api`.
+
+- `RouteTable` validates method/path syntax, duplicate `(method, path)`,
+  conflicting wildcard shapes, reserved built-in paths and duplicate fallbacks
+  in `validate()`, returning `BuildError`; a malformed table never panics the
+  router. There is no `add(RouteSpec)` yet (that belongs to the plugin
+  `RouteSpec` work).
+- The table is consumed at build/serve time and merged into the axum `Router`
+  before the global layers are applied. Post-build mutation is impossible by
+  ownership; the design's explicit `freeze()` marker is not implemented, and
+  the table is not retained after build.
+- `RouteContext` is **public in `ferrobase-api`** for host routes. It exposes
+  the app, the parsed path params, the authenticated principal and the request.
+  It is not re-exported from `ferrobase-plugin-api`.
+- The implemented `ServeEvent` is described in the status note above; it does
+  not carry `Arc<App>` or a shutdown token.
 
 ### 2. Plugin `RouteSpec` (axum-free)
 
@@ -157,6 +210,11 @@ register a protected operation as public: the field is mandatory and
 global `loadAuthToken`/`rejectUnknownToken` pair; the W15 priority ordering
 remains the source of truth for invalid-token envelopes.
 
+Implemented deviation: the enum has three variants, `None`, `Record` and
+`Superuser` (`RouteAuth::default()` is `None`). There is no separate
+`Optional`-token route policy, so the `Public`/`Optional`/`Auth`/`Superuser`
+split above remains the design target for the plugin `RouteSpec`.
+
 ### 4. Frozen lifecycle and ordering
 
 Ferrobase order (new):
@@ -166,9 +224,9 @@ Ferrobase order (new):
 | 1 | Resolve config, reject JS migrations | exit 1 before any bind |
 | 2 | `App::bootstrap()` (schema, settings, plugins) | exit 1 |
 | 3 | Apply compiled Rust migrations | exit 1 before listen |
-| 4 | Bind HTTP/HTTPS listener (or adopt `ServeEvent.listener`) | exit 1 |
-| 5 | Trigger `OnServe` (priority ascending, stable registration order) | abort, close listener |
-| 6 | `RouteTable::freeze()` + apply layers | abort, close listener |
+| 4 | Bind the listener (or use the `listener(factory)` result) | exit 1 |
+| 5 | Trigger `OnServe` (registration order; priority ordering is design-only) | abort, close listener |
+| 6 | Validate/merge the route table and apply layers | abort, close listener |
 | 7 | Log banner using the **actual** bound address, serve | graceful shutdown |
 | 8 | Trigger `OnTerminate`, stop watcher/cron, `App::shutdown()` | best effort |
 
@@ -214,9 +272,9 @@ Per-route layers are applied after the route is matched and after the global
 auth loaders; they may narrow but not remove a global layer. There is no
 `Unbind` equivalent in the first increment.
 
-### 6. The Arc fix
+### 6. The Arc fix (landed)
 
-The current shutdown path:
+The old shutdown path:
 
 ```text
 Arc::new(app) → router handlers clone Arc<App> → serve
@@ -225,36 +283,46 @@ Arc::new(app) → router handlers clone Arc<App> → serve
 → app.shutdown()                  // skipped when try_unwrap fails
 ```
 
-The new rules:
+The implemented rules:
 
-1. `ServerBuilder` is the only long-lived owner of `Arc<App>`.
-2. `RouteContext` stores `Weak<App>`; each request upgrades, and a request
-   that races shutdown returns a `503`/closed connection instead of keeping
-   the app alive. Long-lived handlers (realtime/SSE) may upgrade once for the
-   connection but must observe the shutdown `CancellationToken` and exit.
-3. On shutdown the builder cancels the token, stops accepting, joins the
-   connection tasks, drops the frozen router and all route handlers, then
-   restores uniqueness (`Arc::get_mut` succeeds) and calls
-   `App::shutdown()`. The app is then dropped normally.
-4. `Arc::try_unwrap` is removed from the lifecycle. Tests assert
-   `Arc::strong_count(&app) == 1` once the server future has joined and that
-   the terminate hook ran exactly once.
+1. `ServerBuilder` is the only long-lived owner of `Arc<App>` on the host
+   lifecycle; `serve()` performs bind → OnServe → freeze → accept → teardown.
+2. The CLI teardown takes `&App` and calls `App::terminate()` /
+   `App::clear_bootstrap()` directly; `Arc::try_unwrap` is gone from the
+   lifecycle, so a live router or request-log handle cannot suppress the
+   terminate hook. `graceful_shutdown_drains_in_flight_and_terminates_once`
+   asserts the hook runs exactly once with in-flight requests.
+3. `RouteContext` still holds the app for the request, but shutdown does not
+   depend on uniqueness.
+4. `serve_lifecycle.rs` asserts the terminate handler runs exactly once on a
+   graceful stop, on an `OnServe` error and on a listener-factory error.
 
 This also avoids a reference cycle if a future plugin facade stores the app:
 the facade must hold `Weak<App>` too.
 
-### 7. Host listener and TLS
+### 7. Host listener and TLS (partially landed)
 
-`ServerConfig` carries the default addresses. `ServeEvent` may replace the
-listener/TLS before freeze:
+`ServerConfig` carries the default addresses. The plain-HTTP builder now
+supports:
 
-- adopt a pre-bound `std::net::TcpListener` (tests, systemd socket activation,
-  a privileged parent process);
-- provide a `rustls` `ServerConfig` (custom certificate source, mTLS);
-- the HTTPS path still spawns PocketBase's plain-HTTP redirect listener and
-  www redirects exactly as today (`crates/ferrobase-cli/src/main.rs:562-655`).
+- `bind_addr(addr)` for the listen address (defaults to `App::config`'s
+  `http_addr`);
+- `listener(factory)` to adopt a pre-bound `std::net::TcpListener` (tests,
+  systemd socket activation, a privileged parent process); the factory runs
+  after route validation and before `OnServe`, so hooks see the real port;
+- `tls(ServeTls)` metadata (`Local { cert_path, key_path }` or
+  `Acme { domains }`) reported to `OnServe`; the plain-HTTP path does not
+  terminate TLS.
 
-Custom listeners are owned by the builder and closed on shutdown. A listener
+Still separate/not landed:
+
+- the HTTPS CLI path (`serve_tls`) keeps its own `rustls`/ACME listener,
+  PocketBase's plain-HTTP redirect listener and www redirects
+  (`crates/ferrobase-cli/src/main.rs:627+`), and does **not** fire `OnServe`;
+- adopting a caller-supplied TLS configuration through the host lifecycle
+  (mTLS terminators, custom certificate sources) is not implemented.
+
+Custom listeners are owned by the builder and closed on shutdown; a listener
 provided by a plugin is not closed by the plugin.
 
 ## Compatibility invariants
@@ -271,42 +339,60 @@ provided by a plugin is not closed by the plugin.
 
 ## Implementation phases
 
-| Phase | Work | Gate |
-|---|---|---|
-| P0 | This RFC; no code | docs review |
-| P1 | `RouteTable` + `RouteSpec` + freeze; move existing routes into it without behavior change | 537/537, 1,790 tests |
-| P2 | `ServerBuilder` lifecycle (bind → OnServe → freeze) and `ServeEvent` | new lifecycle tests; differential unchanged |
-| P3 | Plugin route adapter + `RouteAuth` guards | plugin route integration tests |
-| P4 | Custom listener/TLS adoption, Arc/shutdown fix | leak/shutdown tests |
-| P5 | Docs: `rust-routing`, `DOCS_PARITY`, migration note for plugins | site build |
+| Phase | Work | Gate | Status |
+|---|---|---|---|
+| P0 | This RFC; no code | docs review | done |
+| P1 | `RouteTable` + freeze/merge; custom routes without behavior change | 537/537, 1,790 tests | done (built-ins stay in the axum router; custom routes merge before the layers) |
+| P2 | `ServerBuilder` lifecycle (bind → OnServe → freeze) and `ServeEvent` | new lifecycle tests; differential unchanged | done (`serve_lifecycle.rs`) |
+| P3 | Plugin route adapter + `RouteAuth` guards | plugin route integration tests | in progress: route-level `RouteAuth` and auth envelopes exist for host routes; the plugin `RouteSpec` adapter is not landed |
+| P4 | Custom listener/TLS adoption, Arc/shutdown fix | leak/shutdown tests | partial: listener factory and the Arc/shutdown fix are done; caller-supplied TLS adoption and HTTPS `OnServe` are not |
+| P5 | Docs: `rust-routing`, `DOCS_PARITY`, migration note for plugins | site build | in progress (this pass) |
 
 ## Acceptance gates
 
-Lifecycle and ordering:
+Landed and locked by `crates/ferrobase-api/tests/serve_lifecycle.rs`:
 
-- `server_binds_before_on_serve_and_reports_actual_addr` — `:0` bind, OnServe
-  observes the real port.
-- `on_serve_order_is_priority_then_registration` — default 0, cron 999, UI
-  9999, stable within a priority.
-- `bind_failure_skips_on_serve_and_freeze`.
-- `route_added_after_freeze_is_rejected` — no mutation, explicit error.
-- `shutdown_runs_terminate_once_and_leaves_one_strong_ref`.
+- `on_serve_runs_after_bind_and_before_accept` — `:0` bind, `OnServe`
+  observes the real port and the accept loop is still blocked inside the hook.
+- `on_serve_routes_inherit_global_layers` — routes added from a hook receive
+  the same global layers (including the 32 MiB body limit).
+- `on_serve_error_prevents_accept_releases_port_and_terminates` — typed
+  `ServeError::OnServe`, port released, terminate ran.
+- `graceful_shutdown_drains_in_flight_and_terminates_once`.
+- `bind_failure_returns_typed_error_and_does_not_leak_port`.
+- `listener_factory_error_is_typed_and_terminates`.
 
-Routing and auth:
+Landed and locked by `crates/ferrobase-api/tests/server_router_api.rs` /
+`server_builder.rs`:
 
-- `plugin_route_is_reachable_and_gets_global_layers` — security headers,
-  body limit, CORS and panic recovery apply.
-- `plugin_route_auth_envelopes_match_pb` for `Public` / `Optional` / `Auth` /
-  `Superuser`, including the W15 invalid-token order.
-- `layer_execution_order_matches_pocketbase` — preflight, 401, 413 and
-  security-header cases.
-- Path patterns: `{id}`, `{*path}`, `ANY`, `HEAD`, `OPTIONS`, trailing slash,
-  405-vs-404 precedence.
-- `cargo tree -p ferrobase-plugin-api` has no axum/hyper/tower.
+- JSON/form/query/multipart binding and malformed-body PB envelopes; path and
+  catch-all wildcard params; auth policy statuses and messages.
+- `Response` helpers set status/headers/`content-length` (json, text, bytes,
+  redirect, SSE, no-content).
+- `any`/method-set dispatch, duplicate/conflicting-set build errors, GET routes
+  listed as GET+HEAD, per-route body limit 413 envelope, header/cookie helpers.
+- Typed build errors for duplicate paths, wildcard mismatches, reserved
+  built-in paths and duplicate fallbacks.
 
-Compatibility:
+Still open (not claimed by this RFC):
 
-- `cargo test --workspace` remains **1,790 passed / 0 failed**.
+- `on_serve_order_is_priority_then_registration` — hooks run in registration
+  order; PocketBase priorities (default `0`, cron `999`, UI `9999`) are not
+  modelled.
+- `plugin_route_is_reachable_and_gets_global_layers` and
+  `plugin_route_auth_envelopes_match_pb` — need the plugin `RouteSpec` adapter
+  first.
+- `layer_execution_order_matches_pocketbase` — the existing W15 order is
+  unchanged and tested, but the full reverse-layer matrix for custom routes is
+  not yet pinned by a dedicated test.
+- `cargo tree -p ferrobase-plugin-api` having no axum/hyper/tower: true today
+  because the plugin route types do not exist yet; the gate applies when
+  `RouteSpec` lands.
+
+Compatibility (unchanged historical gates):
+
+- `cargo test --workspace` remains **1,790 passed / 0 failed** on the last
+  recorded merged tree; the integration branch later reported 1,977 passed.
 - `SKIP_BUILD=1 npm run compat:oracle` remains **537/537 exact**, 0 xfailed.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 
@@ -326,9 +412,10 @@ Compatibility:
    they must not await forever.
 5. **Custom listener ownership.** A double close or a listener that is not
    `'static` must be rejected at the API boundary.
-6. **Arc/leak regressions.** Any future facade that stores `Arc<App>` can
-   reintroduce the shutdown bug; keep `Weak` in the public context and assert
-   strong counts in tests.
+6. **Arc/leak regressions.** The shutdown path must stay independent of
+   `Arc::strong_count`. Any future facade that stores `Arc<App>` can reintroduce
+   the old bug if teardown goes back to `try_unwrap`; keep teardown on `&App`
+   and assert the terminate hook runs exactly once in lifecycle tests.
 
 ## Out of scope
 

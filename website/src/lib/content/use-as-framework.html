@@ -55,14 +55,20 @@ hook.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
 limits a handler to matching triggers (plus untagged handlers), which is the
 typed equivalent of PocketBase's collection-scoped hooks. The first error stops
 the chain, matching the ordering semantics of PocketBase's <code>e.Next()</code>
-while making the chain explicit.</p>
+while making the chain explicit. Lifecycle hooks are synchronous
+<code>Hook&lt;E&gt;</code>; settings, backup, collection and record hooks are
+<code>AsyncHook&lt;E&gt;</code>, whose handlers return a boxed future and share
+the same priority/tag/error rules.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
-<code>ABI_VERSION</code> is <code>2</code> and is bumped for breaking changes
+<code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes
 to the expression type or hook payloads. Its non-exhaustive
-<code>HookKind</code> enum declares only <code>Bootstrap</code>,
-<code>BootstrapClear</code> and <code>Terminate</code>. The never-wired record/query variants were removed in
-ABI v2; record hooks and the <code>RecordService</code> re-export are planned
-for ABI v3 under
+<code>HookKind</code> enum declares <code>Bootstrap</code>,
+<code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>,
+<code>BackupCreate</code>, <code>BackupRestore</code>, the three
+<code>Collection*</code> kinds and <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>.
+The record hooks fire through the public <code>RecordService</code> (not the
+HTTP handlers yet), and the record types/service themselves are not re-exported
+through this crate; that re-export is the remaining ABI stage under
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="mapping">PocketBase concepts mapped to Rust</h2>
 <div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods, 88 hooks)</td><td>Grouped <code>App</code> accessors and a small typed hook set</td></tr><tr><td><code>e.Next()</code> handler chain</td><td>Ordered handlers, priority ascending, first error stops</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> trait</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
@@ -80,13 +86,16 @@ handler can hold an <code>Arc</code> without locking the request path.
       future out-of-process host, not enabled.</li>
   <li>The <code>Plugin</code> trait cannot register HTTP routes, middleware or
       route groups. Embedders that build their own binary can add custom routes
-      with <code>ServerBuilder</code>/<code>RouteTable</code>; the plugin-facing
-      <code>RouteSpec</code> and <code>OnServe</code> lifecycle are in progress
+      with <code>ServerBuilder</code>/<code>RouteTable</code> and the host
+      <code>on_serve</code> hook; the plugin-facing <code>RouteSpec</code> and
+      <code>on_serve</code> ABI are still in progress
       under <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
-  <li>Only the bootstrap, bootstrap-clear and terminate hooks are wired. Record, query, mail,
-      backup and realtime hook kinds are not exposed. The public
-      <code>RecordService</code> exists in <code>ferrobase-api</code>, but it is
-      not re-exported through the frozen plugin ABI yet.</li>
+  <li>The ABI-v3 hook kinds are lifecycle, settings-reload, backup,
+      collection and record kinds. Record hooks fire only through the public
+      <code>RecordService</code> in <code>ferrobase-api</code> (the HTTP record
+      handlers bypass them), and mailer, file, realtime and auto-backup hooks
+      are not exposed. The record types/service are not re-exported through the
+      frozen plugin ABI yet.</li>
   <li>Migrations are compile-time functions. <code>migrate create</code> writes a
       stub, but it stays inert until registered in the CLI and rebuilt;
       <code>migrate down</code> can only revert migrations the binary knows.</li>

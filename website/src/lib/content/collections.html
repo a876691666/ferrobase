@@ -112,11 +112,12 @@ updated or deleted through the API.</p>
 <code>{ &quot;collections&quot;: [ ... ], &quot;deleteMissing&quot;: true }</code>,
 matches existing rows by id or name, saves views after the collections they
 reference, and runs everything in one transaction: <code>204</code> on success,
-<code>400</code> when the array is empty or any collection fails. Truncate is a
-plain <code>DELETE FROM</code> of the record table — it does not fire
-<code>cascadeDelete</code>, does not emit realtime events and leaves stored
-files in place; deleting and recreating the collection is the clean way to
-remove blobs.</p>
+<code>400</code> when the array is empty or any collection fails. Truncate pages
+records (500 at a time) and deletes them through the record delete/cascade path
+in one transaction, so <code>cascadeDelete</code>, stored-file cleanup and
+realtime delete events all run; a failure rolls the whole truncate back.
+Deleting a collection with live relation references is refused with PocketBase's
+<code>probably due to existing reference in &lt;names&gt;</code> message.</p>
 <h3 id="examples">Examples</h3>
 <pre><code># A base collection with one text and one relation field
 curl -s -X POST http://127.0.0.1:8090/api/collections \

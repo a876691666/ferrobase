@@ -1,7 +1,7 @@
 # Release readiness
 
-**As of:** 2026-12-01  
-**Base:** `44507eb` (`main`)  
+**As of:** 2026-12-02
+**Base:** `feat/docs2` (from `integration/pb-core-alignment`, `4474902`)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
 ## Verdict
@@ -16,6 +16,13 @@ production-ready until P0.3 and P0.4 close. Do not describe the archives as
 “published”: they live in `/tmp/fb-release-final` and the upload step was not
 run.
 
+The gate rows below are the **recorded RC baseline** (1,790 workspace tests,
+537/537 differential). The later `integration/pb-core-alignment` branch
+reported **1,977 workspace tests passed** and **537/537 exact** after the hooks
+landing; that report is evidence about the branch, not a re-certification of the
+release artifacts, which were built from the earlier tree. This docs-only change
+did not re-run either suite.
+
 ## Pass / fail checklist
 
 | # | Gate | Evidence | Result |
@@ -24,7 +31,7 @@ run.
 | 2 | Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **PASS** — 537/537 exact, 0 failed, 0 tracked xfail |
 | 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean |
 | 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean |
-| 5 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK |
+| 5 | Static site/link check | `npm run site:build` | **PASS** — 37 content pages / 40 HTML pages, links/anchors OK (re-run for this docs pass) |
 | 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-final` | **PASS** — 4/4 targets: checksum, exact members, payload, extracted `--version` |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS** — `/api/health` and `/_/` on all four targets |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
@@ -89,16 +96,27 @@ run.
 - **Product boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
   no Go plugin ABI, no browser auto-open in the installer, no Windows service
   integration, no hosted demo/clustering.
-- **Core alignment in progress (not a boundary):** the public `Record` model,
-  Rust-native proxy and `RecordService` find/save/delete foundation (W22/W23)
-  have landed per [RFC 0003](rfc/0003-record-service-and-proxy.md); the
-  route-table foundation is present and the plugin
-  `RouteSpec`/`OnServe` lifecycle is in progress
-  ([RFC 0002](rfc/0002-core-server-lifecycle.md)); the template subset and
-  collection-delete/truncate semantics are present while mail integration and
-  the CLI registry remain ([RFC 0004](rfc/0004-extension-surfaces.md)). These
-  do not change the RC verdict for the shipped surface, and no new release
-  certification is claimed.
+- **Core alignment (in scope; partially landed, not a boundary):**
+  - RFC 0002 — host `ServerBuilder` lifecycle (bind → OnServe → freeze → accept
+    → terminate), `ServeEvent`/`ServeTls`/`ServeError`, listener factory,
+    `bind_addr`, plain-HTTP CLI adoption and the expanded
+    `RouteTable`/`RouteContext`/`Response` API are implemented. Plugin
+    `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS OnServe remain;
+    the HTTPS CLI path keeps its own listener and does not run `OnServe`.
+  - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord`, public `RecordService`
+    find/save/delete and record hooks (ABI v3) are implemented. HTTP record-hook
+    wiring, the plugin-ABI re-export, staged uploads, a transaction handle and
+    the derive macro remain.
+  - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
+    (byte-identical fixtures), startup-applied compiled Rust migrations,
+    collection-delete reference pre-scan and truncate-via-cascade are
+    implemented. The two-phase CLI registry and a plugin template API remain;
+    `html/template` autoescaping is a deliberate limit.
+  - Not landed: mailer/file/realtime hooks and the auto-backup hook (the
+    auto-backup cron does not fire `on_backup_create`).
+
+  These do not change the RC verdict for the shipped surface, and no new
+  release certification is claimed.
 
 ## To reach GA
 

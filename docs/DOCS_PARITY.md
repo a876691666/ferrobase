@@ -17,12 +17,12 @@ PocketBase documentation and where the content intentionally differs.
 
 ## Coverage snapshot
 
-The site now carries 32 pages: 1 introduction, 7 How-to guides, 1 production
-guide, 10 Web API reference pages, 17 Rust extension pages and 1 FAQ. The
-PocketBase-only Go/JavaScript extension pages are either mapped to a Rust
-equivalent or explicitly marked unsupported in the table below; adding a page
-that describes an API Ferrobase does not expose would be worse than leaving it
-out.
+The site now carries 37 content pages: 1 introduction, 7 How-to guides, 1
+production guide, 10 Web API reference pages, 17 Rust extension pages and 1
+FAQ. The PocketBase-only Go/JavaScript extension pages are either mapped to a
+Rust equivalent or explicitly marked unsupported in the table below; adding a
+page that describes an API Ferrobase does not expose would be worse than leaving
+it out.
 
 Expanded in December 2026 from the short "contract summary" pages to full
 reference/guide depth. The API Records, API Collections, settings, logs,
@@ -63,22 +63,22 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Bootstrap/BootstrapClear/Terminate only; record hooks removed in ABI v2 and planned for ABI v3 (W23, [RFC 0003](rfc/0003-record-service-and-proxy.md)); no JS interception |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3: lifecycle, settings/backup/collection and record hook kinds; record hooks fire through `RecordService` only (HTTP wiring pending); mailer/file/realtime hooks not exposed ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Foundation implemented: public `Record` + `RecordService` find/save/delete in `ferrobase-api`; plugin-ABI re-export, hooks and staged uploads pending (W22/W23, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks via the service and ABI v3; plugin-ABI re-export, HTTP hook wiring and staged uploads pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned |
-| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Foundation implemented for embedders (`ServerBuilder`/`RouteTable`, explicit `RouteAuth`); plugin `RouteSpec`/`OnServe` lifecycle in progress ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
-| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust-native `text/template` subset implemented as a crate; mail integration and `App::render` in progress ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response`; plugin `RouteSpec` and TLS OnServe pending ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout now renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; no `html/template` autoescaping or general `App::render` ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | Not implemented; fixed CLI today, two-phase command registry planned ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned |
 | Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
 | Testing | [`rust-testing.html`](../website/src/lib/content/rust-testing.html) | Aligned |
 | Miscellaneous | [`rust-miscellaneous.html`](../website/src/lib/content/rust-miscellaneous.html) | Aligned |
-| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Rust-native `RecordProxy`/`ProxyRecord` implemented under W23 (no Go reflection); `RecordService` wired; derive macro, staged uploads and ABI v3 re-export pending ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Rust-native `RecordProxy`/`ProxyRecord` implemented under W23 (no Go reflection); `RecordService` wired; derive macro, staged uploads and the plugin-ABI re-export pending ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Sending HTTP requests (JS) | — | JS-only; use a Rust HTTP client such as `reqwest` in your plugin |
 | Types reference (JS) | — | JS-only; Rust types are checked at compile time |
 
@@ -101,13 +101,14 @@ relevant page rather than hidden:
   `:upper` is a Ferrobase extension.
 - `api-sql`: SQL can write (not read-only); `execTime` is integer milliseconds;
   multi-statement scripts are accepted.
-- `rust-overview`: routing, rendering templates, console commands, record
-  operations/record proxy, JS `$http` and JS types have no Rust extension
-  point yet. The first four are planned (RFC 0002/0003/0004); JS `$http` and
-  JS types are not.
+- `rust-overview`: routing and record operations now have real embedder APIs
+  (`ServerBuilder`, `RecordService`, ABI v3 hook kinds); what remains without a
+  plugin surface is the plugin `RouteSpec`/`on_serve` ABI, record HTTP hook
+  wiring, the CLI registry and JS `$http`/JS types. The JS `$http` and types
+  surfaces are not planned.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
-  does not auto-apply registered migrations today (RFC 0004 plans to add
-  this); `--automigrate` is a no-op.
+  **does** apply the compiled Rust migration registry after bootstrap and before
+  listening (one transaction per migration); `--automigrate` remains a no-op.
 
 ## What "aligned" means here
 
@@ -130,8 +131,11 @@ in-scope core-alignment records are
 [RFC 0002](rfc/0002-core-server-lifecycle.md) (server lifecycle and plugin
 routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
 `RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
-(templates, CLI, migrations, data semantics). Foundations have landed; the
-remaining stages are in progress and are not shipped behavior.
+(templates, CLI, migrations, data semantics). The host lifecycle, record
+service/hooks, template mail layout, startup migrations and delete/truncate
+semantics have landed; the plugin route ABI, HTTP record hooks, mailer/file/
+realtime hooks, auto-backup hook and CLI registry are still in progress and are
+not described as shipped behavior.
 
 ## Maintenance
 

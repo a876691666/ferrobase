@@ -1,8 +1,10 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
-- **Status:** Accepted design (2026-12-02); foundations implemented, remaining
-  integration in progress (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/core-docs`; PocketBase v0.42.3.
+- **Status:** Accepted design (2026-12-02); template mail layout, startup
+  migrations and data semantics implemented; CLI registry pending (updated
+  2026-12-02).
+- **Baseline:** Ferrobase `feat/docs2` (from `integration/pb-core-alignment`,
+  `4474902`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -13,17 +15,39 @@
 
 ## Implementation status (2026-12-02)
 
-- **Landed:** the Rust `text/template` subset crate (`ferrobase-template`, with
-  registry/renderer/tests); the collection-delete relation reference pre-scan
-  with named references; truncate via the record delete/cascade path inside one
-  transaction. Coverage lives in `crates/ferrobase-template/tests/rendering.rs`,
-  `crates/ferrobase-core/src/collections.rs` and
-  `crates/ferrobase-api/src/cascade.rs`.
-- **Not landed:** wiring the template subset into the fixed mail layout/auth
-  mails (`mail_templates.rs` still does literal placeholder substitution), the
-  two-phase CLI command registry, and the `serve` startup-migration/CLI wiring.
-  JavaScript migrations stay rejected and the product boundaries below are
-  unchanged.
+- **Landed — templates:** the fixed PocketBase mail layout is now rendered
+  through the Rust `ferrobase-template` `text/template` subset
+  (`crates/ferrobase-api/src/mail_templates.rs`). Five golden fixtures
+  (`layout_empty.html`, `layout_unicode.html`, `layout_html.html`,
+  `layout_braces.html`, `layout_multiline.html`, plus `layout_source.html`) keep
+  the output byte-identical to PocketBase. Per-collection subject/body remain
+  literal placeholder substitution and are inserted as raw HTML — there is
+  still no general `App::render` and no `html/template` autoescaping.
+- **Landed — migrations:** `serve` applies the compiled Rust migration registry
+  after `App::bootstrap()` and before binding, via
+  `crates/ferrobase-cli/src/migrations_startup.rs`; migrations are applied one
+  transaction per migration (`MigrationsRunner::up`), and a failure aborts
+  startup before the listener exists. JavaScript/TypeScript migrations stay
+  rejected by `migrate::reject_user_js_migrations` **before** bootstrap.
+  `Database::transaction_immediate` backs the per-migration unit of work
+  (migration DDL + `_migrations` row), so two concurrent runners cannot apply
+  the same migration twice.
+- **Landed — data semantics:** the collection-delete relation reference
+  pre-scan names the referencing collections (`Failed to delete collection
+  probably due to existing reference in …`) and truncate deletes through the
+  record delete/cascade path inside one transaction.
+- **Not landed:** the two-phase CLI command registry; any template API for
+  plugins; `html/template` contextual autoescaping. JavaScript migrations and
+  the product boundaries below are unchanged.
+- **Evidence:** `crates/ferrobase-api/src/mail_templates.rs` (golden tests),
+  `crates/ferrobase-template/tests/rendering.rs`,
+  `crates/ferrobase-api/tests/collection_semantics.rs` (delete pre-scan,
+  truncate cascade/rollback) and the CLI `migrate` tests
+  (`up_is_idempotent_and_down_reverts`,
+  `explicit_js_migration_dir_names_the_flag_and_files`). The integration branch
+  reported 1,977 workspace tests passed; this docs-only change did not re-run
+  the suite. There is **no dedicated `serve`-startup migration test yet**, so
+  the startup ordering below is implementation evidence, not a pinned test.
 
 PocketBase references are `path:line` in the v0.42.3 tree. Ferrobase
 references are the current worktree.
@@ -78,24 +102,26 @@ the old documentation gap:
   `html/template` import in `mails/record.go` is only for the `template.HTML`
   type; this path has **no contextual autoescaping**.
 
-Ferrobase currently reproduces the bytes with a `format!` concatenation of a
-hardcoded head/body/tail (`crates/ferrobase-api/src/mail_templates.rs:13`,
-`:18-96`). That is byte-correct today but is not a layout interpreter, so it
-cannot follow the fixed layout program and duplicates the Go template by hand.
+Before this pass Ferrobase reproduced the bytes with a `format!` concatenation
+of a hardcoded head/body/tail: byte-correct but not a layout interpreter, so it
+could not follow the fixed layout program and duplicated the Go template by
+hand. The landed implementation parses the layout source with
+`ferrobase-template` and renders it; the golden fixtures keep the bytes
+identical.
 
 ### Decision
 
 Add a Rust-native `text/template` subset used only for the fixed mail layout:
 
-- supported: literal text, `{{define "name"}}…{{end}}`,
-  `{{template "name" .}}`, `{{.Field}}`, `{{.}}` and `{{/* comment */}}`;
+- supported by the crate: literal text, <code>{{define "name"}}…{{end}}</code>,
+  `{{template "name" .}}`, `{{.Field}}`, `{{.}}`, `{{/* comment */}}` and (for
+  embedder use) `if`/`range`/`with`, pipelines and the documented built-ins;
 - `HTMLContent` is a distinct `RawHtml` value inserted verbatim; there is no
   contextual escaping and no `html/template` port;
-- unsupported actions (`if`, `range`, `with`, pipelines, function calls,
-  `{{block}}`, `{{printf}}`, …) are a **parse error at startup**, not a
-  runtime surprise;
-- the parsed template set is compiled once (`OnceLock`) and shared; rendering
-  is pure and allocation-light;
+- the layout itself only needs `define`/`template`/field access; its source is
+  fixed and compiled once (`OnceLock`), so a parse failure there is a
+  programming error, not user input. It is not a startup-validated registry;
+- rendering is pure and allocation-light;
 - per-collection bodies remain placeholder substitution and are still
   inserted as raw HTML, exactly as `template.HTML` does in Go.
 
@@ -108,11 +134,15 @@ versioned extension surface.
 - Byte-identical MIME for verification, password reset, email change, OTP and
   auth-alert mails, plus `/api/settings/test/email`; compare against captured
   Go output.
-- `unsupported_template_action_is_a_startup_error`.
-- `html_content_is_not_contextually_escaped` — a body containing `<script>`
-  and `&` renders unchanged, matching `template.HTML`.
-- `placeholder_substitution_is_unchanged` — existing `{RECORD:*}` and
-  `{TOKEN}` cases keep their exact bytes.
+- Landed evidence: `layout_source_matches_captured_pocketbase_bytes`,
+  `rendered_layout_matches_golden_bytes`,
+  `body_is_injected_raw_and_never_evaluated`,
+  `html_content_marks_the_body_as_raw`,
+  `per_collection_placeholder_body_is_injected_raw` and
+  `record_placeholders_skip_hidden_and_escape_values`
+  (`crates/ferrobase-api/src/mail_templates.rs`). There is no
+  `unsupported_template_action_is_a_startup_error` test because the layout is
+  not parsed from user input.
 - No new dependency; no `html/template`-style escaping code.
 
 ### Explicit limits
@@ -215,16 +245,21 @@ PocketBase:
 - JS/Go migration files are loaded by the migratecmd/jsvm plugins
   (`plugins/migratecmd/migratecmd.go`), which Ferrobase does not have.
 
-Ferrobase today:
+Ferrobase before this pass:
 
-- `serve` bootstraps but never applies `system_migrations()`
-  (`crates/ferrobase-cli/src/main.rs:505-506`);
-- the registry is intentionally empty and documents that migrations are
-  opt-in (`crates/ferrobase-cli/src/migrations.rs:1-57`);
-- `migrate up|down|history|create` already runs that registry manually
+- `serve` bootstrapped but never applied `system_migrations()`;
+- the registry was intentionally empty and documented that migrations are
+  opt-in (`crates/ferrobase-cli/src/migrations.rs`);
+- `migrate up|down|history|create` already ran that registry manually
   (`crates/ferrobase-cli/src/migrate.rs`);
-- every schema-applying command rejects `.js`/`.ts` files loudly
-  (`migrate.rs:69`, used by `serve` at `main.rs:491`).
+- every schema-applying command rejected `.js`/`.ts` files loudly
+  (`migrate.rs`), used by `serve` before bootstrap.
+
+Landed: `serve` now bootstraps, applies the compiled registry through
+`crates/ferrobase-cli/src/migrations_startup.rs`, and only then binds. The
+registry is still empty by default, so a no-op startup is unchanged, and each
+migration (DDL + `_migrations` row) commits in its own
+`transaction_immediate` transaction.
 
 ### Decision
 
@@ -244,14 +279,19 @@ App::bootstrap()
 - `migrate up|down|history|create` keep using the same registry; there is no
   second list.
 - Transaction scope: keep the existing `MigrationsRunner::up` semantics (one
-  transaction per migration, `crates/ferrobase-db/src/lib.rs:1639-1672`).
-  PocketBase wraps the pending set in one transaction; Ferrobase does not
-  claim that all-or-nothing behavior. The observable failure contract is
-  "serve does not listen and exits non-zero", which both provide.
+  `BEGIN IMMEDIATE` transaction per migration, `crates/ferrobase-db/src/lib.rs`
+  `transaction_immediate` / `up`). PocketBase wraps the pending set in one
+  transaction; Ferrobase does not claim that all-or-nothing behavior. The
+  observable failure contract is "serve does not listen and exits non-zero",
+  which both provide.
 - JS/TS files remain rejected; no JS→Rust runner, no `--automigrate`,
   `migrate collections` or `history-sync`.
 
 ### Acceptance
+
+Design gates; **none of the first three is pinned by a test today** — the
+startup step exists and is exercised by the CLI path, but no test asserts the
+ordering or the no-listen-on-failure behavior yet:
 
 - `serve_applies_registered_migrations_before_listen` — a test registry with
   one migration: the table/data exists before the first request, and
@@ -261,8 +301,10 @@ App::bootstrap()
   non-zero, no partial server.
 - `go_builtin_history_is_not_replayed` — `npm run compat:go-boot` PASS.
 - `js_migrations_are_still_rejected` — `serve`/`migrate` exit 1 with the
-  existing message.
-- `migrate_up_and_serve_share_one_registry`.
+  existing message; covered by
+  `explicit_js_migration_dir_names_the_flag_and_files`.
+- `migrate_up_and_serve_share_one_registry` — true by construction
+  (`system_migrations()` is used by both), not a separate test.
 
 ### Explicit limits
 
@@ -287,10 +329,12 @@ PocketBase:
 - the HTTP handler appends `probably due to existing reference in <names>` to
   the generic message (`apis/collection.go:150-180`).
 
-Ferrobase today drops the table and `_collections` row in one transaction
-(`crates/ferrobase-core/src/collections.rs:248-276`) but does **not** scan
-references, and the API returns the bare
-`Failed to delete collection` (`crates/ferrobase-api/src/collections.rs:886-891`).
+Before this pass Ferrobase dropped the table and `_collections` row in one
+transaction but did **not** scan references, and the API returned the bare
+`Failed to delete collection`. Landed: the pre-scan runs outside the write
+transaction, names the referencing collections in the API message
+(`Failed to delete collection probably due to existing reference in …`) and the
+delete still runs in one transaction with the cache reloaded after commit.
 
 Decision:
 
@@ -313,20 +357,12 @@ PocketBase's `TruncateCollection` (`core/collection_query.go:214-243`):
   for each record (`:229-244`), so cascade deletes, file cleanup and realtime
   effects run exactly as for a normal delete.
 
-Ferrobase today calls `truncate_table` (bare `DELETE FROM`) in
-`crates/ferrobase-core/src/collections.rs:279-289`; the API wraps errors with
-PB's message (`crates/ferrobase-api/src/collections.rs:122-128`). Files,
-cascade effects and realtime events are therefore skipped.
-
-Decision: implement truncate through the record delete/cascade path from RFC
-0003:
-
-- one `with_write_transaction`;
-- page records (500, matching PB) and delete each through
-  `RecordService::delete`/the cascade path;
-- return the deleted count; emit the same delete effects in the same order;
-- rollback on the first error (no partial truncate);
-- keep the view rejection and the existing HTTP error text.
+Before this pass Ferrobase called `truncate_table` (a bare `DELETE FROM`), so
+files, cascade effects and realtime events were skipped. Landed: truncate pages
+records (500, matching PocketBase) and deletes each through the record
+delete/cascade path inside one `with_write_transaction`, returning the deleted
+count and emitting the same delete effects; the first error rolls the whole
+truncate back. The view rejection and the existing HTTP error text are kept.
 
 ### Acceptance
 
@@ -395,10 +431,20 @@ work and must not be re-opened as unexplained failures:
 
 ## 7. Verification gates
 
-- `cargo test --workspace`: **1,790 passed / 0 failed**.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail.
+- `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
+  failed**; the integration branch for this alignment reported **1,977 passed**
+  after the hook work. This docs-only pass did not re-run the suite.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail
+  (reported green after the hooks landing; not re-run here).
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
-- New focused tests for templates, CLI registry, startup migrations, delete
-  pre-scan and truncate cascade/atomicity.
-- `git diff --check` clean; no code changes in this RFC.
+- Landed focused tests: mail-layout golden fixtures
+  (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering,
+  delete pre-scan (`collection_semantics.rs` reference messages) and truncate
+  cascade/rollback (`truncate_pages_cascades_children_files_and_realtime`,
+  `truncate_required_reference_rolls_back_everything`). The CLI
+  `migrate` tests cover the shared registry, but **serve-startup migration
+  ordering has no dedicated test**.
+- Still open: the two-phase CLI registry (no tests yet) and
+  `html/template`-style escaping (deliberately out of scope).
+- `git diff --check` clean; docs and site content only in this pass.

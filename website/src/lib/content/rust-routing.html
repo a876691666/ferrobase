@@ -1,17 +1,19 @@
 <h1>Rust Routing</h1>
-<p class="lede">PocketBase lets a Go extension add HTTP routes to the same
-server through <code>OnServe</code>. Ferrobase now has an embedder-facing
-<code>ServerBuilder</code>/<code>RouteTable</code> foundation that merges custom
-routes into the built-in router; the plugin-facing route bridge and lifecycle
-hook are in progress.</p>
+<p class="lede">PocketBase lets a Go extension add HTTP routes through
+<code>OnServe</code>. Ferrobase now implements the host-side equivalent:
+<code>ServerBuilder</code> owns bind → <code>OnServe</code> → freeze → accept →
+terminate, and an embedder can register routes before the lifecycle starts or
+from an <code>OnServe</code> hook. The plugin-facing route ABI is still missing.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: route-table foundation implemented; lifecycle in progress (RFC 0002).</strong>
-Custom routes are available to code that builds its own binary with
-<code>ferrobase_api::server::ServerBuilder</code>. A compiled
-<code>Plugin</code> still cannot register a route, and
-<code>OnServe</code>/<code>ServeEvent</code>, the axum-free plugin
-<code>RouteSpec</code> and CLI lifecycle adoption are not complete. Do not treat
-custom routes as a shipped plugin API.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host API implemented; plugin route ABI still missing (RFC 0002).</strong>
+<code>ServerBuilder</code>, <code>RouteTable</code>, <code>ServeEvent</code>,
+<code>ServeTls</code>, <code>ServeError</code>, <code>on_serve</code>, the
+listener factory and <code>bind_addr</code> exist and are tested. The plain HTTP
+CLI path uses <code>ServerBuilder::serve()</code>; the HTTPS path keeps its own
+TLS listener and <strong>does not run <code>OnServe</code></strong>. A compiled
+<code>Plugin</code> still cannot register a route, because the axum-free plugin
+<code>RouteSpec</code>/<code>on_serve</code> ABI has not landed. Custom routes
+are an embedder API today, not a plugin API.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>In a Go extension, <code>OnServe</code> receives a
@@ -27,26 +29,64 @@ server's TLS, CORS, body-limit, rate-limit and request-log stack.</p>
 <p><code>crates/ferrobase-api/src/server/</code> exposes
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteGroup</code>,
 <code>MethodSet</code>, <code>RouteAuth</code>, <code>RouteContext</code>,
-<code>RouteManifest</code> and typed <code>BuildError</code> values. The builder
-starts from the exact built-in router and merges the custom table before the
-global CORS, security-header, auth, rate-limit and body-limit layers run.
-Behaviour locked down by the integration tests:</p>
+<code>Response</code>, <code>ServeEvent</code>, <code>ServeTls</code>,
+<code>RouteManifest</code> and typed <code>BuildError</code>/<code>ServeError</code>
+values.</p>
+
+<h3 id="lifecycle">Host lifecycle</h3>
 <ul>
-  <li><code>get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>/<code>head</code>/<code>options</code>, nested <code>group</code> prefixes and <code>mount</code> of a sub-table;</li>
-  <li>explicit <code>RouteAuth::None</code>, <code>Record</code> or <code>Superuser</code> policy per route, and <code>RouteContext</code> access to method, path, path parameters and the authenticated actor;</li>
-  <li>typed failures for duplicate <code>method + path</code>, wildcard-name mismatches, reserved built-in paths and duplicate fallbacks — a malformed table never panics the router;</li>
-  <li>custom routes receive the same global layers as built-in routes, an unsupported method falls through to PocketBase's <code>404</code> envelope, and a custom fallback keeps the lowest priority.</li>
+  <li><code>ServerBuilder::serve()</code> / <code>serve_with_shutdown()</code>
+  own <strong>bind → OnServe → freeze → accept → graceful shutdown →
+  terminate</strong>. The listener is bound first, so hooks can read the real
+  address (including an ephemeral <code>:0</code> port) and a bind failure never
+  runs user hook code.</li>
+  <li><code>on_serve(|event: &amp;mut ServeEvent| …)</code> runs synchronously
+  after bind and before freeze, in registration order. Hook errors abort startup
+  with <code>ServeError::OnServe</code>, release the port and still run the
+  terminate sequence.</li>
+  <li><code>ServeEvent</code> exposes <code>routes</code>,
+  <code>listener</code>, <code>tls</code>, <code>installer</code> and a mutable
+  <code>banner</code>, with <code>local_addr()</code>, <code>route_table()</code>
+  and <code>tls()</code> accessors. Routes added from a hook are validated and
+  frozen with everything else, so they receive every global layer.</li>
+  <li><code>listener(factory)</code> adopts a pre-bound
+  <code>std::net::TcpListener</code>; <code>bind_addr(addr)</code> sets the
+  listen address; <code>tls(ServeTls::Local{..} | ServeTls::Acme{..})</code> is
+  metadata reported to hooks (the plain HTTP path does not terminate TLS).</li>
+  <li>The CLI's plain HTTP <code>serve</code> uses this builder. The HTTPS path
+  deliberately reuses only the router composition
+  (<code>build_with_request_log</code>) so its TLS redirect/ACME plumbing is
+  unchanged — and consequently <code>OnServe</code> does not fire there.</li>
 </ul>
 
-<p>The existing <code>router()</code> and <code>router_with_request_log()</code>
-functions remain shims for every caller that does not ask for custom routes, so
-the CLI and the differential suite keep their previous behaviour.</p>
+<h3 id="route-api">Route and request API</h3>
+<ul>
+  <li><code>get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>/<code>head</code>/<code>options</code>,
+  <code>any</code> with method sets, nested <code>group</code> prefixes and
+  <code>mount</code> of a sub-table; per-route <code>body_limit</code> and
+  <code>layer</code>.</li>
+  <li>explicit <code>RouteAuth</code> per route, with
+  <code>RouteContext::{auth, is_superuser, require_auth, require_superuser}</code>
+  and PocketBase-matching 401/403 envelopes.</li>
+  <li><code>RouteContext</code> binding helpers: <code>json</code>,
+  <code>form</code>, <code>query</code>, <code>multipart</code>,
+  <code>path_param</code>/<code>params</code>, headers, cookies and raw bytes.</li>
+  <li><code>Response</code> helpers: <code>json</code>/<code>json_status</code>,
+  <code>text</code>, <code>bytes</code>, <code>redirect</code>,
+  <code>sse</code>, <code>no_content</code>, <code>header</code>,
+  <code>error</code>.</li>
+  <li>typed failures for duplicate <code>method + path</code>, wildcard-name
+  mismatches, reserved built-in paths and duplicate fallbacks — a malformed
+  table never panics the router. Custom routes receive the same global layers as
+  built-in routes, an unsupported method falls through to PocketBase's
+  <code>404</code> envelope, and a custom fallback keeps the lowest priority.</li>
+</ul>
 
 <pre><code>use std::sync::Arc;
 
-use ferrobase_api::server::{Response, RouteAuth, RouteContext, ServerBuilder};
+use ferrobase_api::server::{Response, RouteAuth, RouteContext, ServeEvent, ServerBuilder};
 
-async fn ping() -&gt; &amp;&#x27;static str {
+async fn ping() -&gt; &amp;'static str {
     &quot;pong&quot;
 }
 
@@ -60,33 +100,50 @@ builder
     .route_table()
     .get(&quot;/custom/whoami/{id}&quot;, whoami)
     .with_auth(RouteAuth::Record);
-let router = builder.build().expect(&quot;route table validates&quot;);</code></pre>
+
+// Runs after bind, before freeze: the listener is real and routes added here
+// get every global layer.
+builder.on_serve(|event: &amp;mut ServeEvent&lt;'_&gt;| {
+    let addr = event.local_addr().expect(&quot;listener is bound&quot;);
+    tracing::info!(%addr, &quot;OnServe&quot;);
+    event.route_table().get(&quot;/custom/ready&quot;, ping);
+    Ok(())
+});
+
+builder.bind_addr(&quot;127.0.0.1:0&quot;.parse().expect(&quot;addr&quot;));
+builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
 
 <h2 id="not-yet">What is not available yet</h2>
 <ul>
   <li><strong>Plugin route registration.</strong> The <code>Plugin</code> trait
   is still <code>name()</code> + <code>register(&amp;mut App)</code>; it has no
-  access to the axum <code>Router</code> or the route table. A plugin cannot add
-  a route, middleware or route group.</li>
-  <li><strong><code>OnServe</code> and <code>ServeEvent</code>.</strong> There is
-  no lifecycle hook that runs after bind and before serve, so there is no
-  PocketBase-style <code>e.Router</code> or <code>e.Next()</code>. The designed
-  order is bootstrap → compiled migrations → bind → OnServe → freeze → serve →
-  terminate; the trigger and listener/TLS adoption are still to land.</li>
-  <li><strong>Plugin <code>RouteSpec</code>.</strong> The axum-free route
-  descriptor in <code>ferrobase-plugin-api</code> does not exist yet. Embedders
-  therefore depend on <code>ferrobase-api</code> (and axum handler types), which
-  a plugin crate should not do.</li>
-  <li><strong>Runtime registration and per-request hooks.</strong> The table is
-  frozen at build time: no hot reload, no middleware registration from a plugin
-  and no route-level hook surface.</li>
+  access to the <code>Router</code> or the route table. A plugin cannot add a
+  route, middleware or route group.</li>
+  <li><strong>Axum-free plugin <code>RouteSpec</code>.</strong> The plugin
+  descriptor and its <code>PluginRouteHandler</code> do not exist yet, so a
+  plugin crate cannot declare a route without depending on
+  <code>ferrobase-api</code> and axum handler types. This is the main remaining
+  RFC 0002 item.</li>
+  <li><strong>Plugin <code>on_serve</code> ABI.</strong> Hooks exist on
+  <code>ServerBuilder</code> for host embedders; the plugin ABI does not expose
+  them. PocketBase's <code>e.Next()</code> middleware chain has no equivalent.</li>
+  <li><strong>TLS <code>OnServe</code>.</strong> The HTTPS CLI path does not fire
+  <code>OnServe</code>, and a caller-supplied TLS configuration cannot be adopted
+  through the host lifecycle yet; <code>ServeTls</code> is metadata on the plain
+  HTTP path.</li>
+  <li><strong>Hook priorities and runtime registration.</strong> <code>OnServe</code>
+  hooks run in registration order; PocketBase's default/cron/UI priorities
+  (<code>0</code>/<code>999</code>/<code>9999</code>) are not modelled. The table
+  is consumed at build/serve time: no hot reload, no second freeze and no
+  route-level hook surface.</li>
 </ul>
 
 <h2 id="alternatives">Using custom routes today</h2>
 <ul>
   <li><strong>Build your own binary with <code>ServerBuilder</code>.</strong>
   This is the implemented path: register routes against the full built-in
-  middleware stack and ship the binary. You own the upgrade and merge burden.</li>
+  middleware stack, optionally from <code>on_serve</code>, and ship the binary.
+  You own the upgrade and merge burden.</li>
   <li><strong>Separate Rust service:</strong> run a small axum service next to
   Ferrobase and put both behind a reverse proxy. It can share the SQLite file
   only if it respects Ferrobase's writer and migrations; usually it should call
@@ -95,16 +152,17 @@ let router = builder.build().expect(&quot;route table validates&quot;);</code></
   Caddy or Traefik and forward it to the separate service. This keeps the
   Ferrobase binary untouched and its compatibility tests meaningful.</li>
   <li><strong>Call the existing API:</strong> if the goal is only to expose
-  record operations, the REST API already provides them. Do not add a route
-  that duplicates validation or bypasses API rules.</li>
+  record operations, the REST API or the public <code>RecordService</code>
+  already provide them. Do not add a route that duplicates validation or
+  bypasses API rules.</li>
 </ul>
 
-<h2 id="planned">What remains for the plugin surface</h2>
-<p>RFC 0002 tracks the remaining work: the axum-free <code>RouteSpec</code>,
-the <code>ServeEvent</code>/<code>OnServe</code> trigger with stable ordering,
-moving the built-in routes onto the same table, CLI adoption of the lifecycle,
-and tests that a plugin route gets the same auth, CORS, body-limit and
-request-log treatment as a built-in route. See
+<h2 id="planned">What remains</h2>
+<p>RFC 0002 tracks the remaining work: the axum-free plugin <code>RouteSpec</code>
+and its adapter/auth guards, the plugin-visible <code>on_serve</code> hook,
+priority-ordered hooks, TLS adoption on the HTTPS path and tests that a plugin
+route gets the same auth, CORS, body-limit and request-log treatment as a
+built-in route. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
 and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported
 surface.</p>

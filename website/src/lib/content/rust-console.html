@@ -3,12 +3,13 @@
 executes. Ferrobase's command set is still fixed at compile time; a two-phase
 command registry is planned under RFC 0004, not shipped.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: planned / in progress (RFC 0004); not implemented.</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: planned (RFC 0004); not implemented.</strong>
 There is no <code>App::root_cmd</code>, no command registry and no
 <code>OnConsole</code> hook. The <code>ferrobase</code> binary parses a fixed
 clap tree: <code>serve</code>, <code>superuser</code>, <code>migrate</code> and
 an <code>update</code> stub that intentionally refuses to run. A plugin cannot
-add a subcommand today.</p></div></div>
+add a subcommand today, and the ABI v3 hook set does not include a console
+hook.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>PocketBase v0.42.3 does not have a separate <code>OnConsole</code> hook in
@@ -26,9 +27,11 @@ command tree with <code>clap</code> and dispatches to fixed handlers. The
 to the clap tree and cannot add a command. A plugin can expose a Rust function,
 but the shipped binary will not have a subcommand that calls it.</p>
 
-<p>This is separate from the <code>migrate</code> limitation: migration files
-are compiled Rust, and JS/TS migrations are rejected. There is no "console"
-fallback that evaluates arbitrary commands.</p>
+<p>This is separate from the <code>migrate</code> limitation: migration files are
+compiled Rust, JS/TS migrations are rejected, and <code>serve</code> applies the
+compiled registry after bootstrap and before listening (one transaction per
+migration). None of that adds a plugin command: there is no “console” fallback
+that evaluates arbitrary commands.</p>
 
 <h2 id="alternatives">Alternatives today</h2>
 <ul>

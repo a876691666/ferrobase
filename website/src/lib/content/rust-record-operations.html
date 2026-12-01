@@ -5,11 +5,13 @@ authoritative <code>ferrobase_record::Record</code> and a public
 <code>RecordService</code> for find/save/delete, backed by the same pipeline as
 the REST endpoints. The frozen plugin ABI does not re-export them yet.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: foundation implemented / in progress (W22/W23, RFC 0003).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service and record hooks implemented; plugin re-export pending (W22/W23, RFC 0003).</strong>
 <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete}</code>
-is public in <code>ferrobase-api</code> and tested. Remaining gaps: the stable
-plugin-ABI re-export, record hooks, staged file uploads and transaction
-handles. This is not a shipped plugin API yet.</p></div></div>
+is public in <code>ferrobase-api</code> and tested, and it fires the
+<code>on_record_*</code> before/success/error hooks (plugin ABI v3). Remaining
+gaps: HTTP handler hook wiring, the plugin-ABI re-export of the record types and
+service, staged file uploads and transaction handles. This is not a shipped
+plugin API yet.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>A Go extension works with <code>*core.Record</code> and the app methods
@@ -63,16 +65,21 @@ must be rule-scoped.</p>
 
 <h2 id="limits">Remaining limits</h2>
 <ul>
-  <li><strong>Not in the frozen ABI.</strong> <code>ferrobase-plugin-api</code>
-  still exposes only the lifecycle hooks (<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>) and the dbx
-  subset. Re-exporting the record types and service is the ABI-v3 stage;
+  <li><strong>Not re-exported through the frozen ABI.</strong>
+  <code>ferrobase-plugin-api</code> exposes the hook kinds (including
+  <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>
+  in ABI v3) and the dbx subset, but not the record event payload types, the
+  record model or the service. Re-exporting them is the remaining ABI stage;
   plugins that depend only on the stable ABI keep using dbx or HTTP.</li>
   <li><strong>Staged uploads are rejected.</strong> <code>save</code> returns
   <code>400</code> for a record with staged files because the record model does
   not carry upload bytes yet; multipart records still go through the HTTP API.</li>
-  <li><strong>No record hooks yet.</strong> The service runs the pipeline, but
-  public <code>OnRecord*</code> payloads are not exposed. Do not port
-  <code>pb_hooks</code> record interception onto this API.</li>
+  <li><strong>Hooks fire through the service only.</strong> The
+  <code>on_record_*</code> slots exist and are in ABI v3, but the HTTP
+  create/update/delete handlers still bypass them. Do not assume a
+  <code>POST /api/records</code> triggers <code>OnRecordCreate</code>-style
+  logic; and do not port <code>pb_hooks</code> request interception onto this
+  API.</li>
   <li><strong>Single-record operations.</strong> There is no public transaction
   handle or batch API; each call owns its pipeline transaction. Use
   <code>app.db()</code> only for maintenance where you reproduce validation,
@@ -82,9 +89,10 @@ must be rule-scoped.</p>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0003 tracks the staged path: record hooks and their ordering, ABI v3
-re-export, staged-file support, and a transaction/batch surface. The HTTP
-contract stays the invariant at every stage. See
+<p>RFC 0003 tracks the remaining path: wiring the record hooks into the HTTP
+handlers, the plugin-ABI re-export of the record types/service, staged-file
+support and a transaction/batch surface. The HTTP contract stays the invariant
+at every stage. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003 — RecordService and the W23 proxy</a>
 and <a href="/ferrobase/docs/rust-database/">Database</a> for the direct-row
 dbx API.</p>

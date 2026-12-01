@@ -1,15 +1,20 @@
 <h1>Rust Templates</h1>
 <p class="lede">PocketBase exposes Go's template engine for extensions and
-emails. Ferrobase now has a standalone Rust-native <code>text/template</code>
-subset in the <code>ferrobase-template</code> crate; the auth-mail integration
-is still in progress, and there is no general <code>App::render</code> API.</p>
+emails. Ferrobase has a standalone Rust-native <code>text/template</code> subset
+in the <code>ferrobase-template</code> crate, and the fixed auth-mail HTML layout
+now renders through it with byte-identical output. Per-collection mail bodies
+are still plain placeholder substitution, and there is no general
+<code>App::render</code>.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template-subset foundation implemented; mail integration in progress (RFC 0004).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template subset implemented; fixed mail layout integrated (RFC 0004).</strong>
 <code>TemplateRegistry</code>, <code>Renderer</code>, <code>Value</code>,
-<code>FuncMap</code> and the parser/renderer exist and are tested as a library.
-They are not wired into the auth-mail pipeline yet, and a plugin cannot register
-a template with the server. The supported mail path still uses literal
-placeholder substitution, not Go template syntax.</p></div></div>
+<code>FuncMap</code> and the parser/renderer are tested as a library, and
+<code>crates/ferrobase-api/src/mail_templates.rs</code> now parses and renders
+PocketBase's fixed layout with <code>ferrobase-template</code>. Golden fixtures
+keep the rendered bytes identical. What remains: a per-collection template
+program and a general public render API are not exposed; collection bodies still
+use literal placeholders, and there is no <code>html/template</code> contextual
+autoescaping.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>PocketBase's <code>tools/template</code> package wraps Go's
@@ -19,6 +24,12 @@ same engine: collection auth templates are Go templates with placeholders such
 as <code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>,
 <code>{OTP}</code> and <code>{RECORD:field}</code>, wrapped in the built-in
 layout. The dashboard can edit those templates per collection.</p>
+<p>Two different mechanisms are involved, and Ferrobase keeps them separate:
+the per-collection subject/body is <strong>literal placeholder
+substitution</strong> (<code>strings.ReplaceAll</code>, never parsed), while the
+fixed layout plus <code>{{template "content" .}}</code> is a
+<code>text/template</code> program whose body is inserted as raw
+<code>template.HTML</code> with no contextual escaping.</p>
 
 <h2 id="implemented">What Ferrobase implements</h2>
 <p><code>crates/ferrobase-template/</code> is a focused, standalone subset of
@@ -46,14 +57,29 @@ let data = Value::Map(
 );
 assert_eq!(renderer.render(&amp;data).unwrap(), &quot;Hello Ada!&quot;);</code></pre>
 
-<p><strong>Mail integration is in progress.</strong> Auth-mail rendering still
-goes through <code>crates/ferrobase-api/src/mail_templates.rs</code>, which
-performs literal placeholder replacement in Rust and wraps the result in the
-fixed PocketBase layout. The template crate is a foundation for replacing the
-fixed layout program; it is not yet the engine behind
-<code>/api/settings/test/email</code> or the collection auth mails. Do not put
-Go template actions in the dashboard template fields and expect them to
-execute.</p>
+<h3 id="mail">Mail layout integration</h3>
+<p>The auth-mail path in <code>crates/ferrobase-api/src/mail_templates.rs</code>
+no longer concatenates a hardcoded head/body/tail. It keeps PocketBase's exact
+layout source (<code>tests/fixtures/mail/layout_source.html</code>) and renders
+it with the template subset; <code>HTMLContent</code> is a raw-HTML value
+inserted verbatim. Five golden outputs lock the bytes:</p>
+<ul>
+  <li><code>layout_empty.html</code>, <code>layout_unicode.html</code>,
+  <code>layout_html.html</code>, <code>layout_braces.html</code>,
+  <code>layout_multiline.html</code>, plus the layout-source fixture.</li>
+  <li><code>rendered_layout_matches_golden_bytes</code> and
+  <code>layout_source_matches_captured_pocketbase_bytes</code> assert exact
+  equality; <code>body_is_injected_raw_and_never_evaluated</code> proves a body
+  containing template syntax or <code>&lt;script&gt;</code> is not re-parsed or
+  escaped.</li>
+</ul>
+<p><strong>The per-collection body is still placeholder substitution.</strong>
+<code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>,
+<code>{OTP}</code>, <code>{OTP_ID}</code>, <code>{ALERT_INFO}</code> and
+<code>{RECORD:&lt;field&gt;}</code> are replaced literally (record values are
+HTML-escaped except dates/bools/numbers, matching Go) and then inserted into the
+layout. Do not put Go template actions in the dashboard template fields and
+expect them to execute; only the layout is a template program.</p>
 
 <h2 id="limits">Deliberate differences from Go templates</h2>
 <ul>
@@ -72,6 +98,8 @@ execute.</p>
   <li><strong><code>printf</code> is bounded</strong> to
   <code>%s %d %v %q %t %f</code> and <code>%0Nd</code> width; unknown verbs
   render Go-style <code>%!verb(...)</code> markers.</li>
+  <li><strong>The layout source is fixed.</strong> User input never becomes a
+  template, and the mail path does not parse collection bodies.</li>
 </ul>
 
 <h2 id="alternatives">Using templates today</h2>
@@ -88,15 +116,15 @@ execute.</p>
   <li><strong>Custom mailer:</strong> override the mailer through
   <code>App::set_mailer_override</code> and send your own HTML. This bypasses
   the built-in auth-mail templates, so you must reproduce the token/OTP
-  placeholders yourself.</li>
+  placeholders and the layout yourself.</li>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0004 tracks the remaining steps: execute the fixed mail layout through
-the template subset, keep placeholder substitution byte-identical, prove the
-unsupported-action/startup-error cases, and decide whether any general render
-API is exposed. A per-collection template registry and an escaping contract
-would be a larger, separately approved surface. See
+<p>RFC 0004 tracks the remaining decisions: whether any general
+<code>App::render</code> API is exposed, whether collection bodies ever become
+template programs, and how an escaping contract would work if
+<code>html/template</code>-style autoescaping were ever added. Both the CLI
+command registry and a plugin template API are separate, larger surfaces. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>
 and <a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a> for the
 supported mailer path.</p>

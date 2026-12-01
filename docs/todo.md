@@ -1,7 +1,8 @@
 # Ferrobase — open work and release checklist
 
-**As of:** 2026-12-01
-**HEAD at this pass:** `44507eb` (`main`)
+**As of:** 2026-12-02
+**HEAD at this pass:** `feat/docs2` (from `integration/pb-core-alignment`,
+`4474902`)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: release archives are built and smoke-tested (P0.2), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
@@ -10,6 +11,13 @@ vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
 locally verified, but its official clean-CI build has not run (P0.1). The
 JS-migration path is **decided, not open**: no runner, new projects only
 ([ADR 0005](adr/0005-no-js-migrations.md)).
+
+The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
+lifecycle, the expanded route/request API, the public record service/model and
+record hooks (ABI v3), the template-rendered mail layout, startup migrations and
+delete/truncate semantics. It is **not finished**: HTTP record hooks, mailer/
+file/realtime hooks, the auto-backup hook, the CLI registry and the plugin route
+ABI remain. See the P2 section; do not read this page as a completion claim.
 
 Related evidence:
 
@@ -25,16 +33,18 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline:
+Current verified headline (historical merged-tree gates, kept as the baseline of
+record; the integration branch later reported 1,977 workspace tests passed and
+537/537 exact after the hooks landing — reported, not re-run here):
 
 | Check | Result |
 |---|---:|
 | Curated differential (exact) | 537 / 537 (0 failed, 0 xfail) |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) |
+| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs); later integration report 1,977 |
 | Playwright | 23 / 23 |
-| Static site build | 40 HTML pages, links/anchors OK |
+| Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
 ---
 
@@ -201,30 +211,41 @@ examples clearly use the upstream package — met.
 
 ---
 
-## P2 — core alignment (in scope; foundations landed, staged work in progress)
+## P2 — core alignment (in scope; partially landed, remainder open)
 
-Designs accepted 2026-12-02; implementation foundations have landed and the
-remaining stages are in progress. These are tracked work, not product
-boundaries:
+Designs accepted 2026-12-02. Much of the implementation has landed and the rest
+is tracked work, not a product boundary:
 
-- **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — `ferrobase-record`
-  authoritative `Record`, Rust-native projection (no Go reflection) and
-  `ProxyRecord` are implemented; a derive macro, record hooks and staged uploads
-  remain.
-- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — public
-  `RecordService` find/save/delete over the shared pipeline is implemented in
-  `ferrobase-api`; plugin-ABI v3 re-export, record hooks and transaction/batch
-  work remain.
-- **[RFC 0002](rfc/0002-core-server-lifecycle.md)** —
-  `ServerBuilder`/`RouteTable`/explicit `RouteAuth` are implemented; the
-  axum-free plugin `RouteSpec`, `ServeEvent`/`OnServe` lifecycle and CLI
-  adoption remain.
-- **[RFC 0004](rfc/0004-extension-surfaces.md)** — the Rust `text/template`
-  subset, collection-delete reference pre-scan and truncate-via-cascade are
-  implemented; mail-layout integration and the two-phase CLI registry remain.
+- **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
+  `ferrobase-record` authoritative `Record`, Rust-native projection (no Go
+  reflection), `ProxyRecord`, and through `RecordService`: find/save/delete,
+  record hooks (before/success/error, `ABI_VERSION = 3`), staged-file rejection
+  (`400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
+  Remaining: a derive macro, staged uploads, HTTP read-path migration.
+- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
+  public `RecordService` over the shared pipeline plus record hooks fired by the
+  service. Remaining: hook wiring in the HTTP handlers, the
+  `ferrobase-plugin-api` re-export of `Record`/`RecordProxy`/`RecordService`,
+  and a transaction/batch handle.
+- **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
+  `ServerBuilder` host lifecycle (bind → OnServe → freeze → accept →
+  terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
+  `bind_addr`, the plain-HTTP CLI adoption, and the expanded
+  `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
+  `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS adoption on the
+  HTTPS path (the HTTPS CLI path does not run `OnServe`).
+- **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
+  layout rendered through `ferrobase-template` with byte-identical fixtures,
+  startup-applied compiled Rust migrations (per-migration
+  `transaction_immediate`, JS still rejected), collection-delete reference
+  pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
+  plugin template API; `html/template` autoescaping is a deliberate limit.
+- **Not landed anywhere:** mailer/file/realtime hooks and the auto-backup hook
+  (the auto-backup cron does not fire `on_backup_create`).
 
-The 1,790 workspace tests / 537 differential cases gate still applies to every
-stage; no new differential run is claimed for the implementation commits.
+The historical 1,790 workspace tests / 537 differential output remains the gate
+of record; the integration branch reported 1,977 / 537 after the hooks landing,
+but no suite was re-run for this docs-only change.
 
 ---
 
@@ -270,4 +291,6 @@ archives byte-identical to Go.
 4. **P0.2** GitHub release upload once a `v0.1.0` tag exists (manual; archives
    are already verified).
 5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
-   and P1.2/P1.5 are fixed. Leave P2 excluded unless the product scope changes.
+   and P1.2/P1.5 are fixed. **P2 is in scope** (it overrides the earlier
+   exclusion); finish the remaining W22/W23, RFC 0002 and RFC 0004 stages listed
+   above rather than treating them as boundaries.
