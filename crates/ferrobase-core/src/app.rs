@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use ferrobase_db::Database;
+use ferrobase_db::{Database, DatabaseOptions};
 use ferrobase_files::{AsyncStorage, S3ObjectStore, Storage};
 use ferrobase_jobs::backup::BackupManager;
 use ferrobase_jobs::cron::Scheduler;
@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::cron::{self, CronRuntime};
 use crate::error::{Error, Result};
 use crate::hooks::Hook;
+use crate::notify_watcher::{COLLECTIONS_MARKER_PREFIX, NotifyWatcher, SETTINGS_MARKER_PREFIX};
 use crate::restore::{self, RestartHandler, RestoreOutcome};
 use crate::settings::{S3Config, Settings, SharedSettings};
 use crate::store::ExpiringStore;
@@ -106,6 +107,11 @@ pub struct App {
     store: ExpiringStore,
     mailer_override: RwLock<Option<Arc<dyn Mailer>>>,
     storage_cache: RwLock<Option<CachedStorage>>,
+    /// Marker-name suffix that distinguishes this app instance from other
+    /// processes sharing the same data directory (`core/notify_watcher.go`).
+    notify_instance_id: String,
+    /// Cross-process `.notify/` watcher, started by `serve`.
+    notify_watcher: RwLock<Option<NotifyWatcher>>,
     started_at: DateTime<Utc>,
 }
 
@@ -133,6 +139,8 @@ impl App {
             store: ExpiringStore::new(),
             mailer_override: RwLock::new(None),
             storage_cache: RwLock::new(None),
+            notify_instance_id: crate::notify_watcher::new_instance_id(),
+            notify_watcher: RwLock::new(None),
             started_at: Utc::now(),
         }
     }
@@ -144,6 +152,109 @@ impl App {
         self
     }
 
+    /// Starts watching `<dataDir>/.notify/` for changes from another process.
+    ///
+    /// `serve` calls this after bootstrap and after wrapping the app in an
+    /// [`Arc`], once the settings/collections caches exist. Reloads go through
+    /// [`App::reload_settings`] and [`App::reload_collections`], so a
+    /// cross-process change follows exactly the same path as an in-process one.
+    /// Calling it twice is a no-op.
+    pub fn start_notify_watcher(self: &Arc<Self>) -> Result<()> {
+        let mut watcher = self
+            .notify_watcher
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watcher.is_some() {
+            return Ok(());
+        }
+
+        let dir = self.notify_dir();
+        std::fs::create_dir_all(&dir)?;
+        *watcher = Some(NotifyWatcher::start(
+            self,
+            dir,
+            self.notify_instance_id.clone(),
+        )?);
+        Ok(())
+    }
+
+    /// Stops the `.notify/` watcher and waits for the reload task to exit.
+    ///
+    /// Used by `serve` before releasing the app, so a reload cannot race the
+    /// database shutdown.
+    pub async fn stop_notify_watcher(&self) {
+        let watcher = self
+            .notify_watcher
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(watcher) = watcher {
+            watcher.stop().await;
+        }
+    }
+
+    /// Synchronous watcher stop for [`App::shutdown`].
+    ///
+    /// The task holds only a [`std::sync::Weak`] app reference, so aborting it
+    /// here cannot keep the database or the app alive.
+    fn stop_notify_watcher_now(&self) {
+        let watcher = self
+            .notify_watcher
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(watcher);
+    }
+
+    /// The `.notify/` directory used for cross-process marker files.
+    #[must_use]
+    pub fn notify_dir(&self) -> std::path::PathBuf {
+        self.config
+            .data_dir
+            .join(ferrobase_jobs::backup::NOTIFY_DIR_NAME)
+    }
+
+    /// Writes and removes a marker so other processes reload the given cache.
+    ///
+    /// Mirrors PocketBase's `OnModelAfter*Success` notify hooks: the marker is
+    /// best-effort (a failure only logs a warning and never fails the save) and
+    /// is removed again immediately, matching Go's write-then-remove protocol.
+    async fn notify_other_processes(&self, prefix: &str) {
+        let path = self
+            .notify_dir()
+            .join(format!("{prefix}{}", self.notify_instance_id));
+
+        if let Err(error) = tokio::fs::write(&path, []).await {
+            tracing::warn!(path = %path.display(), %error, "Failed to write watcher file");
+            return;
+        }
+        if let Err(error) = tokio::fs::remove_file(&path).await {
+            tracing::warn!(path = %path.display(), %error, "Failed to remove watcher file");
+        }
+    }
+
+    /// Publishes a collections-changed marker for bulk writes.
+    ///
+    /// Single collection saves/deletes notify automatically. The transactional
+    /// collections import publishes its cache once at commit time, so it calls
+    /// this instead of emitting a marker per uncommitted save.
+    pub async fn notify_collections_changed(&self) {
+        self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
+    }
+
+    /// Removes this instance's marker files during shutdown.
+    fn remove_notify_markers(&self) {
+        let dir = self.notify_dir();
+        for prefix in [SETTINGS_MARKER_PREFIX, COLLECTIONS_MARKER_PREFIX] {
+            let path = dir.join(format!("{prefix}{}", self.notify_instance_id));
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), %error, "Failed to remove watcher file");
+            }
+        }
+    }
+
     /// Bootstraps the app (idempotent).
     pub async fn bootstrap(&mut self) -> Result<()> {
         if self.db.is_some() {
@@ -153,9 +264,9 @@ impl App {
         tokio::fs::create_dir_all(&self.config.data_dir).await?;
 
         // PocketBase's `.notify` watcher creates `<dataDir>/.notify` on every
-        // bootstrap (`core/notify_watcher.go`, priority -998). Ferrobase has no
-        // cross-process watcher, but the empty directory is observable (and
-        // excluded from backups), so a fresh data dir must still contain it.
+        // bootstrap (`core/notify_watcher.go`, priority -998). The directory is
+        // observable (and excluded from backups), so a fresh data dir must
+        // contain it even before `serve` starts the actual watcher.
         let notify_dir = self
             .config
             .data_dir
@@ -170,13 +281,12 @@ impl App {
         }
 
         let db_path = self.config.data_dir.join("data.db");
-        // `--queryTimeout` has two roles, mirroring PocketBase: it is the
-        // SQLite lock-wait budget and, more importantly, the per-SELECT
-        // deadline enforced by `Database::with_conn`.
-        let db = Database::open_with_timeouts(
+        // `--queryTimeout` is only the per-SELECT deadline PocketBase enforces
+        // through `Database::with_conn`; the SQLite lock wait is PocketBase's
+        // fixed 10 s (T10 profile), not the query timeout.
+        let db = Database::open_with_options(
             db_path,
-            self.config.query_timeout,
-            self.config.query_timeout,
+            DatabaseOptions::default().with_query_timeout(self.config.query_timeout),
         )
         .await?;
         db.ping().await?;
@@ -262,11 +372,15 @@ impl App {
 
     /// Releases resources and fires the terminate hook.
     pub fn shutdown(&mut self) {
+        // PocketBase's notify watcher closes before the app releases the
+        // database and removes its marker files on terminate.
+        self.stop_notify_watcher_now();
         self.cron.stop();
         let mut event = TerminateEvent { at: Utc::now() };
         if let Err(err) = self.hooks.on_terminate.trigger(&mut event) {
             tracing::warn!(error = %err, "terminate hook failed");
         }
+        self.remove_notify_markers();
         self.db = None;
     }
 
@@ -326,6 +440,7 @@ impl App {
         {
             tracing::warn!(%error, "failed to resync dependent view collection fields");
         }
+        self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
         Ok(())
     }
 
@@ -449,6 +564,7 @@ impl App {
     pub async fn delete_collection(&self, collection: &Collection) -> Result<()> {
         self.delete_collection_without_cache(collection).await?;
         self.reload_collections().await?;
+        self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
         Ok(())
     }
 
@@ -539,6 +655,7 @@ impl App {
         self.settings.store(Arc::new(settings));
         self.invalidate_storage();
         self.sync_autobackup_job();
+        self.notify_other_processes(SETTINGS_MARKER_PREFIX).await;
         Ok(())
     }
 
@@ -900,13 +1017,16 @@ mod tests {
         app.bootstrap().await.expect("bootstrap");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(dir.join("data.db").exists());
-        // Go's notify watcher creates this on every bootstrap; it is part of
-        // the observable fresh data dir even though Ferrobase has no watcher.
+        // PocketBase's notify watcher creates this on every bootstrap; the
+        // directory is part of the observable fresh data dir and `serve` then
+        // starts watching it.
         assert!(
             dir.join(ferrobase_jobs::backup::NOTIFY_DIR_NAME).is_dir(),
             "bootstrap must create the .notify directory"
         );
-        assert!(app.try_db().is_some());
+        let db = app.try_db().expect("bootstrapped database");
+        assert_eq!(db.busy_timeout(), ferrobase_db::DEFAULT_BUSY_TIMEOUT);
+        assert_eq!(db.query_timeout(), Some(app.config().query_timeout));
         assert_eq!(app.settings().meta.app_name, "Acme");
         assert_eq!(app.collections().len(), 6);
         assert!(app.collection("_superusers").is_some());

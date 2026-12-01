@@ -12,6 +12,7 @@ pub mod cron;
 pub mod crypto;
 pub mod error;
 pub mod hooks;
+mod notify_watcher;
 pub mod restore;
 pub mod settings;
 pub mod settings_validate;

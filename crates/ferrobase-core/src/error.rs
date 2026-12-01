@@ -17,6 +17,9 @@ pub enum Error {
     /// Hook or plugin failure.
     #[error("hook error: {0}")]
     Hook(String),
+    /// Cross-process `.notify/` watcher failure.
+    #[error("notify watcher error: {0}")]
+    Notify(String),
     /// Settings load/save failure.
     #[error("settings error: {0}")]
     Settings(String),

@@ -1607,6 +1607,10 @@ async fn import_collections(
                 if let Err(error) = app.resync_view_fields(&[]).await {
                     tracing::warn!(%error, "failed to resync view fields after import");
                 }
+                // The import bypasses the per-save cache publication points, so
+                // publish the cross-process marker once the transaction is
+                // committed and the local cache is reloaded.
+                app.notify_collections_changed().await;
                 Ok(())
             }
             Err(error) => {

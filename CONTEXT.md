@@ -38,8 +38,9 @@ port, and it is not affiliated with PocketBase.
   currently wires only bootstrap/terminate and must not advertise unwired
   record hooks as usable.
 - **Notify watcher** — PB's `fsnotify` watcher on `<dataDir>/.notify/` that
-  reloads settings/collections changed by another process. Ferrobase has the
-  directory but no watcher yet.
+  reloads settings/collections changed by another process. Ferrobase watches
+  the same directory through the `notify` crate and writes the same
+  `settings@<instance>`/`collections@<instance>` marker files.
 - **Silent correctness trap** — an API that compiles but cannot do what it
   claims (for example a declared record hook that never fires). Fix or remove
   before documenting it.
