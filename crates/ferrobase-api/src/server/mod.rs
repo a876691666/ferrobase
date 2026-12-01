@@ -50,7 +50,7 @@ use ferrobase_core::App;
 pub use context::{Response, RouteContext};
 pub use lifecycle::{ServeError, ServeEvent, ServeTls};
 pub use manifest::{RouteManifest, RouteManifestEntry};
-pub use route::{BuildError, MethodSet, Route, RouteAuth, RouteGroup, RouteTable};
+pub use route::{BuildError, MethodSet, Route, RouteAuth, RouteGroup, RouteSpec, RouteTable};
 
 use crate::error::ApiError;
 use crate::request_log::RequestLogState;
@@ -113,6 +113,28 @@ impl ServerBuilder {
     #[must_use]
     pub fn replace_routes(mut self, routes: RouteTable) -> Self {
         self.routes = routes;
+        self
+    }
+
+    /// Installs a declarative [`RouteSpec`] into the custom route table.
+    ///
+    /// This is the plugin/embedder-friendly wrapper around
+    /// [`Self::route_table`]: a compiled plugin can build a `Vec<RouteSpec>`
+    /// without borrowing the builder, and every spec still goes through the
+    /// same validation, global middleware and manifest path.
+    pub fn route_spec(&mut self, spec: RouteSpec) -> &mut Self {
+        spec.install(&mut self.routes);
+        self
+    }
+
+    /// Installs several [`RouteSpec`] values in order.
+    pub fn route_specs<I>(&mut self, specs: I) -> &mut Self
+    where
+        I: IntoIterator<Item = RouteSpec>,
+    {
+        for spec in specs {
+            spec.install(&mut self.routes);
+        }
         self
     }
 

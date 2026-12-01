@@ -485,6 +485,133 @@ pub struct RouteTable {
     reservations: Vec<Reservation>,
 }
 
+/// A declarative route registration for embedders and compiled plugins.
+///
+/// [`RouteSpec`] captures the path, method, handler and the route-wide
+/// metadata (`auth`, name, body limit) and installs them into a
+/// [`RouteTable`] when passed to [`crate::server::ServerBuilder::route_spec`].
+/// It exists so extension code can return route descriptions without borrowing
+/// the builder's table, while still using the same validation, middleware and
+/// manifest path as a direct [`RouteTable::get`] call.
+///
+/// The handler stays type-erased inside the closure, so the spec is a single
+/// concrete type suitable for `Vec<RouteSpec>` in a plugin registry.
+pub struct RouteSpec {
+    meta: RouteMeta,
+    install: RouteInstaller,
+}
+
+type RouteInstaller = Box<dyn FnOnce(&mut RouteTable, RouteMeta) + Send>;
+
+#[derive(Clone, Debug, Default)]
+struct RouteMeta {
+    auth: RouteAuth,
+    name: Option<String>,
+    body_limit: Option<usize>,
+}
+
+impl RouteSpec {
+    /// Creates a `GET` spec.
+    pub fn get<H, T>(path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(MethodSet::GET, path, handler)
+    }
+
+    /// Creates a `POST` spec.
+    pub fn post<H, T>(path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(MethodSet::POST, path, handler)
+    }
+
+    /// Creates a `PUT` spec.
+    pub fn put<H, T>(path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(MethodSet::PUT, path, handler)
+    }
+
+    /// Creates a `PATCH` spec.
+    pub fn patch<H, T>(path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(MethodSet::PATCH, path, handler)
+    }
+
+    /// Creates a `DELETE` spec.
+    pub fn delete<H, T>(path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(MethodSet::DELETE, path, handler)
+    }
+
+    /// Creates a spec for an arbitrary method set.
+    pub fn route<H, T>(methods: MethodSet, path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        Self::new(methods, path, handler)
+    }
+
+    fn new<H, T>(methods: MethodSet, path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        let path = path.into();
+        Self {
+            meta: RouteMeta::default(),
+            install: Box::new(move |table, meta| {
+                let route = table.route(methods, path, handler);
+                route.with_auth(meta.auth);
+                if let Some(name) = meta.name {
+                    route.named(name);
+                }
+                if let Some(limit) = meta.body_limit {
+                    route.body_limit(limit);
+                }
+            }),
+        }
+    }
+
+    /// Sets the route-wide authentication policy.
+    #[must_use]
+    pub fn with_auth(mut self, auth: RouteAuth) -> Self {
+        self.meta.auth = auth;
+        self
+    }
+
+    /// Sets the manifest name.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.meta.name = Some(name.into());
+        self
+    }
+
+    /// Sets a per-route request body limit (`0` removes it).
+    #[must_use]
+    pub fn body_limit(mut self, limit: usize) -> Self {
+        self.meta.body_limit = (limit > 0).then_some(limit);
+        self
+    }
+
+    pub(crate) fn install(self, table: &mut RouteTable) {
+        (self.install)(table, self.meta);
+    }
+}
+
 impl RouteTable {
     /// Creates an empty table.
     #[must_use]

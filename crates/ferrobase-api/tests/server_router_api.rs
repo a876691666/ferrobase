@@ -27,7 +27,7 @@ use axum::response::Response as AxumResponse;
 use axum::response::sse::Event;
 use ferrobase_api::router_with_custom;
 use ferrobase_api::server::{
-    BuildError, MethodSet, Response, RouteAuth, RouteContext, RouteTable, ServerBuilder,
+    BuildError, MethodSet, Response, RouteAuth, RouteContext, RouteSpec, RouteTable, ServerBuilder,
 };
 use ferrobase_core::{App, Config};
 use ferrobase_schema::Collection;
@@ -934,5 +934,42 @@ async fn header_cookie_and_cached_body_helpers_work() {
             "cached": true,
             "len": 7,
         })
+    );
+}
+
+#[tokio::test]
+async fn route_spec_installs_handler_auth_and_manifest_name() {
+    let app = test_app("route-spec").await;
+    let mut builder = ServerBuilder::new(app);
+    builder.route_spec(
+        RouteSpec::get("/custom/spec", || async { "from-spec" })
+            .with_auth(RouteAuth::None)
+            .named("custom.spec"),
+    );
+    let manifest = builder.manifest();
+    assert!(
+        manifest
+            .entries()
+            .iter()
+            .any(|route| route.path == "/custom/spec"
+                && route.name.as_deref() == Some("custom.spec")),
+        "RouteSpec must feed the same manifest: {manifest:?}"
+    );
+
+    let response = builder
+        .build()
+        .expect("build router")
+        .oneshot(
+            Request::builder()
+                .uri("/custom/spec")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "from-spec"
     );
 }
