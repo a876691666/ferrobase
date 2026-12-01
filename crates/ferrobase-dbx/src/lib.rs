@@ -1,23 +1,50 @@
 //! A dbx-style query builder for Ferrobase.
 //!
 //! This crate is the shared expression and query layer used by core and
-//! plugins. The first milestone covers values, expressions, quoting and
-//! positional placeholders; query execution, models and DDL follow.
+//! plugins. It covers values, expressions, quoting, positional placeholders and
+//! CRUD query construction (`dbx.Builder` in Go). Queries are rendered with
+//! `?N` placeholders and bound [`serde_json::Value`] parameters, then executed
+//! explicitly against a [`ferrobase_db::Database`].
 //!
 //! ```
-//! use ferrobase_dbx::{Expression, NewExp, Params};
+//! use ferrobase_dbx::{Builder, SqliteBuilder, params};
 //! use serde_json::json;
 //!
-//! let mut params = Params::new();
-//! params.insert("name".into(), json!("Ada"));
-//! let expr = NewExp::new("name = {:name}", params);
-//! assert_eq!(expr.to_sql().unwrap().sql, "name = ?1");
+//! let query = SqliteBuilder::new()
+//!     .select(&["id", "title"])
+//!     .from_table("posts")
+//!     .where_(ferrobase_dbx::HashExp::new(params([("published", json!(true))])))
+//!     .order_by("title ASC")
+//!     .limit(10);
+//!
+//! let sql = query.to_sql().unwrap();
+//! assert_eq!(
+//!     sql.sql,
+//!     r#"SELECT "id", "title" FROM "posts" WHERE "published" = ?1 ORDER BY "title" ASC LIMIT ?2"#
+//! );
+//! assert_eq!(sql.params, vec![json!(true), json!(10)]);
 //! ```
+//!
+//! Values are never interpolated into SQL. Read helpers (`all`, `one`, `row`,
+//! `column`, `count`) run on the read pool; `execute` runs on the writer. Both
+//! honor an active `ferrobase_db` transaction scope.
+//!
+//! Filters and other pre-rendered SQL fragments enter through [`RawExpr`]:
+//! it rebases anonymous `?` placeholders into the enclosing statement so the
+//! `ferrobase-filter` → `SqlExpr` → dbx boundary stays sequential.
+//!
+//! Go dbx names are documented next to the Rust items:
+//! `Builder`, `Select`, `Insert`, `Upsert`, `Update`, `Delete`, `NewQuery`,
+//! `Where` → [`SelectQuery::where_`], `From` → [`SelectQuery::from_table`].
 
+mod builder;
 mod error;
 mod expression;
 mod params;
+mod query;
+mod raw;
 
+pub use builder::{Builder, QueryBuilder, SqliteBuilder};
 pub use error::{DbxError, Result};
 pub use expression::{
     And, Between, BuildContext, Exists, Expression, HashExp, In, Like, NewExp, Not, Or, SqlExpr,
@@ -25,4 +52,6 @@ pub use expression::{
     not_like, quote_identifier, quote_simple_column_name, quote_simple_table_name,
 };
 pub use params::{Params, params};
+pub use query::{FromRow, FromValue, Query, Row, SelectQuery};
+pub use raw::RawExpr;
 pub use serde_json::Value;
