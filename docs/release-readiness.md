@@ -86,9 +86,16 @@ run.
 - **P1.8 WAL side files:** post-backup checkpoint fixed; runtime sidecar presence
   follows SQLite journal state, and backups never include `-wal`/`-shm`.
 - **W20 MIME:** binary signatures replay 6,242/6,242 and text 3,148/3,148 (9,390/9,390 total), with 57 fixtures and no content `infer`; OLE2 mutated-CDF regressions are covered.
-- **Intentional boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
-  no Go plugin ABI, no dynamic record proxy (W22/W23), no browser auto-open in
-  the installer, no Windows service integration, no hosted demo/clustering.
+- **Product boundaries:** no JS hooks/JSVM/runtime, no JS migration runner,
+  no Go plugin ABI, no browser auto-open in the installer, no Windows service
+  integration, no hosted demo/clustering.
+- **Planned core alignment (not a boundary):** the public record pipeline and
+  dynamic record proxy (W22/W23) are now in scope per
+  [RFC 0003](rfc/0003-record-service-and-proxy.md); the router/lifecycle
+  ([RFC 0002](rfc/0002-core-server-lifecycle.md)) and
+  template/CLI/migration/data-semantics work
+  ([RFC 0004](rfc/0004-extension-surfaces.md)) are designed but not
+  implemented. They do not change the RC verdict for the shipped surface.
 
 ## To reach GA
 

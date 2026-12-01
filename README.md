@@ -199,6 +199,9 @@ docs/
   DOCS_PARITY.md        Page-by-page map against the PocketBase documentation
   audit/low-level-alignment.md  PocketBase vs Rust low-level implementation audit
   rfc/0001-dbx-layer.md         Design for the shared dbx-style query layer
+  rfc/0002-core-server-lifecycle.md  Design for ServerBuilder/RouteTable/OnServe and plugin routes
+  rfc/0003-record-service-and-proxy.md  Design for the authoritative Record model, RecordService and W23
+  rfc/0004-extension-surfaces.md  Design for templates, CLI, migrations and data semantics
   adr/0006-dbx-query-layer.md   Accepted dbx-layer decision
   specs/dbx-runtime-alignment.md  Spec and ticket map for the alignment work
   tickets/dbx-runtime-alignment/  Tracer-bullet tickets with blocking edges

@@ -201,7 +201,29 @@ examples clearly use the upstream package — met.
 
 ---
 
-## P2 — intentionally out of scope
+## P2 — core alignment (in scope, planned)
+
+Designs accepted 2026-12-02; implementation has not started. These are tracked
+work, not product boundaries:
+
+- **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — authoritative
+  `ferrobase-record` model, Rust-native projection (no Go reflection), dynamic
+  `RecordProxy`, then `RecordService`.
+- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — public plugin
+  record pipeline on top of W23; ABI v3 record hooks.
+- **[RFC 0002](rfc/0002-core-server-lifecycle.md)** —
+  `ServerBuilder`/`RouteTable`/`OnServe`, axum-free plugin `RouteSpec`,
+  explicit `RouteAuth`, Arc/shutdown fix.
+- **[RFC 0004](rfc/0004-extension-surfaces.md)** — Rust-native mail-layout
+  `text/template` subset, two-phase CLI registry, `serve` startup migrations,
+  collection-delete reference pre-scan, truncate via record delete/cascade.
+
+The 1,790 workspace tests / 537 differential cases gate still applies to every
+stage.
+
+---
+
+## Product boundaries (intentionally out of scope)
 
 These are either explicitly excluded by the product decision or not required for
 the current single-node BaaS target:
@@ -218,8 +240,6 @@ the current single-node BaaS target:
 - Windows build/service integration (not tested; add only if Windows is a target).
 - Hosted demo and custom domain (the project publishes a static GitHub Pages site only).
 - Multi-node clustering (PocketBase is single-node SQLite; Ferrobase matches that architecture).
-- W22/W23: public plugin record pipeline and dynamic record proxy; the frozen
-  dbx query/model/DDL subset is the extension contract.
 
 ---
 

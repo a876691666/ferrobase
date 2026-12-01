@@ -11,7 +11,7 @@
 |---|---|
 | Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
-| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no Go plugin ABI; Rust compile-time `Plugin` is the extension model. |
+| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no Go plugin ABI; Rust compile-time `Plugin` is the extension model. The public record pipeline/proxy is planned (W22/W23), not exposed today. |
 | Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v2), see T07. |
 | Is performance identical? | **Measured, not assumed.** See [`bench/`](bench/) and the summary below; results are machine- and workload-specific. |
 | Are all internal Go implementation details identical? | **No.** The contract is replicated; internal library choices differ where they are not observable. |
@@ -32,12 +32,26 @@
 | Migrations (`_migrations`, Go history) | ✅ | ✅ Go baseline accepted, Rust migrations compile-time | compat go-boot + CLI tests |
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ replaced by Rust `Plugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | ❌ by design; plugins use frozen dbx queries/models | [T06a](tickets/dbx-runtime-alignment/T06a-migrate-record-api-paths-to-dbx.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 planned / in progress (W22/W23); plugins currently use frozen dbx queries/models | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
 itemized backlog with acceptance criteria is
 [`REMAINING_ALIGNMENT.md`](REMAINING_ALIGNMENT.md).
+
+### Core-alignment design records
+
+The in-scope work is designed, not implemented:
+
+- [RFC 0002](rfc/0002-core-server-lifecycle.md) — server lifecycle,
+  `ServerBuilder`/`RouteTable`/`OnServe`, plugin route bridge, explicit
+  `RouteAuth` and the `Arc` shutdown fix.
+- [RFC 0003](rfc/0003-record-service-and-proxy.md) — authoritative
+  `ferrobase-record` model, Rust-native projection (no Go reflection),
+  `RecordService`, W22/W23 proxy and record hooks.
+- [RFC 0004](rfc/0004-extension-surfaces.md) — email-template subset, CLI
+  two-phase registry, startup migrations and collection-delete/truncate
+  semantics.
 
 ## Verification gates
 
@@ -96,6 +110,8 @@ For normal PocketBase use — existing clients, REST/SSE, `pb_data`, dashboard,
 files, auth, logs, backups — Ferrobase has the same tested capabilities, with
 documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
-the supported equivalent. Release-readiness is a separate question: the RC is
+the supported equivalent. The public record pipeline and dynamic record proxy
+are now planned (W22/W23, [RFC 0003](rfc/0003-record-service-and-proxy.md)) and
+are not available yet. Release-readiness is a separate question: the RC is
 buildable and smoke-tested, but GA still requires P0.3/P0.4 — see
 [`release-readiness.md`](release-readiness.md).

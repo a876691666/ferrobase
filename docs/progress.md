@@ -2,6 +2,29 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — core-alignment designs accepted; W22/W23 rescoped
+
+- Docs-only change on `feat/core-docs`. Added
+  [RFC 0002](rfc/0002-core-server-lifecycle.md) (server lifecycle,
+  `ServerBuilder`/`RouteTable`/`OnServe` plugin route bridge, explicit
+  `RouteAuth`, layer-order and `Arc` shutdown fix),
+  [RFC 0003](rfc/0003-record-service-and-proxy.md) (authoritative
+  `ferrobase-record` model, Rust-native projection instead of Go reflection,
+  staged `RecordService`, W23 proxy and record hooks) and
+  [RFC 0004](rfc/0004-extension-surfaces.md) (mail-template subset, two-phase
+  CLI registry, startup migrations, collection-delete reference pre-scan,
+  truncate via record delete/cascade, explicit limits/residuals).
+- **Scope change:** W22/W23 are no longer intentional non-goals. They are in
+  scope and planned / in progress per RFC 0003; the earlier
+  "W22/W23 ... remain intentional non-goals" statement in the 2026-12-01
+  reconciliation entry is superseded. No implementation has landed and the
+  **1,790 tests / 537 differential cases** gates are unchanged.
+- Reconciled [`REMAINING_ALIGNMENT.md`](REMAINING_ALIGNMENT.md),
+  [`PARITY_STATUS.md`](PARITY_STATUS.md), [`DOCS_PARITY.md`](DOCS_PARITY.md),
+  [`todo.md`](todo.md), [`release-readiness.md`](release-readiness.md) and the
+  README docs index. Product boundaries are listed separately from the accepted
+  non-byte-alignable residuals.
+
 ## 2026-12-01 — final docs reconciliation: P0.2, W11/W14/W20 and P1 outcomes
 
 - **Final gates re-confirmed:** `cargo test --workspace` **1,790 passed / 0
@@ -45,7 +68,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   reconciled to these facts. Added `docs/release-readiness.md` with the RC/GA
   verdict: RC possible, GA still blocked by P0.3 (real vendor certification) and
   P0.4 (72-hour soak), plus the clean-CI Docker build and manual artifact
-  upload. W22/W23 and the JS/Go ABI remain intentional non-goals.
+  upload. W22/W23 and the JS/Go ABI remain intentional non-goals here;
+  W22/W23 were later rescoped on 2026-12-02 (see the latest entry).
 
 ## 2026-12-01 — P1.1 joined-sort pagination tiebreaker (deterministic superset)
 

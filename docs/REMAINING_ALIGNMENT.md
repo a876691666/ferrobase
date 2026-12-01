@@ -1,6 +1,7 @@
 # Remaining alignment work — strict backlog
 
-> Target: **PocketBase v0.42.3** (`022d53e`), assessed 2026-12-01.
+> Target: **PocketBase v0.42.3** (`022d53e`), assessed 2026-12-01 and
+> rescoped 2026-12-02.
 > Structure follows the ask-matt main flow: spec → work items, with explicit
 > blocking edges and acceptance tests. A work item is closed only by evidence,
 > not by a ticket status.
@@ -10,27 +11,44 @@
 > added the W6/W7/W8/W10/W11 differential cases; the **final merged-tree gate is
 > 1,790 workspace tests and 537/537 differential cases** (recorded at the
 > bottom of this page). The baseline does **not** cover the items below.
-
-
+>
+> **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
+> alignment moves the public record pipeline (W22) and the dynamic record proxy
+> (W23) **into scope**; W23 overrides the prior product boundary. The router /
+> lifecycle / plugin bridge and the template / CLI / migration / data-semantics
+> decisions are recorded in [RFC 0002](rfc/0002-core-server-lifecycle.md),
+> [RFC 0003](rfc/0003-record-service-and-proxy.md) and
+> [RFC 0004](rfc/0004-extension-surfaces.md). Those RFCs are **designs only**:
+> implementation is planned / in progress, not complete. The 1,790 / 537 gates
+> below are unchanged and still apply to every stage.
 
 ## Scope rule
 
 Included: every observable, runtime, performance, verification or
-non-intentional architecture gap.
+non-intentional architecture gap, plus the approved core-alignment work:
 
-Excluded as **intentional product boundaries** (not bugs, not work items unless
-the product changes):
+- **W22/W23** — public plugin record pipeline and dynamic record proxy
+  (planned / in progress, RFC 0003).
+- Router/lifecycle/plugin route bridge (RFC 0002) and
+  templates/CLI/migrations/data semantics (RFC 0004), planned.
 
-- JavaScript runtime, `pb_hooks`, goja and JS/TS migrations.
+Excluded as **product boundaries** (not bugs, not work items unless the
+product changes):
+
+- JavaScript runtime, `pb_hooks`, goja and JS/TS migrations (ADR 0002/0005).
 - Go plugin ABI and dynamic plugin loading.
-- Record/list hook interception (`HookKind` is Bootstrap/Terminate only; ABI v2).
-- Admin UI branding/assets being Ferrobase-specific.
-- `ferrobase update` and `migrate down` for Go's built-in JS migrations
-  (compile-time Rust migration model).
+- Admin UI branding/assets being Ferrobase-specific (ADR 0004).
+- `ferrobase update` / online self-update, and `migrate down` for Go's built-in
+  JS migrations (compile-time Rust migration model).
+- `--automigrate`, `migrate collections` and `migrate history-sync`.
+- Windows build/service integration.
+- Installer auto-opening a browser URL.
+- Hosted demo / custom domains.
 - `ferrobase_plugin_api::dbx` not re-exporting internal `BuildContext` helpers.
-- Public plugin record pipeline (`app.Save`/proxy equivalent): Ferrobase's
-  extension contract is compile-time Rust + the frozen dbx subset; it does not
-  expose a dynamic record model, record proxy or JS-style save interception.
+
+Accepted **non-byte-alignable residuals** are evidence, not work items: P1.1,
+P1.3, P1.4, P1.8, W14's ECDSA nonce and `@random` (see the disposition table
+and RFC 0004 §5).
 
 Everything else is a work item.
 
@@ -146,8 +164,8 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** ✅ intentional non-goal | Public plugin record pipeline (`app.Save` equivalent) is not part of the extension contract. Plugins get the frozen dbx query/model/DDL subset; validation/rules/files/realtime stay in core request handlers. This matches the no-JS-runtime boundary. | Record pipeline only if the product adds a dynamic plugin host. | — |
-| **W23** ✅ intentional non-goal | No `Record` proxy/dynamic field access; plugins use typed `Model`/query rows. A proxy would imply a dynamic record model, which the compile-time ABI deliberately avoids. | Proxy only with a dynamic plugin host. | W22 |
+| **W22** 🚧 planned (RFC 0003) | Public plugin record pipeline (`app.Save` equivalent) is **not implemented**. Prior non-goal classification is superseded (2026-12-02): the approved design exposes `RecordService` to compiled Rust plugins after the W23 stages, so validation/rules/files/realtime run through the same path as HTTP. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
+| **W23** 🚧 in progress / planned (RFC 0003) | No authoritative `Record` model or dynamic proxy today: core builds `serde_json::Map` in `ferrobase-api` (`row_to_record`) and `HookKind` still has only Bootstrap/Terminate. Approved 2026-12-02: new `ferrobase-record` model + Rust-native projection (no Go reflection) + `RecordProxy`, then `RecordService`. **W23 is in scope** and overrides the prior non-goal. Design accepted; implementation not started. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and 1,790 tests; no reflection; HTTP byte-identical. | — |
 | **W24** ✅ closed | **Closed 2026-12-01 (`w24-sql-work`, `w20b-mime-work`).** Record/cascade skeletons render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. `view_query.rs` now renders the view sample through `Query::sample_subquery`, the single file-field probe through `SelectQuery`, and the multi-value `INNER JOIN json_each` probe through `ListQuery`/`Join::inner` with `json_each_source`; trusted identifiers stay quoted and filenames/limits are bound. **Residual:** intentional `RawExpr` wrappers for filter/resolver fragments and test/seed helpers, by design. | Every site represented by a dbx expression/helper; no value interpolation; focused tests pin rendered SQL/params and SQLite error text is unchanged. | — |
 
 
@@ -173,14 +191,19 @@ These are the `todo.md` P1 items; each is fixed or accepted with evidence.
 | **P1.7** record-dir cleanup timing | **Accepted.** Go's deferred cleanup window is sub-millisecond locally (0.03–0.4 ms) and unobservable over HTTP (the row is already deleted); Ferrobase keeps it awaited before `204`, avoiding Go's delete/recreate race. |
 | **P1.8** WAL/SHM side files | **Fixed/accepted.** Post-backup `PRAGMA wal_checkpoint(TRUNCATE)` now runs on the live and auxiliary connections after the `VACUUM INTO` snapshots; runtime sidecar presence still follows SQLite journal state (accepted). Backups never include `-wal`/`-shm`. |
 
-## Status after the parallel wave (2026-12-01)
+## Status after the parallel wave (2026-12-01; rescoped 2026-12-02)
 
-Closed with evidence: W1–W26. W20's binary signatures are hand-ported and
-replay **6,242/6,242** cases with no `infer` content detection; with 3,148
-text cases the combined corpus replays 9,390/9,390 exact, including the OLE2
-mutated-CDF regressions. W24's only residual is
-intentional `RawExpr` wrappers and test helpers. W22/W23 are intentional
-non-goals (frozen dbx, no dynamic record proxy).
+Closed with evidence: W1–W21 and W24–W26. W20's binary signatures are
+hand-ported and replay **6,242/6,242** cases with no `infer` content detection;
+with 3,148 text cases the combined corpus replays 9,390/9,390 exact, including
+the OLE2 mutated-CDF regressions. W24's only residual is intentional `RawExpr`
+wrappers and test helpers.
+
+**W22/W23 are not closed and are no longer non-goals.** The approved design
+([RFC 0003](rfc/0003-record-service-and-proxy.md)) moves the authoritative
+`Record` model, dynamic proxy and public `RecordService` into scope. The
+implementation is planned / in progress; no part of RFC 0002/0003/0004 has
+landed as of this page. Do not cite W22/W23 as product boundaries.
 
 Final gates on the merged tree (`44507eb`): **1,790 passed / 0 failed**;
 **537 differential cases, 537 exact + 0 tracked xfail, 0 failed**; clippy
@@ -192,13 +215,23 @@ clean; `npm run site:build` 40 HTML pages OK. Release archives are 4/4 PASS
 
 ## Suggested order
 
-All W items are closed; no alignment work remains open. Remaining release work:
+W1–W21 and W24–W26 are closed. The following work is open (designs accepted,
+implementation not started unless noted):
 
-1. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
-2. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
-3. **P0.1** — clean-CI Docker build and image-digest record.
-4. **P0.2** — GitHub release upload once a tag exists (manual).
-5. Reopen a W item only if the product scope or the Go target changes.
+1. **W23** — `ferrobase-record` stages 1–4 (model, read path, write path,
+   `RecordService`); keep 537/537 and 1,790 green at every stage.
+2. **W22** — public plugin record pipeline on top of W23 stage 4/5; ABI v3
+   record hooks.
+3. **RFC 0002** — ServerBuilder/RouteTable/OnServe plugin routes, explicit
+   `RouteAuth`, Arc/shutdown fix.
+4. **RFC 0004** — template subset, CLI two-phase registry, startup
+   migrations, collection-delete pre-scan and truncate cascade.
+5. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
+6. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
+7. **P0.1** — clean-CI Docker build and image-digest record.
+8. **P0.2** — GitHub release upload once a tag exists (manual).
+
+Reopen a closed W item only if the product scope or the Go target changes.
 
 ## Mapping to the contract matrix
 
@@ -207,5 +240,6 @@ Every remaining non-intentional row in
 W7; SQL/view/import/dry-run/settings-test → W10–W14 (OAuth2/MFA → W8–W9,
 closed); rate limit/OTP/
 cron → W15–W17; backup → W18; realtime → W19; MIME → W20; ACME → W21;
-record/plugin API → W22–W23; internal SQL → W24. The excluded non-goals are
-listed at the top.
+record/plugin API → W22–W23 (planned / in progress); internal SQL → W24.
+Router/lifecycle → RFC 0002; templates/CLI/migrations/data semantics →
+RFC 0004. The product boundaries and accepted residuals are listed at the top.

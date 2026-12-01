@@ -63,22 +63,22 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Bootstrap/Terminate only; record hooks removed in ABI v2, no JS interception |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Bootstrap/Terminate only; record hooks removed in ABI v2 and planned for ABI v3 (W23, [RFC 0003](rfc/0003-record-service-and-proxy.md)); no JS interception |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Partial: public `dbx` Model/query/DDL for plugins; no public `app.Save`/`find` record pipeline |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Partial: public `dbx` Model/query/DDL for plugins; public `app.Save`/`find` pipeline is planned (W22/W23, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned |
-| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Not exposed; no plugin route registry; alternatives documented |
-| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Not exposed; fixed mail placeholders only; Rust rendering alternatives documented |
-| Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | Not exposed; fixed CLI command set; alternatives documented |
+| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Not exposed yet; plugin route registry with explicit `RouteAuth` planned ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Not exposed; fixed mail layout only; Rust-native `text/template` subset planned ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | Not exposed yet; two-phase command registry planned ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned |
 | Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
 | Testing | [`rust-testing.html`](../website/src/lib/content/rust-testing.html) | Aligned |
 | Miscellaneous | [`rust-miscellaneous.html`](../website/src/lib/content/rust-miscellaneous.html) | Aligned |
-| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Go-specific; no Rust wrapper; typed structs/`Model` are not a proxy |
+| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Go-specific today; Rust `RecordProxy`/typed projection planned under W23 ([RFC 0003](rfc/0003-record-service-and-proxy.md)); typed structs/`Model` are not a proxy |
 | Sending HTTP requests (JS) | — | JS-only; use a Rust HTTP client such as `reqwest` in your plugin |
 | Types reference (JS) | — | JS-only; Rust types are checked at compile time |
 
@@ -105,9 +105,11 @@ relevant page rather than hidden:
   multi-statement scripts are accepted.
 - `rust-overview`: routing, rendering templates, console commands, record
   operations/record proxy, JS `$http` and JS types have no Rust extension
-  point.
+  point yet. The first four are planned (RFC 0002/0003/0004); JS `$http` and
+  JS types are not.
 - `rust-migrations`: JavaScript/TypeScript migrations are rejected; `serve`
-  does not auto-apply registered migrations; `--automigrate` is a no-op.
+  does not auto-apply registered migrations today (RFC 0004 plans to add
+  this); `--automigrate` is a no-op.
 
 ## What "aligned" means here
 
@@ -125,7 +127,13 @@ relevant page rather than hidden:
 Content parity is separate from implementation parity. The data-access,
 runtime and third-party dependency comparison lives in
 [`audit/low-level-alignment.md`](audit/low-level-alignment.md), with the
-query-layer design in [`rfc/0001-dbx-layer.md`](rfc/0001-dbx-layer.md).
+query-layer design in [`rfc/0001-dbx-layer.md`](rfc/0001-dbx-layer.md). The
+in-scope core-alignment designs are
+[RFC 0002](rfc/0002-core-server-lifecycle.md) (server lifecycle and plugin
+routes), [RFC 0003](rfc/0003-record-service-and-proxy.md) (record model,
+`RecordService`, W22/W23) and [RFC 0004](rfc/0004-extension-surfaces.md)
+(templates, CLI, migrations, data semantics); they are designs, not shipped
+behavior.
 
 ## Maintenance
 
