@@ -90,8 +90,8 @@ when it exists. Any other regular file in the data directory is archived as-is
 irregular entries are skipped. Timestamps are written the way Go's
 <code>archive/zip</code> writes them (UTC in the legacy DOS fields plus an
 Info-ZIP <code>0x5455</code> extra field), so ordinary archives are
-byte-identical to Go's output. Archives above the ZIP64 threshold are valid and
-restorable in both implementations but are not byte-identical.</p>
+byte-identical to Go's output. Archives above the ZIP64 threshold use Go's exact
+ZIP64 layout too, so they are byte-identical as well.</p>
 <h2 id="downloading">Downloading and file tokens</h2>
 <p>The download endpoint deliberately ignores <code>Authorization</code>: it
 requires a <strong>file token</strong> in the query string, which is what the

@@ -38,15 +38,17 @@ skipping schema changes; port them to compiled Rust migrations. See
 <h2 id="version">Which PocketBase version is the compatibility target?</h2>
 <p><strong>PocketBase v0.42.3</strong> (<code>022d53e</code>). The differential
 suite compares Ferrobase against that Go release over HTTP; the current
-coverage is 272/272 cases, plus semantic query and schema fuzzing and a Go/Rust
+coverage is 537/537 cases, plus semantic query and schema fuzzing and a Go/Rust
 data-directory boot test. Features added in later PocketBase releases are not
 claimed until they are implemented and tested. The known differences are listed
 in <a href="/ferrobase/docs/#differences">Known non-JS differences</a>.</p>
 
 <h2 id="production">Is Ferrobase production-ready?</h2>
-<p>Ferrobase is at v0.1.0. The compatibility surface, backup/restore path,
-TLS, migrations and dashboard have automated coverage, but the project is young
-and does not promise PocketBase's maturity or support. Treat a deployment like
+<p>Ferrobase is at v0.1.0. As of 2026-12-01 it is a <strong>release candidate</strong>:
+GA is blocked by real-vendor certification (ACME, OAuth2, SMTP, S3) and the
+72-hour soak. The compatibility surface, backup/restore path, TLS, migrations
+and dashboard have automated coverage, but the project is young and does not
+promise PocketBase's maturity or support. Treat a deployment like
 any other new backend: pin a version, test your workload, take backups and read
 the release notes. For a production checklist see
 <a href="/ferrobase/docs/going-to-production/">Going to production</a>.</p>

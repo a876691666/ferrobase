@@ -1,6 +1,7 @@
 <h1>Going to production</h1>
 <p class="lede">A production Ferrobase deployment is the same shape as a
 PocketBase one: one process, one data directory, backups and TLS.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Release status:</strong> 0.1.0 is a release candidate. Production GA is blocked by real-vendor certification (ACME, OAuth2, SMTP, S3) and the 72-hour soak; see <a href="https://github.com/a876691666/ferrobase/blob/master/docs/release-readiness.md">release readiness</a>.</p></div></div>
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Before exposure:</strong> replace the installer superuser, set the application URL in <em>Settings &rarr; Application</em>, restrict <code>/_/</code>, and put <code>pb_data</code> on durable storage.</p></div></div>
 <h2 id="checklist">Checklist</h2>
 <ul>
@@ -148,8 +149,9 @@ curl -s http://127.0.0.1:8090/api/backups \
 <code>data.db</code>, <code>auxiliary.db</code>, <code>storage/</code> and
 <code>types.d.ts</code>, excluding <code>backups/</code>,
 <code>.autocert_cache/</code>, <code>.notify/</code> and SQLite sidecars. Normal
-(non-ZIP64) archives are byte-identical to Go's layout; large ZIP64 archives are
-valid but differ. Restoring either implementation's archive works in both.</p>
+(non-ZIP64) archives are byte-identical to Go's layout; large ZIP64 archives use
+Go's exact layout and are byte-identical too. Restoring either implementation's
+archive works in both.</p>
 <p>Schedule automatic backups with <code>settings.backups.cron</code> (five-field
 cron) and <code>cronMaxKeep</code>; the job re-registers on save, so no restart is
 needed:</p>

@@ -14,7 +14,7 @@ dashboard API calls match. The extension surface deliberately differs: no goja,
 no <code>pb_hooks/*.js</code>, no JavaScript migrations. Extensions are Rust
 compiled into the binary through the
 <a href="/ferrobase/docs/use-as-framework/">plugin and hook API</a>.</p>
-<div class="table-wrap"><table><thead><tr><th>Surface</th><th>Status</th></tr></thead><tbody><tr><td>Data directory and schema</td><td>PocketBase v0.42.3 compatible; a Go <code>pb_data</code> boots in Ferrobase and vice versa</td></tr><tr><td>REST, SSE, JWT, bcrypt</td><td>Compatible; curated differential 272/272</td></tr><tr><td>Admin dashboard</td><td>PocketBase v0.42.3 routes and API calls, Ferrobase-branded build</td></tr><tr><td>JS hooks, JSVM, JS migrations, Go plugin ABI</td><td>Not implemented; extensions are compiled Rust <code>Plugin</code>s</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Surface</th><th>Status</th></tr></thead><tbody><tr><td>Data directory and schema</td><td>PocketBase v0.42.3 compatible; a Go <code>pb_data</code> boots in Ferrobase and vice versa</td></tr><tr><td>REST, SSE, JWT, bcrypt</td><td>Compatible; curated differential 537/537</td></tr><tr><td>Admin dashboard</td><td>PocketBase v0.42.3 routes and API calls, Ferrobase-branded build</td></tr><tr><td>JS hooks, JSVM, JS migrations, Go plugin ABI</td><td>Not implemented; extensions are compiled Rust <code>Plugin</code>s</td></tr></tbody></table></div>
 <h2 id="architecture">Architecture</h2>
 <p>One process owns one data directory. The CLI parses flags, opens the
 databases and starts the HTTP layer; there is no external database, broker or
@@ -32,9 +32,10 @@ uses rustls, so a C compiler is enough &mdash; there is no system OpenSSL, Go or
 Node dependency for the server.</p>
 <pre><code>cargo build --release -p ferrobase-cli
 ./target/release/ferrobase --version</code></pre>
-<p>You can also download a release archive for Linux or macOS (x86_64 or
-aarch64, with a SHA-256 checksum), or build the included multi-stage
-<code>Dockerfile</code>.</p>
+<p>Release archives for Linux and macOS (x86_64 or aarch64, with a SHA-256
+checksum) are produced by <code>tools/release/package.mjs</code> and attached
+to a GitHub release after publishing. You can also build the included
+multi-stage <code>Dockerfile</code>.</p>
 <h2 id="start">Start the server</h2>
 <pre><code>./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data
 
@@ -59,7 +60,7 @@ copy <code>data.db</code> while the server runs.</p>
 <h2 id="compatibility">Compatibility</h2>
 <p>Ferrobase is verified against the Go implementation, not against prose:</p>
 <ul>
-  <li><strong>Curated differential:</strong> 272/272 cases against PocketBase v0.42.3.</li>
+  <li><strong>Curated differential:</strong> 537/537 cases against PocketBase v0.42.3.</li>
   <li><strong>Records:</strong> 311/311 semantic; all raw diffs are uncanonicalised random ids.</li>
   <li><strong>Query fuzz:</strong> 10,900/10,900 semantic. Six cases are intentionally order-insensitive.</li>
   <li><strong>Schema fuzz:</strong> 19,947/19,947 semantic, with a fresh connection per request.</li>
@@ -68,10 +69,9 @@ copy <code>data.db</code> while the server runs.</p>
 </ul>
 <h3 id="differences">Known non-JS differences</h3>
 <ul>
-  <li>In 5 of 10,900 query-fuzz cases a multi-relation sort selects a different representative related row; status, <code>totalItems</code> and the full id set match. Sort by <code>field,id</code> for deterministic pagination.</li>
+  <li>Multi-relation sorts append a base <code>id</code> tiebreaker, so pagination is deterministic. Go's representative related row can vary with the SQLite plan; status, <code>totalItems</code> and the full id set match.</li>
   <li>Two SMTP error strings differ (configured host versus certificate CN, and socket addresses in a reset message); status and envelope match.</li>
   <li>A panic log omits Go's goroutine stack after the stable <code>[PANIC RECOVER]</code> prefix.</li>
-  <li>Large ZIP64 backups are valid and restorable but not byte-identical to Go's layout; normal archives are exact.</li>
   <li>The installer row is created but no browser window is opened automatically.</li>
 </ul>
 <p>Full evidence: <a href="https://github.com/a876691666/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.</p>
