@@ -11,17 +11,18 @@
 //! archives:
 //!
 //! * local header with CRC/sizes zeroed and flag `0x0008` set;
-//! * a raw deflate stream at level 1 (`BestSpeed`);
+//! * a raw deflate stream at level 1 (`BestSpeed`), produced by the
+//!   byte-exact port of Go's `compress/flate` in `ferrobase_files::deflate`
+//!   (a level 1 `RawDeflateWriter`);
 //! * a 16-byte data descriptor (`PK\x07\x08` + CRC + sizes);
 //! * DOS date/time in UTC plus the Info-ZIP extended-timestamp extra field
 //!   (`0x5455`), matching `FileInfoHeader` + `CreateHeader`;
 //! * creator `unix`, version 2.0 and the Unix mode in the external attributes.
 //!
-//! The deflate stream itself still comes from `flate2` (zlib), not Go's
-//! `compress/flate`, so compressed sizes are close but not identical. Very
-//! large archives fall back to the `zip` crate (zip64) in
-//! [`super::BackupManager`]; this writer rejects zip64 inputs instead of
-//! emitting a corrupt archive.
+//! Combined with Go's compressor this makes the whole archive byte-identical to
+//! PocketBase's for the same input files and timestamps. Very large archives
+//! fall back to the `zip` crate (zip64) in [`super::BackupManager`]; this
+//! writer rejects zip64 inputs instead of emitting a corrupt archive.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -29,8 +30,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use crc32fast::Hasher;
-use flate2::Compression;
-use flate2::write::DeflateEncoder;
+use ferrobase_files::deflate::{Level, RawDeflateWriter};
 
 use super::archive::is_excluded;
 use crate::error::{JobsError, Result};
@@ -44,9 +44,6 @@ const END_OF_CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0605_4b50;
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 /// Local/central header flag: name/comment are UTF-8.
 const FLAG_UTF8: u16 = 0x0800;
-
-/// Deflate level matching Go's `flate.BestSpeed` (`= 1`).
-pub(crate) const DEFLATE_LEVEL: u32 = 1;
 
 const VERSION_NEEDED: u16 = 20;
 /// Creator `unix` (3) in the high byte, ZIP 2.0 in the low byte.
@@ -138,12 +135,12 @@ impl<W: Write> GoZipWriter<W> {
         let mut compressed: u64 = 0;
         let mut uncompressed: u64 = 0;
         {
-            let counter = CountingWriter {
-                inner: &mut self.out,
-                written: &mut compressed,
-            };
-            let mut encoder = DeflateEncoder::new(counter, Compression::new(DEFLATE_LEVEL));
+            // Go's `flate.NewWriter(out, flate.BestSpeed)` (raw DEFLATE, level
+            // 1). The port appends everything it produced since the previous
+            // call, so the archive can stream without buffering a whole entry.
+            let mut encoder = RawDeflateWriter::new(Level::BestSpeed);
             let mut buffer = [0u8; 32 * 1024];
+            let mut encoded = Vec::with_capacity(64 * 1024);
             loop {
                 let read = reader.read(&mut buffer)?;
                 if read == 0 {
@@ -151,18 +148,19 @@ impl<W: Write> GoZipWriter<W> {
                 }
                 hasher.update(&buffer[..read]);
                 uncompressed += read as u64;
-                encoder.write_all(&buffer[..read])?;
+                encoded.clear();
+                encoder.write(&buffer[..read], &mut encoded);
+                compressed += encoded.len() as u64;
+                self.write_all(&encoded)?;
             }
-            encoder
-                .finish()
-                .map_err(|error| JobsError::Io(io::Error::other(error)))?;
+            encoded.clear();
+            encoder.finish(&mut encoded);
+            compressed += encoded.len() as u64;
+            self.write_all(&encoded)?;
         }
-        self.offset += compressed;
         let crc32 = hasher.finalize();
 
-        if compressed > u32::MAX as u64 || uncompressed > u32::MAX as u64 {
-            return Err(zip64_required(archive_name));
-        }
+        check_entry_fits_non_zip64(compressed, uncompressed, archive_name)?;
         self.write_all(&DATA_DESCRIPTOR_SIGNATURE.to_le_bytes())?;
         self.write_all(&crc32.to_le_bytes())?;
         self.write_all(&(compressed as u32).to_le_bytes())?;
@@ -389,29 +387,23 @@ fn unix_mode(metadata: &fs::Metadata) -> u32 {
     }
 }
 
+/// Rejects entries whose 32-bit size fields would overflow.
+///
+/// Go's `archive/zip` switches to zip64 for such entries; this writer does not
+/// implement zip64, so [`super::BackupManager`] must pick the `zip`-crate
+/// fallback before reaching this point (see [`archive_requires_zip64`]).
+fn check_entry_fits_non_zip64(compressed: u64, uncompressed: u64, name: &str) -> Result<()> {
+    if compressed > u32::MAX as u64 || uncompressed > u32::MAX as u64 {
+        return Err(zip64_required(name));
+    }
+    Ok(())
+}
+
 fn zip64_required(name: &str) -> JobsError {
     JobsError::InvalidArchive(
         name.to_owned(),
         "archive exceeds the non-zip64 limits".into(),
     )
-}
-
-/// Counts compressed bytes written into the target writer.
-struct CountingWriter<'a, W: Write> {
-    inner: &'a mut W,
-    written: &'a mut u64,
-}
-
-impl<W: Write> Write for CountingWriter<'_, W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        *self.written += written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 #[cfg(test)]
@@ -505,5 +497,157 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Whole-archive parity against Go's `archive/zip`
+    // -----------------------------------------------------------------------
+
+    /// Deterministic fixture tree used by the committed Go golden archive.
+    ///
+    /// `tests/fixtures/gozip/golden.zip` was produced by a Go 1.27 program that
+    /// created exactly these files (same names, contents, `1700000000` mtime and
+    /// `0644` mode) and zipped them with `archive/zip` plus
+    /// `flate.NewWriter(out, flate.BestSpeed)`, mirroring PocketBase's
+    /// `copyDirToZip`. Regenerate it with that program, never by hand.
+    fn write_golden_fixture(root: &Path) {
+        const MTIME: u64 = 1_700_000_000;
+
+        // Go: rng = rng*1664525 + 1013904223; byte = byte(rng >> 24)
+        let mut rng: u32 = 0x1234_5678;
+        let mut random = Vec::with_capacity(70_000);
+        while random.len() < 70_000 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            random.push((rng >> 24) as u8);
+        }
+        // GO: pages of literals separated by binary headers.
+        let mixed: Vec<u8> = (0..140_000)
+            .map(|i| {
+                if i % 4096 < 64 {
+                    i as u8
+                } else {
+                    b'A' + (i % 13) as u8
+                }
+            })
+            .collect();
+
+        let files: [(&str, Vec<u8>); 6] = [
+            (
+                "settings.json",
+                br#"{"meta":{"appName":"ferrobase-golden"},"backups":{"cronMaxKeep":3}}"#.to_vec(),
+            ),
+            (
+                "types.d.ts",
+                "declare namespace $ {\n  interface Record { id: string }\n}\n"
+                    .repeat(900)
+                    .into_bytes(),
+            ),
+            ("storage/ab/cd/.attrs", Vec::new()),
+            (
+                "storage/ab/cd/note_0123456789.txt",
+                "hello storage ".repeat(500).into_bytes(),
+            ),
+            ("storage/data.db", random),
+            ("auxiliary.db", mixed),
+        ];
+
+        for (name, data) in files {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, data).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(MTIME))
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_is_byte_identical_to_go() {
+        let dir = tempfile::tempdir().unwrap();
+        write_golden_fixture(dir.path());
+
+        let mut writer = GoZipWriter::new(Vec::new());
+        writer.add_dir(dir.path(), &[]).unwrap();
+        let bytes = writer.finish().unwrap();
+
+        let golden = fs::read(format!(
+            "{}/tests/fixtures/gozip/golden.zip",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert_eq!(
+            bytes.len(),
+            golden.len(),
+            "archive length (first difference at {:?})",
+            bytes.iter().zip(&golden).position(|(a, b)| a != b)
+        );
+        assert_eq!(bytes, golden, "archive bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // zip64 fallback
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn oversized_inputs_select_the_zip64_fallback() {
+        // The writer refuses inputs that cannot be represented with 32-bit
+        // offsets/sizes, and `BackupManager::build_archive` then uses the
+        // `zip`-crate path. The decision only stats files, so sparse files are
+        // enough to exercise the >4 GiB branch without writing 4 GiB.
+        const LIMIT: u64 = u32::MAX as u64 - (64 * 1024 * 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("small.txt"), b"small").unwrap();
+        assert!(!archive_requires_zip64(dir.path(), &[]).unwrap());
+
+        let big = dir.path().join("big.bin");
+        let file = File::create(&big).unwrap();
+        file.set_len(LIMIT + 1).unwrap();
+        drop(file);
+        assert!(archive_requires_zip64(dir.path(), &[]).unwrap());
+
+        // Excluded entries (e.g. the backups directory) do not count.
+        assert!(!archive_requires_zip64(dir.path(), &["big.bin".to_owned()]).unwrap());
+
+        // The writer's own guards reject anything the estimate missed.
+        assert!(check_entry_fits_non_zip64(u32::MAX as u64, 1, "ok.bin").is_ok());
+        assert!(check_entry_fits_non_zip64(1, u32::MAX as u64, "ok.bin").is_ok());
+        assert!(check_entry_fits_non_zip64(u32::MAX as u64 + 1, 1, "big.bin").is_err());
+        assert!(check_entry_fits_non_zip64(1, u32::MAX as u64 + 1, "big.bin").is_err());
+    }
+
+    #[test]
+    fn too_many_entries_are_rejected_instead_of_truncating() {
+        let mut writer = GoZipWriter::new(Cursor::new(Vec::new()));
+        // The guard fires before any compression, so pre-fill the record list
+        // rather than compressing 65535 entries.
+        for _ in 0..u16::MAX as usize {
+            writer.entries.push(CentralEntry {
+                name: Vec::new(),
+                flags: 0,
+                dos_time: 0,
+                dos_date: 0,
+                crc32: 0,
+                compressed: 0,
+                uncompressed: 0,
+                extra: Vec::new(),
+                external_attrs: 0,
+                offset: 0,
+            });
+        }
+        let (metadata, data) = options();
+        let error = writer
+            .add_reader("a.txt", &metadata, &mut Cursor::new(data))
+            .unwrap_err();
+        assert!(
+            matches!(error, JobsError::InvalidArchive(_, _)),
+            "unexpected error: {error:?}"
+        );
     }
 }

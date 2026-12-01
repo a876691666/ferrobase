@@ -1280,7 +1280,6 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "ferrobase-files",
- "flate2",
  "lettre",
  "md-5",
  "rusqlite",
