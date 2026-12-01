@@ -71,7 +71,7 @@ compile-time Rust stack, so the page names are not identical.
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned; `App::send_mail` fires `on_mailer_send` |
-| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response`; the HTTPS CLI path now uses `prepare_with_listener` so OnServe runs there after bind, while TLS/ACME termination stays in the CLI; plugin `RouteSpec` pending ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
+| Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response` and the declarative host `RouteSpec` (`get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)` plus `with_auth`/`named`/`body_limit`, installed with `route_spec`/`route_specs` into the same table, validation, layers and manifest); the HTTPS CLI path now uses `prepare_with_listener` so OnServe runs there after bind, while TLS/ACME termination stays in the CLI; the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI is still missing ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
 | Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements HTML text-context autoescaping (Go-compatible `& < > " '`, `Value::Html` verbatim), while full `html/template` contextual escaping (attributes/JS/CSS/URL) and a general `App::render` remain unimplemented ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | **N/A — not a PocketBase contract**: v0.42.3 exposes no `OnConsole`/CLI-command extension point; Ferrobase's fixed clap CLI covers the supported commands. No dynamic registry exists ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned; realtime connect/subscribe/message hooks exposed |
@@ -103,11 +103,13 @@ relevant page rather than hidden:
 - `api-sql`: SQL can write (not read-only); `execTime` is integer milliseconds;
   multi-statement scripts are accepted.
 - `rust-overview`: routing and record operations now have real embedder APIs
-  (`ServerBuilder`, `RecordService`, ABI v3 hook kinds, mailer/file/realtime/
-  auto-backup hooks); what remains without a plugin surface is the plugin
-  `RouteSpec`/`on_serve` ABI, full `html/template` contextual escaping, a
-  generic write pipeline for arbitrary tables beyond `_logs`, and JS `$http`/JS
-  types. The request-level record hooks have landed on the HTTP path; model
+  (`ServerBuilder`, the declarative host `RouteSpec`, `RecordService`, ABI v3
+  hook kinds, mailer/file/realtime/auto-backup hooks); what remains without a
+  plugin surface is the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI
+  (host `RouteSpec` landed), full `html/template` contextual escaping, a
+  generic write pipeline for arbitrary tables beyond `_logs`, caller-supplied
+  TLS configuration, and JS `$http`/JS types. The request-level record hooks
+  have landed on the HTTP path; model
   hooks cover records, collection writes and `_logs` request-activity rows;
   event-hook `Hook`/`AsyncHook` priority ordering is implemented; the
   CLI-command registry is not a PocketBase contract. The JS `$http` and types

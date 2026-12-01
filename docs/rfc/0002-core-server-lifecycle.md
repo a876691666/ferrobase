@@ -1,9 +1,10 @@
 # RFC 0002 — Core server lifecycle, route table and plugin route bridge
 
 - **Status:** Accepted design (2026-12-02); host lifecycle (plain HTTP and the
-  HTTPS CLI path), route table and request/response API implemented, plugin
-  route bridge in progress (updated 2026-12-02).
-- **Baseline:** Ferrobase master `ace4964` (`feat/docs8` worktree); PocketBase
+  HTTPS CLI path), route table, request/response API and declarative **host**
+  `RouteSpec` implemented; the plugin `Plugin::routes`/`Plugin::on_serve`
+  trait bridge is still in progress (updated 2026-12-02).
+- **Baseline:** Ferrobase master `dd2b313` (`feat/docs12` worktree); PocketBase
   v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
@@ -50,7 +51,8 @@
   termination.
 - **Landed — route/request API:** `ferrobase-api::server` exposes
   `ServerBuilder`, `RouteTable`, `RouteGroup`, `MethodSet`, `RouteAuth`,
-  `RouteContext`, `Response`, `ServeEvent`, `ServeTls`, `RouteManifest` and
+  `RouteSpec`, `RouteContext`, `Response`, `ServeEvent`, `ServeTls`,
+  `RouteManifest` and
   typed `BuildError`; custom routes merge before the global layers. `RouteTable`
   has `any` + method sets, per-route `body_limit` and `layer`, groups, `mount`,
   reserved built-in paths and fallbacks. `RouteContext` provides
@@ -60,8 +62,22 @@
   `no_content`/`header` helpers. Coverage:
   `crates/ferrobase-api/tests/server_router_api.rs`,
   `server_builder.rs`. The legacy `router()` shims are unchanged.
-- **Not landed:** the axum-free plugin `RouteSpec` and its `OnServe`/plugin ABI
-  (a compiled `Plugin` still cannot register a route), hook priority ordering
+- **Landed — declarative host `RouteSpec`:** `ferrobase_api::server::RouteSpec`
+  (commit `dd2b313`) provides `get`, `post`, `put`, `patch`, `delete` and
+  `route(MethodSet, path, handler)` constructors plus the consuming
+  `with_auth(RouteAuth)`, `named(name)` and `body_limit(n)` builders.
+  `ServerBuilder::route_spec(spec)` and `route_specs(iter)` install specs into
+  the **same** custom `RouteTable` used by `route_table()`, so validation,
+  global layers and the manifest are unchanged. The handler is type-erased
+  inside an installer closure, so compiled plugins/embedders can build a
+  `Vec<RouteSpec>` without borrowing the builder. Coverage:
+  `route_spec_installs_handler_auth_and_manifest_name` in
+  `crates/ferrobase-api/tests/server_router_api.rs` (route reachable, auth
+  applied, manifest name present).
+- **Not landed:** the plugin `Plugin::routes`/`Plugin::on_serve` **trait** ABI
+  (the host `RouteSpec` type landed, but a compiled `Plugin` still cannot
+  register a route and `ferrobase-plugin-api` has no axum-free route type),
+  hook priority ordering
   on `OnServe` (hooks run in registration order; PocketBase priorities
   `0/999/9999` are not reproduced), adopting a caller-supplied TLS
   **configuration** through the host lifecycle (mTLS terminators, custom
@@ -83,9 +99,12 @@ current worktree.
 2. Existing core routes register into `RouteTable` through the same API as
    plugin routes. The table is frozen once, immediately before serving; there
    is **no runtime hot reload**.
-3. `ferrobase-plugin-api` gains an **axum-free** `RouteSpec` (method, path,
-   explicit `RouteAuth`, handler). `ferrobase-api` adapts it to axum. Plugin
-   crates must not depend on axum, hyper or tower.
+3. The **host** `RouteSpec` is implemented in `ferrobase-api::server` today
+   (constructors + `with_auth`/`named`/`body_limit`, installed by
+   `route_spec`/`route_specs`). The design still calls for an **axum-free**
+   `RouteSpec` in `ferrobase-plugin-api` (method, path, explicit `RouteAuth`,
+   plugin handler) that `ferrobase-api` adapts; that plugin ABI is **not
+   landed**. Plugin crates must not depend on axum, hyper or tower.
 4. Lifecycle order is **bootstrap → compiled migrations → bind → OnServe →
    freeze → serve → terminate**. This deliberately differs from PocketBase,
    which runs OnServe before `BuildMux` and before `net.Listen`.
@@ -112,7 +131,7 @@ PocketBase's lifecycle is split across three places:
 | Hook accessor | `core/base.go:884-886` | `ServerBuilder::on_serve` |
 | Route building | `apis/base.go:19-57` builds the router, binds global middleware at `:29-37`, then registers API groups at `:40-52` | built-in routes stay in `crates/ferrobase-api/src/router.rs`; `ServerBuilder` merges a custom `RouteTable` before the global layers (`freeze_router`) |
 | Migration + serve order | `apis/serve.go:61-75` runs all migrations, builds the router, binds CORS at `:77-80`; `OnServe` triggers at `:220-272`; `BuildMux` at `:224`; listener at `:252-259` | `crates/ferrobase-cli/src/main.rs:540-590`: bootstrap, compiled migrations, installer, `Arc::new`; plain HTTP uses `ServerBuilder::serve()` (bind → OnServe → freeze → accept → terminate), HTTPS binds its TLS listener then uses `prepare_with_listener` (OnServe) + `serve_tls` |
-| Plugin integration | JSVM binds an OnServe middleware at `plugins/jsvm/jsvm.go:299-303`; Go plugins mutate `Router`/`ServeEvent` directly | embedders can add routes through `ServerBuilder`; a compiled `Plugin` still has only `register(&mut App)` (`crates/ferrobase-core/src/app.rs:178-189`) — plugin `RouteSpec` not landed |
+| Plugin integration | JSVM binds an OnServe middleware at `plugins/jsvm/jsvm.go:299-303`; Go plugins mutate `Router`/`ServeEvent` directly | embedders can add routes through `ServerBuilder`, including declarative host `RouteSpec` values via `route_spec`/`route_specs`; a compiled `Plugin` still has only `register(&mut App)` (`crates/ferrobase-core/src/app.rs:178-189`) — the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI is not landed |
 | Default cron start | OnServe handler with priority `999` (`core/base.go:1433-1440`) | `app.start_cron()` is still called directly in `serve` before bind; no priority-ordered OnServe hook |
 | UI extension routes | OnServe handler priority `9999` (`apis/extensions.go:22-30`) | compiled into the axum router |
 
@@ -121,7 +140,7 @@ one is still open for the plugin ABI:
 
 1. A compiled `Plugin` still cannot add a route, so the public extension
    contract stops at bootstrap/terminate hooks; embedders that own the binary
-   can use `ServerBuilder`.
+   can use `ServerBuilder` with `RouteSpec` values.
 2. Fixed: the listener is bound before `OnServe`, so a handler can read the
    actual address (`:0` in tests), and a bind failure never runs user hooks.
 3. Fixed: shutdown no longer ends with `Arc::try_unwrap(app)`. Teardown takes
@@ -164,8 +183,9 @@ routes and remains outside `ferrobase-plugin-api`.
 - `RouteTable` validates method/path syntax, duplicate `(method, path)`,
   conflicting wildcard shapes, reserved built-in paths and duplicate fallbacks
   in `validate()`, returning `BuildError`; a malformed table never panics the
-  router. There is no `add(RouteSpec)` yet (that belongs to the plugin
-  `RouteSpec` work).
+  router. Host embedders add declarative routes with
+  `ServerBuilder::route_spec`/`route_specs`; there is no plugin-facing
+  `RouteTable`/`RouteSpec` in `ferrobase-plugin-api` yet.
 - The table is consumed at build/serve time and merged into the axum `Router`
   before the global layers are applied. Post-build mutation is impossible by
   ownership; the design's explicit `freeze()` marker is not implemented, and
@@ -176,7 +196,15 @@ routes and remains outside `ferrobase-plugin-api`.
 - The implemented `ServeEvent` is described in the status note above; it does
   not carry `Arc<App>` or a shutdown token.
 
-### 2. Plugin `RouteSpec` (axum-free)
+### 2. Plugin `RouteSpec` (axum-free; design, not landed)
+
+> **Implemented today:** the *host* `RouteSpec` in `ferrobase-api::server`
+> (constructors `get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)`,
+> builders `with_auth`/`named`/`body_limit`, installed by
+> `route_spec`/`route_specs`). It type-erases handler and metadata in one
+> concrete type so embedders can hold `Vec<RouteSpec>`, but it is **not** the
+> axum-free plugin ABI below: it lives in `ferrobase-api`, its handler is an
+> axum handler, and `ferrobase-plugin-api` has no route type yet.
 
 ```rust
 // ferrobase-plugin-api
@@ -199,8 +227,9 @@ pub trait PluginRouteHandler: Send + Sync {
   builder, then `RecordService`) is a later, separately versioned addition.
   This keeps the initial ABI small and avoids leaking `Arc<App>` into plugin
   crates.
-- `RouteSpec` is the only new public route type. `ferrobase-api` wraps its
-  handler into a `RouteContext` adapter; the plugin never sees axum.
+- In the plugin ABI, `RouteSpec` would be the only new public route type.
+  `ferrobase-api` wraps its handler into a `RouteContext` adapter; the plugin
+  never sees axum.
 
 ### 3. Explicit `RouteAuth`
 
@@ -228,7 +257,9 @@ Implemented: the enum has five variants — `None`, `Optional`, `Guest`,
 the design's optional-token policy, `Record` to `Auth`, and `Guest` covers
 PocketBase's `RequireGuestOnly` (`400 The request can be accessed only by
 guests.`). The design's `Public`/`Optional`/`Auth`/`Superuser` split is
-therefore covered; the plugin `RouteSpec` adapter is the remaining piece.
+therefore covered, and the host `RouteSpec::with_auth` applies it. A plugin
+`RouteSpec` adapter (axum-free type in `ferrobase-plugin-api`) is still the
+remaining piece.
 
 ### 4. Frozen lifecycle and ordering
 
@@ -369,9 +400,9 @@ the plugin.
 | P0 | This RFC; no code | docs review | done |
 | P1 | `RouteTable` + freeze/merge; custom routes without behavior change | 537/537, 1,790 tests | done (built-ins stay in the axum router; custom routes merge before the layers) |
 | P2 | `ServerBuilder` lifecycle (bind → OnServe → freeze) and `ServeEvent` | new lifecycle tests; differential unchanged | done (`serve_lifecycle.rs`) |
-| P3 | Plugin route adapter + `RouteAuth` guards | plugin route integration tests | in progress: route-level `RouteAuth` and auth envelopes exist for host routes; the plugin `RouteSpec` adapter is not landed |
+| P3 | Plugin route adapter + `RouteAuth` guards | plugin route integration tests | in progress: route-level `RouteAuth`, auth envelopes and the declarative host `RouteSpec` exist for host routes; the axum-free plugin `Plugin::routes`/`Plugin::on_serve` trait adapter is not landed |
 | P4 | Custom listener/TLS adoption, Arc/shutdown fix | leak/shutdown tests | partial: listener factory, `prepare_with_listener`, HTTPS `OnServe` and the Arc/shutdown fix are done; adopting a caller-supplied TLS configuration (mTLS/custom certificate sources) is not |
-| P5 | Docs: `rust-routing`, `DOCS_PARITY`, migration note for plugins | site build | in progress (this pass) |
+| P5 | Docs: `rust-routing`, `DOCS_PARITY`, migration note for plugins | site build | done for the host `RouteSpec` pass (2026-12-02): `rust-routing`/`rust-overview`/`use-as-framework`, README and parity docs updated; site build PASS, 40 HTML pages, links/anchors OK |
 
 ## Acceptance gates
 
@@ -402,6 +433,11 @@ Landed and locked by `crates/ferrobase-api/tests/server_router_api.rs` /
   listed as GET+HEAD, per-route body limit 413 envelope, header/cookie helpers.
 - Typed build errors for duplicate paths, wildcard mismatches, reserved
   built-in paths and duplicate fallbacks.
+- `route_spec_installs_handler_auth_and_manifest_name` — a host `RouteSpec`
+  (`RouteSpec::get(...).with_auth(RouteAuth::None).named("custom.spec")`)
+  reaches the route table, is served, and appears in the manifest with its
+  name; validation, global layers and manifest use the same path as
+  `route_table()`.
 
 Still open (not claimed by this RFC):
 
@@ -409,14 +445,15 @@ Still open (not claimed by this RFC):
   order; PocketBase priorities (default `0`, cron `999`, UI `9999`) are not
   modelled.
 - `plugin_route_is_reachable_and_gets_global_layers` and
-  `plugin_route_auth_envelopes_match_pb` — need the plugin `RouteSpec` adapter
-  first.
+  `plugin_route_auth_envelopes_match_pb` — need the plugin
+  `Plugin::routes`/`Plugin::on_serve` trait adapter first (the host `RouteSpec`
+  is tested separately).
 - `layer_execution_order_matches_pocketbase` — the existing W15 order is
   unchanged and tested, but the full reverse-layer matrix for custom routes is
   not yet pinned by a dedicated test.
 - `cargo tree -p ferrobase-plugin-api` having no axum/hyper/tower: true today
-  because the plugin route types do not exist yet; the gate applies when
-  `RouteSpec` lands.
+  because the plugin route types do not exist yet; the gate applies when the
+  plugin `RouteSpec` ABI lands.
 
 Compatibility (unchanged historical gates):
 
@@ -426,10 +463,14 @@ Compatibility (unchanged historical gates):
   **2,016 passed / 0 failed / 8 ignored**, and the request-hooks commit adds
   **9** tests; the docs5 worktree re-ran the suite at **2,026 passed / 0
   failed / 8 ignored** (oracle not re-run), the staged-upload commit `6e6c39c`
-  passed **2,047 / 0 / 9**, and the TLS `OnServe` commit `ace4964` passes
-  **2,048 / 0 / 9 ignored**.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed; current
-  at `ace4964`, also reported at the request-hooks commit.
+  passed **2,047 / 0 / 9**, the TLS `OnServe` commit `ace4964` passed
+  **2,048 / 0 / 9 ignored**, HTML text-context autoescaping at `a121979`
+  passed **2,051 / 0 / 9 ignored**, model hooks for `_logs` at `122f1f8`
+  passed **2,052 / 0 / 9 ignored**, and the declarative host `RouteSpec`
+  commit `dd2b313` passes **2,053 / 0 / 9 ignored**.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed; reported
+  at `dd2b313`/`122f1f8`/`a121979` and at the request-hooks and TLS `OnServe`
+  commits.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 
 ## Risks

@@ -2,6 +2,53 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — declarative host `RouteSpec` for embedders
+
+- **Landed on master `dd2b313`:** `ferrobase_api::server::RouteSpec` with
+  constructors `get`, `post`, `put`, `patch`, `delete` and
+  `route(MethodSet, path, handler)`, plus the consuming builders
+  `with_auth(RouteAuth)`, `named(name)` and `body_limit(n)`.
+  `ServerBuilder::route_spec(spec)` and `route_specs(iter)` install specs into
+  the **same** custom `RouteTable` used by `route_table()`; validation, global
+  layers and the manifest path are unchanged.
+- **Why it matters:** the spec keeps its metadata (`auth`, name, body limit) in
+  a small `RouteMeta` and type-erases the axum handler inside an installer
+  closure (`Box<dyn FnOnce(&mut RouteTable, RouteMeta) + Send>`), so
+  `RouteSpec` is one concrete type and compiled plugins/embedders can build a
+  `Vec<RouteSpec>` without borrowing the builder.
+- **Scope — host API only:** this is the host `RouteSpec` part. There is still
+  no `Plugin::routes()`/`Plugin::on_serve` trait integration; `Plugin` has only
+  `name()` and `register(&mut App)` (`crates/ferrobase-core/src/app.rs`). Do
+  not claim a plugin route registry or plugin ABI.
+- **Test:** `route_spec_installs_handler_auth_and_manifest_name` in
+  `crates/ferrobase-api/tests/server_router_api.rs` installs
+  `RouteSpec::get("/custom/spec", …).with_auth(RouteAuth::None).named("custom.spec")`,
+  asserts the manifest entry, then calls the built router and asserts
+  `200 OK` with body `from-spec`. Verified in this worktree:
+  `cargo test -p ferrobase-api --test server_router_api route_spec_installs_handler_auth_and_manifest_name`
+  → **1 passed, 0 failed** (12 filtered out).
+- **Evidence:** workspace **2,053 passed / 0 failed / 9 ignored**; curated
+  oracle **537/537 exact**; clippy/fmt clean. These are reported at `dd2b313`
+  (the full workspace suite was not re-run in this docs worktree).
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5e` was built and
+  verified **4/4 PASS at `122f1f8`** (checksum, members, payload, extracted
+  `--version`). That build predates `dd2b313`; a rebuild/verify after
+  `dd2b313` is pending, and no newer build is claimed.
+- **Docs corrected:** README core-alignment row, `PARITY_STATUS` (RFC 0002
+  records and gates), `DOCS_PARITY` (Routing row and rust-overview deviation),
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002 (status,
+  implementation note, decisions, plugin-integration row, P3 and acceptance
+  gates), and the website `rust-routing` / `rust-overview` pages now describe
+  the host `RouteSpec` and no longer say "`RouteSpec` pending" in a blanket
+  way.
+- **Remaining (current list):** plugin `Plugin::on_serve`/`Plugin::routes`
+  trait ABI (host `RouteSpec` landed), full `html/template` contextual
+  escaping, a generic write pipeline beyond `_logs`, plugin-ABI `Record`/
+  `RecordService` re-export plus a transaction/batch handle, caller-supplied
+  TLS configuration (mTLS/custom certificate sources), P0.3 real vendor
+  certification, P0.4 72-hour soak and the manual P0.2 upload. Do not claim
+  the Plugin ABI.
+
 ## 2026-12-02 — model hooks now fire for `_logs` request-activity rows
 
 - **Landed on master `122f1f8`:** `App::trigger_other_model_create(table,

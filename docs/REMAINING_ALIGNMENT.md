@@ -19,10 +19,11 @@
 > **2,026 / 0 failed / 8 ignored**, the staged-upload commit `6e6c39c` passed
 > **2,047 / 0 failed / 9 ignored**, the TLS/HTTPS `OnServe` commit
 > `ace4964` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
-> autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, and
-> the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 / 0 failed / 9
-> ignored** with the curated oracle at **537/537 exact**. Those are
-> reported/re-run evidence, not a new certification.
+> autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, the
+> model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 failed / 9
+> ignored**, and the declarative host `RouteSpec` commit `dd2b313` passes
+> **2,053 / 0 failed / 9 ignored**, all with the curated oracle at **537/537
+> exact**. Those are reported/re-run evidence, not a new certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -61,8 +62,16 @@
 > `& < > " '` set unless it is `Value::Html`; `raw` and `html` produce
 > `Value::Html`, with `html` returning already-escaped output so it is not
 > escaped twice.
-> **Not landed:** the plugin `RouteSpec`/`on_serve` ABI (OnServe callbacks still
-> run in registration order, not PocketBase's priority tiers), a
+> A later commit (`dd2b313`) added the declarative **host** `RouteSpec`:
+> `ferrobase_api::server::RouteSpec` with `get`/`post`/`put`/`patch`/`delete`
+> and `route(MethodSet, …)` constructors plus `with_auth`/`named`/`body_limit`
+> builders, installed through `ServerBuilder::route_spec`/`route_specs` into
+> the same custom route table, validation, global layers and manifest. The
+> spec type-erases the axum handler in an installer closure, so compiled
+> plugins/embedders can build `Vec<RouteSpec>` without borrowing the builder.
+> **Not landed:** the plugin `Plugin::routes`/`Plugin::on_serve` **trait** ABI
+> (the host `RouteSpec` type landed; OnServe callbacks still run in
+> registration order, not PocketBase's priority tiers), a
 > caller-supplied TLS configuration (mTLS, custom certificate sources), full
 > `html/template` contextual escaping (attributes/JS/CSS/URL) and a generic
 > write pipeline for arbitrary tables beyond `_logs` (the `OnModel*` slots
@@ -83,8 +92,10 @@ non-intentional architecture gap, plus the approved core-alignment work:
   re-export and a transaction handle remain (RFC 0003).
 - Router/lifecycle/plugin route bridge (RFC 0002): route table, host lifecycle
   and request/response API landed on both plain HTTP and HTTPS (the CLI adopts
-  `prepare_with_listener`); the plugin `RouteSpec`/`OnServe` ABI (OnServe
-  callbacks still run in registration order) and a caller-supplied TLS
+  `prepare_with_listener`), including the declarative host `RouteSpec`
+  (`route_spec`/`route_specs` into the same table, validation, layers and
+  manifest); the plugin `Plugin::routes`/`Plugin::on_serve` **trait** ABI
+  (OnServe callbacks still run in registration order) and a caller-supplied TLS
   configuration remain. Event-hook `Hook`/`AsyncHook` priority ordering is
   implemented. Templates/CLI/migrations/data semantics (RFC 0004): template
   mail layout, HTML text-context autoescaping, startup migrations, delete
@@ -279,7 +290,8 @@ Still open — do not overclaim: a generic write pipeline for arbitrary tables
 beyond `_logs` (the `OnModel*` slots cover records, collection writes and
 `_logs` request-activity rows), the plugin-ABI re-export
 of the record types/service and a transaction handle, the plugin
-`RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order,
+`Plugin::routes`/`Plugin::on_serve` **trait** ABI (the host `RouteSpec` type
+landed; OnServe callbacks still run in registration order,
 not PocketBase's priority tiers), a caller-supplied TLS configuration (mTLS,
 custom certificate sources) and full Go `html/template` contextual escaping
 (attributes/JS/CSS/URL). Event-hook `Hook`/`AsyncHook` priority ordering is
@@ -287,23 +299,24 @@ implemented (priority ascending, stable registration order); the
 CLI-command registry is **N/A / not a PocketBase contract**.
 The W23 `RecordProxy` derive macro, staged file uploads in `save`, the five
 request-level `OnRecord*Request` hooks, the record-pipeline model hooks
-(including `_logs` rows), HTTPS `OnServe` and HTML text-context autoescaping
-have landed.
+(including `_logs` rows), HTTPS `OnServe`, HTML text-context autoescaping and
+the declarative host `RouteSpec` have landed.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. Current evidence at `122f1f8`: `cargo test --workspace`
-**2,052 passed / 0 failed / 9 ignored** and the curated oracle **537/537
+merged-tree gates. Current evidence at `dd2b313`: `cargo test --workspace`
+**2,053 passed / 0 failed / 9 ignored** and the curated oracle **537/537
 exact**. Earlier figures stay historical: the integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
 worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
 staged-upload commit reported **2,045 / 0 / 9**, the staged-upload commit
 `6e6c39c` reported **2,047 / 0 / 9**, TLS `OnServe` at `ace4964` reported
-**2,048 / 0 / 9**, and HTML autoescaping at `a121979` reported **2,051 / 0 /
-9**. These are evidence, not a new
+**2,048 / 0 / 9**, HTML autoescaping at `a121979` reported **2,051 / 0 / 9**
+and model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9**. These are
+evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`122f1f8` (P0.2; four-target verify after TLS `OnServe`), built before
-`122f1f8`; a rebuild/verify after that commit is pending. The
+`122f1f8` (P0.2; four-target verify), built before the `RouteSpec` commit
+`dd2b313`; a rebuild/verify after `dd2b313` is pending. The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).
@@ -320,8 +333,9 @@ remaining stages are not complete):
    `Record`. Staged file uploads in `save` have landed; keep 537/537 and the
    workspace suite green at every stage.
 3. **RFC 0002** — the host `ServerBuilder`/`RouteTable`/`ServeEvent` lifecycle
-   is implemented on plain HTTP and HTTPS (the CLI adopts
-   `prepare_with_listener`); the plugin `RouteSpec`/`on_serve` ABI (OnServe
+   and the declarative host `RouteSpec` are implemented on plain HTTP and HTTPS
+   (the CLI adopts `prepare_with_listener`); the plugin
+   `Plugin::routes`/`Plugin::on_serve` **trait** ABI (OnServe
    callbacks still run in registration order) and a caller-supplied TLS
    configuration remain. Event-hook `Hook`/`AsyncHook` priority ordering is
    implemented.

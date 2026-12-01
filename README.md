@@ -232,7 +232,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with HTML text-context autoescaping, startup migrations | 🚧 partial — plugin `RouteSpec`/`on_serve`, full `html/template` contextual escaping and a generic write pipeline for other arbitrary tables beyond `_logs` remain |
+| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS, declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes and `_logs` request-activity rows), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with HTML text-context autoescaping, startup migrations | 🚧 partial — plugin `Plugin::routes`/`Plugin::on_serve` trait ABI (host `RouteSpec` landed), full `html/template` contextual escaping, a generic write pipeline for arbitrary tables beyond `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch handle, and caller-supplied TLS configuration remain |
 
 ## Compatibility contract
 

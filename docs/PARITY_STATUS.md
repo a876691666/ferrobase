@@ -46,16 +46,21 @@ Landed pieces and remaining work per RFC:
 - [RFC 0002](rfc/0002-core-server-lifecycle.md) — the host `ServerBuilder`
   lifecycle (bind → `OnServe` → freeze → accept → terminate), `ServeEvent`/
   `ServeTls`/`ServeError`, `bind_addr`/listener factory and the expanded
-  `RouteContext`/`Response`/`RouteTable` API are implemented. The plain HTTP
+  `RouteContext`/`Response`/`RouteTable` API are implemented. The declarative
+  **host** `RouteSpec` landed: `get`/`post`/`put`/`patch`/`delete` and
+  `route(MethodSet, …)` plus `with_auth`/`named`/`body_limit`, installed with
+  `ServerBuilder::route_spec`/`route_specs` into the same custom table,
+  validation, global layers and manifest (test
+  `route_spec_installs_handler_auth_and_manifest_name`). The plain HTTP
   CLI path uses `ServerBuilder::serve()`; the HTTPS CLI path binds its TLS
   listener, calls `prepare_with_listener` (so `OnServe` runs after bind and
   before accept with `ServeTls` metadata) and hands the prepared router plus
   listener to `serve_tls`, which still owns TLS/ACME termination. The plugin
-  `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order
-  rather than PocketBase's priority tiers) and a caller-supplied TLS
-  configuration (mTLS, custom certificate sources) remain. Event-hook
-  `Hook`/`AsyncHook` priority ordering is implemented (priority ascending,
-  stable registration order).
+  `Plugin::routes`/`Plugin::on_serve` trait ABI (OnServe callbacks still run in
+  registration order rather than PocketBase's priority tiers) and a
+  caller-supplied TLS configuration (mTLS, custom certificate sources) remain.
+  Event-hook `Hook`/`AsyncHook` priority ordering is implemented (priority
+  ascending, stable registration order).
 - [RFC 0003](rfc/0003-record-service-and-proxy.md) — the authoritative
   `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
   `RecordService` find/save/delete facade and the record hooks (ABI v3) are
@@ -94,8 +99,9 @@ staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
 `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS `OnServe` commit
 `ace4964` passed **2,048 / 0 / 9 ignored**. The HTML text-context autoescaping
 commit `a121979` passed **2,051 / 0 / 9 ignored**; the model-hooks-for-`_logs`
-commit `122f1f8` passes **2,052 / 0 / 9 ignored**, both with the oracle at
-**537/537 exact**.
+commit `122f1f8` passed **2,052 / 0 / 9 ignored**; the declarative host
+`RouteSpec` commit `dd2b313` passes **2,053 / 0 / 9 ignored**, all with the
+oracle at **537/537 exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
@@ -105,15 +111,16 @@ commit `122f1f8` passes **2,052 / 0 / 9 ignored**, both with the oracle at
 | Workspace tests (staged uploads) | `cargo test --workspace` at `6e6c39c` | **2,047 passed / 0 failed / 9 ignored** — includes the 13 `record_service.rs` tests (create/update staged uploads) |
 | Workspace tests (TLS `OnServe`) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
 | Workspace tests (HTML autoescaping) | `cargo test --workspace` at `a121979` | **2,051 passed / 0 failed / 9 ignored** — adds HTML text-context autoescaping; `ferrobase-template` lib 25 + rendering 28 + doctests |
-| Workspace tests (current) | `cargo test --workspace` at `122f1f8` | **2,052 passed / 0 failed / 9 ignored** — adds model hooks for `_logs` request-activity rows (`request_logs_fire_other_model_create_hooks`) |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at `122f1f8` and at the request-hooks and TLS `OnServe` commits |
+| Workspace tests (model hooks for `_logs`) | `cargo test --workspace` at `122f1f8` | **2,052 passed / 0 failed / 9 ignored** — adds model hooks for `_logs` request-activity rows (`request_logs_fire_other_model_create_hooks`) |
+| Workspace tests (current) | `cargo test --workspace` at `dd2b313` | **2,053 passed / 0 failed / 9 ignored** — adds the declarative host `RouteSpec` and `route_spec_installs_handler_auth_and_manifest_name` in `crates/ferrobase-api/tests/server_router_api.rs` |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at `122f1f8` and `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5e` | 4/4 targets PASS at `122f1f8` (checksum, members, payload, extracted `--version`); a rebuild after `122f1f8` is pending; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5e` | 4/4 targets PASS at `122f1f8` (checksum, members, payload, extracted `--version`); a rebuild after `dd2b313` is pending; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `122f1f8`; not re-run here |
-| Format | `cargo fmt --all -- --check` | reported clean at `122f1f8`; not re-run here |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `dd2b313`; not re-run here |
+| Format | `cargo fmt --all -- --check` | reported clean at `dd2b313`; not re-run here |
 
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).

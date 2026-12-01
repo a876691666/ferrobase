@@ -96,9 +96,12 @@ handler can hold an <code>Arc</code> without locking the request path.
       future out-of-process host, not enabled.</li>
   <li>The <code>Plugin</code> trait cannot register HTTP routes, middleware or
       route groups. Embedders that build their own binary can add custom routes
-      with <code>ServerBuilder</code>/<code>RouteTable</code> and the host
-      <code>on_serve</code> hook; the plugin-facing <code>RouteSpec</code> and
-      <code>on_serve</code> ABI are still in progress
+      with <code>ServerBuilder</code>/<code>RouteTable</code>, declarative host
+      <code>RouteSpec</code> values via <code>route_spec</code>/<code>route_specs</code>,
+      and the host
+      <code>on_serve</code> hook; the plugin
+      <code>Plugin::routes</code>/<code>Plugin::on_serve</code> trait ABI (the
+      host <code>RouteSpec</code> landed) is still in progress
       under <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
   <li>The ABI-v3 hook kinds are lifecycle, settings-reload, backup,
       collection, model, record, request-level record, mailer, file and realtime.

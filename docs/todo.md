@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs11` (from `master` `122f1f8`)
+**HEAD at this pass:** `feat/docs12` (from `master` `dd2b313`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are rebuilt and verified at `122f1f8`
-(P0.2; a rebuild after `122f1f8` is pending), the
+work is mostly done: release archives were rebuilt and verified at `122f1f8`
+(P0.2; a rebuild after `dd2b313` is pending), the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -13,7 +13,8 @@ JS-migration path is **decided, not open**: no runner, new projects only
 ([ADR 0005](adr/0005-no-js-migrations.md)).
 
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
-lifecycle (plain HTTP and HTTPS), the expanded route/request API, the public
+lifecycle (plain HTTP and HTTPS), the expanded route/request API, the
+declarative host `RouteSpec`, the public
 record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
@@ -22,8 +23,9 @@ layout, HTML text-context autoescaping, startup migrations, delete/truncate
 semantics and the record-pipeline model hooks (`OnModel*`, covering records,
 collection writes and `_logs` request-activity rows). It is
 **not finished**: a generic write pipeline for other arbitrary tables beyond
-`_logs`, the plugin route
-ABI and full `html/template` contextual escaping remain. Event-hook
+`_logs`, the plugin `Plugin::routes`/`Plugin::on_serve` trait
+ABI (the host `RouteSpec` landed) and full `html/template` contextual escaping
+remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -50,16 +52,17 @@ the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
 ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
 the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
 commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
-commit `a121979` passed **2,051 / 0 / 9**, and the model-hooks-for-`_logs`
-commit `122f1f8` passes **2,052 / 0 / 9** with the oracle at **537/537
+commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
+`122f1f8` passed **2,052 / 0 / 9**, and the declarative host `RouteSpec` commit
+`dd2b313` passes **2,053 / 0 / 9** with the oracle at **537/537
 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `122f1f8` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `dd2b313` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,052 passing / 0 failed / 9 ignored** at `122f1f8`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051 |
+| Workspace tests | **2,053 passing / 0 failed / 9 ignored** at `dd2b313`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -89,10 +92,10 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **done at `122f1f8`** — four targets packaged, checksummed and
-verified after the TLS `OnServe` landing. That set predates the
-model-hooks-for-`_logs` commit `122f1f8`; a rebuild/verify after `122f1f8` is
-pending. GitHub release upload remains the
+**Status:** **PASS at `122f1f8`** — four targets packaged, checksummed and
+verified. That set predates the declarative host `RouteSpec` commit `dd2b313`;
+a rebuild/verify after `dd2b313` is pending and no newer build is claimed.
+GitHub release upload remains the
 only manual sub-item
 
 **Owner:** release
@@ -104,7 +107,7 @@ only manual sub-item
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current set rebuilt at `122f1f8`, after TLS `OnServe`):
+      (current `r5e` set built at `122f1f8`, before `dd2b313`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
@@ -119,8 +122,8 @@ only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The current set in `/tmp/fb-release-r5e` was built at `122f1f8`, before
-      `122f1f8`; rebuild/verify it after `122f1f8` before attaching.
+      The `r5e` set in `/tmp/fb-release-r5e` was built at `122f1f8`, before
+      `dd2b313`; rebuild/verify it after `dd2b313` before attaching.
       Archives live outside the repository and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
@@ -263,10 +266,15 @@ is tracked work, not a product boundary:
   terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
   `bind_addr`, plain-HTTP CLI adoption, HTTPS CLI adoption through
   `prepare_with_listener` (the hook runs after the TLS listener is bound and
-  before accept; the CLI still owns TLS/ACME termination), and the expanded
-  `RouteTable`/`RouteContext`/`Response` API. Remaining: the axum-free plugin
-  `RouteSpec`/`on_serve` ABI (OnServe callbacks still run in registration order)
-  and a caller-supplied TLS configuration (mTLS, custom certificate sources).
+  before accept; the CLI still owns TLS/ACME termination), the expanded
+  `RouteTable`/`RouteContext`/`Response` API and the declarative **host**
+  `RouteSpec` (`get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)` with
+  `with_auth`/`named`/`body_limit`, installed by `route_spec`/`route_specs`
+  into the same table, validation, layers and manifest; test
+  `route_spec_installs_handler_auth_and_manifest_name`). Remaining: the plugin
+  `Plugin::routes`/`Plugin::on_serve` **trait** ABI (OnServe callbacks still
+  run in registration order) and a caller-supplied TLS configuration (mTLS,
+  custom certificate sources).
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
@@ -279,7 +287,8 @@ is tracked work, not a product boundary:
   PocketBase contract**.
 - **Not landed anywhere:** a generic write pipeline for arbitrary tables
   beyond `_logs` (the `OnModel*` slots cover records, collection writes and
-  `_logs` request-activity rows) and the plugin `RouteSpec`/`on_serve` ABI.
+  `_logs` request-activity rows) and the plugin
+  `Plugin::routes`/`Plugin::on_serve` trait ABI (the host `RouteSpec` landed).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
@@ -287,8 +296,9 @@ commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 `OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
 text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
-the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 / 0 / 9 ignored**
-with the curated oracle at **537/537 exact**.
+the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
+the declarative host `RouteSpec` commit `dd2b313` passes **2,053 / 0 / 9
+ignored** with the curated oracle at **537/537 exact**.
 
 ---
 
