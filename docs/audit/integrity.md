@@ -6,6 +6,11 @@
 - **Date of runs:** 2026-11-30, macOS arm64
 - **Constraints honoured:** no edits under `/Users/zhangjingshi/Documents/projects/ferrobase`, no product-code changes. All work is in the worktree and `/tmp`.
 
+> **Post-branding note (2026-12-01):** this audit predates the Ferrobase
+> dashboard rebrand. References below to a byte-identical `/_/` HTML/assets
+> describe the pre-branding v0.42.3 copy; the shipped dashboard is now branded
+> and intentionally not byte-identical. See [../branding.md](../branding.md).
+
 ---
 
 ## 0. Executive verdict

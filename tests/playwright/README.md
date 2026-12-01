@@ -1,8 +1,8 @@
 # Playwright admin-UI regression tests (optional)
 
-End-to-end coverage for the reused PocketBase v0.42.3 dashboard served by
-Ferrobase at `/_/`. The suite logs in through the real UI as a superuser and
-exercises the core pages and write flows against a live Rust server. It is
+End-to-end coverage for the embedded, Ferrobase-branded PocketBase v0.42.3
+dashboard served at `/_/`. The suite logs in through the real UI as a superuser
+and exercises the core pages and write flows against a live Rust server. It is
 **not** wired into `scripts/compat/oracle.sh` and does not install browsers
 automatically.
 

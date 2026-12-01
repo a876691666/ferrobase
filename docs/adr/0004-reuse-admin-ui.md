@@ -30,3 +30,16 @@ API contract is broadly right.
 - MIT-licensed assets; keep the upstream license notice.
 - UI upgrades are a matter of copying a new `ui/dist`.
 - No server-side JS runtime is introduced.
+
+## Amendment (2026-12-01)
+
+The decision to reuse the upstream dashboard stands, but the shipped bundle is
+no longer verbatim. It carries a Ferrobase brand layer: visible strings, docs
+URLs (https://ferrobase.dev), SDK example imports (`ferrobase`), the
+`ferrobase_auth` browser storage key, the iron-box “F” logo/favicons and an
+inline indigo/cream light+dark theme. Routes, screens and the API contract are
+unchanged, so the dashboard remains the primary end-to-end acceptance test.
+
+Upgrading is now: copy the new `ui/dist`, run `python3 scripts/brand-ui.py`,
+re-apply the tracked visual overrides (theme block, logos, favicons), then run
+the UI and Playwright suites. See [../branding.md](../branding.md).
