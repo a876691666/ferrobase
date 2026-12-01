@@ -60,9 +60,9 @@ compile-time Rust stack, so the page names are not identical.
 | PocketBase Go/JS page | Ferrobase Rust page | Status |
 |---|---|---|
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
-| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Aligned |
+| Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | Bootstrap/Terminate only; record hooks removed in ABI v2, no JS interception |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Unsupported `app.Save`/`find` API; REST and SQL alternatives documented |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Partial: public `dbx` Model/query/DDL for plugins; no public `app.Save`/`find` record pipeline |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |

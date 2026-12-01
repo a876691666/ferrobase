@@ -71,6 +71,12 @@ let mut event = BootstrapEvent { at: Utc::now() };
 app.hooks().on_bootstrap.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
 <p>Untagged handlers always participate, which makes them suitable for
 mandatory work, while tagged handlers stay reusable per scope.</p>
+<p><strong>Record hooks are not exposed.</strong> The public
+<code>HookKind</code> contains only <code>Bootstrap</code> and
+<code>Terminate</code>; the never-wired record/list variants were removed in
+plugin ABI version 2. Ferrobase does not emulate <code>pb_hooks</code> or
+JavaScript record interception. Use the Rust dbx/API layer directly for
+record-side logic.</p>
 <h2 id="apphooks">AppHooks</h2>
 <pre><code>pub struct AppHooks {
     pub on_bootstrap: Hook&lt;BootstrapEvent&gt;,

@@ -3,7 +3,8 @@
 single serialized writer over native SQLite, with WAL and foreign keys on.</p>
 <h2 id="pools">Pools and files</h2>
 <p><code>app.db()</code> returns a clonable <code>Database</code>. Reads borrow
-from a pool of at most eight connections; writes go through one mutex-guarded
+from a pool of up to 120 connections (PocketBase's
+<code>DefaultDataMaxOpenConns</code>); writes go through one mutex-guarded
 connection, so writers queue in Rust instead of fighting over SQLite locks. The
 main file is <code>&lt;dataDir&gt;/data.db</code>; logs and other ephemeral
 system metadata live in a separate <code>&lt;dataDir&gt;/auxiliary.db</code>
@@ -27,7 +28,11 @@ and <code>is_closed()</code> expose the handle state for diagnostics and tests.<
 <code>Error</code> with <code>?</code>. Each read is bounded by the configured
 query deadline (<code>--queryTimeout</code>, default 30 seconds): an overlong
 statement is interrupted through SQLite's progress handler and reported as
-<code>Error::QueryTimeout</code>. <code>with_conn_unbounded</code> skips the
+<code>Error::QueryTimeout</code>. The lock wait is a separate fixed 10-second
+<code>busy_timeout</code>, and busy/locked statements are retried with
+PocketBase's 12-attempt schedule; use
+<code>with_conn_retry</code>/<code>with_write_retry</code>/<code>transaction</code>
+for those paths. <code>with_conn_unbounded</code> skips the
 deadline and exists for the backup snapshot and the raw
 <code>/api/sql</code> endpoint; do not use it for API-facing reads. The closure
 is synchronous and runs on the awaiting thread, which is why the record layer
@@ -149,3 +154,15 @@ a plugin should usually map them to an internal error instead.</p>
   <li><strong>Hooks:</strong> no database or model hooks (<code>OnModelBeforeCreate</code> and friends); a plugin observes changes only through its own code paths.</li>
   <li><strong>Cancellation:</strong> the query deadline covers reads only; writes and transactions cannot be cancelled per statement.</li>
 </ul>
+<h2 id="dbx">Typed dbx API for plugins</h2>
+<p>Plugins should prefer the frozen
+<code>ferrobase_plugin_api::dbx</code> layer over hand-built SQL. It re-exports
+<code>Builder</code>, <code>SelectQuery</code>, <code>Query</code>,
+<code>DualBuilder</code>, <code>RawExpr</code>, <code>Model</code>/
+<code>ModelQuery</code>, DDL helpers, <code>Params</code>,
+<code>CancellationToken</code> and <code>DbxError</code>. Values are always
+bound as <code>?N</code> parameters; <code>RawExpr</code> is the explicit
+escape hatch for a pre-rendered <code>SqlExpr</code> from
+<code>ferrobase-filter</code>. See the
+<a href="/ferrobase/docs/rust-overview/">Rust overview</a> for the stable
+subset and the Go dbx name mapping.</p>
