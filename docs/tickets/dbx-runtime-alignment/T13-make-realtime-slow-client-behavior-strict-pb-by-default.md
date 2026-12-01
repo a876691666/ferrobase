@@ -27,7 +27,7 @@ matches PocketBase; the bounded/drop policy is an explicit opt-in.
   buffer absorbs bursts; it does not change the lossless policy once full.
 - **Fan-out:** clients are served concurrently (`join_all`). A stalled client
   delays only its own messages and the publish future, never the other clients;
-  pocketBase gets the same isolation from one goroutine per message.
+  PocketBase gets the same isolation from one goroutine per message.
 - **Opt-in deadlock guard:** `Broker::with_wait_timeout(Some(timeout))` (for
   example `Some(SUGGESTED_WAIT_TIMEOUT)`) bounds one blocking send. On expiry the
   wait is abandoned, the client is unregistered/discarded, and the event is
@@ -41,7 +41,9 @@ matches PocketBase; the bounded/drop policy is an explicit opt-in.
   `broadcast_with_policy` / `broadcast_message_with_policy`.
 - **API paths:** record broadcasts (`send_record_events`) and the OAuth2 redirect
   relay use the blocking broker delivery, so a full channel applies backpressure
-  instead of silently losing the event.
+  instead of silently losing the event. The mutation request awaits that
+  delivery (PocketBase returns after spawning `routine.FireAndForget`); the
+  opt-in deadline bounds this wait.
 
 ## Validation
 
@@ -51,11 +53,15 @@ matches PocketBase; the bounded/drop policy is an explicit opt-in.
   messages to a slow consumer in order; `deliver_many` (API path) is lossless;
   a stalled client does not block another client; opt-in `Drop` still drops and
   keeps the client; the opt-in deadline disconnects and reports.
-- `cargo test -p ferrobase-api` (realtime/records/oauth2/batch/collections
-  paths) passes.
-- `cargo clippy -p ferrobase-realtime -p ferrobase-api --all-targets -- -D
-  warnings` passes.
-- `cargo fmt --all` applied.
+- `cargo test -p ferrobase-api --lib`: 563 passed; `--lib
+  records::realtime_tests`: 69 passed; `--test realtime_transport`: 11 passed.
+- `cargo clippy -p ferrobase-realtime --all-targets -- -D warnings` passes.
+  `cargo clippy -p ferrobase-api --all-targets --no-deps` reports only
+  pre-existing warnings outside this ticket's changes (`collections.rs`
+  `result_large_err`, `view_query.rs` `map_identity`, `request_log.rs`
+  `field_reassign_with_default`, and the pre-existing `RealtimeEffect`
+  `large_enum_variant` lint); the T13 change adds none.
+- `cargo fmt --all` applied; `cargo metadata --locked` succeeds.
 
 ## Acceptance
 
