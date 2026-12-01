@@ -49,6 +49,21 @@ pub enum Error {
     /// (PocketBase renders these as the nested `data` validation object).
     #[error("validation failed: {0:?}")]
     Validation(Vec<ferrobase_schema::ValidationError>),
+    /// A collection delete was blocked by existing relation references.
+    ///
+    /// Mirrors PocketBase's `onCollectionDeleteExecute` integrity check. The
+    /// names are sorted so the API's `Failed to delete collection ...` message
+    /// is deterministic (Go iterates a map, whose order is random).
+    #[error(
+        "[{collection}] failed to delete due to existing relation references: {}",
+        references.join(", ")
+    )]
+    CollectionReferences {
+        /// The collection that was about to be deleted.
+        collection: String,
+        /// Referencing collection names, sorted.
+        references: Vec<String>,
+    },
 }
 
 /// Result alias for core operations.

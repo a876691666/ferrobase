@@ -2,7 +2,7 @@
 
 use ferrobase_db::Database;
 use ferrobase_dbx::{Builder, Executable, HashExp, SqlExpr, SqliteBuilder, params};
-use ferrobase_schema::{Collection, CollectionType, delete_table, sync_table, truncate_table};
+use ferrobase_schema::{Collection, Field, FieldType, delete_table, sync_table};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value, json};
@@ -275,18 +275,51 @@ pub async fn delete(db: &Database, collection: &Collection) -> Result<()> {
     .map_err(Error::Db)
 }
 
-/// Removes all rows from a collection table.
-pub async fn truncate(db: &Database, collection: &Collection) -> Result<usize> {
-    if collection.collection_type == CollectionType::View {
-        return Err(Error::Schema(
-            "view collections cannot be truncated".to_owned(),
-        ));
+/// Returns every collection whose relation fields point at `collection`.
+///
+/// Mirrors PocketBase's `FindCollectionReferences` /
+/// `FindCachedCollectionReferences` (`core/collection_query.go`):
+///
+/// - collection ids listed in `exclude` are skipped, so the caller can exclude
+///   the target collection itself and with it self references;
+/// - view collections are **not** filtered out: their `_clone_*` fields retain
+///   the source relation's `collectionId` and therefore block deleting the
+///   referenced collection exactly like Go;
+/// - each returned collection carries its matching relation fields in field
+///   order.
+///
+/// Go returns a map, whose iteration order is random. The API message must be
+/// deterministic, so the result is sorted by collection name here.
+#[must_use]
+pub fn find_references(
+    collections: &[Collection],
+    collection: &Collection,
+    exclude: &[String],
+) -> Vec<(Collection, Vec<Field>)> {
+    let mut references: Vec<(Collection, Vec<Field>)> = Vec::new();
+
+    for candidate in collections {
+        if exclude.iter().any(|id| id == &candidate.id) {
+            continue;
+        }
+        let fields: Vec<Field> = candidate
+            .fields
+            .iter()
+            .filter(|field| field.field_type == FieldType::Relation)
+            .filter(|field| {
+                field
+                    .as_relation()
+                    .is_ok_and(|options| options.collection_id == collection.id)
+            })
+            .cloned()
+            .collect();
+        if !fields.is_empty() {
+            references.push((candidate.clone(), fields));
+        }
     }
 
-    let name = collection.name.clone();
-    db.with_write_retry(move |conn| truncate_table(conn, &name).map_err(schema_to_sqlite))
-        .await
-        .map_err(Error::Db)
+    references.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
+    references
 }
 
 fn upsert(conn: &Connection, collection: &Collection) -> rusqlite::Result<()> {
@@ -322,6 +355,52 @@ mod tests {
             .into_iter()
             .find(|collection| collection.name == "users")
             .expect("users collection fixture")
+    }
+
+    /// `FindCachedCollectionReferences`: views count, self is excluded through
+    /// the `exclude` id and the collection order is deterministic.
+    #[test]
+    fn find_references_includes_views_excludes_self_and_sorts_by_name() {
+        let mut target = Collection::new_base("target");
+        target.id = "target123".to_owned();
+
+        let mut zeta = Collection::new_base("zeta_ref");
+        zeta.id = "zeta123".to_owned();
+        zeta.fields.push(Field::relation("target", "target123", 1));
+
+        let mut alpha = Collection::new_base("alpha_ref");
+        alpha.id = "alpha123".to_owned();
+        alpha.fields.push(Field::relation("first", "target123", 1));
+        alpha.fields.push(Field::relation("second", "target123", 1));
+        alpha
+            .fields
+            .push(Field::relation("unrelated", "other123", 1));
+
+        let mut view = Collection::new_view("view_ref");
+        view.id = "view123".to_owned();
+        view.fields.push(Field::relation("target", "target123", 1));
+
+        // A self relation on the target is skipped by the exclude list.
+        let mut self_referencing = target.clone();
+        self_referencing
+            .fields
+            .push(Field::relation("parent", "target123", 1));
+
+        let collections = vec![self_referencing, zeta, view, alpha];
+        let references = find_references(&collections, &target, &["target123".to_owned()]);
+
+        let names: Vec<&str> = references
+            .iter()
+            .map(|(collection, _)| collection.name.as_str())
+            .collect();
+        assert_eq!(names, ["alpha_ref", "view_ref", "zeta_ref"]);
+
+        let alpha_fields: Vec<&str> = references[0]
+            .1
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(alpha_fields, ["first", "second"]);
     }
 
     /// The `_collections` write is rendered by the T02 `Builder`: one INSERT

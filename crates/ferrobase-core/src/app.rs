@@ -586,6 +586,23 @@ impl App {
         self.collections.find(name_or_id)
     }
 
+    /// Returns the cached collections whose relation fields reference
+    /// `collection`, with the matching fields.
+    ///
+    /// Mirrors PocketBase's `FindCachedCollectionReferences`
+    /// (`core/collection_query.go`), which the collection delete integrity check
+    /// uses: see [`crate::collections::find_references`] for the scanning and
+    /// ordering rules. Pass the collection's own id in `exclude` to ignore
+    /// self references, exactly like Go's delete hook.
+    #[must_use]
+    pub fn find_collection_references(
+        &self,
+        collection: &Collection,
+        exclude: &[String],
+    ) -> Vec<(Collection, Vec<Field>)> {
+        crate::collections::find_references(self.collections.all().as_slice(), collection, exclude)
+    }
+
     /// Persists a collection and synchronizes its physical table.
     ///
     /// The in-memory collections cache is reloaded from the database right
@@ -729,9 +746,32 @@ impl App {
 
     /// Deletes a collection and its table.
     ///
+    /// The relation-reference integrity check runs **before** the write
+    /// transaction, like PocketBase's `onCollectionDeleteExecute`: when other
+    /// collections still point at it, neither the physical table nor the
+    /// `_collections` row is touched and [`Error::CollectionReferences`] carries
+    /// the referencing names. The collection's own id is excluded from the scan
+    /// so self references do not block the delete.
+    ///
     /// Like [`App::save_collection`], the cache is reloaded immediately; use
-    /// [`App::delete_collection_without_cache`] inside a transaction scope.
+    /// [`App::delete_collection_without_cache`] inside a transaction scope
+    /// (e.g. the collections import, which bypasses the integrity checks just
+    /// like Go's `IntegrityChecks(false)`).
     pub async fn delete_collection(&self, collection: &Collection) -> Result<()> {
+        if !collection.system {
+            let references =
+                self.find_collection_references(collection, std::slice::from_ref(&collection.id));
+            if !references.is_empty() {
+                return Err(Error::CollectionReferences {
+                    collection: collection.name.clone(),
+                    references: references
+                        .into_iter()
+                        .map(|(referencing, _)| referencing.name)
+                        .collect(),
+                });
+            }
+        }
+
         self.delete_collection_without_cache(collection).await?;
         self.reload_collections().await?;
         self.notify_other_processes(COLLECTIONS_MARKER_PREFIX).await;
@@ -741,14 +781,10 @@ impl App {
     /// Deletes a collection **without** touching the in-memory cache.
     ///
     /// The caller must reload the cache after the surrounding transaction has
-    /// committed or rolled back.
+    /// committed or rolled back. This path intentionally keeps PocketBase's
+    /// import behaviour: the reference integrity check is bypassed.
     pub async fn delete_collection_without_cache(&self, collection: &Collection) -> Result<()> {
         crate::collections::delete(self.db(), collection).await
-    }
-
-    /// Truncates a collection table.
-    pub async fn truncate_collection(&self, collection: &Collection) -> Result<usize> {
-        crate::collections::truncate(self.db(), collection).await
     }
 
     /// Reloads the collection cache from `_collections`.

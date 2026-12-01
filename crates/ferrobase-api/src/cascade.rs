@@ -61,6 +61,9 @@ use crate::records::{
 /// Go's `cascadeRecordDelete` batch size.
 const CASCADE_BATCH_SIZE: usize = 8000;
 
+/// Go's `TruncateCollection` page size (`core/collection_query.go`).
+const TRUNCATE_PAGE_SIZE: usize = 500;
+
 /// The auth side tables Go's `recordRefHooks` cleans on auth record delete.
 const AUTH_SIDE_TABLES: [&str; 4] = ["_authOrigins", "_externalAuths", "_mfas", "_otps"];
 
@@ -208,6 +211,104 @@ fn references_for<'a>(
         .get(&collection.id)
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// Deletes every record of `collection` through the normal delete cascade.
+///
+/// Mirrors PocketBase's `BaseApp.TruncateCollection`
+/// (`core/collection_query.go`): one transaction, records read in pages of 500,
+/// each record deleted with `txApp.Delete` so relation cascades, auth side
+/// tables, file cleanup and realtime broadcasts all run. The returned effects
+/// must be applied only after the transaction committed; a failed page (e.g. a
+/// required relation reference) rolls the whole truncate back.
+///
+/// Unlike a bare `DELETE FROM`, a second truncate still returns success with
+/// zero records and a rolled-back truncate leaves every row intact.
+pub(crate) async fn truncate_collection(
+    app: &App,
+    collection: &Collection,
+) -> Result<Vec<RealtimeEffect>, CascadeError> {
+    if app.db().in_transaction_scope() {
+        // The caller owns the surrounding scope (and the effects it flushes).
+        return truncate_within(app, collection).await;
+    }
+
+    let scope = app
+        .db()
+        .begin_transaction_scope()
+        .await
+        .map_err(CascadeError::from)?;
+    match scope.run(truncate_within(app, collection)).await {
+        Ok(effects) => match scope.commit() {
+            Ok(()) => Ok(effects),
+            Err(error) => {
+                tracing::warn!(%error, "truncate transaction commit failed");
+                if let Err(rollback) = scope.rollback() {
+                    tracing::warn!(%rollback, "truncate transaction rollback failed");
+                }
+                Err(CascadeError::from(error))
+            }
+        },
+        Err(error) => {
+            if let Err(rollback) = scope.rollback() {
+                tracing::warn!(%rollback, "truncate transaction rollback failed");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The truncate unit of work, already inside the caller's transaction scope.
+async fn truncate_within(
+    app: &App,
+    collection: &Collection,
+) -> Result<Vec<RealtimeEffect>, CascadeError> {
+    let mut effects = Vec::new();
+
+    loop {
+        let ids = select_truncate_page(app, collection).await?;
+        if ids.is_empty() {
+            return Ok(effects);
+        }
+
+        for id in ids {
+            // Go's `RecordQuery` hydrates the full record and `Delete(record)`
+            // re-reads nothing; the row may already be gone when a self
+            // relation cascade removed it earlier in this page.
+            let Some(record) = app
+                .db()
+                .with_conn(|conn| query_one_by_id(conn, collection, &id))
+                .await?
+            else {
+                continue;
+            };
+            effects.extend(delete_record(app, collection, &record).await?);
+        }
+    }
+}
+
+/// Selects the next page of record ids (Go's `RecordQuery(collection).Limit(500)`).
+async fn select_truncate_page(
+    app: &App,
+    collection: &Collection,
+) -> Result<Vec<String>, CascadeError> {
+    let statement = SelectQuery::new(&["id"])
+        .from_table(collection.name.clone())
+        .limit(TRUNCATE_PAGE_SIZE)
+        .to_sql()
+        .map_err(|error| CascadeError::Database(error.to_string()))?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
+    Ok(app
+        .db()
+        .with_conn(move |conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect()
+        })
+        .await?)
 }
 
 /// Deletes one record, then cascades into its dependents (post-order).

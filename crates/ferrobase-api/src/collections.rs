@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::require_superuser;
 use crate::error::ApiError;
+use crate::records::{apply_realtime_effect, dispatch_realtime_effect, realtime_effects_active};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// PocketBase's `search.DefaultPerPage`.
@@ -119,8 +120,22 @@ pub(crate) async fn truncate(
         .into_response();
     }
 
-    match app.truncate_collection(&collection).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+    match crate::cascade::truncate_collection(&app, &collection).await {
+        Ok(effects) => {
+            // PocketBase's `OnModelAfterDeleteSuccess` hooks are deferred to
+            // the end of the truncate transaction: after commit, run the
+            // cascade's realtime/file/auth side effects in registration order.
+            if realtime_effects_active() {
+                for effect in effects {
+                    dispatch_realtime_effect(&app, effect);
+                }
+            } else {
+                for effect in effects {
+                    apply_realtime_effect(&app, effect).await;
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, "truncate collection failed");
             ApiError::bad_request(
@@ -886,6 +901,17 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
         }
         Err(error) => {
             tracing::warn!(%error, "delete collection failed");
+            // PocketBase builds the message from the references that blocked
+            // the delete (`collectionDelete` in `apis/collection.go`):
+            // `Failed to delete collection probably due to existing reference
+            // in a, b`. The names arrive sorted from the core integrity check.
+            if let ferrobase_core::Error::CollectionReferences { references, .. } = &error {
+                return ApiError::bad_request(format!(
+                    "Failed to delete collection probably due to existing reference in {}",
+                    references.join(", ")
+                ))
+                .into_response();
+            }
             ApiError::bad_request("Failed to delete collection").into_response()
         }
     }

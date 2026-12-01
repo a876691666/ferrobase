@@ -87,10 +87,8 @@ compile-time Rust stack, so the page names are not identical.
 These are intentional, code-verified differences and are called out on the
 relevant page rather than hidden:
 
-- `api-collections`: truncate is a bare `DELETE FROM` (records only; uploaded
-  files and child relation references remain); deleting a referenced collection
-  has no PocketBase-style pre-delete scan; collection `?fields=` projection is
-  not applied; a bad/expired token on write methods is rejected with
+- `api-collections`: collection `?fields=` projection is not applied; a
+  bad/expired token on write methods is rejected with
   `Missing or invalid authentication.` (the GET/HEAD path keeps the route
   message).
 - `api-files` / `files-handling`: stored files emit no `ETag` (Last-Modified /
