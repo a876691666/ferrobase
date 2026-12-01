@@ -1,0 +1,295 @@
+{
+  "schema": 1,
+  "description": "W14: settings test endpoints parity. `settings/test/email`, `settings/test/s3` and `settings/apple/generate-client-secret` share Go's BindBody semantics (JSON/form bodies, empty/null bodies as a zero form, case-insensitive field names), Go's form validation envelopes, the raw-error envelopes for transport failures, and the Apple ES256 secret response/side effects. SMTP/S3 success paths plus the observed SMTP/S3 side effects are covered by `tools/compat/settings-tests.mjs`.",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "settings_test.email_empty_body",
+      "description": "ContentLength == 0 leaves the form at its zero value: both required fields fail.",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_empty_object",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "body": {},
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_invalid_fields",
+      "description": "Invalid email + template + collection in one envelope; the collection validator is Go's auth-collection check.",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "body": {
+        "email": "nope",
+        "template": "nope",
+        "collection": "nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_invalid_template_only",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "body": {
+        "email": "a@b.com",
+        "template": "nope",
+        "collection": ""
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_case_insensitive_keys",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "body": {
+        "EMAIL": "nope",
+        "TEMPLATE": "nope",
+        "COLLECTION": "nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_urlencoded_body",
+      "description": "Go binds form bodies (ParseForm) and validates the raw strings.",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "email=nope&template=nope&collection=nope",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.email_text_body_unsupported",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "text/plain"
+      },
+      "body": "x",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_empty_body",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_empty_object",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "body": {},
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_invalid_filesystem",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "body": {
+        "filesystem": "nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_case_insensitive_key",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "body": {
+        "FileSystem": "nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_disabled_raw_error",
+      "description": "A disabled S3 config fails the probe with Go's raw \"not enabled\" text.",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "body": {
+        "filesystem": "storage"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.s3_urlencoded_body",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "filesystem=storage",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_empty_body",
+      "description": "Every Apple form field is required; an empty body validates the zero form.",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_validation",
+      "description": "teamId/keyId need exactly 10 chars, privateKey must match the PEM block regex, duration is capped at 15777000.",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "body": {
+        "clientId": "com.example.app",
+        "teamId": "short",
+        "keyId": "short",
+        "privateKey": "not a key",
+        "duration": 15777001
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_bad_ec_key",
+      "description": "A PKCS#8 PEM with a broken body surfaces Go's encoding/asn1 error text.",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "body": {
+        "clientId": "com.example.app",
+        "teamId": "TEAMID1234",
+        "keyId": "KEYID12345",
+        "privateKey": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+        "duration": 3600
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_case_insensitive_keys",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "body": {
+        "ClientId": "com.example.app",
+        "TeamId": "TEAMID1234",
+        "KeyId": "KEYID12345",
+        "PrivateKey": "not a key",
+        "Duration": 3600
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_urlencoded_body",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "clientId=com.example.app&teamId=TEAMID1234&keyId=KEYID12345&privateKey=not+a+key&duration=3600",
+      "expected_status": 400
+    },
+    {
+      "name": "settings_test.apple_success",
+      "description": "A valid EC key returns {\"secret\": \"<ES256 JWT>\"}; the JWT itself is volatile (iat/exp) and its JSON member order is a known delta, so only the envelope is compared here.",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "compare_content_length": false,
+      "normalizers": [
+        "mask_jwt"
+      ],
+      "body": {
+        "clientId": "com.example.app",
+        "teamId": "TEAMID1234",
+        "keyId": "KEYID12345",
+        "privateKey": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgunkpcZW/WUJ5cVt/\net3oAK9WRihOx8PD3Lr4li/VEvyhRANCAAS9y2xRutaHhhVJQMu6IXFILAddf6Ru\npEsKHh1y5Gd+bdN6qVuOG/4L3uxx40wR2VmzWrC7uNYiWB9TMjY9dorF\n-----END PRIVATE KEY-----",
+        "duration": 3600
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "settings_test.email_get_fallback",
+      "method": "GET",
+      "path": "/api/settings/test/email",
+      "expected_status": 404
+    },
+    {
+      "name": "settings_test.s3_put_fallback",
+      "method": "PUT",
+      "path": "/api/settings/test/s3",
+      "expected_status": 404
+    },
+    {
+      "name": "settings_test.apple_get_fallback",
+      "method": "GET",
+      "path": "/api/settings/apple/generate-client-secret",
+      "expected_status": 404
+    },
+    {
+      "name": "settings_test.email_guest_unauthorized",
+      "method": "POST",
+      "path": "/api/settings/test/email",
+      "headers": {
+        "Authorization": ""
+      },
+      "body": {},
+      "expected_status": 401
+    },
+    {
+      "name": "settings_test.s3_guest_unauthorized",
+      "method": "POST",
+      "path": "/api/settings/test/s3",
+      "headers": {
+        "Authorization": ""
+      },
+      "body": {},
+      "expected_status": 401
+    },
+    {
+      "name": "settings_test.apple_guest_unauthorized",
+      "method": "POST",
+      "path": "/api/settings/apple/generate-client-secret",
+      "headers": {
+        "Authorization": ""
+      },
+      "body": {},
+      "expected_status": 401
+    }
+  ]
+}

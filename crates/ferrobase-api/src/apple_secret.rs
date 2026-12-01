@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +18,6 @@ use serde_json::{Map, Value, json};
 use crate::auth::require_superuser;
 use crate::error::ApiError;
 
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 const VALIDATE_ERROR: &str = "Invalid client secret data.";
 const APPLE_AUDIENCE: &str = "https://appleid.apple.com";
@@ -36,11 +34,15 @@ pub(crate) async fn generate_client_secret(
             if let Err(error) = require_superuser(&request) {
                 return error.into_response();
             }
-            let object = match read_object(request).await {
-                Ok(object) => object,
-                Err(error) => return error.into_response(),
+            // Go binds urlencoded/multipart bodies too (`form` tags), where
+            // every value is a string; `duration` is converted from its form
+            // text while a JSON number must stay an integer.
+            let form_encoded = crate::request_body::is_urlencoded(&request)
+                || crate::request_body::is_multipart(&request);
+            let Some(object) = crate::request_body::read_object(request).await else {
+                return ApiError::bad_request(LOAD_ERROR).into_response();
             };
-            generate(object)
+            generate(object, form_encoded)
         }
         // Go registers only POST for this path; GET/HEAD reach the static file
         // catch-all (`File not found.`) and other methods get the generic 404.
@@ -48,7 +50,7 @@ pub(crate) async fn generate_client_secret(
     }
 }
 
-fn generate(object: Map<String, Value>) -> Response {
+fn generate(object: Map<String, Value>, form_encoded: bool) -> Response {
     let client_id = match required_string(&object, "clientId") {
         Ok(value) => value,
         Err(error) => return error.into_response(),
@@ -65,7 +67,7 @@ fn generate(object: Map<String, Value>) -> Response {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
-    let duration = match required_integer(&object, "duration") {
+    let duration = match required_integer(&object, "duration", form_encoded) {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
@@ -239,30 +241,29 @@ fn is_private_key(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
-    let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
-        .await
-        .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
-    match serde_json::from_slice(&body) {
-        Ok(Value::Object(object)) => Ok(object),
-        _ => Err(ApiError::bad_request(LOAD_ERROR)),
-    }
-}
-
 fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
-    match object.get(key) {
+    match crate::request_body::field(object, key) {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
     }
 }
 
-fn required_integer(object: &Map<String, Value>, key: &str) -> Result<i64, ApiError> {
-    match object.get(key) {
+fn required_integer(
+    object: &Map<String, Value>,
+    key: &str,
+    form_encoded: bool,
+) -> Result<i64, ApiError> {
+    match crate::request_body::field(object, key) {
         None | Some(Value::Null) => Ok(0),
         Some(Value::Number(number)) => number
             .as_i64()
             .ok_or_else(|| ApiError::bad_request(LOAD_ERROR)),
+        // The form binder converts the raw form text (Go's `strconv.Atoi`);
+        // JSON has no string-to-int coercion.
+        Some(Value::String(text)) if form_encoded => text
+            .parse::<i64>()
+            .map_err(|_| ApiError::bad_request(LOAD_ERROR)),
         Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),
     }
 }

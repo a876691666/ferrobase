@@ -1,0 +1,540 @@
+{
+  "schema": 1,
+  "description": "W12: PUT /api/collections/import parity. Existing collections are matched by id/name and merged, imported view collections get their fields regenerated from the query (Go's resaveViewsWithChangedFields), `deleteMissing` removes every non-system collection absent from the payload (including `users`), and every failure is Go's `validation_collections_import_failure` envelope.",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_a",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_a",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_view",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_view",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_keep",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_keep",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_dup",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_dup",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_bad",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_bad",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_compat_w12_badf",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w12_badf",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "import.empty_collections",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": []
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.missing_collections",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "deleteMissing": false
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.empty_body",
+      "description": "ContentLength == 0 binds the zero form: validation_required.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "import.null_body",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "null",
+      "expected_status": 400
+    },
+    {
+      "name": "import.invalid_json",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "{\"collections\":",
+      "expected_status": 400
+    },
+    {
+      "name": "import.urlencoded_missing_collections",
+      "description": "Go binds form bodies for the import form struct: a form without `collections` reaches the required validation.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "deleteMissing=false",
+      "expected_status": 400
+    },
+    {
+      "name": "import.urlencoded_invalid_bool",
+      "description": "The form binder runs strconv.ParseBool on deleteMissing; an invalid value is a loading error.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "deleteMissing=notabool",
+      "expected_status": 400
+    },
+    {
+      "name": "import.urlencoded_collections_string",
+      "description": "Form strings cannot populate the []map field, so a collections form value is a loading error (Go does the same).",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "collections=%5B%7B%22name%22%3A%22compat_w12_form%22%2C%22type%22%3A%22base%22%7D%5D",
+      "expected_status": 400
+    },
+    {
+      "name": "import.create_base",
+      "description": "A new collection is upserted (204) with its submitted fields.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_a",
+            "type": "base",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              },
+              {
+                "name": "n",
+                "type": "number"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.get_base",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_a",
+      "expected_status": 200
+    },
+    {
+      "name": "import.create_view_without_fields",
+      "description": "Importing a view without fields still derives them from viewQuery, like a normal save.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_view",
+            "type": "view",
+            "viewQuery": "SELECT id, title FROM compat_w12_a"
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.get_view",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_view",
+      "expected_status": 200
+    },
+    {
+      "name": "import.seed_view_record",
+      "method": "POST",
+      "path": "/api/collections/compat_w12_a/records",
+      "body": {
+        "title": "imported",
+        "n": 1
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "import.view_records",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_view/records",
+      "expected_status": 200
+    },
+    {
+      "name": "import.view_stale_fields_regenerated",
+      "description": "A stale materialized field list on the imported view is replaced by the query-derived fields.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_view",
+            "type": "view",
+            "viewQuery": "SELECT id, title AS renamed FROM compat_w12_a",
+            "fields": [
+              {
+                "name": "id",
+                "type": "text",
+                "system": true,
+                "primaryKey": true
+              },
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.get_view_regenerated",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_view",
+      "expected_status": 200
+    },
+    {
+      "name": "import.upsert_keeps_extra_fields",
+      "description": "deleteMissing=false merges the payload on top of the existing collection, keeping fields that were not submitted.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_a",
+            "type": "base",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.get_base_after_partial",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_a",
+      "expected_status": 200
+    },
+    {
+      "name": "import.create_keep",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_keep",
+            "type": "base"
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.view_missing_reference",
+      "description": "A view referencing a missing table fails at save time with the raw SQL error.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_badview",
+            "type": "view",
+            "viewQuery": "SELECT id FROM compat_w12_nope"
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.duplicate_names",
+      "description": "Two payload entries with the same name hit the _collections unique constraint after the first save.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_dup",
+            "type": "base"
+          },
+          {
+            "name": "compat_w12_dup",
+            "type": "base"
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.invalid_type",
+      "description": "Validation failures are serialized in Go's \"Data validations failed ...\" message.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_bad",
+            "type": "nope"
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.unknown_field_type",
+      "description": "A field with an unknown type fails the Go fieldWithType bind with the exact encoding/json wording (single-key object so the message is order-stable).",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_badf",
+            "type": "base",
+            "fields": [
+              {
+                "type": "nope"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "import.guest_unauthorized",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "collections": [
+          {
+            "name": "compat_w12_x",
+            "type": "base"
+          }
+        ]
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "import.get_method",
+      "method": "GET",
+      "path": "/api/collections/import",
+      "expected_status": 404
+    },
+    {
+      "name": "import.get_keep",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_keep",
+      "expected_status": 200
+    },
+    {
+      "name": "import.delete_missing",
+      "description": "deleteMissing=true removes every non-system collection absent from the payload; the imported one is upserted.",
+      "method": "PUT",
+      "path": "/api/collections/import",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "deleteMissing": true,
+        "collections": [
+          {
+            "name": "compat_w12_a",
+            "type": "base",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_status": 204
+    },
+    {
+      "name": "import.deleted_view_is_gone",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_view",
+      "expected_status": 404
+    },
+    {
+      "name": "import.deleted_base_is_gone",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_keep",
+      "expected_status": 404
+    },
+    {
+      "name": "import.users_collection_deleted",
+      "description": "Go deletes every non-system collection, including the built-in users collection.",
+      "method": "GET",
+      "path": "/api/collections/users",
+      "expected_status": 404
+    },
+    {
+      "name": "import.kept_collection_survives",
+      "method": "GET",
+      "path": "/api/collections/compat_w12_a",
+      "expected_status": 200
+    },
+    {
+      "name": "import.superusers_survive",
+      "description": "System collections are never deleted by deleteMissing. (Go streams larger JSON bodies, so Content-Length is not compared.)",
+      "method": "GET",
+      "path": "/api/collections/_superusers",
+      "expected_status": 200,
+      "compare_content_length": false
+    }
+  ]
+}

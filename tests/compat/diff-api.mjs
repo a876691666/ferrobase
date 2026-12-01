@@ -131,6 +131,10 @@ const MISSING = Symbol('missing');
 const DISPOSITION_FILENAME_RE = /filename="[^"]*"/g;
 
 const ID_RE = /^[a-z0-9]{15}$/;
+/** PocketBase custom-collection ids (`pbc_` + digits). */
+const COLLECTION_ID_RE = /^pbc_[0-9]+$/;
+/** Random view-preview collection names (`temp_view_<5 chars>`). */
+const TEMP_VIEW_RE = /^temp_view_[A-Za-z0-9]{5}$/;
 const TIMESTAMP_RE = /^\p{Nd}{4}-\p{Nd}{2}-\p{Nd}{2}[ T]\p{Nd}{2}:\p{Nd}{2}:\p{Nd}{2}(?:\.\p{Nd}{1,6})?Z$/u;
 const JWT_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+$/;
 
@@ -1230,6 +1234,14 @@ function maskOAuth2(value) {
     .replace(/\bcode_verifier=[A-Za-z0-9_-]+/g, 'code_verifier=<verifier>');
 }
 
+function maskCollectionIds(value) {
+  return COLLECTION_ID_RE.test(value) ? '<collection>' : value;
+}
+
+function maskTempViewNames(value) {
+  return TEMP_VIEW_RE.test(value) ? '<temp-view>' : value;
+}
+
 function maskFileNames(value) {
   return FILE_NAME_RE.test(value) ? '<file>' : value;
 }
@@ -1265,6 +1277,9 @@ function applyNormalizer(value, spec) {
   if (name === 'mask_timestamps') return transformStrings(value, maskTimestamps);
   if (name === 'mask_jwt') return transformStrings(value, maskJwt);
   if (name === 'mask_oauth2') return transformStrings(value, maskOAuth2);
+  if (name === 'mask_collection_ids') return transformStrings(value, maskCollectionIds);
+  if (name === 'mask_temp_view_names') return transformStrings(value, maskTempViewNames);
+
   if (name === 'mask_file_names') return transformStrings(value, maskFileNames);
   if (name === 'mask_embedded_file_names') return transformStrings(value, maskEmbeddedFileNames);
   if (name === 'mask_backup_paths') return transformStrings(value, maskBackupPaths);

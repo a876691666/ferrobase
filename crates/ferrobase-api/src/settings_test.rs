@@ -17,7 +17,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -33,7 +32,6 @@ use crate::auth::require_superuser;
 use crate::error::ApiError;
 use crate::mail_templates;
 
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 const TEST_EMAIL_ERROR: &str = "Failed to send the test email.";
 const TEST_S3_ERROR: &str = "Failed to test the S3 filesystem.";
@@ -66,9 +64,8 @@ pub(crate) async fn test_email(State(app): State<Arc<App>>, request: Request) ->
             if let Err(error) = require_superuser(&request) {
                 return error.into_response();
             }
-            let object = match read_object(request).await {
-                Ok(object) => object,
-                Err(error) => return error.into_response(),
+            let Some(object) = crate::request_body::read_object(request).await else {
+                return ApiError::bad_request(LOAD_ERROR).into_response();
             };
             send_test_email(&app, object).await
         }
@@ -86,9 +83,8 @@ pub(crate) async fn test_s3(State(app): State<Arc<App>>, request: Request) -> Re
             if let Err(error) = require_superuser(&request) {
                 return error.into_response();
             }
-            let object = match read_object(request).await {
-                Ok(object) => object,
-                Err(error) => return error.into_response(),
+            let Some(object) = crate::request_body::read_object(request).await else {
+                return ApiError::bad_request(LOAD_ERROR).into_response();
             };
             test_s3_filesystem(&app, object).await
         }
@@ -399,18 +395,8 @@ async fn test_s3_filesystem(app: &App, object: Map<String, Value>) -> Response {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-async fn read_object(request: Request) -> Result<Map<String, Value>, ApiError> {
-    let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
-        .await
-        .map_err(|_| ApiError::bad_request(LOAD_ERROR))?;
-    match serde_json::from_slice(&body) {
-        Ok(Value::Object(object)) => Ok(object),
-        _ => Err(ApiError::bad_request(LOAD_ERROR)),
-    }
-}
-
 fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
-    match object.get(key) {
+    match crate::request_body::field(object, key) {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(ApiError::bad_request(LOAD_ERROR)),

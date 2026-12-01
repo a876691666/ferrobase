@@ -5,11 +5,11 @@
 > blocking edges and acceptance tests. A work item is closed only by evidence,
 > not by a ticket status.
 >
-> Baseline already passing: 1663 workspace tests at assessment time, 283/283
-> differential cases then. After W8/W9: 339 differential cases (337 exact
-> matches + 2 tracked `xfail` malformed-provider payload deltas), Go↔Ferrobase
-> data-dir boot, 72/72 backup checks. The baseline does **not** cover the items
-> below.
+> Baseline at assessment: 1663 workspace tests, 283/283 differential cases,
+> Go↔Ferrobase data-dir boot, 72/72 backup checks. The merged branches below
+> add the W6/W7/W8/W10 differential cases; the final suite count is recorded
+> after all merges. The baseline does **not** cover the items below.
+
 
 ## Scope rule
 
@@ -46,15 +46,15 @@ Everything else is a work item.
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
 | **W6** | Batch: JSON + multipart work; `application/x-www-form-urlencoded` batch bodies pending. Rust also rejects duplicate unique values inside one batch where Go permits them (uncommitted rows invisible to Go's app-level check). | Go-oracle differential cases for form batch with `@jsonPayload`, files, limits, and duplicate-unique semantics; 3/3 or explicit documented decision. | — |
-| **W7** ✅ closed | Filter relation joins: a joined collection's non-empty `listRule` is now applied as Go's extra constraint in client filters and dotted sorts (`nil` still gates); SQL-function arguments may traverse relation paths; `:each` keeps Go's multi-value all-match guard and `:length` is ignored on non-multi fields. Evidence: 291/291 differential cases (8 new joined-rule filter/sort cases, 0 xfail) plus live-SQL schema and HTTP API tests. | Differential filter/sort cases for each item, including multi-valued relations and forbidden joins; no xfail. | — |
-| **W8** | OAuth2: redirect/auth and the provider user-info matrix are differentially covered; **2 remaining deltas** are tracked as xfail for malformed-provider payloads: Go rejects a non-string OIDC `sub` (Ferrobase stringifies), and a missing provider id returns `data.providerId` from Go's transactional external-auth save while Ferrobase fails earlier with a different data envelope. MFA is closed under W9. | Close both xfail deltas or explicitly classify non-conforming-provider payloads as out of contract. | — |
-| **W9** ✅ closed | MFA password flow: complete `401 {mfaId}` → second factor → token state machine, including wrong/expired/mismatched factors, consumed sessions, failed-password session retention and `?mfaId=`. Evidence: 18 differential cases in `111_mfa_password_flow.json`, 0 failure. | Differential case for `401 {mfaId}` → second factor → token, including wrong/expired factors. | — |
+| **W7** ✅ closed | Filter relation joins: joined `listRule` applied as Go's extra constraint in filters and dotted sorts (`nil` still gates); SQL-function relation-path args supported; `:each` all-match and `:length` non-multi verification. Evidence: 291/291 differential cases at merge (8 new), live-SQL schema and HTTP API tests. | Differential filter/sort cases for each item, including multi-valued relations and forbidden joins; no xfail. | — |
+| **W8** | OAuth2: redirect/auth and provider user-info matrix are differentially covered, but **2 deltas remain** (xfail, malformed-provider payloads): Go rejects a numeric OIDC `sub` (Ferrobase stringifies and logs in); missing provider id yields Go `data.providerId` under `Failed to authenticate.` while Ferrobase fails earlier. | Close both xfail deltas or explicitly classify non-conforming-provider payloads as out of contract. | — |
+| **W9** ✅ closed | MFA password flow: full `401 {mfaId}` → second factor → token state machine, including wrong/expired/mismatched factors, consumed sessions and `?mfaId=`. Evidence: 18 differential cases, 0 failure. | Differential case for `401 {mfaId}` → second factor → token, including wrong/expired factors. | — |
+| **W10** ✅ closed | `POST /api/sql`: 32/32 differential cases (CRUD, multi-statement read/write, rollback, row/column caps, DDL `changes()`, error/auth/method/content-type/form envelopes). | Differential cases for SELECT/INSERT/UPDATE/DELETE, multi-statement, transaction and error envelopes; remove 🟡 or document delta. | — |
+| **W11** ✅ closed | View collections: 25/25 cases (materialized fields, CRUD/list/filter/sort/nested views, errors, deletion). Residual: collection create/update bind JSON only and match member names case-sensitively; SDK/dashboard traffic is exact-case JSON. | Go/Rust cases for materialized fields, sample rows, dry-run and deletion; remove 🟡 or document delta. | — |
+| **W12** ✅ closed | Collection import: 32/32 cases (upsert/merge, `deleteMissing`, view regeneration, exact validation text, JSON/form/empty/null binding). | Import fixture with view collection comparing fields, indexes, rules and `_collections` rows; exact match or documented delta. | — |
+| **W13** ✅ closed | Dry-run view: 18/18 cases (fields + sample with masked temp ids, errors, binding, auth, GET fallback). | Differential dry-run response for fields/sample/errors. | — |
+| **W14** ✅ closed | Settings tests: 25/25 response cases + 9/9 side-effect checks (recording SMTP, SigV4 S3 probe, Apple ES256). Residual: Apple JWT valid/claim-equivalent but not byte-identical (JOSE member order). | Each response and side effect compared to Go, including failure modes. | — |
 
-| **W10** | `POST /api/sql` is marked 🟡; exact result/metadata/transaction behavior is not proven. | Differential cases for SELECT/INSERT/UPDATE/DELETE, multi-statement, transaction and error envelopes; remove 🟡 or document delta. | — |
-| **W11** | View collection create/query/delete is marked 🟡. | Go/Rust cases for materialized fields, sample rows, dry-run and deletion; remove 🟡 or document delta. | — |
-| **W12** | `PUT /api/collections/import` is marked 🟡; imported view fields are regenerated rather than following Go's exact import path. | Import fixture with view collection comparing fields, indexes, rules and `_collections` rows; exact match or documented delta. | — |
-| **W13** | `POST .../meta/dry-run-view` is marked 🟡. | Differential dry-run response for fields/sample/errors. | — |
-| **W14** | `settings/test/email`, `settings/test/s3`, Apple secret are marked 🟡. | Each response and side effect compared to Go, including failure modes. | — |
 | **W15** | Rate limiting: expired tokens are rejected before the limiter; batch sub-requests skip inline CRUD checks. | Differential tests for token-expiry/limiter order and concurrent batch sub-requests. | — |
 | **W16** | Go's internal OTP limiter is absent. | OTP resend windows and lockout behavior match Go, including concurrent requests. | — |
 | **W17** | Cron expressions are evaluated in UTC, not PocketBase's schedule semantics. | Cron timezone/DST differential test. | — |

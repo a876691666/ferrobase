@@ -1,0 +1,346 @@
+{
+  "schema": 1,
+  "description": "W11: view collection lifecycle parity. Creating a view materializes the query's fields (Go's CreateViewFields), the stored collection round-trips through GET, records are served from the physical SQLite view (list/filter/sort/fields/single record), a query PATCH regenerates the fields, nested views resolve, and DELETE removes both the collection and its records surface.",
+  "defaults": {
+    "compare_body": "json",
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_view",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_view",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_nested_view",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_nested",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "cleanup_source",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_src",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "create_source",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_src",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rank",
+            "type": "number"
+          },
+          {
+            "name": "published",
+            "type": "bool"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_alpha",
+      "method": "POST",
+      "path": "/api/collections/compat_w11_src/records",
+      "body": {
+        "title": "alpha",
+        "rank": 1,
+        "published": true
+      },
+      "expect_status": 200,
+      "extract": {
+        "alpha_id": "id"
+      },
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_beta",
+      "method": "POST",
+      "path": "/api/collections/compat_w11_src/records",
+      "body": {
+        "title": "beta",
+        "rank": 2,
+        "published": true
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_gamma",
+      "method": "POST",
+      "path": "/api/collections/compat_w11_src/records",
+      "body": {
+        "title": "gamma",
+        "rank": 3,
+        "published": false
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "view.create_materializes_fields",
+      "description": "Go derives the view fields from the query and stores them in `fields` (clone ids are random, masked by normalize_keys id).",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_view",
+        "type": "view",
+        "listRule": "",
+        "viewRule": "",
+        "viewQuery": "SELECT id, title, rank FROM compat_w11_src WHERE published = 1"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "view.get",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view",
+      "expected_status": 200
+    },
+    {
+      "name": "view.records_list",
+      "description": "View records are read from the physical SQLite view; only published rows are exposed.",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records",
+      "expected_status": 200
+    },
+    {
+      "name": "view.records_filter",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records?filter=(rank%3E1)",
+      "expected_status": 200
+    },
+    {
+      "name": "view.records_sort",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records?sort=-rank",
+      "expected_status": 200
+    },
+    {
+      "name": "view.records_fields",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records?fields=id,title",
+      "expected_status": 200
+    },
+    {
+      "name": "view.record_single",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records/${alpha_id}",
+      "expected_status": 200
+    },
+    {
+      "name": "view.record_single_missing",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records/aaaaaaaaaaaaaaa",
+      "expected_status": 404
+    },
+    {
+      "name": "view.patch_query_regenerates_fields",
+      "description": "Changing viewQuery re-derives the materialized fields (title => label).",
+      "method": "PATCH",
+      "path": "/api/collections/compat_w11_view",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "viewQuery": "SELECT id, title AS label, rank FROM compat_w11_src"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "view.get_after_patch",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view",
+      "expected_status": 200
+    },
+    {
+      "name": "view.records_after_patch",
+      "description": "The regenerated view now exposes every source row with the new column name.",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records?sort=rank",
+      "expected_status": 200
+    },
+    {
+      "name": "view.create_nested",
+      "description": "A view over a view resolves through FindRecordByViewFile's query parser.",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_nested",
+        "type": "view",
+        "viewQuery": "SELECT id, label FROM compat_w11_view"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "view.nested_records",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_nested/records?sort=label",
+      "expected_status": 200
+    },
+    {
+      "name": "view.create_wildcard_rejected",
+      "description": "Wildcard columns are rejected with Go's raw CreateViewFields error.",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_wild",
+        "type": "view",
+        "viewQuery": "SELECT * FROM compat_w11_src"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "view.create_missing_id_rejected",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_noid",
+        "type": "view",
+        "viewQuery": "SELECT title FROM compat_w11_src"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "view.create_missing_table_rejected",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_bad",
+        "type": "view",
+        "viewQuery": "SELECT id FROM compat_w11_nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "view.create_nil_rules",
+      "description": "A view created without rules stores null rules (superuser-only).",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w11_nil",
+        "type": "view",
+        "viewQuery": "SELECT id, title FROM compat_w11_src"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "view.nil_rule_guest_list",
+      "description": "A null view/list rule rejects guests with Go's superuser-only envelope.",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_nil/records",
+      "headers": {
+        "Authorization": ""
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "view.nil_rule_guest_record",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_nil/records/${alpha_id}",
+      "headers": {
+        "Authorization": ""
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "view.delete_nested",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_nested",
+      "expected_status": 204
+    },
+    {
+      "name": "view.nested_after_delete",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_nested",
+      "expected_status": 404
+    },
+    {
+      "name": "view.delete_nil",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_nil",
+      "expected_status": 204
+    },
+    {
+      "name": "view.delete",
+      "description": "Deleting the view drops the SQLite view and its `_collections` row.",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w11_view",
+      "expected_status": 204
+    },
+    {
+      "name": "view.get_after_delete",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view",
+      "expected_status": 404
+    },
+    {
+      "name": "view.records_after_delete",
+      "description": "The record route reports the missing collection context, like Go.",
+      "method": "GET",
+      "path": "/api/collections/compat_w11_view/records",
+      "expected_status": 404
+    }
+  ]
+}

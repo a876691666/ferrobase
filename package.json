@@ -21,6 +21,7 @@
     "test:playwright": "node tests/playwright/run-local.mjs",
     "soak": "node tools/soak/soak.mjs",
     "soak:72h": "node tools/soak/run-72h.mjs",
-    "drill:backup": "node tools/drills/backup-restore.mjs"
+    "drill:backup": "node tools/drills/backup-restore.mjs",
+    "compat:settings": "node tools/compat/settings-tests.mjs"
   }
 }

@@ -89,8 +89,36 @@ pub(crate) async fn read_object(request: Request) -> Option<Map<String, Value>> 
         return Some(data);
     }
 
+    // Go's `BindBody` returns early when `Request.ContentLength == 0`, leaving
+    // the destination struct at its zero value. An empty object reproduces
+    // that: every field keeps its Go zero value, so the form's own validation
+    // runs instead of a loading error (e.g. the required `query`/`email`/
+    // `filesystem` errors).
+    if body.is_empty() {
+        return Some(Map::new());
+    }
+
     let value: Value = serde_json::from_slice(&body).ok()?;
-    value.as_object().cloned()
+    match value {
+        // `json.Unmarshal("null", &struct)` is a no-op, so the zero value is
+        // what the handler validates.
+        Value::Null => Some(Map::new()),
+        Value::Object(map) => Some(map),
+        // Any other JSON kind fails to unmarshal into the form struct.
+        _ => None,
+    }
+}
+
+/// Case-insensitive field lookup, matching Go's `json.MatchCaseInsensitiveNames`
+/// and the form binder's struct-tag matching.
+pub(crate) fn field<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    if let Some(value) = object.get(name) {
+        return Some(value);
+    }
+    object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
 }
 
 /// Reads one multipart field body into a single owned buffer.

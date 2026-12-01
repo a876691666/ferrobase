@@ -17,7 +17,7 @@ use ferrobase_schema::{Collection, CollectionType, ValidationError};
 use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::auth::require_superuser;
 use crate::error::ApiError;
@@ -881,7 +881,29 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
 
 async fn read_json(request: Request) -> Option<Value> {
     let body = to_bytes(request.into_body(), MAX_BODY_BYTES).await.ok()?;
-    serde_json::from_slice(&body).ok()
+    // Go's `BindBody` short-circuits on `ContentLength == 0` (leaving the
+    // destination at its zero value) and `json.Unmarshal("null", &struct)` is a
+    // no-op, so both decode to an empty object. That keeps the handler's own
+    // validation errors (e.g. `name` required on create) instead of a loading
+    // error.
+    if body.is_empty() {
+        return Some(Value::Object(Map::new()));
+    }
+    let value: Value = serde_json::from_slice(&body).ok()?;
+    if value.is_null() {
+        return Some(Value::Object(Map::new()));
+    }
+    Some(value)
+}
+
+/// Removes `name` from `body` regardless of its JSON key casing (Go's
+/// `json.MatchCaseInsensitiveNames`).
+fn remove_field_ci(body: &mut Map<String, Value>, name: &str) -> Option<Value> {
+    let key = body
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()?;
+    body.remove(&key)
 }
 
 /// API responses redact auth secrets; a PATCH that omits them must not wipe the
@@ -1568,22 +1590,42 @@ pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Res
         return error.into_response();
     }
 
-    let Some(body) = read_json(request).await else {
-        return import_load_error();
+    // Go binds the import form from JSON and from urlencoded/multipart bodies
+    // (`BindBody`); form values stay strings, so a `collections` value can never
+    // populate the `[]map[string]any` field (Go errors with the same loading
+    // envelope). Missing keys reach the required validation.
+    let form_encoded =
+        crate::request_body::is_urlencoded(&request) || crate::request_body::is_multipart(&request);
+    let body = if form_encoded {
+        crate::request_body::read_object(request).await
+    } else {
+        match read_json(request).await {
+            Some(Value::Object(map)) => Some(map),
+            _ => None,
+        }
     };
-    let Value::Object(mut body) = body else {
+    let Some(mut body) = body else {
         return import_load_error();
     };
 
     // encoding/json treats a missing/null `deleteMissing` as false.
-    let delete_missing = match body.remove("deleteMissing") {
+    let delete_missing = match remove_field_ci(&mut body, "deleteMissing") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => value,
+        // The form binder runs `strconv.ParseBool` on the raw text (an empty
+        // value is the zero bool, i.e. `f`).
+        Some(Value::String(text)) if form_encoded => {
+            let text = if text.is_empty() { "f" } else { text.as_str() };
+            match parse_go_bool(text) {
+                Ok(value) => value,
+                Err(_) => return import_load_error(),
+            }
+        }
         Some(_) => return import_load_error(),
     };
 
     // `validation.Field(&form.Collections, validation.Required)`.
-    let items = match body.remove("collections") {
+    let items = match remove_field_ci(&mut body, "collections") {
         None | Some(Value::Null) => return import_blank_collections(),
         Some(Value::Array(items)) if items.is_empty() => return import_blank_collections(),
         Some(Value::Array(items)) => items,
@@ -2273,19 +2315,28 @@ pub(crate) async fn dry_run_view(State(app): State<Arc<App>>, request: Request) 
         return StatusCode::NO_CONTENT.into_response();
     }
     if request.method() != Method::POST {
-        return ApiError::not_found().into_response();
+        // Only POST is registered for this path; GET/HEAD reach the static file
+        // catch-all (`File not found.`) and the other methods get the generic
+        // resource 404, like every other POST-only route.
+        return ApiError::unsupported_method(request.method()).into_response();
     }
     if let Err(error) = require_superuser(&request) {
         return error.into_response();
     }
 
-    let Some(body) = read_json(request).await else {
+    let Some(body) = crate::request_body::read_object(request).await else {
         return ApiError::bad_request("An error occurred while loading the submitted data.")
             .into_response();
     };
-    let Some(query) = body.get("query").and_then(Value::as_str) else {
-        return ApiError::bad_request("An error occurred while loading the submitted data.")
-            .into_response();
+    // A missing/null `query` keeps Go's zero value and reaches the required
+    // validation; a non-string value fails the JSON/form bind.
+    let query = match crate::request_body::field(&body, "query") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => value.as_str(),
+        Some(_) => {
+            return ApiError::bad_request("An error occurred while loading the submitted data.")
+                .into_response();
+        }
     };
 
     if query.trim().is_empty() {

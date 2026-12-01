@@ -243,6 +243,12 @@ fn check_indexes(value: &Value) -> Result<(), BindError> {
     Ok(())
 }
 
+/// Every field kind accepted by Go's `core.Field` factory.
+const KNOWN_FIELD_TYPES: [&str; 14] = [
+    "text", "number", "bool", "email", "url", "date", "autodate", "select", "file", "relation",
+    "json", "editor", "geoPoint", "password",
+];
+
 /// Wraps a field decode failure in Go's `fieldWithType` error.
 fn field_error(index: usize, inner: BindError) -> BindError {
     BindError::new(format!(
@@ -279,6 +285,19 @@ fn check_field(value: &Value, index: usize) -> Result<(), BindError> {
             ));
         }
     };
+
+    // An unknown type is rejected by Go's `fieldWithType.UnmarshalJSON` before
+    // the field struct is decoded, so it is not wrapped in
+    // "failed to unmarshal field: " (only nested decode errors are).
+    if !KNOWN_FIELD_TYPES.contains(&field_type.as_str()) {
+        return Err(field_error(
+            index,
+            BindError::new(format!(
+                "missing or unknown field type in {}",
+                Value::Object(map.clone())
+            )),
+        ));
+    }
 
     if let Err(error) = check_field_values(map, &field_type) {
         return Err(field_error(
@@ -561,6 +580,23 @@ mod tests {
             error.message(),
             "json: cannot unmarshal JSON object into Go core.fieldWithType within \"/fields/0\": \
              missing or unknown field type in {\"name\":\"x\"}"
+        );
+    }
+
+    /// Go's unknown-type error is not wrapped in "failed to unmarshal field: "
+    /// (that prefix is only added around the nested Go struct decode).
+    #[test]
+    fn unknown_field_type_is_not_wrapped() {
+        let error = check_collection_bind_types(&json!({
+            "name": "posts",
+            "type": "base",
+            "fields": [{"name": "x", "type": "nope"}]
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "json: cannot unmarshal JSON object into Go core.fieldWithType within \"/fields/0\": \
+             missing or unknown field type in {\"name\":\"x\",\"type\":\"nope\"}"
         );
     }
 

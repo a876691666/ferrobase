@@ -1,0 +1,313 @@
+{
+  "schema": 1,
+  "description": "W13: POST /api/collections/meta/dry-run-view parity. The preview returns the same inferred fields as a real view save plus a 10-record sample of `{collectionId, collectionName, ...row}` objects; malformed/invalid queries return Go's `Invalid view query. Raw error: ` envelope and the binding matches Go's BindBody (empty body, null, urlencoded, case-insensitive field names).",
+  "defaults": {
+    "compare_body": "json",
+    "compare_content_length": false,
+    "normalizers": [
+      "mask_ids",
+      "mask_timestamps",
+      "mask_jwt",
+      "mask_collection_ids",
+      "mask_temp_view_names"
+    ],
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "cleanup_source",
+      "method": "DELETE",
+      "path": "/api/collections/compat_w13_src",
+      "expect_status": [
+        204,
+        400,
+        404
+      ],
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "create_source",
+      "method": "POST",
+      "path": "/api/collections",
+      "body": {
+        "name": "compat_w13_src",
+        "type": "base",
+        "listRule": "",
+        "viewRule": "",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rank",
+            "type": "number"
+          },
+          {
+            "name": "published",
+            "type": "bool"
+          }
+        ]
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_alpha",
+      "method": "POST",
+      "path": "/api/collections/compat_w13_src/records",
+      "body": {
+        "title": "alpha",
+        "rank": 1,
+        "published": true
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_beta",
+      "method": "POST",
+      "path": "/api/collections/compat_w13_src/records",
+      "body": {
+        "title": "beta",
+        "rank": 2,
+        "published": true
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "create_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "w13@example.com",
+        "password": "w13-pass-123",
+        "passwordConfirm": "w13-pass-123"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "login_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "identity": "w13@example.com",
+        "password": "w13-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "user_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "dry_run.fields_and_sample",
+      "description": "Fields are the real CreateViewFields result; the sample contains up to 10 source records shaped like PB records.",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT id, title, rank FROM compat_w13_src WHERE published = 1"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.all_types",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT id, title, rank, published FROM compat_w13_src ORDER BY rank"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.alias",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT id, title AS name, rank AS position FROM compat_w13_src"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.empty_sample",
+      "description": "No matching rows still returns the derived fields and an empty sample.",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT id, title FROM compat_w13_src WHERE rank > 100"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.wildcard_rejected",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT * FROM compat_w13_src"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.missing_id_rejected",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT title FROM compat_w13_src"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.syntax_error",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELEC 1"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.multiple_statements_rejected",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "select 1 as id; select 2 as id"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.missing_table",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": "SELECT id FROM compat_w13_nope"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.empty_query",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": ""
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.empty_body",
+      "description": "ContentLength == 0 binds Go's zero form: validation_required rather than a loading error.",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.null_body",
+      "description": "A JSON null body is a no-op bind, so the required check runs.",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "null",
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.case_insensitive_key",
+      "description": "Go binds JSON struct fields case-insensitively (MatchCaseInsensitiveNames).",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "Query": "select 1 as id"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.urlencoded_body",
+      "description": "Go's BindBody accepts form bodies (ParseForm path).",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "query=select+1+as+id",
+      "expected_status": 200
+    },
+    {
+      "name": "dry_run.non_string_query",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "body": {
+        "query": 123
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "dry_run.guest_unauthorized",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "headers": {
+        "Authorization": ""
+      },
+      "body": {
+        "query": "select 1 as id"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "dry_run.non_superuser_forbidden",
+      "method": "POST",
+      "path": "/api/collections/meta/dry-run-view",
+      "headers": {
+        "Authorization": "Bearer ${user_token}"
+      },
+      "body": {
+        "query": "select 1 as id"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "dry_run.get_method",
+      "method": "GET",
+      "path": "/api/collections/meta/dry-run-view",
+      "expected_status": 404
+    }
+  ]
+}

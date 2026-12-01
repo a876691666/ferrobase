@@ -1,0 +1,421 @@
+{
+  "schema": 1,
+  "description": "W10: POST /api/sql parity. Superuser-only raw SQLite with Go's runSQL result envelope: SELECT/INSERT/UPDATE/DELETE, statement lists, the read/write classification (SELECT prefix => read path, known write prefix => one transaction), MAX_ROWS truncation, transaction rollback of a failed multi-statement write, and the error/validation envelopes.",
+  "defaults": {
+    "compare_body": "json",
+    "compare_content_length": false,
+    "normalize_keys": [
+      "execTime"
+    ],
+    "normalizers": [],
+    "headers": {
+      "Authorization": "Bearer ${su_token}"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "headers": {},
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "create_probe_table",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "DROP TABLE IF EXISTS compat_w10; CREATE TABLE compat_w10 (id TEXT PRIMARY KEY, n INTEGER, label TEXT)"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_row_a",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('a', 1, 'alpha')"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_row_b",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('b', 2, 'beta')"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "seed_row_c",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('c', 3, 'gamma')"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "create_user",
+      "method": "POST",
+      "path": "/api/collections/users/records",
+      "body": {
+        "email": "w10@example.com",
+        "password": "w10-pass-123",
+        "passwordConfirm": "w10-pass-123"
+      },
+      "expect_status": 200,
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      }
+    },
+    {
+      "name": "login_user",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-password",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "identity": "w10@example.com",
+        "password": "w10-pass-123"
+      },
+      "expect_status": 200,
+      "extract": {
+        "user_token": "token"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "sql.select_literal",
+      "description": "A single read: every scanned value is a JSON string, `nullable` is always true.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT 1 AS one"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_types",
+      "description": "text/real/NULL/blob scanning: NULL is JSON null, blobs are UTF-8 lossy strings.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT 'abc' AS t, 1.5 AS r, NULL AS n, x'00ff' AS b"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_real_format",
+      "description": "REAL values are formatted like Go's strconv.FormatFloat('g').",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT 42 AS i, 0.0001 AS r, 1e6 AS e"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_rows",
+      "description": "Column names/types come from the prepared statement (declared types upper-cased).",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT id, n FROM compat_w10 ORDER BY id"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_last_statement",
+      "description": "A read script executes every statement but answers only the last result set.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT 1 AS a; SELECT 2 AS b"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_max_rows",
+      "description": "Read results are capped at runSQLMaxRows (1000).",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM seq) SELECT v FROM seq"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.insert",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('d', 4, 'delta')"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.insert_multi_statement",
+      "description": "One transaction, but affectedRows is sqlite3_changes() after the *last* statement.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('e', 5, 'epsilon'); INSERT INTO compat_w10 (id, n, label) VALUES ('f', 6, 'zeta')"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.update",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "UPDATE compat_w10 SET n = n + 10 WHERE n > 0"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.update_no_rows",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "UPDATE compat_w10 SET n = 5 WHERE id = 'nope'"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_after_writes",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT id, n, label FROM compat_w10 ORDER BY id"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.delete",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "DELETE FROM compat_w10 WHERE id = 'a'"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.delete_no_rows",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "DELETE FROM compat_w10 WHERE id = 'nope'"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.multi_write_rollback",
+      "description": "A failing statement in a write script rolls the whole transaction back (Go's RunInTransaction).",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "INSERT INTO compat_w10 (id, n, label) VALUES ('z', 99, 'rolled-back'); INSERT INTO nope_t VALUES (1)"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "sql.select_after_rollback",
+      "description": "The rolled-back row is not visible.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT id FROM compat_w10 WHERE id = 'z'"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_prefixed_write",
+      "description": "Go classifies by a SELECT prefix, so a hidden write in a read script runs in autocommit and returns no rows.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT 1; INSERT INTO compat_w10 (id, n, label) VALUES ('g', 7, 'eta')"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.select_prefixed_write_visible",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT id FROM compat_w10 WHERE id = 'g'"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.ddl_stale_affected_rows",
+      "description": "A DDL statement reports the connection's previous sqlite3_changes(); a no-op DML resets it to 0 first.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "DELETE FROM compat_w10 WHERE 0; CREATE TABLE compat_w10_tmp (x)"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.drop_table",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "DROP TABLE compat_w10_tmp"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.error_syntax",
+      "description": "Driver errors are sentenized after the raw-error header.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELEC 1"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "sql.error_missing_table",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SELECT * FROM nope_t"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "sql.error_empty_query",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": ""
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "sql.error_empty_body",
+      "description": "An empty body binds Go's zero form (validation_required), not a loading error.",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/json"
+      },
+      "body": "",
+      "expected_status": 400
+    },
+    {
+      "name": "sql.error_query_too_long",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "sql.comments_only",
+      "description": "A script without statements serializes empty columns/rows.",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": "-- nothing here"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.semicolons_only",
+      "method": "POST",
+      "path": "/api/sql",
+      "body": {
+        "query": ";;"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "sql.guest_unauthorized",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": ""
+      },
+      "body": {
+        "query": "SELECT 1"
+      },
+      "expected_status": 401
+    },
+    {
+      "name": "sql.non_superuser_forbidden",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${user_token}"
+      },
+      "body": {
+        "query": "SELECT 1"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "sql.urlencoded_body",
+      "description": "Go's BindBody accepts form bodies (ParseForm path).",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "query=SELECT+7+AS+seven",
+      "expected_status": 200
+    },
+    {
+      "name": "sql.unsupported_content_type",
+      "method": "POST",
+      "path": "/api/sql",
+      "headers": {
+        "Authorization": "Bearer ${su_token}",
+        "Content-Type": "text/plain"
+      },
+      "body": "{\"query\":\"SELECT 1\"}",
+      "expected_status": 400
+    },
+    {
+      "name": "sql.get_method_file_not_found",
+      "method": "GET",
+      "path": "/api/sql",
+      "expected_status": 404
+    },
+    {
+      "name": "sql.put_method_resource_not_found",
+      "method": "PUT",
+      "path": "/api/sql",
+      "body": {},
+      "expected_status": 404
+    }
+  ]
+}
