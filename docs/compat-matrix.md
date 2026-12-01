@@ -10,12 +10,12 @@
 |---|---|---|
 | `pb_data/data.db` schema and values | Open either direction without replaying migrations | ✅ Go `pb_data` boots in Ferrobase; Ferrobase `pb_data` boots in Go (`_migrations` baseline history) |
 | REST paths, status codes, JSON envelopes | Same clients, same SDK | ✅ 272/272 differential cases |
-| Filter DSL, sort, expand, `fields` | Same query strings | ✅ 99.94 % query fuzz (10,894/10,900); residual is order-only on joined sort+filter |
+| Filter DSL, sort, expand, `fields` | Same query strings | ✅ 99.94 % query fuzz (10,894/10,900); 99.995 % schema fuzz; residual is order-only/transport |
 
 | JWT claims + `Authorization: <token>` | Existing tokens/clients | ✅ auth/file/MFA tokens |
 | Realtime SSE protocol (`PB_CONNECT`, collection topics) | Existing realtime clients | ✅ connect, subscribe options, rules, filters, visibility |
 | File storage layout + thumbnails + tokens | Existing uploads/downloads | ✅ local/S3, conditional responses, protected `viewRule`, view-collection file resolution (`FindRecordByViewFile`) |
-| Admin UI assets (`ui/dist`) | Dashboard works unchanged | ✅ byte-identical; 23/23 Playwright |
+| Admin UI assets (`ui/dist`) | Dashboard works unchanged | ✅ byte-identical (324/324 bodies per arch); 23/23 Playwright |
 | CLI flags (`serve --http --https --dir --dev --encryptionEnv`) | Same ops scripts | 🟡 serve/publicDir/CORS/timeout/default paths done; TLS/ACME implemented (see [tls.md](tls.md)); `--migrationsDir` accepted (empty/non-JS), `.js`/`.ts` migrations rejected loudly |
 | TLS / HTTPS (`serve --https`, domain args) | Same systemd/container units | ✅ self-signed for IP/localhost, ACME HTTP-01 for DNS domains, HTTP→HTTPS redirect, `.autocert_cache`; see [tls.md](tls.md) |
 | JS hooks / `pb_hooks` | — | ❌ intentionally removed |

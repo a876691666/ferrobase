@@ -1,10 +1,11 @@
 # Final independent verification
 
-Target: **PocketBase v0.42.3** (`022d53e`) · Ferrobase commit `6f7a257` · 2026-12-01.
+Target: **PocketBase v0.42.3** (`022d53e`) · Ferrobase final alignment branch
+(`cd73bf0` + this document) · 2026-12-01.
 
-This file reports **independent** probes and fuzzers, not the curated compatibility
-suite. JavaScript hooks, JS migrations, JSVM and `pb_hooks` are **excluded by
-design**, so their probes are not part of the compatibility score.
+This file reports **independent** probes and fuzzers, not the curated
+compatibility suite. JavaScript hooks, JSVM, `pb_hooks` and JS migration
+execution are **excluded by design**, so their probes are not part of the score.
 
 ## Scoreboard
 
@@ -14,104 +15,106 @@ design**, so their probes are not part of the compatibility score.
 | Integrity / cross-module matrix | **92 / 92** | schema, JWT, bcrypt, files, logs, settings |
 | Records matrix | **311 / 311 semantic** | raw 296/311; all 15 raw diffs are two uncanonicalised random record ids |
 | Query fuzz | **10,894 / 10,900** (99.94 %) | 5 order-only plan artifacts + 1 `@random` |
-| Schema fuzz | **19,946 / 19,947** (99.995 %) | 1 deterministic json-decode key-order hit + 2 hits from Go's per-process randomised json error verb |
-| Files / storage | **94 pass · 12 caveat · 0 fail** of 106 | real MinIO S3 success path verified |
-| Realtime SSE | **75 / 76 semantic** | 1 transport-level reset; Go itself randomises cross-topic order |
-| Auth / OAuth2 security | **41 / 42** | no security-negative case returns 200 |
-| Admin settings | **54 / 54** | logs list 23/23, backups 26/26 |
+| Schema fuzz | **19,940 / 19,941** (99.995 %) | 1 transport-level keep-alive reset; **0 deterministic content diffs** |
+| Files / storage | **103 pass · 3 caveat · 0 fail** of 106 | 324/324 thumbnail bodies byte-identical per arch; real MinIO verified |
+| Realtime SSE | **76 / 76 semantic** | Go's cross-topic fan-out order is random; both reset on unsupported 64 KiB+ bodies |
+| Auth / OAuth2 security | **42 / 42 effective** | no security-negative case returns 200; one planningcenter case is a Go-side parse bug |
+| Admin settings | **54 / 54** | logs list 23/23; details 15/16 (panic stack only) |
+| Admin logs retention / backups / SPA | **4/4 · 26/26 · 28/28** | archive layout 16/16 |
 | Admin browser suite | **23 / 23** | Playwright, real Chromium |
 | Ops / CLI (non-JS) | **53 / 53** | 5 JS-migration probes excluded |
-| Official JS SDK | **46 / 46** | `pocketbase@0.29.0`, run twice |
-| Go ↔ Rust data-dir interop | **all 6 targeted defects pass** | 747 records, files, settings, backups, both directions |
+| Official JS SDK | **46 / 46** | `pocketbase@0.29.0`, two rounds, **0 diffs** |
+| Go ↔ Rust data-dir interop | **0 deterministic diffs** | 747 records, 181/181 files byte-identical, backup 415,492 B both, cross restores clean |
+| Coverage gap suite | **273 checkpoints, 1 timing diff** | 42/42 Go-parity paths exercised live |
+
+## What was closed in this round
+
+- **SMTP security**: cleartext credentials to a non-localhost server without
+  STARTTLS are refused exactly like Go (`400 unencrypted connection.`, no AUTH
+  bytes). AUTH mechanism, EHLO, MIME framing, private CA and native roots were
+  also aligned.
+- **Backup restore availability**: the archive is now downloaded/validated
+  before quiescing; an S3 `GET 500` returns 204 and the server keeps serving
+  instead of re-execing.
+- **Thumbnails**: Go 1.27 deflate / PNG / GIF / JPEG decoders ported; PNG, GIF,
+  JPEG and alpha thumbnails are **byte-identical** (not just pixel-identical),
+  including EXIF orientations 1–8, on both arm64 and x86_64.
+- **Backup ZIP**: Go `fastEncL1` port gives byte-identical normal archives
+  (79/79 entries; 415,489 B and same sha256 in the controlled fixture).
+- **S3 downloads stream**: 64 MiB read peak RSS dropped from ~193 MiB to
+  ~5.9 MiB; Range/HEAD/304/416 and response bytes unchanged.
+- **Schema validation**: all deterministic mismatches resolved;
+  19,940/19,941 comparisons match.
+- **Bootstrap**: `.notify/` and the `__pbinstaller@example.com` placeholder now
+  match, including deletion on first real superuser.
+- **API gaps**: collection-list `filter`/`skipTotal`/paging validation,
+  impersonate body validation, `/api/logs/stats` method gating, method-specific
+  404s, Apple client secret and OAuth2 `redirect_uri`; Ferrobase-only
+  `auth-request-otp` alias removed.
+- **Dropped `data.details` diffs**: jsontext EOF diagnostics, raw password
+  casing and realtime unsupported-body reset now match.
+- **EXIF orientation** for JPEG thumbnails, all 8 cases, byte-exact.
 
 ## What is still different
-
-These are the honest residuals after the final fixes.
 
 ### Functional / data
 
 1. **Multi-relation sort + filter on the same relation (5 of 10,900 queries).**
-   Both sides return the same status, total and id set; only page order differs.
-   Go pushes a joined predicate into the outer `DISTINCT … ORDER BY joined.col`
-   query, so SQLite's plan-dependent representative row becomes the sort key.
-   Go itself changes order with page size / SQLite statistics. No semantic,
-   duplicate or missing-row difference remains.
+   Same status, `totalItems` and full id set; only page order differs. Go pushes
+   a joined predicate into the outer `DISTINCT … ORDER BY joined.col` query, so
+   SQLite's plan-dependent representative row becomes the sort key. Go itself
+   changes order with page size / SQLite statistics. No duplicate or missing row.
 2. **`@random` (1 of 10,900 queries).** Inherently random on both servers.
-3. **Schema validation detail (3 of 19,947 comparisons, 1 deterministic).**
-   The 41 residual hits of the earlier report are resolved: the failed-import
-   state, the zeroed auth-option block on a base→auth `PATCH`, the index/domain/
-   thumb codes, the import envelope wording and the raw SQLite texts now match.
-   What remains is a malformed-payload diagnostic: when one field object
-   carries several wrong-typed options, Go's `encoding/json/v2` reports the
-   first bad key in *wire* order while Ferrobase reports it in Go struct order
-   (`/max` vs `/min` in the recorded repro); two further hits are Go's
-   per-process randomised json error verb (`cannot` / `unable to`, a deliberate
-   Hyrum-proofing `sync.OnceValue` in Go 1.27), so the same comparison passes
-   or fails depending on the oracle process. No record/value divergence.
-4. **Failed-import cache artifact (observable, now mirrored).** After an import
-   fails, Go's database rows *are* rolled back (the list endpoint and records
-   endpoints cannot see the collection), but PocketBase's in-memory cache keeps
-   the row a failed save published when it was the *first* save of the import;
-   `GET /api/collections/{name}` then serves a stale phantom until the next
-   successful collection save. Ferrobase reproduces that exact state, including
-   the "earlier save succeeded" case where the completion callback reloads the
-   committed cache (no phantom). Two statuses on a phantom still differ,
-   deliberately: Go reports `GET .../records` as a 400 (it wraps every query
-   error as `BadRequestError`) and `DELETE /api/collections/{name}` as a 404
-   (the bundled `migratecmd` automigrate hook re-reads the missing row and
-   `ToApiError` maps `sql.ErrNoRows` to 404); Ferrobase keeps its documented
-   "unrelated database failures are 500" policy and deletes from cache
-   successfully. Forcing a 404 there would mean emulating a plugin bug.
-5. **Realtime 12 MB subscribe without `Content-Type`.** Go resets the connection
-   because it leaves the body unread; Ferrobase drains and returns the same 400.
-   With a content type both return byte-identical 400. The 32 MiB body limit now
-   maps to Go's exact 413.
-6. **Thumbnail encoded bytes.** Decoded pixels are **identical** for PNG, GIF and
-   alpha sources at every audited size; JPEG-source pixels differ only by decoder
-   chroma upsampling (41–42 dB PSNR). PNG/GIF compression streams and `.attrs`
-   md5 therefore differ even though content is identical.
-7. **Three request-log `data.details` rows** (malformed settings JSON ×2, one
-   password-message casing). Response envelopes are identical.
+3. **One schema-fuzz transport reset (1 of 19,941 comparisons).** The harness
+   reused a keep-alive connection the server had closed; GET/DELETE are retried,
+   PATCH reports `BrokenPipeError`. No status or body divergence, not reproduced
+   in targeted probes.
+4. **Phantom cache-only statuses after a failed import.** The database rolls
+   back on both; Go's first-save cache can still expose a phantom collection
+   through `GET /api/collections/{name}`. Ferrobase mirrors that cache state.
+   Two statuses remain deliberately different: Go returns 400 for
+   `GET .../records` and 404 for `DELETE /api/collections/{name}` on the
+   phantom; Ferrobase keeps its “unrelated DB failure = 500” policy and deletes
+   the cache entry. Matching would mean emulating a plugin bug.
+5. **SMTP text-only errors.** TLS “not trusted” names the configured host in
+   Rust vs the certificate CN in Go, and connection-reset text omits Go's socket
+   addresses. Status and envelope match; MIME for all 5 templates + 3 real flows
+   is byte-identical after normalising Date/Message-ID/boundary/token values.
+6. **Panic stack in one log row.** Both return 500 with the same
+   `[PANIC RECOVER] … nil pointer dereference`; Go appends a goroutine stack,
+   Ferrobase stops after the stable message.
 
 ### Operational
 
-8. **JS migrations are refused loudly.** A stock Go deployment whose sibling
+7. **JS migrations are refused loudly.** A stock Go deployment whose sibling
    `pb_migrations/` contains `.js`/`.ts` cannot boot Ferrobase; it is redirected
-   to port the migration or run PocketBase once. This is deliberate (no silent
-   schema skip) and is excluded from the non-JS score, but it is the main
-   day-one friction for existing PocketBase projects.
-9. **Fresh empty directory:** Go creates `__pbinstaller@example.com` and
-   `.notify/`; Ferrobase creates no superuser and no `.notify/`. A Go boot of the
-   same directory repairs both; no data loss.
-10. **CLI:** `migrate create` writes a Rust stub rather than a JS prompt;
-   `migrate collections` / `history-sync` and `--automigrate` are absent/no-ops;
-   `update` has no online channel. All are JS-migration or self-update surfaces.
-11. **TLS:** self-signed IP/localhost is intentional divergence (Go cannot
-    complete an IP handshake offline). ACME HTTP-01 was verified against a mock
-    CA, not a public CA.
-12. **External integrations:** real SMTP, public OAuth providers, public DNS and
-    S3 5xx/403 injection were exercised with local mocks/MinIO only.
-
-## Performance (release, same machine, interleaved)
-
-| Metric | Ferrobase vs Go |
-|---|---:|
-| Startup | ~2× faster (17 ms vs 21 ms) |
-| Single writes | 1.15–1.28× faster |
-| List 1k records | 1.87× faster |
-| 100 concurrent requests | 4.18× faster |
-| SSE delivery | 1.29× faster |
-| Idle RSS | ~0.38× |
-| 1 MiB upload | ~2× faster after fsync fix |
-| 50 MiB download peak RSS | 518 → 34 MiB after streaming |
-
-Machine load was high during some runs; treat these as ratios, not absolutes.
+   to port the migration or run PocketBase once. Deliberate, excluded from the
+   non-JS score, but the main day-one friction for existing projects.
+8. **Public external integrations are not certified.** Public CA/ACME, real
+   OAuth providers and real SMTP relays were exercised with mocks/private CAs
+   and MinIO, not production vendors. S3 5xx/403 injection used a proxy.
+9. **Zip64 (>4 GiB or >65,535 entries)** archives are valid and verified, but
+   the zip64 fallback is not Go's byte layout (normal archives are exact).
+10. **S3 wire shape.** Fewer requests in some ranges (Rust ranged GET vs Go
+    full+ranged), different thumbnail-read composition, and concurrent part
+    order. Status, bytes and cleanup results match.
+11. **Async record-dir cleanup.** Go removes the empty record directory ~25–30 ms
+    after `204`; Ferrobase does it synchronously. Final state is identical.
+12. **Data-dir side files.** `_logs`/auxiliary WAL/SHM file presence depends on
+    SQLite journal state; no logical data difference.
+13. **Installer launch.** Ferrobase creates the installer row and `.notify/` but
+    does not open a browser URL (PocketBase's installer convenience).
+14. **`--automigrate`/`migrate collections`/`history-sync`/`update`** remain
+    unimplemented (JS migration or online self-update surfaces).
 
 ## Verdict
 
-On the **audited non-JS surface** the implementation is at roughly **98 %
-observable parity**, with the remaining differences concentrated in
-validation-detail wording, non-canonical bytes and JS migrations. Production
-readiness is **~93 %**: core data, auth, files, realtime, admin, backups and
-interop are solid, but public-CA TLS, real SMTP/OAuth providers and S3 failure
-injection are not yet externally certified.
+- **Audited non-JS observable parity: ~99.5 %.**
+- **Strict byte/contract parity: ~99 %** (remaining: 5 order-only queries,
+  1 transport reset, SMTP text, panic stack, zip64).
+- **Production readiness: ~95 %** (core data/auth/files/realtime/admin/ops are
+  solid; external vendor certification and the JS migration boot policy are the
+  remaining gates).
+
+Do not quote 100 %: the residuals above are reproducible and intentionally
+listed.

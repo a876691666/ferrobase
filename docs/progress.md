@@ -1525,3 +1525,26 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   (512 + 28 schema parity + API suites), `cargo fmt --all --check`,
   `cargo check --workspace --all-targets`, clippy clean for schema/core, full
   differential **272/272**.
+
+## 2026-12-01 — residual alignment and missing-test round
+
+- **SMTP security**: remote non-localhost cleartext credentials now refuse with
+  Go's `unencrypted connection.` and send no AUTH; AUTH/EHLO/MIME/private-CA
+  parity added (`docs/smtp.md`).
+- **Backup restore**: download/validate before quiescing; S3 GET 500 no longer
+  re-execs the server or drops the listener.
+- **Thumbnails**: Go 1.27 deflate/PNG/GIF/JPEG ports; **324/324 byte-identical
+  bodies per architecture**, EXIF orientations 1–8 exact.
+- **Backup ZIP**: Go `fastEncL1` port; normal archives byte-identical
+  (controlled 79-entry fixture: 415,489 B, same sha256).
+- **S3**: streaming reads (64 MiB peak +193 MiB → +5.9 MiB), ranged GET without
+  extra HEAD, failed-create cleanup and retry/part parity.
+- **Schema fuzz**: 19,940/19,941; zero deterministic content diffs.
+- **Bootstrap**: `.notify/` + `__pbinstaller@example.com` parity.
+- **API gaps**: collections list filter/skipTotal/paging, impersonate validation,
+  logs/stats methods, method-specific 404s, Apple secret, OAuth2 redirect,
+  removal of the Ferrobase-only `auth-request-otp` alias.
+- **Gap suite**: 25 scenarios / 273 checkpoints, 1 one-second timing diff.
+- **Final probes**: records 311/311 semantic, integrity 92/92, files 103/3/0,
+  ops non-JS 53/53, interop 0 deterministic diffs, SDK 46/46, Playwright 23/23,
+  curated differential 272/272.
