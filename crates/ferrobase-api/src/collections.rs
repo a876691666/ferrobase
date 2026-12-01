@@ -2574,6 +2574,22 @@ mod tests {
             title_id.starts_with("_clone_"),
             "cloned fields get a `_clone_` id: {title:?}"
         );
+        // Go: `"_clone_" + PseudorandomString(4)` over `[A-Za-z0-9]`
+        // (`core/view.go`), not a fixed value.
+        let title_suffix = title_id.trim_start_matches("_clone_");
+        assert_eq!(title_suffix.len(), 4, "clone id suffix: {title_id:?}");
+        assert!(
+            title_suffix.chars().all(|ch| ch.is_ascii_alphanumeric()),
+            "clone id suffix must be alphanumeric: {title_id:?}"
+        );
+        let slug_id = field_by_name(fields, "slug")["id"]
+            .as_str()
+            .expect("slug field id");
+        assert!(slug_id.starts_with("_clone_"), "{slug_id:?}");
+        assert_ne!(
+            slug_id, title_id,
+            "each cloned field gets its own random id"
+        );
         assert_eq!(title["type"], "text");
         assert_eq!(title["max"], 200);
         assert_eq!(title["min"], 1);
@@ -3608,6 +3624,32 @@ mod tests {
             first["auth"]["indexes"], second["auth"]["indexes"],
             "each scaffold request must use a fresh temporary id for index names"
         );
+
+        // Go uses `RandomStringWithAlphabet(10, "abcdefghijklmnopqrstuvwxyz0123456789")`
+        // for the scaffold id that becomes the default index suffix
+        // (`apis/collection.go:collectionScaffolds`).
+        for scaffold in [&first, &second] {
+            let indexes = scaffold["auth"]["indexes"]
+                .as_array()
+                .expect("auth scaffold indexes");
+            assert_eq!(indexes.len(), 2, "{indexes:?}");
+            for raw in indexes {
+                let sql = raw.as_str().expect("index SQL");
+                let suffix = sql
+                    .split("idx_")
+                    .nth(1)
+                    .and_then(|rest| rest.split_once('_'))
+                    .map(|(_, suffix)| suffix.split('`').next().unwrap_or(suffix))
+                    .expect("index suffix");
+                assert_eq!(suffix.len(), 10, "scaffold index suffix: {sql}");
+                assert!(
+                    suffix
+                        .chars()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()),
+                    "scaffold index suffix alphabet: {sql}"
+                );
+            }
+        }
 
         // Both templates must be usable one after another: reusing the
         // empty-name checksum made the second POST fail with

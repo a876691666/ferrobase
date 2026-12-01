@@ -250,15 +250,18 @@ pub fn add_dir_to_zip(
 /// `archive/zip` writer emits next to the DOS date/time fields.
 pub(crate) const EXTENDED_TIMESTAMP_EXTRA_ID: u16 = 0x5455;
 
-/// Deflate level matching Go's `flate.BestSpeed` output size.
+/// Deflate level matching Go's `flate.BestSpeed`.
 ///
-/// Go 1.27 redesigned the BestSpeed encoder: it now produces ratios on par
-/// with zlib/miniz levels 2-3 instead of the older "fast" output. miniz's
-/// level 1 is ~12% larger (Ferrobase backup ZIPs were noticeably bigger than
-/// the Go oracle); level 2 lands within a few percent. The deflate streams are
+/// Go's backup writer registers `flate.NewWriter(out, flate.BestSpeed)` for
+/// every entry (`core/backup_create.go`), i.e. level 1. We now build flate2
+/// against the system zlib backend, whose level-1 output is within ~0.8 % of
+/// Go 1.27's redesigned BestSpeed encoder; miniz's level 1 was much larger,
+/// which is why this used to be 2. The deflate streams are
 /// implementation-specific, so byte-identical output is not a goal — only the
-/// archive size and restore compatibility are.
-const DEFLATE_LEVEL: i64 = 2;
+/// archive size and restore compatibility are. The streaming Go-layout writer
+/// used by backup creation lives in `backup::gozip`; this constant covers the
+/// `zip`-crate fallback (zip64 archives) and standalone archive helpers.
+const DEFLATE_LEVEL: i64 = 1;
 
 /// Builds the zip options used for every entry (deflate, file mode, mtime).
 ///
@@ -472,10 +475,11 @@ mod tests {
         let metadata = fs::metadata(&path).unwrap();
 
         let options = file_options(&metadata);
-        // Go 1.27's `flate.BestSpeed` produces level-2-sized streams with
-        // miniz; level 1 made Ferrobase backup ZIPs consistently larger.
+        // Go passes `flate.BestSpeed` (= level 1) for every backup entry; the
+        // zlib backend now tracks its output size closely (the pure-Rust
+        // backend needed level 2, which is why this used to differ).
         assert_eq!(options.get_compression_level(), Some(DEFLATE_LEVEL));
-        assert_eq!(DEFLATE_LEVEL, 2);
+        assert_eq!(DEFLATE_LEVEL, 1);
     }
 
     #[test]

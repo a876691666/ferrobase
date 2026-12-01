@@ -2109,7 +2109,18 @@ pub(crate) async fn with_oauth2(
         return StatusCode::NO_CONTENT.into_response();
     }
     if request.method() != Method::POST {
-        return ApiError::not_found().into_response();
+        // Go registers only `POST /auth-with-oauth2`. An unmatched GET/HEAD
+        // therefore falls through to the last-registered `GET /{path...}`
+        // static route, which answers the file-not-found envelope (or the SPA
+        // index when `--indexFallback` is on); other methods keep the generic
+        // 404. Reproduce that dispatch instead of returning the generic
+        // envelope for every non-POST method.
+        return match *request.method() {
+            Method::GET | Method::HEAD => {
+                crate::public_static::dispatch(app.as_ref(), request).await
+            }
+            _ => ApiError::not_found().into_response(),
+        };
     }
 
     let Some(collection) = auth_collection(&app, &name) else {
@@ -3585,6 +3596,40 @@ mod tests {
     }
 
     // -- auth-with-oauth2 validation --------------------------------------
+
+    #[tokio::test]
+    async fn auth_with_oauth2_non_post_matches_go_fallbacks() {
+        let (_app, router) = test_app("users", vec![github_config()]).await;
+
+        // Go registers only POST. GET/HEAD fall through to the catch-all static
+        // route (`File not found.`), while other methods keep the generic 404.
+        let (status, body, _) = send(
+            &router,
+            Method::GET,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.expect("body")["message"], json!("File not found."));
+
+        let (status, body, _) = send(
+            &router,
+            Method::DELETE,
+            "/api/collections/users/auth-with-oauth2",
+            "application/json",
+            "",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.expect("body")["message"],
+            json!("The requested resource wasn't found.")
+        );
+    }
 
     #[tokio::test]
     async fn auth_with_oauth2_disabled_collection_is_forbidden() {
