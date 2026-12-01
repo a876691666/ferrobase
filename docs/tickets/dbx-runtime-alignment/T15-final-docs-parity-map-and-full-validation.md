@@ -1,6 +1,6 @@
 # T15 — Final docs, parity map and full validation
 
-- **Status:** in progress (2026-12-01) — awaiting T06a/T10 completion + Rust vs PB benchmark
+- **Status:** done (2026-12-01) — T06a/T10 complete, benchmark and capability verdict recorded
 - **Blocked by:** T00, T06, T07, T08, T09, T10, T11, T12, T13, T14
 - **Blocks:** none
 
@@ -78,3 +78,65 @@ After the code and pages land, update the docs so they describe reality, not the
   JavaScript `pb_hooks`; plugin ABI is version 2.
 - No JavaScript runtime, `pb_hooks`, Go plugin ABI or JS migrations were added;
   this remains the product boundary.
+
+## Final completion pass (2026-12-01, after T06a/T10)
+
+T06a and T10 were completed after the first validation pass; this supersedes the
+earlier T15 record.
+
+| Gate | Result |
+|---|---|
+| `cargo test --workspace` | **1663 passed / 0 failed** (69 test binaries) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `npm run site:build` | PASS — 40 pages, links/anchors/required files OK |
+| `SKIP_BUILD=1 npm run compat:oracle` | **283/283 passed**, 0 failed, 0 xfail |
+| `SKIP_BUILD=1 npm run compat:go-boot` | PASS — Go v0.42.3 boot/authenticate/restore of a Ferrobase dir; `_migrations` 8/8 |
+| `npm run drill:backup` | PASS — **72 checks passed**, 0 failed |
+| `git diff --check` | PASS |
+
+### T06a / T10 closure
+
+- **T06a**: production record and cascade SQL migrated to `ferrobase_dbx`
+  rendering (auth columns, existence, rule/count, insert/update, uniqueness,
+  OTP cleanup, back-relations, expand, cascade delete/unset/reference/auth
+  side rows). 591 API tests pass; trusted structural skeletons (list
+  page/count, `sort.join_sql`, `COUNT(*)`/`SELECT 1` wrappers, `json_each`
+  EXISTS, no-op update) are listed in the ticket.
+- **T10**: `App` opens `auxiliary.db` with the 20-reader profile; logs
+  list/stats/delete/item and retention use it; record read paths use
+  `with_conn_retry`. The request-log writer, cron/backup one-shots and
+  multi-statement writes remain documented direct/exception paths.
+- A fair transaction gate plus per-connection `journal_size_limit` improved
+  standalone DELETE concurrency; it did not close the performance gap to Go.
+
+### Performance verdict
+
+Final `npm run bench:compare` (3 rounds, 1/8/32, loopback, same fixtures;
+median paired Rust/Go):
+
+| Workload | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| Health | 1.19× | 1.02× | 1.04× |
+| List 50 | 2.11× | 2.79× | 2.93× |
+| Filter + sort | 1.86× | 2.79× | 2.59× |
+| Create | 1.31× | 1.44× | 1.36× |
+| Update | 1.61× | 1.75× | 1.69× |
+| **Delete** | **0.54×** | **0.27×** | **0.32×** |
+
+Ferrobase is faster for reads/create/update in this workload and **slower for
+DELETE**; the gap is recorded in `docs/bench/README.md` as an open performance
+deviation, not claimed as fixed. Host load was ~9–11, so absolute req/s is
+machine-specific; the per-round directions are consistent.
+
+### Capability verdict
+
+[`docs/PARITY_STATUS.md`](../../PARITY_STATUS.md) now answers the capability
+question explicitly:
+
+- **Yes** for the tested PocketBase observable BaaS contract (REST/SSE/JWT/
+  files/dashboard/settings/logs/backups, `pb_data` both directions).
+- **No, by design** for the Go/JS extension ABI (`pb_hooks`, goja, Go plugins).
+- **Partial** for plugin record CRUD: typed `dbx` reads/writes exist, but no
+  public `app.Save`/validation/rule/file pipeline or Record proxy.
+- **dbx query layer**: frozen public subset in `ferrobase_plugin_api::dbx`.
