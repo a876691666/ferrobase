@@ -574,12 +574,14 @@ impl GoCompatibleDirCache {
     }
 
     /// Whether a Go-format certificate can be imported (test/diagnostic hook).
+    #[cfg(test)]
     #[must_use]
     pub fn has_importable_certificate(&self) -> bool {
         matches!(&self.cert, GoCertScan::Importable { .. })
     }
 
     /// Whether a Go-format account key can be imported (test/diagnostic hook).
+    #[cfg(test)]
     #[must_use]
     pub fn has_importable_account(&self) -> bool {
         matches!(&self.account, GoAccountScan::Importable { .. })
@@ -1450,7 +1452,7 @@ mod tests {
             .unwrap()
     }
 
-    fn der_take<'a>(input: &'a [u8], tag: u8) -> (&'a [u8], &'a [u8]) {
+    fn der_take(input: &[u8], tag: u8) -> (&[u8], &[u8]) {
         assert_eq!(input[0], tag, "unexpected DER tag");
         let (length, header) = der_length(&input[1..]);
         let start = 1 + header;
