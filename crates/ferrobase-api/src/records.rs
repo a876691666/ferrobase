@@ -14,7 +14,9 @@ use ferrobase_dbx::{
     And, Builder, Expression, HashExp, Join, ListQuery, Query, RawExpr, SelectQuery, SqlExpr,
     SqliteBuilder, is_in, json_each_exists, params as dbx_params,
 };
-use ferrobase_filter::{FilterError, RelationConstraint, RelationJoin};
+use ferrobase_filter::{
+    FilterError, RelationConstraint, RelationJoin, quote_identifier as quote_order_identifier,
+};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 #[cfg(test)]
 use ferrobase_schema::quote_identifier;
@@ -2381,6 +2383,16 @@ fn client_sort(
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut constraints: Vec<RelationConstraint> = Vec::new();
     let mut constraint_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // A multiple/back-relation sort key is read from one representative joined
+    // row of a `SELECT DISTINCT base.*` query. When several base records tie on
+    // that key SQLite would fall back to its own row order, which is a plan
+    // artifact: it can change between page queries and then a record repeats on
+    // one page and disappears from another. Appending the base `id` gives the
+    // order a total key and keeps pagination exact. The client's own keys and
+    // directions are never rewritten, and an explicit `id`/`@rowid`/`@random`
+    // key already orders every row uniquely.
+    let mut multi_value_sort = false;
+    let mut has_unique_key = false;
 
     for field in raw.split(',') {
         let field = field.trim();
@@ -2397,13 +2409,23 @@ fn client_sort(
         }
         let direction = if descending { "DESC" } else { "ASC" };
         match name {
-            "@random" => parts.push("RANDOM()".to_owned()),
-            "@rowid" => parts.push(format!("\"_rowid_\" {direction}")),
+            "@random" => {
+                parts.push("RANDOM()".to_owned());
+                has_unique_key = true;
+            }
+            "@rowid" => {
+                parts.push(format!("\"_rowid_\" {direction}"));
+                has_unique_key = true;
+            }
             _ => {
                 let resolved = compiler.resolve_sort(name).map_err(|_| {
                     ApiError::bad_request(GENERIC_BAD_REQUEST)
                         .with_raw_data(Value::String(format!("invalid sort field {name:?}")))
                 })?;
+                multi_value_sort |= resolved.multi_value;
+                if name == "id" {
+                    has_unique_key = true;
+                }
                 for join in resolved.joins {
                     // Go's `registerJoin` replaces same-alias joins; keeping
                     // the first registration preserves the shared path.
@@ -2420,6 +2442,15 @@ fn client_sort(
             }
         }
     }
+
+    if multi_value_sort && !has_unique_key {
+        parts.push(format!(
+            "{}.{} ASC",
+            quote_order_identifier(&collection.name),
+            quote_order_identifier("id")
+        ));
+    }
+
     Ok(ClientSort {
         order_by: parts,
         joins,
@@ -2835,6 +2866,78 @@ mod t06a_query_tests {
             query.to_count_sql().expect("list count").sql,
             r#"SELECT COUNT(DISTINCT "posts".id) FROM "posts""#
         );
+    }
+
+    #[test]
+    fn multi_relation_sort_appends_the_base_id_tiebreaker() {
+        let mut authors = Collection::new_base("tie_authors");
+        authors.add_field(Field::text("name"));
+        authors.list_rule = Some(String::new());
+        authors.prepare_for_save();
+        let mut tags = Collection::new_base("tie_tags");
+        tags.add_field(Field::text("label"));
+        tags.add_field(Field::number("weight"));
+        tags.list_rule = Some(String::new());
+        tags.prepare_for_save();
+        let mut posts = Collection::new_base("tie_posts");
+        posts.add_field(Field::text("title"));
+        posts.add_field(Field::select("labels", ["red", "green", "blue"], 3));
+        posts.add_field(Field::relation("author", &authors.id, 1));
+        posts.add_field(Field::relation("tags", &tags.id, 5));
+        posts.prepare_for_save();
+        let collections = vec![authors, tags, posts];
+        let posts = &collections[2];
+
+        // A multiple relation (or a back relation/`:each` fan-out) gives one
+        // base record several joined rows; the base `id` is appended exactly
+        // once so the user's keys, order and directions stay intact and the
+        // `DISTINCT` page order has a total key.
+        for (raw, expected) in [
+            (
+                "tags.label",
+                vec![r#""tie_posts_tags"."label" ASC"#, r#""tie_posts"."id" ASC"#],
+            ),
+            (
+                "-tags.weight",
+                vec![
+                    r#""tie_posts_tags"."weight" DESC"#,
+                    r#""tie_posts"."id" ASC"#,
+                ],
+            ),
+            (
+                "labels:each",
+                vec![r#""__sort_each_0".value ASC"#, r#""tie_posts"."id" ASC"#],
+            ),
+            // An explicit `id` (either direction) is already unique: do not
+            // append a second, conflicting id key.
+            (
+                "tags.label,id",
+                vec![r#""tie_posts_tags"."label" ASC"#, r#""tie_posts"."id" ASC"#],
+            ),
+            (
+                "tags.label,-id",
+                vec![
+                    r#""tie_posts_tags"."label" ASC"#,
+                    r#""tie_posts"."id" DESC"#,
+                ],
+            ),
+            // `@rowid`/`@random` already order every base record uniquely.
+            (
+                "tags.label,@rowid",
+                vec![r#""tie_posts_tags"."label" ASC"#, r#""_rowid_" ASC"#],
+            ),
+            ("@random", vec!["RANDOM()"]),
+            // Single-valued relations produce exactly one joined row, so Go's
+            // exact ORDER BY is preserved (ties keep SQLite's row order).
+            ("author.name", vec![r#""tie_posts_author"."name" ASC"#]),
+            // Plain and multi-select columns never join, so they are untouched.
+            ("title", vec![r#""tie_posts"."title" ASC"#]),
+            ("labels", vec![r#""tie_posts"."labels" ASC"#]),
+        ] {
+            let sort = client_sort(posts, &collections, Some(raw), false)
+                .unwrap_or_else(|_| panic!("{raw} must compile"));
+            assert_eq!(sort.order_by, expected, "{raw}");
+        }
     }
 
     #[test]
@@ -11481,6 +11584,281 @@ mod realtime_tests {
         let unique: std::collections::HashSet<&String> = seen.iter().collect();
         assert_eq!(unique.len(), 1000, "union of pages repeats records");
         assert_eq!(seen, expected_bulk, "paged order differs from Go");
+    }
+
+    /// Fetches every page of a list query and returns the concatenated ids plus
+    /// `totalItems`.
+    async fn walk_all_pages(
+        router: &axum::Router,
+        base: &str,
+        filter: &str,
+        sort: &str,
+        per_page: usize,
+    ) -> (Vec<String>, i64) {
+        use tower::ServiceExt;
+
+        let mut ids = Vec::new();
+        let mut page = 1usize;
+        loop {
+            let filter_param = if filter.is_empty() {
+                String::new()
+            } else {
+                format!("&filter={}", encode_query(filter))
+            };
+            let uri = format!(
+                "{base}?perPage={per_page}&page={page}&sort={}{filter_param}",
+                encode_query(sort)
+            );
+            let response = router
+                .clone()
+                .oneshot(http_request("GET", &uri, None, &[], None))
+                .await
+                .expect("page request");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = json_response(response).await;
+            let items = body["items"].as_array().expect("items array");
+            let total = body["totalItems"].as_i64().expect("totalItems");
+            ids.extend(
+                items
+                    .iter()
+                    .map(|item| item["id"].as_str().expect("record id").to_owned()),
+            );
+            if items.len() < per_page {
+                return (ids, total);
+            }
+            page += 1;
+            assert!(page < 1000, "pagination did not terminate: {uri}");
+        }
+    }
+
+    /// A joined sort that does not name `id` must still have a deterministic
+    /// total order: every page walk returns each base record exactly once and
+    /// the same order for every page size.
+    ///
+    /// The fixture gives most base records several related tag rows so the
+    /// `SELECT DISTINCT ... ORDER BY joined.column` representative key ties
+    /// heavily; without the appended base `id` tiebreaker SQLite's row order
+    /// would decide the tie and the page boundary could repeat or drop a
+    /// record.
+    #[tokio::test]
+    async fn joined_sorts_without_explicit_id_paginate_every_record_once() {
+        let app = test_app().await;
+        let tie_tags = save_collection(&app, {
+            let mut collection = base_collection(
+                "tie_page_tags",
+                vec![Field::text("label"), Field::number("weight")],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let tie_posts = save_collection(&app, {
+            let mut collection = base_collection(
+                "tie_page_posts",
+                vec![
+                    Field::text("title"),
+                    Field::select("status", ["draft", "archived", "published"], 1),
+                    Field::select("labels", ["red", "green", "blue"], 3),
+                    Field::relation("tags", &tie_tags.id, 5),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        // A second collection with the same ids and bodies, filled in the
+        // opposite order, proves the joined sort is independent of SQLite's
+        // rowid/insertion order.
+        let tie_posts_copy = save_collection(&app, {
+            let mut collection = base_collection(
+                "tie_page_posts_copy",
+                vec![
+                    Field::text("title"),
+                    Field::select("status", ["draft", "archived", "published"], 1),
+                    Field::select("labels", ["red", "green", "blue"], 3),
+                    Field::relation("tags", &tie_tags.id, 5),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+        let tie_comments = save_collection(&app, {
+            let mut collection = base_collection(
+                "tie_page_comments",
+                vec![
+                    Field::text("text"),
+                    Field::number("score"),
+                    Field::relation("post", &tie_posts.id, 1),
+                ],
+            );
+            collection.list_rule = Some(String::new());
+            collection.view_rule = Some(String::new());
+            collection
+        })
+        .await;
+
+        let tag_ids: Vec<String> = (1..=4).map(|index| format!("ttag{index:011}")).collect();
+        for (index, (label, weight)) in [("alpha", 3), ("beta", 2), ("alpha", 1), ("gamma", 4)]
+            .into_iter()
+            .enumerate()
+        {
+            insert_record(
+                &app,
+                &tie_tags,
+                json!({
+                    "id": tag_ids[index],
+                    "label": label,
+                    "weight": weight,
+                }),
+            )
+            .await;
+        }
+
+        const POSTS: usize = 45;
+        let post_ids: Vec<String> = (0..POSTS)
+            .map(|index| format!("tpost{index:010}"))
+            .collect();
+        let mut post_records: Vec<Value> = Vec::with_capacity(POSTS);
+        for index in 0..POSTS {
+            // Most posts carry several related rows; the sets repeat heavily so
+            // the representative joined value ties across many base records.
+            let tags: Vec<&str> = match index % 6 {
+                0 => vec![],
+                1 => vec![tag_ids[0].as_str(), tag_ids[1].as_str()],
+                2 => vec![tag_ids[2].as_str()],
+                3 => vec![
+                    tag_ids[1].as_str(),
+                    tag_ids[3].as_str(),
+                    tag_ids[0].as_str(),
+                ],
+                4 => vec![tag_ids[0].as_str()],
+                _ => vec![tag_ids[3].as_str(), tag_ids[2].as_str()],
+            };
+            let labels: Vec<&str> = match index % 4 {
+                0 => vec!["red"],
+                1 => vec!["green", "blue"],
+                2 => vec![],
+                _ => vec!["blue", "red"],
+            };
+            let status = ["draft", "archived", "published"][index % 3];
+            post_records.push(json!({
+                "id": post_ids[index],
+                "title": format!("post {index:02}"),
+                "status": status,
+                "labels": labels,
+                "tags": tags,
+            }));
+        }
+        for record in &post_records {
+            insert_record(&app, &tie_posts, record.clone()).await;
+        }
+        for record in post_records.iter().rev() {
+            insert_record(&app, &tie_posts_copy, record.clone()).await;
+        }
+
+        // Back-relation rows with repeated scores: the per-base representative
+        // score ties as well.
+        for index in 0..12usize {
+            let score = [7, 7, -1, 0, 0, 3][index % 6];
+            insert_record(
+                &app,
+                &tie_comments,
+                json!({
+                    "id": format!("tcmt{index:011}"),
+                    "text": format!("comment {index}"),
+                    "score": score,
+                    "post": post_ids[(index * 7) % POSTS],
+                }),
+            )
+            .await;
+        }
+
+        let router = crate::router(Arc::new(app));
+        let base = "/api/collections/tie_page_posts/records";
+        for (filter, sort) in [
+            ("", "tags.label"),
+            ("", "-tags.label"),
+            ("", "tie_page_comments_via_post.score"),
+            ("", "-tie_page_comments_via_post.score"),
+            ("", "status,-tags.label"),
+            ("", "labels,title"),
+            // Filter and sort share the multi relation, which is the P1.1
+            // page-boundary case.
+            (r#"tags.label ?= "alpha""#, "tags.label"),
+        ] {
+            let (reference, total) = walk_all_pages(&router, base, filter, sort, 100).await;
+            assert_eq!(reference.len() as i64, total, "{filter} | {sort}");
+            let unique: std::collections::HashSet<&String> = reference.iter().collect();
+            assert_eq!(unique.len() as i64, total, "{filter} | {sort}");
+            if filter.is_empty() {
+                assert_eq!(total, POSTS as i64, "{sort} totalItems");
+            }
+            for per_page in [1usize, 2, 7, 100] {
+                let (paged, paged_total) =
+                    walk_all_pages(&router, base, filter, sort, per_page).await;
+                assert_eq!(paged_total, total, "{filter} | {sort} perPage={per_page}");
+                let unique: std::collections::HashSet<&String> = paged.iter().collect();
+                assert_eq!(
+                    unique.len() as i64,
+                    total,
+                    "{filter} | {sort} perPage={per_page} repeats/drops a record"
+                );
+                assert_eq!(
+                    paged, reference,
+                    "{filter} | {sort} perPage={per_page} page order is not stable"
+                );
+            }
+            // The same page fetched twice must be byte-order stable.
+            let (first, _) = walk_all_pages(&router, base, filter, sort, 7).await;
+            let (again, _) = walk_all_pages(&router, base, filter, sort, 7).await;
+            assert_eq!(first, again, "{filter} | {sort} is not stable");
+        }
+
+        // The same logical data inserted in the opposite order must produce
+        // the same order. Without the base-`id` tiebreaker SQLite fell back to
+        // the rowid (insertion) order for equal representative keys, so the two
+        // collections disagreed.
+        let copy_base = "/api/collections/tie_page_posts_copy/records";
+        for sort in ["tags.label", "-tags.label", "labels,title"] {
+            let (original, original_total) = walk_all_pages(&router, base, "", sort, 100).await;
+            let (copy, copy_total) = walk_all_pages(&router, copy_base, "", sort, 100).await;
+            assert_eq!(original_total, POSTS as i64, "{sort}");
+            assert_eq!(copy_total, original_total, "{sort}");
+            assert_eq!(original, copy, "{sort} depends on the insertion order");
+        }
+
+        // The appended tiebreaker must not disturb the client's own first key
+        // or its direction.
+        use tower::ServiceExt;
+        for (sort, descending) in [("status,tags.label", false), ("-status,tags.label", true)] {
+            let uri = format!("{base}?perPage=100&sort={}", encode_query(sort));
+            let response = router
+                .clone()
+                .oneshot(http_request("GET", &uri, None, &[], None))
+                .await
+                .expect("status sort request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_response(response).await;
+            let statuses: Vec<&str> = body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| item["status"].as_str().expect("status"))
+                .collect();
+            assert_eq!(statuses.len(), POSTS, "{sort}");
+            let monotonic = statuses.windows(2).all(|pair| {
+                if descending {
+                    pair[0] >= pair[1]
+                } else {
+                    pair[0] <= pair[1]
+                }
+            });
+            assert!(monotonic, "{sort} must preserve the user direction");
+        }
     }
 
     #[tokio::test]

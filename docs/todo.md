@@ -159,7 +159,7 @@ examples clearly use the upstream package — met.
 
 | # | Item | Action |
 |---:|---|---|
-| P1.1 | 5 multi-relation sort cases | Semantic results match, but page boundaries can differ by 1–4 records. Document `sort=<field>,id` as the stable pagination recipe; optionally add a server-side deterministic tie-breaker. |
+| P1.1 | 5 multi-relation sort cases | **Closed as a deterministic superset.** Semantic results match, but page order cannot: Go's `DISTINCT … ORDER BY joined.col` representative row is SQLite-plan-dependent (adding an index + `ANALYZE` changed Go's own order on all five), so there is no stable Go page order to copy. Ferrobase now appends the base `id` as the final `ORDER BY` key for every multiple/back-relation sort without a unique key: every page walk returns each record exactly once, in the same order for every page size. `sort=<field>,id` remains a valid explicit recipe. |
 | P1.2 | Phantom cache audit text | `docs/audit/after.md` still describes two deliberately different statuses, while current code/tests expect Go's 400/404 parity. Reconcile the doc with the test. |
 | P1.3 | SMTP text-only errors | TLS “not trusted” and connection-reset messages differ in wording; status/envelope already match. Decide whether to match Go's exact strings. |
 | P1.4 | Panic stack | Both return 500 with the same stable message; Rust omits Go's goroutine stack. Optional: capture a Rust backtrace at `panic=abort` build time. |

@@ -141,6 +141,18 @@ pub struct CompiledSortField {
     /// field, so callers must append these to their `WHERE` clause whenever
     /// [`CompiledSortField::joins`] is non-empty.
     pub constraints: Vec<ferrobase_filter::RelationConstraint>,
+    /// The sort path traverses a multiple relation, a back relation or a
+    /// multi-value `:each` expansion, so one base record can produce several
+    /// joined rows.
+    ///
+    /// Such a sort key comes from an implementation-selected *representative*
+    /// joined row when the list query runs `SELECT DISTINCT base.* ... ORDER BY
+    /// joined.column`. Callers that paginate must add a deterministic
+    /// tie-breaker of their own (Ferrobase appends the base `id`) so two base
+    /// records whose representative values tie can never swap places between
+    /// pages. Single-valued relation paths are not flagged: they produce
+    /// exactly one row per base record.
+    pub multi_value: bool,
 }
 
 /// Compiles filter expressions against a collection schema.
@@ -320,10 +332,12 @@ impl<'a> FilterCompiler<'a> {
             ));
         }
 
+        let multi_value = field.is_multi_value();
         Ok(CompiledSortField {
             sql: field.sql().to_owned(),
             joins,
             constraints,
+            multi_value,
         })
     }
 

@@ -436,6 +436,20 @@
       "expected_status": 200
     },
     {
+      "name": "filters.multi_relation_sort_page",
+      "description": "A multi-relation sort with an explicit id tiebreaker paginates like Go: page 2 of perPage=1 is the second empty/NULL representative row, ordered by the shared id key rather than insertion order.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=1&page=2&sort=reviewers.name,id",
+      "expected_status": 200
+    },
+    {
+      "name": "filters.multi_relation_filter_sort_page",
+      "description": "Filtering and sorting on the same multi relation with the id tiebreaker returns the same page as Go.",
+      "method": "GET",
+      "path": "/api/collections/compat_filters_posts/records?perPage=1&page=1&filter=reviewers.name%20%3F%3D%20%22Alice%22&sort=reviewers.name,id",
+      "expected_status": 200
+    },
+    {
       "name": "filters.joined_list_rule_restore",
       "description": "Restores the public authors listRule after the joined-rule checks.",
       "method": "PATCH",

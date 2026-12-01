@@ -16,7 +16,7 @@ Remaining release work and open decisions: [todo.md](../todo.md).
 | Curated differential suite | **272 / 272** | `scripts/compat/oracle.sh` |
 | Integrity / cross-module matrix | **92 / 92** | schema, JWT, bcrypt, files, logs, settings |
 | Records matrix | **311 / 311 semantic** | raw 296/311; all 15 raw diffs are two uncanonicalised random record ids |
-| Query fuzz | **10,900 / 10,900 semantic** | 6 order-insensitive: 5 multi-relation representative rows + 1 `@random`; 0 status/meta/value diffs |
+| Query fuzz | **10,900 / 10,900 semantic** | 6 order-insensitive: 5 Go plan-dependent multi-relation representative rows (Ferrobase deterministic, base-`id` tiebreaker) + 1 `@random`; 0 status/meta/value diffs |
 | Schema fuzz | **19,947 / 19,947 semantic** | Fresh connection per request + two Go-random message normalizations; 0 status/body diffs. Strict historical score 19,940/19,941 had one transport reset. |
 | Files / storage | **103 pass · 3 caveat · 0 fail** of 106 | 324/324 thumbnail bodies byte-identical per arch; real MinIO verified |
 | Realtime SSE | **76 / 76 semantic** | Go's cross-topic fan-out order is random; both reset on unsupported 64 KiB+ bodies |
@@ -72,9 +72,14 @@ divergence, not a compatibility defect.
 1. **Multi-relation sort + filter on the same relation (5 of 10,900 queries).**
    Same status, `totalItems`, full id set and item values; only the
    implementation-selected representative related row differs. Go's
-   `DISTINCT … ORDER BY joined.col` is SQLite-plan-dependent and changes with
-   page size/statistics; Ferrobase uses a deterministic minimum. The semantic
-   harness compares the complete set and every item body, not page order. See
+   `DISTINCT … ORDER BY joined.col` representative is SQLite-plan-dependent:
+   adding an index on the joined table plus `ANALYZE` changed Go's own order on
+   all five, so no single Ferrobase order can match Go across plan states and
+   no stable Go page order exists to copy. Ferrobase closes the pagination hazard instead: every
+   multiple/back-relation sort that does not already end in a unique key gets
+   the base `id ASC` appended, so every page walk returns each record exactly
+   once in the same order for every page size. This is a deterministic superset,
+   not byte/page parity with Go. See
    [query-fuzz-semantic.md](query-fuzz-semantic.md).
 2. **`@random` (1 of 10,900 queries).** Inherently random on both servers; the
    semantic harness compares pagination metadata and page cardinality, not an
@@ -139,8 +144,9 @@ divergence, not a compatibility defect.
 
 - **Audited non-JS observable parity: ~99.5 %.**
 - **Strict byte/contract parity (non-UI): ~99.5 %** (remaining: 5 order-only
-  queries, 1 transport reset, SMTP text, panic stack, zip64; the admin UI is
-  intentionally branded, as noted above).
+  queries whose Go order is SQLite-plan-dependent — Ferrobase is a deterministic
+  superset with exact pagination — plus 1 transport reset, SMTP text, panic
+  stack, zip64; the admin UI is intentionally branded, as noted above).
 - **Production readiness: ~95 %** (core data/auth/files/realtime/admin/ops are
   solid; external vendor certification and the JS migration boot policy are the
   remaining gates).

@@ -61,6 +61,43 @@ fn plain_sort_fields_resolve_without_joins() {
         .expect("plain sort field");
     assert_eq!(title.sql, "\"sort_posts\".\"title\"");
     assert!(title.joins.is_empty());
+    assert!(!title.multi_value);
+}
+
+#[test]
+fn multi_value_sort_paths_are_flagged_for_the_pagination_tiebreaker() {
+    let collections = collections();
+    let posts = &collections[2];
+
+    // A single-valued forward relation produces exactly one joined row per
+    // base record: the sort key is deterministic and no tiebreaker is needed.
+    let author = compiler(&collections, posts)
+        .resolve_sort("author.name")
+        .expect("single-relation sort field");
+    assert!(!author.multi_value);
+
+    // A multiple forward relation, a back relation and a `:each` array
+    // expansion all fan one base record out into several joined rows, so the
+    // `DISTINCT` query picks an implementation-defined representative row.
+    for name in [
+        "reviewers.name",
+        "reviewers.name:lower",
+        "sort_comments_via_post.score",
+        "labels:each",
+    ] {
+        let field = compiler(&collections, posts)
+            .resolve_sort(name)
+            .expect("multi-value sort field");
+        assert!(field.multi_value, "{name} must be flagged as multi-value");
+    }
+
+    // A multi-select column without a join is ordered by its raw JSON text and
+    // keeps Go's plain-column behavior.
+    let labels = compiler(&collections, posts)
+        .resolve_sort("labels")
+        .expect("multi-select sort field");
+    assert!(!labels.multi_value);
+    assert!(labels.joins.is_empty());
 }
 
 #[test]

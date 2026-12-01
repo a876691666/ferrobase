@@ -2,6 +2,35 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-01 — P1.1 joined-sort pagination tiebreaker (deterministic superset)
+
+- **P1.1 closed as a deterministic superset, not Go page parity.** The five
+  residual query-fuzz cases (multi-relation filter+sort on the same relation)
+  keep the same status, `totalItems`, full id set and item bodies, but Go's
+  representative related row is SQLite-plan-dependent: on a copy of the Go
+  oracle data directory, adding `fz_comments(post)`/`fz_comments(score)` indexes
+  plus `ANALYZE` changed Go's own order for all five cases (first diffs moved to
+  indices 69/57/1/49/18). There is no single stable Go order to copy.
+- **Fix:** `CompiledSortField` now reports whether a sort path traverses a
+  multiple relation, a back relation or a multi-value `:each` fan-out. When such
+  a key is present and the client sort does not already name `id`/`@rowid`/
+  `@random`, the list query appends `"<base>"."id" ASC` as the final `ORDER BY`
+  key. Single-valued relation, plain, JSON and multi-select sorts keep Go's exact
+  ORDER BY; explicit keys and ASC/DESC are untouched; the count query is
+  unchanged.
+- **Evidence:** `multi_relation_sort_appends_the_base_id_tiebreaker` (SQL shape
+  per key family, explicit `id`/`-id`/`@rowid`/`@random`, single-relation
+  control), `joined_sorts_without_explicit_id_paginate_every_record_once`
+  (45 base records with 2–3 related rows each; every page at perPage 1/2/7/100
+  returns each id exactly once in the same order, filter+sort on the same
+  relation, same logical data inserted in reverse produces the identical order —
+  this assertion fails without the tiebreaker), and
+  `multi_value_sort_paths_are_flagged_for_the_pagination_tiebreaker`. Live
+  before/after: old build ordered `sort=tags.label` by insertion order
+  (two collections with reversed insertion gave different sequences); new build
+  returns `03,04,05,06,01,02` for both.
+- Docs updated: `todo.md` P1.1, `audit/after.md`, `audit/query-fuzz-semantic.md`.
+
 ## 2026-12-01 — W19 fire-and-forget realtime per-client outbox
 
 - **W19 — Go-style realtime delivery closed.** Each `Client` now owns an
