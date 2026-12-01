@@ -108,6 +108,9 @@ use zip::ZipWriter;
 
 use crate::datetime;
 use crate::error::{JobsError, Result};
+use gozip::GoZipWriter;
+
+mod gozip;
 
 pub use archive::{
     ExtractLimits, ExtractReport, add_dir_to_zip, add_file_to_zip, create_zip_from_dir,
@@ -566,49 +569,71 @@ impl BackupManager {
         let mut excludes = self.archive_excludes();
         let mut temporaries: Vec<PathBuf> = Vec::new();
 
-        let file = File::create(destination)?;
-        let mut writer = ZipWriter::new(file);
-
-        let build = (|| -> Result<()> {
-            if let Some((data_db, aux_db)) = snapshots {
-                for name in [DATA_DB_FILENAME, AUX_DB_FILENAME] {
-                    excludes.push(name.to_string());
-                    for sidecar in ["-wal", "-shm"] {
-                        excludes.push(format!("{name}{sidecar}"));
-                    }
-                }
-
-                let data_snapshot = temp_dir.join(format!("{DATA_DB_FILENAME}.{suffix}"));
-                vacuum_into(data_db, &data_snapshot)?;
-                temporaries.push(data_snapshot.clone());
-                add_file_to_zip(&mut writer, &data_snapshot, DATA_DB_FILENAME)?;
-
-                match aux_db {
-                    Some(aux_db) => {
-                        let aux_snapshot = temp_dir.join(format!("{AUX_DB_FILENAME}.{suffix}"));
-                        vacuum_into(aux_db, &aux_snapshot)?;
-                        temporaries.push(aux_snapshot.clone());
-                        add_file_to_zip(&mut writer, &aux_snapshot, AUX_DB_FILENAME)?;
-                    }
-                    None => excludes.push(AUX_DB_FILENAME.to_string()),
-                }
-            } else {
-                for name in [DATA_DB_FILENAME, AUX_DB_FILENAME] {
-                    excludes.push(format!("{name}-wal"));
-                    excludes.push(format!("{name}-shm"));
+        // Create the database snapshots first: their paths do not depend on
+        // the chosen ZIP writer.
+        let mut snapshot_entries: Vec<(&'static str, PathBuf)> = Vec::new();
+        if let Some((data_db, aux_db)) = snapshots {
+            for name in [DATA_DB_FILENAME, AUX_DB_FILENAME] {
+                excludes.push(name.to_string());
+                for sidecar in ["-wal", "-shm"] {
+                    excludes.push(format!("{name}{sidecar}"));
                 }
             }
 
-            add_dir_to_zip(&mut writer, &self.data_dir, &excludes)
-        })();
+            let data_snapshot = temp_dir.join(format!("{DATA_DB_FILENAME}.{suffix}"));
+            vacuum_into(data_db, &data_snapshot)?;
+            temporaries.push(data_snapshot.clone());
+            snapshot_entries.push((DATA_DB_FILENAME, data_snapshot));
 
-        let finished = writer.finish().map_err(JobsError::from);
+            match aux_db {
+                Some(aux_db) => {
+                    let aux_snapshot = temp_dir.join(format!("{AUX_DB_FILENAME}.{suffix}"));
+                    vacuum_into(aux_db, &aux_snapshot)?;
+                    temporaries.push(aux_snapshot.clone());
+                    snapshot_entries.push((AUX_DB_FILENAME, aux_snapshot));
+                }
+                None => excludes.push(AUX_DB_FILENAME.to_string()),
+            }
+        } else {
+            for name in [DATA_DB_FILENAME, AUX_DB_FILENAME] {
+                excludes.push(format!("{name}-wal"));
+                excludes.push(format!("{name}-shm"));
+            }
+        }
+
+        // Go's `archive/zip` writer streams entries (flag 3 + data
+        // descriptor). Reproduce that layout for regular archives; the very
+        // large (>4 GiB) case falls back to the `zip` crate, which handles
+        // zip64.
+        let go_layout = !gozip::archive_requires_zip64(&self.data_dir, &excludes)?;
+
+        let file = File::create(destination)?;
+        let build = if go_layout {
+            let mut writer = GoZipWriter::new(file);
+            let built = (|| -> Result<()> {
+                for (name, path) in &snapshot_entries {
+                    writer.add_path(name, path)?;
+                }
+                writer.add_dir(&self.data_dir, &excludes)
+            })();
+            (built, writer.finish().map(|_| ()))
+        } else {
+            let mut writer = ZipWriter::new(file);
+            let built = (|| -> Result<()> {
+                for (name, path) in &snapshot_entries {
+                    add_file_to_zip(&mut writer, path, name)?;
+                }
+                add_dir_to_zip(&mut writer, &self.data_dir, &excludes)
+            })();
+            (built, writer.finish().map(|_| ()).map_err(JobsError::from))
+        };
+
         for temporary in &temporaries {
             let _ = fs::remove_file(temporary);
         }
 
-        build?;
-        finished?;
+        build.0?;
+        build.1?;
         Ok(())
     }
 

@@ -151,6 +151,23 @@ impl App {
 
         tokio::fs::create_dir_all(&self.config.data_dir).await?;
 
+        // PocketBase's `.notify` watcher creates `<dataDir>/.notify` on every
+        // bootstrap (`core/notify_watcher.go`, priority -998). Ferrobase has no
+        // cross-process watcher, but the empty directory is observable (and
+        // excluded from backups), so a fresh data dir must still contain it.
+        let notify_dir = self
+            .config
+            .data_dir
+            .join(ferrobase_jobs::backup::NOTIFY_DIR_NAME);
+        match tokio::fs::create_dir_all(&notify_dir).await {
+            Ok(()) => {}
+            Err(error) => {
+                // Go only logs a warning when the watcher directory cannot be
+                // created; bootstrap continues.
+                tracing::warn!(path = %notify_dir.display(), %error, "failed to create notify dir");
+            }
+        }
+
         let db_path = self.config.data_dir.join("data.db");
         // `--queryTimeout` has two roles, mirroring PocketBase: it is the
         // SQLite lock-wait budget and, more importantly, the per-SELECT
@@ -882,6 +899,12 @@ mod tests {
         app.bootstrap().await.expect("bootstrap");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(dir.join("data.db").exists());
+        // Go's notify watcher creates this on every bootstrap; it is part of
+        // the observable fresh data dir even though Ferrobase has no watcher.
+        assert!(
+            dir.join(ferrobase_jobs::backup::NOTIFY_DIR_NAME).is_dir(),
+            "bootstrap must create the .notify directory"
+        );
         assert!(app.try_db().is_some());
         assert_eq!(app.settings().meta.app_name, "Acme");
         assert_eq!(app.collections().len(), 6);

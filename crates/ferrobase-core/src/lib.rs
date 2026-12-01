@@ -43,3 +43,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The PocketBase release whose wire/DB contract Ferrobase targets.
 pub const COMPAT_POCKETBASE_VERSION: &str = "0.42.3";
+
+/// PocketBase's placeholder superuser email (`core.DefaultInstallerEmail`).
+///
+/// A fresh `serve` creates this account so the dashboard installer can log in;
+/// it is deleted as soon as a real superuser is created.
+pub const DEFAULT_INSTALLER_EMAIL: &str = "__pbinstaller@example.com";
+
+/// Returns whether `email` is the installer placeholder address.
+///
+/// Go normalizes auth record emails to lowercase before comparing them with
+/// [`DEFAULT_INSTALLER_EMAIL`], so the check is case-insensitive.
+pub fn is_installer_email(email: &str) -> bool {
+    email.eq_ignore_ascii_case(DEFAULT_INSTALLER_EMAIL)
+}

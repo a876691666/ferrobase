@@ -609,6 +609,21 @@ fn create_archives_types_declaration_and_storage_attrs_in_walk_order() {
         ],
         "entries follow Go's walk order: snapshots first, then the sorted tree"
     );
+
+    // Go's `archive/zip` writer streams every entry: the local header sets the
+    // data-descriptor flag and the sizes follow the deflate stream.
+    let bytes = fs::read(manager.path("walk.zip").unwrap()).unwrap();
+    assert_eq!(&bytes[0..4], b"PK\x03\x04");
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    assert_eq!(
+        flags & 0x0008,
+        0x0008,
+        "Go sets the streaming data-descriptor flag"
+    );
+    assert!(
+        bytes.windows(4).any(|window| window == b"PK\x07\x08"),
+        "Go writes a data descriptor after each compressed entry"
+    );
 }
 
 #[test]

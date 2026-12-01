@@ -506,6 +506,13 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
     // registers the default jobs.
     app.start_cron()?;
+    // `apis.loadInstaller` runs after the listener is up and creates the
+    // placeholder superuser when no real superuser exists yet. It is a
+    // best-effort step there (failures only log a warning), so keep `serve`
+    // alive even when the insert fails.
+    if let Err(error) = ensure_installer_superuser(app.db()).await {
+        tracing::warn!(%error, "failed to initialize installer superuser");
+    }
 
     let app = Arc::new(app);
     let (router, request_log) = ferrobase_api::router_with_request_log(
@@ -997,6 +1004,77 @@ async fn insert_superuser(
                 (id, password, tokenKey, email, emailVisibility, verified, created, updated)
              VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
             rusqlite::params![id, hash, token_key, email, now],
+        )?;
+        // Go's superuser save hook removes the installer placeholder whenever
+        // a different superuser is created (`core/record_model_superusers.go`).
+        if !ferrobase_core::is_installer_email(&email) {
+            conn.execute(
+                "DELETE FROM `_superusers` WHERE email = ?1",
+                [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Creates PocketBase's placeholder installer superuser when the data
+/// directory has no real superuser yet (`apis/installer.go`).
+///
+/// The account is created with a random password and token key, so it cannot be
+/// used to log in; it only gives the dashboard installer flow a record to
+/// authenticate as. A data dir that already contains a real superuser, or the
+/// placeholder itself, is left untouched.
+async fn ensure_installer_superuser(db: &ferrobase_db::Database) -> anyhow::Result<()> {
+    use rusqlite::OptionalExtension;
+
+    let real_superusers: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM `_superusers` WHERE email != ?1",
+                [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                |row| row.get(0),
+            )
+        })
+        .await?;
+    if real_superusers > 0 {
+        return Ok(());
+    }
+
+    let installer = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT id FROM `_superusers` WHERE email = ?1",
+                [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .await?;
+    if installer.is_some() {
+        return Ok(());
+    }
+
+    // Go: `NewRecord` (15-char lowercase id) + `SetRandomPassword`
+    // (30-char random plain password, hashed on save) + `SetVerified(true)`.
+    let id = random_alnum(15);
+    let password = ferrobase_auth::random::random_string(30);
+    let hash = ferrobase_auth::password::hash_password(&password)?;
+    let token_key = ferrobase_auth::random::random_string(50);
+    let now = now_timestamp();
+    db.with_write(move |conn| {
+        conn.execute(
+            "INSERT INTO `_superusers`
+                (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+             VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
+            rusqlite::params![
+                id,
+                hash,
+                token_key,
+                ferrobase_core::DEFAULT_INSTALLER_EMAIL,
+                now
+            ],
         )?;
         Ok(())
     })

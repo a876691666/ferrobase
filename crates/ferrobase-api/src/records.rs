@@ -724,11 +724,25 @@ async fn create(
 
     let sql = insert_sql(&collection, &data);
     let values = sql_values(&collection, &data);
+    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+    // as soon as a real superuser is created
+    // (`core/record_model_superusers.go`).
+    let delete_installer = collection.name == "_superusers"
+        && data
+            .get("email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
     let collection_for_query = Arc::clone(&collection);
     let result = app
         .db()
         .with_write(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
+            if delete_installer {
+                conn.execute(
+                    "DELETE FROM `_superusers` WHERE email = ?1",
+                    [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                )?;
+            }
             query_one_by_id(
                 conn,
                 &collection_for_query,
@@ -1147,12 +1161,27 @@ pub(crate) async fn create_record_internal(
 
     let sql = insert_sql(collection, &data);
     let values = sql_values(collection, &data);
+    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+    // as soon as a real superuser is created
+    // (`core/record_model_superusers.go`). Doing it in the same write keeps
+    // `_superusers` from ever exposing both accounts, even transiently.
+    let delete_installer = collection.name == "_superusers"
+        && data
+            .get("email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
     let collection_for_query = Arc::new(collection.clone());
     let id_for_query = record_id.clone();
     let result = app
         .db()
         .with_write(move |conn| {
             conn.execute(&sql, params_from_iter(values.iter()))?;
+            if delete_installer {
+                conn.execute(
+                    "DELETE FROM `_superusers` WHERE email = ?1",
+                    [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                )?;
+            }
             query_one_by_id(conn, &collection_for_query, &id_for_query)
         })
         .await;
@@ -10399,6 +10428,64 @@ mod realtime_tests {
             details,
             json!({"password": "Must be at least 8 character(s)"})
         );
+    }
+
+    #[tokio::test]
+    async fn creating_a_superuser_deletes_the_installer_placeholder() {
+        let app = Arc::new(test_app().await);
+        let superuser = superuser_token(&app, "installer_cleanup_su").await;
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO `_superusers`
+                        (id, password, tokenKey, email, emailVisibility, verified, created, updated)
+                     VALUES ('installer_test_01', '', 'installer_token_key', ?1, 0, 1,
+                             '2024-01-01 00:00:00.000Z', '2024-01-01 00:00:00.000Z')",
+                    [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed installer");
+        let router = crate::router::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            http_request(
+                "POST",
+                "/api/collections/_superusers/records",
+                Some(&superuser),
+                &[],
+                Some(json!({
+                    "email": "new-owner@example.com",
+                    "password": "pass12345",
+                    "passwordConfirm": "pass12345",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (installer_count, real_count): (i64, i64) = app
+            .db()
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM `_superusers` WHERE email = ?1",
+                        [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                        |row| row.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM `_superusers` WHERE email != ?1",
+                        [ferrobase_core::DEFAULT_INSTALLER_EMAIL],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("count superusers");
+        assert_eq!(installer_count, 0, "installer must be deleted");
+        assert_eq!(real_count, 2, "seeded + created superuser");
     }
 
     #[tokio::test]

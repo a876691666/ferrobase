@@ -652,31 +652,42 @@ impl OAuth2Provider {
         let mut url =
             Url::parse(&self.auth_url).map_err(|error| AuthError::OAuth2(error.to_string()))?;
 
+        // `golang.org/x/oauth2` collects the parameters in a `url.Values` and
+        // `Encode()` sorts them by key (only the values of a repeated key keep
+        // their insertion order). PocketBase therefore emits, for example,
+        // `client_id=...&code_challenge=...&code_challenge_method=...&
+        // response_mode=...&response_type=code&scope=...&state=...` instead of
+        // the insertion order used by a plain `append_pair` chain.
+        let mut pairs: Vec<(&'static str, String)> = vec![
+            ("response_type", "code".to_owned()),
+            ("client_id", self.client_id.clone()),
+            ("state", state.to_owned()),
+        ];
+        if include_redirect && !self.redirect_url.is_empty() {
+            pairs.push(("redirect_uri", self.redirect_url.clone()));
+        }
+        if !self.scopes.is_empty() {
+            pairs.push(("scope", self.scopes.join(" ")));
+        }
+        if self.pkce
+            && let Some(pkce) = pkce
         {
-            // Go builds the URL with `url.Values.Encode`, which sorts the
-            // parameter names alphabetically. Keep that order so `/auth-methods`
-            // `authURL` strings compare equal to the oracle.
+            pairs.push(("code_challenge", pkce.challenge.clone()));
+            pairs.push(("code_challenge_method", Pkce::METHOD.to_owned()));
+        }
+        if self.name == "apple" {
+            // Required by Sign in with Apple when the response is posted to
+            // the redirect endpoint (apis/record_auth_methods.go).
+            pairs.push(("response_mode", "form_post".to_owned()));
+        }
+        // Stable sort: all keys are distinct here, matching Go's key sort.
+        pairs.sort_by(|left, right| left.0.cmp(right.0));
+
+        {
             let mut query = url.query_pairs_mut();
-            query.append_pair("client_id", &self.client_id);
-            if self.pkce
-                && let Some(pkce) = pkce
-            {
-                query.append_pair("code_challenge", &pkce.challenge);
-                query.append_pair("code_challenge_method", Pkce::METHOD);
+            for (key, value) in &pairs {
+                query.append_pair(key, value);
             }
-            if include_redirect && !self.redirect_url.is_empty() {
-                query.append_pair("redirect_uri", &self.redirect_url);
-            }
-            if self.name == "apple" {
-                // Required by Sign in with Apple when the response is posted to
-                // the redirect endpoint (apis/record_auth_methods.go).
-                query.append_pair("response_mode", "form_post");
-            }
-            query.append_pair("response_type", "code");
-            if !self.scopes.is_empty() {
-                query.append_pair("scope", &self.scopes.join(" "));
-            }
-            query.append_pair("state", state);
         }
 
         Ok(url.into())
@@ -1173,29 +1184,49 @@ mod tests {
     }
 
     #[test]
-    fn auth_methods_url_orders_parameters_like_go() {
+    fn auth_url_query_parameters_follow_go_key_order() {
         let pkce = Pkce::from_verifier("verifier-value");
-        let url = google()
+        // `golang.org/x/oauth2` encodes a sorted `url.Values`, so the query
+        // string is alphabetical regardless of how PocketBase builds it.
+        let provider = google().with_redirect_url("https://app.example.com/cb");
+        let url = provider.build_auth_url("state-value", Some(&pkce)).unwrap();
+        let query = Url::parse(&url).unwrap().query().unwrap().to_owned();
+        assert_eq!(
+            query,
+            format!(
+                "client_id=client-id&code_challenge={}&code_challenge_method=S256\
+                 &redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&response_type=code\
+                 &scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email\
+                 &state=state-value",
+                pkce.challenge
+            )
+        );
+
+        // `/auth-methods` uses the same sorted prefix and appends the empty
+        // redirect URI at the end (not in the sorted block).
+        let methods_url = provider
             .build_auth_methods_url("state-value", Some(&pkce))
             .unwrap();
-        let query = url.split('?').nth(1).expect("query");
-        let names: Vec<&str> = query
-            .split('&')
-            .map(|pair| pair.split('=').next().unwrap_or_default())
-            .collect();
-        // Go's `url.Values.Encode` sorts the names; `redirect_uri` is appended
-        // manually by `recordAuthMethods`.
-        assert_eq!(
-            names,
-            [
-                "client_id",
-                "code_challenge",
-                "code_challenge_method",
-                "response_type",
-                "scope",
-                "state",
-                "redirect_uri",
-            ]
+        assert!(
+            methods_url.ends_with("&state=state-value&redirect_uri="),
+            "unexpected URL: {methods_url}"
+        );
+    }
+
+    #[test]
+    fn apple_response_mode_is_sorted_like_go() {
+        let provider = OAuth2Provider::new("apple")
+            .unwrap()
+            .with_client_id("apple-id");
+        let url = provider
+            .build_auth_methods_url("state", Some(&Pkce::from_verifier("v")))
+            .unwrap();
+        let query = Url::parse(&url).unwrap().query().unwrap().to_owned();
+        assert!(
+            query.starts_with("client_id=apple-id&code_challenge=")
+                && query.contains("&response_mode=form_post&response_type=code")
+                && query.ends_with("&state=state&redirect_uri="),
+            "unexpected Apple URL: {query}"
         );
     }
 
