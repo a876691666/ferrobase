@@ -401,6 +401,61 @@ pub fn fill(src: &Nrgba, width: usize, height: usize, anchor: Anchor) -> Nrgba {
     }
 }
 
+/// Applies one of the eight EXIF orientation transforms, mirroring Go's
+/// `imaging.fixOrientation` (used by `imaging.Decode` with
+/// `imaging.AutoOrientation(true)`).
+///
+/// The orientation values are the EXIF/TIFF `Orientation` tag values:
+///
+/// | Value | Operation | Source index of destination `(x, y)` |
+/// | --- | --- | --- |
+/// | 2 | mirror horizontally | `(w-1-x, y)` |
+/// | 3 | rotate 180° | `(w-1-x, h-1-y)` |
+/// | 4 | mirror vertically | `(x, h-1-y)` |
+/// | 5 | transpose (mirror on the main diagonal) | `(y, x)` |
+/// | 6 | rotate 90° clockwise | `(y, h-1-x)` |
+/// | 7 | transverse (mirror on the anti-diagonal) | `(w-1-y, h-1-x)` |
+/// | 8 | rotate 90° counter-clockwise | `(w-1-y, x)` |
+///
+/// Values 1, 0 and anything else leave the image unchanged. Because the
+/// transforms are pure permutations of straight-alpha pixels they introduce no
+/// rounding; Go's scanner copies `*image.NRGBA` bytes verbatim.
+pub fn fix_orientation(src: &Nrgba, orientation: u8) -> Nrgba {
+    let (w, h) = (src.width, src.height);
+    if w == 0 || h == 0 {
+        return src.clone();
+    }
+    match orientation {
+        2 => map_pixels(src, w, h, |x, y| (w - 1 - x, y)),
+        3 => map_pixels(src, w, h, |x, y| (w - 1 - x, h - 1 - y)),
+        4 => map_pixels(src, w, h, |x, y| (x, h - 1 - y)),
+        5 => map_pixels(src, h, w, |x, y| (y, x)),
+        6 => map_pixels(src, h, w, |x, y| (y, h - 1 - x)),
+        7 => map_pixels(src, h, w, |x, y| (w - 1 - y, h - 1 - x)),
+        8 => map_pixels(src, h, w, |x, y| (w - 1 - y, x)),
+        _ => src.clone(),
+    }
+}
+
+/// Builds a `width`x`height` image by pulling every destination pixel from
+/// `source_index`.
+fn map_pixels(
+    src: &Nrgba,
+    width: usize,
+    height: usize,
+    source_index: impl Fn(usize, usize) -> (usize, usize),
+) -> Nrgba {
+    let mut dst = Nrgba::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let (src_x, src_y) = source_index(x, y);
+            let offset = (y * width + x) * 4;
+            dst.pixels[offset..offset + 4].copy_from_slice(src.pixel(src_x, src_y));
+        }
+    }
+    dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +524,81 @@ mod tests {
         let small = image(50, 40, [0, 0, 0, 255]);
         let out = fill(&small, 100, 100, Anchor::Center);
         assert_eq!((out.width(), out.height()), (100, 100));
+    }
+
+    /// Pixels are labelled with their source coordinates: R = x, G = y.
+    fn coordinate_image() -> Nrgba {
+        let mut pixels = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..3u8 {
+                pixels.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        Nrgba::from_rgba8(3, 2, pixels)
+    }
+
+    fn source_of(pixel: &[u8]) -> (u8, u8) {
+        (pixel[0], pixel[1])
+    }
+
+    fn check(orientation: u8, expected: &[&[(u8, u8)]]) {
+        let src = coordinate_image();
+        let out = fix_orientation(&src, orientation);
+        let width = out.width() as usize;
+        for (y, row) in expected.iter().enumerate() {
+            for (x, expected_source) in row.iter().enumerate() {
+                let offset = (y * width + x) * 4;
+                assert_eq!(
+                    source_of(&out.as_raw()[offset..offset + 4]),
+                    *expected_source,
+                    "orientation {orientation} destination ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_one_and_unknown_values_are_identity() {
+        let src = coordinate_image();
+        for orientation in [0, 1, 9, 255] {
+            let out = fix_orientation(&src, orientation);
+            assert_eq!(out.as_raw(), src.as_raw(), "orientation {orientation}");
+            assert_eq!((out.width(), out.height()), (3, 2));
+        }
+    }
+
+    #[test]
+    fn orientation_transforms_permute_pixels_like_go() {
+        // 3x2 labels:
+        //   (0,0) (1,0) (2,0)
+        //   (0,1) (1,1) (2,1)
+        check(
+            2, // mirror horizontally
+            &[&[(2, 0), (1, 0), (0, 0)], &[(2, 1), (1, 1), (0, 1)]],
+        );
+        check(
+            3, // rotate 180
+            &[&[(2, 1), (1, 1), (0, 1)], &[(2, 0), (1, 0), (0, 0)]],
+        );
+        check(
+            4, // mirror vertically
+            &[&[(0, 1), (1, 1), (2, 1)], &[(0, 0), (1, 0), (2, 0)]],
+        );
+        check(
+            5,
+            &[&[(0, 0), (0, 1)], &[(1, 0), (1, 1)], &[(2, 0), (2, 1)]],
+        );
+        check(
+            6,
+            &[&[(0, 1), (0, 0)], &[(1, 1), (1, 0)], &[(2, 1), (2, 0)]],
+        );
+        check(
+            7,
+            &[&[(2, 1), (2, 0)], &[(1, 1), (1, 0)], &[(0, 1), (0, 0)]],
+        );
+        check(
+            8,
+            &[&[(2, 0), (2, 1)], &[(1, 0), (1, 1)], &[(0, 0), (0, 1)]],
+        );
     }
 }
