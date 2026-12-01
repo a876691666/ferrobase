@@ -462,6 +462,10 @@ pub trait ObjectStore: Send + Sync {
 
     /// Lists every object whose key starts with `prefix` (recursively),
     /// sorted lexicographically. An empty prefix lists the whole store.
+    ///
+    /// [`LocalObjectStore`] resolves and validates the prefix's directory like
+    /// a storage key, so absolute and `..` prefixes are rejected instead of
+    /// escaping the store.
     fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>>;
 
     /// Copies `source_key` to `dest_key`, preserving content type and
@@ -765,7 +769,9 @@ impl ObjectStore for LocalObjectStore {
             ));
         }
         let directory = prefix.trim_end_matches('/');
-        name::validate_key(directory)?;
+        // Resolve the directory up front so a symlinked or traversing prefix
+        // is refused before anything under it is listed or removed.
+        let start = self.path_for_key(directory)?;
 
         let mut deleted = Vec::new();
         for info in self.list(prefix)? {
@@ -773,7 +779,6 @@ impl ObjectStore for LocalObjectStore {
             deleted.push(info.key);
         }
 
-        let start = self.root.join(directory);
         if start.is_dir() {
             remove_empty_dirs(&start, &self.root);
         }
@@ -784,8 +789,9 @@ impl ObjectStore for LocalObjectStore {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
+        let (start, directory_key) = self.list_scope(prefix)?;
         let mut objects = Vec::new();
-        collect_objects(&self.root, &self.root, prefix, &mut objects)?;
+        collect_objects(&start, &directory_key, prefix, &mut objects)?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(objects)
     }
@@ -800,15 +806,65 @@ impl ObjectStore for LocalObjectStore {
     }
 }
 
+impl LocalObjectStore {
+    /// Resolves the directory that can contain every key starting with
+    /// `prefix`, plus that directory's store-relative key (empty for the store
+    /// root, otherwise ending with `/`).
+    ///
+    /// `prefix` is a flat key prefix, not necessarily a full key: a listing
+    /// for `coll/rec/` starts in `<root>/coll/rec`, so it never walks the rest
+    /// of the store, while `coll/rec/th` starts in `<root>/coll/rec` and still
+    /// matches filenames that only share the partial component.
+    ///
+    /// The directory part is validated like any other storage key (relative,
+    /// no `.`/`..` components, no symlinks), so a listing prefix cannot be
+    /// used to traverse outside the store root.
+    fn list_scope(&self, prefix: &str) -> Result<(PathBuf, String)> {
+        if prefix.starts_with('/') {
+            return Err(StorageError::InvalidName(format!(
+                "storage prefix {prefix:?} must be relative"
+            )));
+        }
+        for component in prefix.split('/') {
+            if component == "." || component == ".." {
+                return Err(StorageError::InvalidName(format!(
+                    "storage prefix {prefix:?} contains a {component:?} path component"
+                )));
+            }
+        }
+
+        let directory = match prefix.rfind('/') {
+            Some(index) => &prefix[..index],
+            None => "",
+        };
+        if directory.is_empty() {
+            return Ok((self.root.clone(), String::new()));
+        }
+
+        name::validate_key(directory)?;
+        self.refuse_symlinked_components(directory)?;
+        Ok((self.root.join(directory), format!("{directory}/")))
+    }
+}
+
+/// Collects the objects below `directory` whose keys start with `prefix`.
+///
+/// `directory_key` is the store-relative key of `directory` (empty at the
+/// root, otherwise ending with `/`). Subdirectories are only entered when they
+/// can still contribute a matching key, which is what makes a listing scoped
+/// to one prefix cheap regardless of how many unrelated files the store holds.
 fn collect_objects(
-    root: &Path,
     directory: &Path,
+    directory_key: &str,
     prefix: &str,
     objects: &mut Vec<ObjectInfo>,
 ) -> Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // A prefix can point at a path whose parent is a file; like a missing
+        // directory it simply has no objects below it.
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => return Ok(()),
         Err(err) => return Err(StorageError::Io(err)),
     };
 
@@ -818,18 +874,22 @@ fn collect_objects(
         if file_type.is_symlink() {
             continue;
         }
-        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let key = format!("{directory_key}{file_name}");
         if file_type.is_dir() {
-            collect_objects(root, &path, prefix, objects)?;
+            let child_key = format!("{key}/");
+            // Every key below this directory starts with `child_key`, so only
+            // a directory whose key is a prefix of `prefix` (or extends it)
+            // can contain a match.
+            if child_key.starts_with(prefix) || prefix.starts_with(&child_key) {
+                collect_objects(&entry.path(), &child_key, prefix, objects)?;
+            }
             continue;
         }
 
-        let file_name = entry.file_name().to_string_lossy().into_owned();
         if file_name.ends_with(ATTRS_EXT) || file_name.starts_with(TEMP_FILE_PREFIX) {
             continue;
         }
-
-        let key = relative_key(root, &path)?;
         if !key.starts_with(prefix) {
             continue;
         }
@@ -841,24 +901,6 @@ fn collect_objects(
         });
     }
     Ok(())
-}
-
-fn relative_key(root: &Path, path: &Path) -> Result<String> {
-    let relative = path.strip_prefix(root).map_err(|_| {
-        StorageError::InvalidName(format!("path {} is outside the store", path.display()))
-    })?;
-    let mut key = String::new();
-    for component in relative.components() {
-        let part = component.as_os_str().to_string_lossy();
-        if part.is_empty() {
-            continue;
-        }
-        if !key.is_empty() {
-            key.push('/');
-        }
-        key.push_str(&part);
-    }
-    Ok(key)
 }
 
 fn remove_empty_dirs(directory: &Path, root: &Path) {
@@ -1502,5 +1544,283 @@ mod tests {
         assert!(!store.is_empty_dir("c/r").unwrap());
         assert!(!store.is_empty_dir("c/r/").unwrap());
         assert!(store.is_empty_dir("c/other").unwrap());
+    }
+
+    #[test]
+    fn list_is_scoped_to_the_prefix_and_keeps_flat_semantics() {
+        let (_dir, store) = store();
+        let write = |key: &str, data: &[u8]| {
+            store
+                .write(key, data, &WriteOptions::new("application/octet-stream"))
+                .unwrap();
+        };
+        write("coll/rec-a/one.txt", b"1");
+        write("coll/rec-a/thumbs_one.txt/100x100_one.txt", b"2");
+        write("coll/rec-b/two.txt", b"3");
+        write("other/rec-a/three.txt", b"4");
+        // Temporary files and `.attrs` sidecars are still never listed.
+        fs::write(
+            store.root().join("coll/rec-a/.ferrobase-tmp-leftover"),
+            b"t",
+        )
+        .unwrap();
+        fs::write(store.root().join("coll/rec-a/one.txt.attrs"), b"{}").unwrap();
+
+        let keys = |listed: Vec<ObjectInfo>| -> Vec<String> {
+            listed.into_iter().map(|info| info.key).collect()
+        };
+        assert_eq!(
+            keys(store.list("coll/rec-a/").unwrap()),
+            vec![
+                "coll/rec-a/one.txt",
+                "coll/rec-a/thumbs_one.txt/100x100_one.txt"
+            ]
+        );
+        // A prefix without the trailing slash still selects the same directory.
+        assert_eq!(keys(store.list("coll/rec-a").unwrap()).len(), 2);
+        // Partial components keep Go's flat prefix semantics: the `thumbs_`
+        // directory also matches the `coll/rec-a/thumbs` string prefix.
+        assert_eq!(
+            keys(store.list("coll/rec-a/thumbs").unwrap()),
+            vec!["coll/rec-a/thumbs_one.txt/100x100_one.txt"]
+        );
+        assert_eq!(
+            keys(store.list("coll/").unwrap()),
+            vec![
+                "coll/rec-a/one.txt",
+                "coll/rec-a/thumbs_one.txt/100x100_one.txt",
+                "coll/rec-b/two.txt"
+            ]
+        );
+        assert_eq!(keys(store.list("").unwrap()).len(), 4);
+    }
+
+    /// The scoped listing must not even open directories that cannot contain a
+    /// key with the requested prefix. A directory without read permission makes
+    /// that observable: the old whole-root walk failed on it, the scoped walk
+    /// never touches it.
+    #[cfg(unix)]
+    #[test]
+    fn list_does_not_visit_unrelated_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store) = store();
+        store
+            .write("coll/rec/a.txt", b"x", &WriteOptions::new("text/plain"))
+            .unwrap();
+        let unrelated = store.root().join("unrelated");
+        fs::create_dir_all(unrelated.join("rec")).unwrap();
+        fs::write(unrelated.join("rec/other.txt"), b"x").unwrap();
+
+        let original = fs::metadata(&unrelated).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_mode(0o000);
+        fs::set_permissions(&unrelated, locked).unwrap();
+        // Root ignores permission bits; the test only proves something when
+        // the process is unprivileged.
+        if fs::read_dir(&unrelated).is_ok() {
+            fs::set_permissions(&unrelated, original).unwrap();
+            return;
+        }
+
+        let listed = store.list("coll/rec/").unwrap();
+        fs::set_permissions(&unrelated, original).unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "coll/rec/a.txt");
+        // The whole-store listing (backup/archive path) still sees everything.
+        assert_eq!(store.list("").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_prefix_removes_only_the_record_subtree() {
+        let (_dir, store) = store();
+        store
+            .write(
+                "coll/rec-a/file.txt",
+                b"x",
+                &WriteOptions::new("text/plain"),
+            )
+            .unwrap();
+        store
+            .write(
+                "coll/rec-a/thumbs_file.txt/100x100_file.txt",
+                b"thumb",
+                &WriteOptions::new("image/png"),
+            )
+            .unwrap();
+        store
+            .write(
+                "coll/rec-b/keep.txt",
+                b"keep",
+                &WriteOptions::new("text/plain"),
+            )
+            .unwrap();
+        store
+            .write(
+                "other/rec-a/keep.txt",
+                b"keep",
+                &WriteOptions::new("text/plain"),
+            )
+            .unwrap();
+
+        let deleted = store.delete_prefix("coll/rec-a/").unwrap();
+        assert_eq!(
+            deleted,
+            vec![
+                "coll/rec-a/file.txt",
+                "coll/rec-a/thumbs_file.txt/100x100_file.txt"
+            ]
+        );
+
+        assert!(!store.root().join("coll/rec-a").exists());
+        assert!(!store.root().join("coll/rec-a/file.txt.attrs").exists());
+        assert!(store.exists("coll/rec-b/keep.txt").unwrap());
+        assert!(store.exists("other/rec-a/keep.txt").unwrap());
+        assert_eq!(store.list("coll/rec-a/").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn list_and_delete_prefix_are_empty_for_a_missing_prefix() {
+        let (_dir, store) = store();
+        store
+            .write("coll/rec/a.txt", b"x", &WriteOptions::new("text/plain"))
+            .unwrap();
+
+        assert!(store.list("missing/record/").unwrap().is_empty());
+        assert!(store.list("missing/record").unwrap().is_empty());
+        assert!(store.delete_prefix("missing/record/").unwrap().is_empty());
+        assert!(store.delete_prefix("missing/record").unwrap().is_empty());
+        assert!(store.is_empty_dir("missing/record").unwrap());
+        // The existing record is untouched by the missing-prefix deletes.
+        assert!(store.exists("coll/rec/a.txt").unwrap());
+    }
+
+    #[test]
+    fn refuses_traversing_and_absolute_list_prefixes() {
+        let (_dir, store) = store();
+        store
+            .write("coll/rec/a.txt", b"x", &WriteOptions::new("text/plain"))
+            .unwrap();
+
+        for prefix in [
+            "/etc",
+            "../etc",
+            "coll/../../etc",
+            "coll/../",
+            "coll/./rec",
+            "coll//rec",
+            "..",
+        ] {
+            let err = store.list(prefix).unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidName(_)),
+                "prefix {prefix:?} returned {err:?}"
+            );
+        }
+        assert!(store.delete_prefix("../etc").is_err());
+        assert!(store.delete_prefix("/etc").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_list_and_delete_prefixes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+
+        let store = LocalObjectStore::new(dir.path()).unwrap();
+        symlink(outside.path(), dir.path().join("evil")).unwrap();
+
+        let err = store.list("evil/").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidName(_)));
+        let err = store.delete_prefix("evil/").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidName(_)));
+        assert!(outside.path().join("secret.txt").exists());
+
+        // A symlink deeper below the store root is refused as well.
+        fs::create_dir_all(store.root().join("coll")).unwrap();
+        symlink(outside.path(), store.root().join("coll/evil")).unwrap();
+        let err = store.list("coll/evil/").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidName(_)));
+    }
+
+    /// Microbenchmark for the W5 fix: listing/deleting one record prefix must
+    /// not pay for the rest of the store.
+    ///
+    /// Run with:
+    ///
+    /// ```text
+    /// cargo test -p ferrobase-files --release \
+    ///   object_store::tests::microbench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "microbenchmark; expensive store setup"]
+    fn microbench_scoped_prefix_operations_with_many_unrelated_files() {
+        use std::time::{Duration, Instant};
+
+        const RECORDS: usize = 5_000;
+        const FILES: usize = 3;
+        const ITERATIONS: usize = 25;
+        const TARGET: usize = RECORDS / 2;
+
+        fn median(mut samples: Vec<Duration>) -> Duration {
+            samples.sort();
+            samples[samples.len() / 2]
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalObjectStore::new(dir.path()).unwrap();
+        let root = store.root().to_path_buf();
+        for index in 0..RECORDS {
+            let record = root.join(format!("bench/record-{index:05}"));
+            std::fs::create_dir_all(record.join("thumbs_100x100")).unwrap();
+            for file in 0..FILES {
+                std::fs::write(record.join(format!("file{file}.txt")), b"payload").unwrap();
+            }
+            std::fs::write(record.join("thumbs_100x100/thumb.png"), b"thumb").unwrap();
+        }
+        let prefix = format!("bench/record-{TARGET:05}/");
+        let target = root.join(format!("bench/record-{TARGET:05}"));
+
+        let mut list_samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            let listed = store.list(&prefix).unwrap();
+            list_samples.push(started.elapsed());
+            assert_eq!(listed.len(), FILES + 1, "only the target record's files");
+        }
+        let list_median = median(list_samples);
+        println!(
+            "list({prefix}) with {RECORDS} unrelated record dirs: {list_median:?}/op ({:.0} ops/s)",
+            1.0 / list_median.as_secs_f64()
+        );
+
+        let mut delete_samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            std::fs::create_dir_all(target.join("thumbs_100x100")).unwrap();
+            for file in 0..FILES {
+                std::fs::write(target.join(format!("file{file}.txt")), b"payload").unwrap();
+            }
+            std::fs::write(target.join("thumbs_100x100/thumb.png"), b"thumb").unwrap();
+            let started = Instant::now();
+            let deleted = store.delete_prefix(&prefix).unwrap();
+            delete_samples.push(started.elapsed());
+            assert_eq!(deleted.len(), FILES + 1, "record file + thumbnail");
+        }
+        let delete_median = median(delete_samples);
+        println!(
+            "delete_prefix({prefix}) with {RECORDS} unrelated record dirs: {delete_median:?}/op ({:.0} ops/s)",
+            1.0 / delete_median.as_secs_f64()
+        );
+
+        // The scoped implementation is orders of magnitude faster; this bound
+        // only catches an accidental return to a whole-store walk.
+        assert!(
+            list_median < Duration::from_millis(10),
+            "scoped list visited the whole store: {list_median:?}"
+        );
     }
 }
