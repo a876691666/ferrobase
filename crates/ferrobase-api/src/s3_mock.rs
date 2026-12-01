@@ -194,27 +194,47 @@ pub(crate) struct MemoryObject {
     pub content_type: String,
 }
 
+/// One in-flight multipart upload stored by [`MemoryS3`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct MemoryUpload {
+    /// Content type of the `CreateMultipartUpload` request (the object's final
+    /// content type, like S3).
+    pub content_type: String,
+    /// Uploaded parts by part number.
+    pub parts: BTreeMap<u32, Vec<u8>>,
+}
+
 const MOCK_LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 
 /// A small stateful in-memory S3 bucket.
 ///
 /// Unlike a handler-only [`S3Mock`], this keeps the uploaded objects so the
 /// record-file flow (upload → serve → thumb → delete) can be verified end to
-/// end.
+/// end. It also implements the multipart init/part/complete/abort flow so
+/// record uploads above Go's 6 MiB threshold can be exercised through the HTTP
+/// API.
 pub(crate) struct MemoryS3 {
     mock: S3Mock,
     objects: Arc<Mutex<BTreeMap<String, MemoryObject>>>,
+    uploads: Arc<Mutex<BTreeMap<String, MemoryUpload>>>,
 }
 
 impl MemoryS3 {
     /// Starts a stateful mock bucket.
     pub(crate) async fn start() -> Self {
         let objects = Arc::new(Mutex::new(BTreeMap::<String, MemoryObject>::new()));
-        let state = Arc::clone(&objects);
-        let handler: S3MockHandler = Arc::new(move |request| handle_memory_s3(request, &state));
+        let uploads = Arc::new(Mutex::new(BTreeMap::<String, MemoryUpload>::new()));
+        let next_upload_id = Arc::new(Mutex::new(0u32));
+        let handler_objects = Arc::clone(&objects);
+        let handler_uploads = Arc::clone(&uploads);
+        let handler_next = Arc::clone(&next_upload_id);
+        let handler: S3MockHandler = Arc::new(move |request| {
+            handle_memory_s3(request, &handler_objects, &handler_uploads, &handler_next)
+        });
         MemoryS3 {
             mock: spawn_s3_mock(handler).await,
             objects,
+            uploads,
         }
     }
 
@@ -242,14 +262,104 @@ impl MemoryS3 {
     pub(crate) fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
+
+    /// Returns the still-in-flight multipart upload ids, sorted.
+    pub(crate) fn pending_upload_ids(&self) -> Vec<String> {
+        self.uploads.lock().unwrap().keys().cloned().collect()
+    }
 }
 
 fn handle_memory_s3(
     request: &S3MockRequest,
     objects: &Mutex<BTreeMap<String, MemoryObject>>,
+    uploads: &Mutex<BTreeMap<String, MemoryUpload>>,
+    next_upload_id: &Mutex<u32>,
 ) -> S3MockResponse {
     let key = object_key(request.path());
+    let query = request.query();
+    if request.method == "POST"
+        && query
+            .split('&')
+            .any(|pair| pair == "uploads" || pair == "uploads=")
+    {
+        let mut next = next_upload_id.lock().unwrap();
+        *next += 1;
+        let upload_id = format!("mock-upload-{next}");
+        uploads.lock().unwrap().insert(
+            upload_id.clone(),
+            MemoryUpload {
+                content_type: request
+                    .header("content-type")
+                    .unwrap_or_default()
+                    .to_owned(),
+                parts: BTreeMap::new(),
+            },
+        );
+        return S3MockResponse::new(
+            200,
+            format!(
+                "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket>\
+                 <Key>{}</Key><UploadId>{upload_id}</UploadId>\
+                 </InitiateMultipartUploadResult>",
+                xml_escape(&key)
+            ),
+        )
+        .with_header("content-type", "application/xml");
+    }
+
+    let complete_upload_id = query_param(query, "uploadId");
+    if request.method == "POST" && !complete_upload_id.is_empty() {
+        let upload_id = complete_upload_id;
+        let mut uploads = uploads.lock().unwrap();
+        let Some(upload) = uploads.remove(&upload_id) else {
+            return S3MockResponse::new(
+                404,
+                "<Error><Code>NoSuchUpload</Code><Message>unknown upload</Message></Error>",
+            );
+        };
+        let raw = String::from_utf8_lossy(&request.body).into_owned();
+        let mut data = Vec::new();
+        for block in xml_blocks(&raw, "Part") {
+            let Some(number) = xml_tag(block, "PartNumber").and_then(|value| value.parse().ok())
+            else {
+                continue;
+            };
+            if let Some(part) = upload.parts.get(&number) {
+                data.extend_from_slice(part);
+            }
+        }
+        objects.lock().unwrap().insert(
+            key,
+            MemoryObject {
+                data,
+                content_type: upload.content_type,
+            },
+        );
+        return S3MockResponse::new(
+            200,
+            "<CompleteMultipartUploadResult><ETag>\"done\"</ETag>\
+             </CompleteMultipartUploadResult>",
+        )
+        .with_header("content-type", "application/xml");
+    }
+
     match request.method.as_str() {
+        "PUT" if !query_param(query, "partNumber").is_empty() => {
+            let number = query_param(query, "partNumber").parse::<u32>().unwrap_or(0);
+            let upload_id = query_param(query, "uploadId");
+            if upload_id.is_empty() {
+                return S3MockResponse::new(400, "missing uploadId");
+            }
+            let mut uploads = uploads.lock().unwrap();
+            let Some(upload) = uploads.get_mut(&upload_id) else {
+                return S3MockResponse::new(
+                    404,
+                    "<Error><Code>NoSuchUpload</Code><Message>unknown upload</Message></Error>",
+                );
+            };
+            upload.parts.insert(number, request.body.clone());
+            S3MockResponse::new(200, Vec::new()).with_header("etag", format!("\"etag-{number}\""))
+        }
         "PUT" => {
             let content_type = request
                 .header("content-type")
@@ -264,8 +374,8 @@ fn handle_memory_s3(
             );
             S3MockResponse::new(200, Vec::new())
         }
-        "GET" if request.query().contains("list-type=2") => {
-            let prefix = query_param(request.query(), "prefix");
+        "GET" if query.contains("list-type=2") => {
+            let prefix = query_param(query, "prefix");
             let objects = objects.lock().unwrap();
             let mut xml = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -294,6 +404,11 @@ fn handle_memory_s3(
                 .with_header("content-length", object.data.len().to_string()),
             None => not_found(),
         },
+        "DELETE" if !query_param(query, "uploadId").is_empty() => {
+            let upload_id = query_param(query, "uploadId");
+            uploads.lock().unwrap().remove(&upload_id);
+            S3MockResponse::new(204, Vec::new())
+        }
         "DELETE" => {
             objects.lock().unwrap().remove(&key);
             S3MockResponse::new(204, Vec::new())
@@ -368,4 +483,28 @@ fn xml_escape(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_owned())
+}
+
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        blocks.push(&after[..end]);
+        rest = &after[end + close.len()..];
+    }
+    blocks
 }

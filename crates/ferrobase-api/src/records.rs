@@ -9776,6 +9776,86 @@ mod realtime_tests {
         assert!(!result.contains_key("files+"));
     }
 
+    /// The record directory is gone by the time the `204` is delivered.
+    ///
+    /// PocketBase registers the directory cleanup from
+    /// `OnModelAfterDeleteSuccess` and runs it through `routine.FireAndForget`,
+    /// so the empty record directory can outlive the response by a scheduling
+    /// window (sub-millisecond for local storage in the recorded trace; tens of
+    /// milliseconds for S3 round-trips). Ferrobase applies the same effect
+    /// before writing the response. The final state is identical on both, and
+    /// no HTTP client can observe the difference (the record row is already
+    /// deleted, so `GET` on the record and on every file 404s either way);
+    /// keeping the cleanup awaited avoids recreating PocketBase's delete /
+    /// recreate-with-the-same-id race.
+    #[tokio::test]
+    async fn record_delete_removes_the_record_directory_before_the_204() {
+        let app = Arc::new(test_app().await);
+        let collection = file_marker_collection(&app, "cleanup_dirs").await;
+        let collection_id = collection.id.clone();
+        let router = crate::router::router(Arc::clone(&app));
+
+        let (status, record) = send(
+            &router,
+            multipart_request(
+                "POST",
+                "/api/collections/cleanup_dirs/records",
+                &[("title", "cleanup")],
+                &[("avatar", "pic.png", PNG_1X1)],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{record:?}");
+        let record_id = record["id"].as_str().expect("record id").to_owned();
+        let filename = record["avatar"].as_str().expect("avatar name").to_owned();
+        let record_dir = app
+            .config()
+            .data_dir
+            .join("storage")
+            .join(&collection_id)
+            .join(&record_id);
+        assert!(record_dir.is_dir(), "{}", record_dir.display());
+        assert_storage_file(&app, &collection_id, &record_id, &filename, true).await;
+
+        let token = superuser_token(&app, "cleanup_su").await;
+        let delete_uri = format!("/api/collections/cleanup_dirs/records/{record_id}");
+        let status = request_status(
+            &router,
+            json_request("DELETE", &delete_uri, json!({}), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // No await/yield between the response and this check: the cleanup must
+        // already have been applied.
+        assert!(
+            !record_dir.exists(),
+            "the record directory must be removed before the 204: {}",
+            record_dir.display()
+        );
+        assert_storage_file(&app, &collection_id, &record_id, &filename, false).await;
+
+        // Nothing references the deleted rows anymore, so both API probes 404.
+        let record_status = request_status(
+            &router,
+            get_request(
+                format!("/api/collections/cleanup_dirs/records/{record_id}"),
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(record_status, StatusCode::NOT_FOUND);
+        let file_status = request_status(
+            &router,
+            get_request(
+                format!("/api/files/cleanup_dirs/{record_id}/{filename}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(file_status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn multipart_field_minus_markers_remove_files_and_storage() {
         let app = test_app().await;

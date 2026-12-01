@@ -50,7 +50,7 @@ async fn test_server() -> TestServer {
 
     let mut collection = Collection::new_base("s3_files");
     collection.add_field(Field::text("title"));
-    collection.add_field(Field::file("file", 0));
+    collection.add_field(Field::file("file", 64 * 1024 * 1024));
     collection.list_rule = Some(String::new());
     collection.view_rule = Some(String::new());
     collection.create_rule = Some(String::new());
@@ -527,6 +527,349 @@ async fn failed_s3_create_runs_go_file_field_cleanup() {
     assert!(
         dir_key.starts_with("pbc_") || dir_key.starts_with('_') || !dir_key.contains('/'),
         "the cleanup must delete the record directory marker, got {dir_key:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&test.data_dir);
+}
+
+/// Records the exact S3 request shape of the record-file route.
+///
+/// Every assertion below is the Rust side of a trace recorded against the Go
+/// oracle (PocketBase `022d53e`) with a recording mock bucket. The scenarios
+/// where the two implementations deliberately differ are called out inline;
+/// the request count, ordering, status, bytes and cleanup semantics are the
+/// compatibility contract, the redundant requests Go's `http.ServeContent` and
+/// `blob.Reader` add are not.
+#[tokio::test]
+async fn record_file_s3_wire_shape_matches_the_recorded_go_trace() {
+    let server = MemoryS3::start().await;
+    let test = test_server().await;
+    enable_s3(&test.app, server.endpoint()).await;
+    let collection = test.app.collection("s3_files").expect("collection");
+
+    // --- create: one signed `PUT Object`, no metadata HEAD beforehand ------
+    let before = server.request_count();
+    let (record, filename) = create_record(&test.router, "wire", "pic.png", PNG_1X1).await;
+    let record_id = record["id"].as_str().expect("record id").to_owned();
+    let key = record_key(&collection.id, &record_id, &filename);
+    let upload: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(upload.len(), 1, "a small upload is one PUT: {upload:?}");
+    assert_eq!(upload[0].method, "PUT");
+    assert!(upload[0].path().ends_with(&key));
+
+    let uri = format!("/api/files/s3_files/{record_id}/{filename}");
+
+    // --- full GET: one GET (identical to Go) ------------------------------
+    let before = server.request_count();
+    let (status, bytes) = send(&test.router, record_request("GET", &uri, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, PNG_1X1);
+    let full: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(full.len(), 1, "a full download is one GET: {full:?}");
+    assert_eq!(full[0].method, "GET");
+    assert_eq!(full[0].header("range"), None);
+
+    // --- range GET: one ranged GET ---------------------------------------
+    //
+    // Go's `http.ServeContent` opens a full GET to discover the size and then
+    // reopens a ranged GET when the body is read, so it issues two requests.
+    // Rust negotiates the range from the pre-opened ranged response and issues
+    // one; the status, headers and bytes are identical (the divergence is a
+    // strict reduction in requests/egress).
+    let before = server.request_count();
+    let response = test
+        .router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("GET")
+                .uri(&uri)
+                .header(header::RANGE, "bytes=10-19")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("range download");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &PNG_1X1[10..20]);
+    let ranged: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(ranged.len(), 1, "a range is one ranged GET: {ranged:?}");
+    assert_eq!(ranged[0].method, "GET");
+    assert_eq!(ranged[0].header("range"), Some("bytes=10-"));
+
+    // --- suffix range: HEAD to resolve the start, then one ranged GET ------
+    //
+    // Go cannot know `size - 20` without the size either, but discovers it from
+    // the full GET it already opened (`full GET` + `ranged GET`); Rust resolves
+    // it with a `HEAD` and then opens one ranged GET. Same request count (2),
+    // same status/headers/bytes.
+    let before = server.request_count();
+    let response = test
+        .router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("GET")
+                .uri(&uri)
+                .header(header::RANGE, "bytes=-20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("suffix range");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &PNG_1X1[PNG_1X1.len() - 20..]);
+    let suffix: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(
+        suffix.len(),
+        2,
+        "a suffix range resolves the size then reads: {suffix:?}"
+    );
+    assert_eq!(suffix[0].method, "HEAD");
+    assert_eq!(suffix[1].method, "GET");
+    assert_eq!(
+        suffix[1].header("range"),
+        Some(format!("bytes={}-", PNG_1X1.len() - 20).as_str())
+    );
+
+    // --- HEAD: one metadata request ---------------------------------------
+    //
+    // Go's `filesystem.Serve` always opens a `GET` and `http.ServeContent`
+    // suppresses the body for HEAD, so the oracle sends `GET`; Rust sends
+    // `HEAD`. One request on both sides, identical response headers/status.
+    let before = server.request_count();
+    let (status, bytes) = send(&test.router, record_request("HEAD", &uri, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.is_empty());
+    let head: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(head.len(), 1, "a HEAD is one metadata request: {head:?}");
+    assert_eq!(head[0].method, "HEAD");
+
+    // --- thumbnail, first request ----------------------------------------
+    //
+    // Go: HEAD original, HEAD thumb (miss), GET original, GET original again
+    // (`CreateThumb` decodes the header then rewinds), PUT thumb, GET thumb.
+    // Rust: HEAD original, HEAD thumb (miss), GET original, PUT thumb,
+    // HEAD thumb, GET thumb. Six requests on both sides; Go spends an extra
+    // original GET and Rust an extra thumb HEAD.
+    let before = server.request_count();
+    let (status, thumb_bytes) = send(
+        &test.router,
+        record_request("GET", &format!("{uri}?thumb=100x100"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!thumb_bytes.is_empty());
+    let thumb_key = format!(
+        "{}/{record_id}/thumbs_{filename}/100x100_{filename}",
+        collection.id
+    );
+    assert_eq!(
+        thumb_bytes,
+        server.object(&thumb_key).expect("thumb object").data
+    );
+    let thumb: Vec<_> = server.requests().into_iter().skip(before).collect();
+    let methods: Vec<&str> = thumb
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["HEAD", "HEAD", "GET", "PUT", "HEAD", "GET"],
+        "thumbnail generation sequence: {thumb:?}"
+    );
+    assert!(thumb[0].path().ends_with(&key), "original attributes");
+    assert!(
+        thumb[1].path().ends_with(&thumb_key),
+        "the thumb is checked before it is generated"
+    );
+    assert!(thumb[2].path().ends_with(&key), "original is read once");
+    assert!(thumb[3].path().ends_with(&thumb_key), "thumb write");
+    assert!(thumb[4].path().ends_with(&thumb_key), "thumb attributes");
+    assert!(thumb[5].path().ends_with(&thumb_key), "thumb body");
+
+    // --- thumbnail, cached -------------------------------------------------
+    // Identical on both implementations: original HEAD, thumb HEAD, thumb GET.
+    let before = server.request_count();
+    let (status, _) = send(
+        &test.router,
+        record_request("GET", &format!("{uri}?thumb=100x100"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cached: Vec<_> = server.requests().into_iter().skip(before).collect();
+    let methods: Vec<&str> = cached
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["HEAD", "HEAD", "GET"],
+        "cached thumb: {cached:?}"
+    );
+
+    // --- delete: list, delete the files, then the directory markers -------
+    // Identical on both implementations (Go's `DeletePrefix` also deletes the
+    // thumbs and record directory-marker keys, deepest first).
+    let before = server.request_count();
+    let (status, _) = send(
+        &test.router,
+        record_request(
+            "DELETE",
+            &format!("/api/collections/s3_files/records/{record_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cleanup: Vec<_> = server.requests().into_iter().skip(before).collect();
+    let methods: Vec<&str> = cleanup
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["GET", "DELETE", "DELETE", "DELETE", "DELETE"],
+        "record cleanup sequence: {cleanup:?}"
+    );
+    assert!(cleanup[0].query().contains("list-type=2"));
+    assert!(cleanup[0].query().contains("prefix="));
+    assert!(cleanup[1].path().ends_with(&key), "original file");
+    assert!(cleanup[2].path().ends_with(&thumb_key), "cached thumb");
+    assert!(
+        cleanup[3]
+            .path()
+            .ends_with(&format!("{}/{record_id}/thumbs_{filename}", collection.id)),
+        "thumb directory marker"
+    );
+    assert!(
+        cleanup[4]
+            .path()
+            .ends_with(&format!("{}/{record_id}", collection.id)),
+        "record directory marker"
+    );
+
+    let _ = std::fs::remove_dir_all(&test.data_dir);
+}
+
+/// A record upload above Go's 6 MiB threshold is one `CreateMultipartUpload`,
+/// one `UploadPart` per 6 MiB chunk, and one `CompleteMultipartUpload` whose
+/// XML part list is sorted ascending. This pins the success-path request count
+/// and the multipart headers that both implementations send.
+#[tokio::test]
+async fn multipart_record_upload_matches_the_recorded_go_trace() {
+    const SIZE: usize = 7 * 1024 * 1024;
+    let server = MemoryS3::start().await;
+    let test = test_server().await;
+    enable_s3(&test.app, server.endpoint()).await;
+    let collection = test.app.collection("s3_files").expect("collection");
+    let data: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+
+    let before = server.request_count();
+    let body = multipart_body(&[("title", "big")], &[("file", "big.bin", &data)]);
+    let (status, raw) = send(
+        &test.router,
+        record_request("POST", "/api/collections/s3_files/records", Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let value: Value = serde_json::from_slice(&raw).expect("json body");
+    let record_id = value["id"].as_str().expect("record id").to_owned();
+    let filename = value["file"].as_str().expect("stored name").to_owned();
+    let key = record_key(&collection.id, &record_id, &filename);
+
+    let requests: Vec<_> = server.requests().into_iter().skip(before).collect();
+    assert_eq!(
+        requests.len(),
+        4,
+        "create + two parts + complete: {requests:?}"
+    );
+
+    let create = &requests[0];
+    assert_eq!(create.method, "POST");
+    assert_eq!(create.query(), "uploads");
+    assert!(create.body.is_empty(), "the init request has no body");
+    assert_eq!(
+        create.header("content-type"),
+        Some("application/octet-stream"),
+        "the object content type is set on CreateMultipartUpload"
+    );
+    assert!(
+        create.header("x-amz-meta-original-filename").is_some(),
+        "the original filename metadata is set on CreateMultipartUpload: {:?}",
+        create.headers
+    );
+
+    let part_numbers: Vec<u32> = requests[1..3]
+        .iter()
+        .map(|request| {
+            request
+                .query()
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("partNumber="))
+                .and_then(|value| value.parse().ok())
+                .expect("part number")
+        })
+        .collect();
+    assert_eq!(
+        part_numbers.len(),
+        2,
+        "exactly two UploadPart requests: {requests:?}"
+    );
+    assert_eq!(
+        part_numbers
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([1, 2]),
+        "parts 1 and 2 are uploaded"
+    );
+    // Go's 6 MiB part size: the first part is full, the last one is short.
+    for request in &requests[1..3] {
+        let number: u32 = request
+            .query()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("partNumber="))
+            .and_then(|value| value.parse().ok())
+            .expect("part number");
+        let expected = if number == 1 {
+            6 << 20
+        } else {
+            SIZE - (6 << 20)
+        };
+        assert_eq!(request.body.len(), expected, "part {number} body size");
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/octet-stream"),
+            "Go repeats the object content type on every multipart request"
+        );
+    }
+
+    let complete = &requests[3];
+    assert_eq!(complete.method, "POST");
+    assert!(complete.query().contains("uploadId="));
+    assert_eq!(
+        complete.header("content-type"),
+        Some("application/octet-stream"),
+        "Go repeats the object content type on CompleteMultipartUpload too"
+    );
+    let complete_body = String::from_utf8_lossy(&complete.body);
+    let first = complete_body
+        .find("<PartNumber>1</PartNumber>")
+        .expect("part 1");
+    let second = complete_body
+        .find("<PartNumber>2</PartNumber>")
+        .expect("part 2");
+    assert!(first < second, "complete parts must be sorted ascending");
+
+    let object = server.object(&key).expect("completed object");
+    assert_eq!(object.data, data);
+    assert_eq!(object.content_type, "application/octet-stream");
+    assert!(
+        server.pending_upload_ids().is_empty(),
+        "the upload must be completed, not aborted"
     );
 
     let _ = std::fs::remove_dir_all(&test.data_dir);

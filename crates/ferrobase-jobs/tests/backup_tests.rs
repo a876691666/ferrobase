@@ -191,10 +191,28 @@ fn create_with_live_database_snapshot_stores_a_queryable_copy() {
     }
 
     let connection = rusqlite::Connection::open(&data_db).unwrap();
+    // Put a committed row in the WAL so the post-backup checkpoint has
+    // something to transfer (and the precondition is observable).
+    connection
+        .execute("INSERT INTO items VALUES ('two', 'second')", [])
+        .unwrap();
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", data_db.display()));
+    assert!(
+        fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0) > 0,
+        "precondition: the write must be in the WAL"
+    );
+
     let manager = BackupManager::new(temp.path());
     manager
         .create_with_snapshot(Some("snapshot.zip"), &connection, None)
         .unwrap();
+    // Go truncates the WAL after both `VACUUM INTO` snapshots
+    // (`core/backup_create.go`); the live side-file state must match.
+    assert_eq!(
+        fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0),
+        0,
+        "the backup must wal_checkpoint(TRUNCATE) the live database"
+    );
     drop(connection);
 
     // Extract `data.db` from the archive and query it.

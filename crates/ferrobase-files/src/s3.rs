@@ -649,18 +649,19 @@ impl S3Client {
     /// Uploads the parts and returns them for the complete request.
     ///
     /// Parts are sent concurrently with at most [`MULTIPART_CONCURRENCY`]
-    /// requests in flight, mirroring Go's `s3.Uploader` (one dedicated worker
-    /// for the first part plus `MaxConcurrency - 1` workers streaming the
-    /// remaining chunks; the default is 5). Two consequences of that shape are
-    /// observable and intentionally preserved:
+    /// requests in flight, mirroring Go's `s3.Uploader`: one goroutine uploads
+    /// the pre-read first part and `MaxConcurrency - 1` workers pull the
+    /// remaining chunks through a shared reader (the default is 5). Two
+    /// consequences of that shape are observable and intentionally preserved:
     ///
     /// - the wire order of the `UploadPart` requests is not the part order
     ///   (the `CompleteMultipartUpload` body sorts them ascending, like Go's
     ///   `slices.SortFunc`);
-    /// - a failed part does not cancel the parts that are already in flight or
-    ///   still queued, so an injected failure can produce more than one
-    ///   `UploadPart` attempt before the upload is aborted — exactly what
-    ///   PocketBase does (it has no per-request retry loop).
+    /// - a failed part does not cancel its siblings: the failing worker stops,
+    ///   the others keep draining the payload and the in-flight requests are
+    ///   awaited before the abort, so the failure-path request count matches
+    ///   Go's (at most `MaxConcurrency` failed part attempts, not one attempt
+    ///   per queued part).
     ///
     /// Each in-flight part owns a copy of its chunk, so the extra memory is
     /// bounded by `MULTIPART_CONCURRENCY * part_size` (the same bound as Go's
@@ -677,32 +678,55 @@ impl S3Client {
         use futures_util::StreamExt as _;
 
         let part_count = data.len().div_ceil(part_size);
-        let uploads = futures_util::stream::iter((0..part_count).map(|index| async move {
-            let part_number = index + 1;
-            let start = index * part_size;
-            let end = (start + part_size).min(data.len());
-            let chunk = &data[start..end];
-            let query = vec![
-                ("partNumber".to_owned(), part_number.to_string()),
-                ("uploadId".to_owned(), upload_id.to_owned()),
-            ];
-            let response = self
-                .execute(Method::PUT, path, &query, headers, chunk.to_vec())
-                .await?;
-            let etag = header_string(&response.headers, "etag");
-            if etag.is_empty() {
-                return Err(S3Error::Protocol(format!(
-                    "S3 UploadPart {part_number} response is missing the ETag header"
-                )));
-            }
-            Ok(MultipartPart { part_number, etag })
-        }));
-        let mut uploads = uploads.buffer_unordered(MULTIPART_CONCURRENCY);
+        // Go's `s3.Uploader` starts one goroutine for the pre-read first part
+        // and `MaxConcurrency - 1` workers that pull the remaining parts
+        // through a shared (mutex-guarded) reader. A worker that fails stops,
+        // but its siblings are not cancelled and keep draining the payload;
+        // `errgroup.Wait` still waits for the requests that are in flight.
+        //
+        // Reproducing that worker shape (instead of one future per part with
+        // `buffer_unordered`) keeps the failure-path request count identical:
+        // at most `MULTIPART_CONCURRENCY` `UploadPart` attempts, while an
+        // all-parts-failing upload would otherwise keep launching every queued
+        // part after the first worker had already failed.
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        let next = &next;
+        let mut uploads = futures_util::stream::FuturesUnordered::new();
+        for worker in 0..MULTIPART_CONCURRENCY {
+            uploads.push(async move {
+                let mut assigned = Vec::new();
+                if worker == 0 {
+                    // The dedicated first-part goroutine: it uploads the
+                    // pre-read chunk and exits.
+                    assigned.push(
+                        self.upload_multipart_part(path, upload_id, data, part_size, headers, 0)
+                            .await?,
+                    );
+                } else {
+                    // A worker draining the remaining chunks in ascending
+                    // order; it stops at its own first error.
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= part_count {
+                            break;
+                        }
+                        assigned.push(
+                            self.upload_multipart_part(
+                                path, upload_id, data, part_size, headers, index,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+                Ok::<Vec<MultipartPart>, S3Error>(assigned)
+            });
+        }
+
         let mut parts = Vec::with_capacity(part_count);
         let mut first_error: Option<S3Error> = None;
         while let Some(result) = uploads.next().await {
             match result {
-                Ok(part) => parts.push(part),
+                Ok(assigned) => parts.extend(assigned),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -716,6 +740,43 @@ impl S3Client {
         // The list of parts must be sorted in ascending order.
         parts.sort_by_key(|part| part.part_number);
         Ok(parts)
+    }
+
+    /// Uploads one chunk (`UploadPart`), returning its ETag.
+    ///
+    /// `index` is zero-based; the wire part number is `index + 1`.
+    async fn upload_multipart_part(
+        &self,
+        path: &str,
+        upload_id: &str,
+        data: &[u8],
+        part_size: usize,
+        headers: &[(String, String)],
+        index: usize,
+    ) -> Result<MultipartPart, S3Error> {
+        let part_number = index + 1;
+        let start = index * part_size;
+        let end = (start + part_size).min(data.len());
+        let query = vec![
+            ("partNumber".to_owned(), part_number.to_string()),
+            ("uploadId".to_owned(), upload_id.to_owned()),
+        ];
+        let response = self
+            .execute(
+                Method::PUT,
+                path,
+                &query,
+                headers,
+                data[start..end].to_vec(),
+            )
+            .await?;
+        let etag = header_string(&response.headers, "etag");
+        if etag.is_empty() {
+            return Err(S3Error::Protocol(format!(
+                "S3 UploadPart {part_number} response is missing the ETag header"
+            )));
+        }
+        Ok(MultipartPart { part_number, etag })
     }
 
     /// `CompleteMultipartUpload`: `POST /key?uploadId=...` with the XML part
@@ -3156,6 +3217,8 @@ mod tests {
         /// `(part number, status, error code)` answered for every attempt of
         /// that part (a permanent failure).
         fail_part: Option<(u32, u16, String)>,
+        /// Answer every `UploadPart` with a permanent `503`.
+        fail_all_parts: bool,
         /// Number of transient `503` failures to answer per part before
         /// accepting it.
         transient_part_failures: BTreeMap<u32, u32>,
@@ -3281,6 +3344,14 @@ mod tests {
                 ) {
                     let attempt = state.part_attempts.entry(number).or_insert(0);
                     *attempt += 1;
+                    if state.fail_all_parts {
+                        return MockResponse::xml(
+                            503,
+                            "<Error><Code>ServiceUnavailable</Code>\
+                             <Message>try again</Message></Error>"
+                                .to_owned(),
+                        );
+                    }
                     if let Some((fail_number, status, code)) = &state.fail_part
                         && *fail_number == number
                     {
@@ -3742,6 +3813,51 @@ mod tests {
         assert!(state.complete_request.is_none());
         assert!(state.uploads.is_empty(), "abort must forget the upload");
         assert!(state.object.is_none(), "no object must be completed");
+    }
+
+    /// Go's uploader starts `MaxConcurrency` workers; when every part fails a
+    /// worker stops at its first failure, so a six-part upload produces exactly
+    /// `MaxConcurrency` `UploadPart` attempts and then one abort — not one
+    /// attempt per queued part. This is the failure-path counterpart of the
+    /// successful multipart request count.
+    #[tokio::test]
+    async fn multipart_total_failure_stops_after_max_concurrency_attempts() {
+        let (handler, state) = multipart_s3();
+        state.lock().unwrap().fail_all_parts = true;
+        let server = spawn_mock(handler).await;
+        let client = S3Client::new(test_config(server.endpoint.clone(), true))
+            .unwrap()
+            .with_retry_policy(S3RetryPolicy::none());
+
+        // Six full parts at Go's 6 MiB part size.
+        let data = vec![0x77_u8; DEFAULT_MULTIPART_PART_SIZE * 6];
+        let error = client
+            .put_object("coll/rec/big.bin", &data, &S3PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("503 ServiceUnavailable"),
+            "{error}"
+        );
+
+        let requests = server.requests.lock().unwrap();
+        let part_requests = requests
+            .iter()
+            .filter(|request| request.query().contains("partNumber="))
+            .count();
+        assert_eq!(
+            part_requests, MULTIPART_CONCURRENCY,
+            "a total part failure must stop after MaxConcurrency attempts: {requests:?}"
+        );
+        let abort = requests.last().expect("abort request");
+        assert_eq!(abort.method, "DELETE");
+        assert_eq!(abort.query(), "uploadId=upload-1");
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.aborted_upload_ids, vec!["upload-1".to_owned()]);
+        assert!(state.uploads.is_empty(), "no orphaned multipart state");
+        assert!(state.complete_request.is_none());
+        assert!(state.object.is_none());
     }
 
     #[tokio::test]

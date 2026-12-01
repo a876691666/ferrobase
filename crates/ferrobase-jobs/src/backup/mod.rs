@@ -664,6 +664,20 @@ impl BackupManager {
                 }
                 None => excludes.push(AUX_DB_FILENAME.to_string()),
             }
+
+            // Go runs a manual `wal_checkpoint(TRUNCATE)` on the non-concurrent
+            // data and auxiliary connections after both `VACUUM INTO`
+            // snapshots, so the frames written during them are transferred to
+            // the main database files and the WAL does not accumulate
+            // (`core/backup_create.go`). Errors are ignored there as well:
+            // some drivers do not support the pragma. This keeps the on-disk
+            // side-file state after a backup identical to PocketBase's
+            // (data.db-wal truncated to 0), which matters to backup tooling
+            // that inspects `pb_data` directly.
+            let _ = data_db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            if let Some(aux_db) = aux_db {
+                let _ = aux_db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
         } else {
             for name in [DATA_DB_FILENAME, AUX_DB_FILENAME] {
                 excludes.push(format!("{name}-wal"));
