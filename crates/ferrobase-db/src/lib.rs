@@ -2199,13 +2199,14 @@ mod tests {
             1,
             "the second scope must reuse the warm connection"
         );
-        let pool = db.transactions.pool.lock().expect("pool");
-        assert_eq!(pool.len(), 1, "the committed connection must be warm");
-        assert!(
-            pool.iter().all(Connection::is_autocommit),
-            "a recycled connection must not carry an open transaction"
-        );
-        drop(pool);
+        {
+            let pool = db.transactions.pool.lock().expect("pool");
+            assert_eq!(pool.len(), 1, "the committed connection must be warm");
+            assert!(
+                pool.iter().all(Connection::is_autocommit),
+                "a recycled connection must not carry an open transaction"
+            );
+        }
 
         // The warm connection is actually usable for another transaction.
         let scope = db.begin_transaction_scope().await.expect("begin scope");
@@ -2254,12 +2255,13 @@ mod tests {
             .expect("count after drop");
         assert_eq!(rows, 0, "a dropped scope must roll its transaction back");
 
-        let pool = db.transactions.pool.lock().expect("pool");
-        assert!(
-            pool.iter().all(Connection::is_autocommit),
-            "a dropped scope must not cache an open transaction"
-        );
-        drop(pool);
+        {
+            let pool = db.transactions.pool.lock().expect("pool");
+            assert!(
+                pool.iter().all(Connection::is_autocommit),
+                "a dropped scope must not cache an open transaction"
+            );
+        }
 
         // The recycled connection is usable and the writer is not stuck.
         let scope = db.begin_transaction_scope().await.expect("begin scope");
