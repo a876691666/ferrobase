@@ -60,6 +60,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { startFakeOAuth2Provider } from './fake-oauth2-provider.mjs';
+
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CASES_DIR = path.join(SCRIPT_DIR, 'cases');
 const DEFAULT_GOLDEN_DIR = path.join(SCRIPT_DIR, 'golden');
@@ -1213,6 +1215,21 @@ function maskJwt(value) {
   return JWT_RE.test(value) ? '<jwt>' : value;
 }
 
+/**
+ * Masks the per-call OAuth2 PKCE values embedded in provider URLs.
+ *
+ * `GET /auth-methods` returns a fresh `state`, `codeVerifier` and
+ * `codeChallenge` on every call, and the generated `authURL` repeats the state
+ * and challenge in its query string. Removing them keeps the redirect envelope
+ * comparable without discarding the URL shape itself.
+ */
+function maskOAuth2(value) {
+  return value
+    .replace(/\bstate=[A-Za-z0-9]+/g, 'state=<state>')
+    .replace(/\bcode_challenge=[A-Za-z0-9_-]+/g, 'code_challenge=<challenge>')
+    .replace(/\bcode_verifier=[A-Za-z0-9_-]+/g, 'code_verifier=<verifier>');
+}
+
 function maskFileNames(value) {
   return FILE_NAME_RE.test(value) ? '<file>' : value;
 }
@@ -1247,6 +1264,7 @@ function applyNormalizer(value, spec) {
   if (name === 'mask_ids') return transformStrings(value, maskIds);
   if (name === 'mask_timestamps') return transformStrings(value, maskTimestamps);
   if (name === 'mask_jwt') return transformStrings(value, maskJwt);
+  if (name === 'mask_oauth2') return transformStrings(value, maskOAuth2);
   if (name === 'mask_file_names') return transformStrings(value, maskFileNames);
   if (name === 'mask_embedded_file_names') return transformStrings(value, maskEmbeddedFileNames);
   if (name === 'mask_backup_paths') return transformStrings(value, maskBackupPaths);
@@ -2141,6 +2159,23 @@ async function run(args) {
     su_email: args.superuserEmail,
     su_password: args.superuserPassword,
   };
+
+  // Cases that configure an OAuth2 provider point its endpoints at a local fake
+  // provider (`${oauth2_base}`), so the differential suite never touches the
+  // public network. The fake provider only starts when a loaded case needs it.
+  let fakeOAuth2 = null;
+  if (cases.some((testCase) => JSON.stringify(testCase).includes('oauth2_base'))) {
+    fakeOAuth2 = await startFakeOAuth2Provider();
+    builtins.oauth2_base = fakeOAuth2.baseUrl;
+  }
+  try {
+    return await runWithBuiltins(args, cases, builtins);
+  } finally {
+    if (fakeOAuth2) await fakeOAuth2.close();
+  }
+}
+
+async function runWithBuiltins(args, cases, builtins) {
 
   let captured = new Map();
   if (args.captureGolden) {

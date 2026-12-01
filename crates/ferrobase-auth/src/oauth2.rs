@@ -770,6 +770,32 @@ pub fn build_provider_info(
     })
 }
 
+/// Deserializes a token endpoint `expires_in` value.
+///
+/// `golang.org/x/oauth2` accepts both a JSON number and a numeric string
+/// (form-encoded token responses decode every value as a string), so the Rust
+/// wire type must accept both to keep the token envelope compatible.
+fn deserialize_expires_in<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("expires_in must be an integer")),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| D::Error::custom("expires_in must be an integer")),
+        Some(_) => Err(D::Error::custom("expires_in must be an integer")),
+    }
+}
+
 /// OAuth2 token endpoint response.
 ///
 /// Covers the RFC 6749 fields PocketBase's `golang.org/x/oauth2` token exposes;
@@ -783,7 +809,11 @@ pub struct TokenResponse {
     #[serde(default)]
     pub token_type: Option<String>,
     /// Lifetime in seconds.
-    #[serde(default)]
+    ///
+    /// `golang.org/x/oauth2` accepts both a JSON number and a numeric string
+    /// here (some providers answer with form-encoded bodies whose values are all
+    /// strings), so both shapes are accepted.
+    #[serde(default, deserialize_with = "deserialize_expires_in")]
     pub expires_in: Option<i64>,
     /// Refresh token, when issued.
     #[serde(default)]
@@ -1355,6 +1385,37 @@ mod tests {
         assert_eq!(form.scope.as_deref(), Some("email"));
 
         assert!(TokenResponse::from_json("not json").is_err());
+    }
+
+    /// Go's `golang.org/x/oauth2` accepts a numeric `expires_in` in both JSON
+    /// and form-encoded token responses. Before this test, the form path stored
+    /// every value as a JSON string, so a form-encoded token response with
+    /// `expires_in=3600` failed to deserialize and the login answered
+    /// `400 Failed to fetch OAuth2 token.` (Go completes the login).
+    #[test]
+    fn token_response_accepts_numeric_string_expires_in() {
+        let form = parse_form_token_response(
+            "access_token=at&token_type=Bearer&expires_in=3600&refresh_token=rt",
+        )
+        .unwrap();
+        assert_eq!(form.access_token, "at");
+        assert_eq!(form.expires_in, Some(3600));
+        assert_eq!(form.refresh_token.as_deref(), Some("rt"));
+
+        let json =
+            TokenResponse::from_json(r#"{"access_token":"at","expires_in":"3600"}"#).unwrap();
+        assert_eq!(json.expires_in, Some(3600));
+
+        // A missing/null lifetime stays None, and a non-numeric value is an
+        // error like Go's token decoder.
+        assert_eq!(
+            TokenResponse::from_json(r#"{"access_token":"at","expires_in":null}"#)
+                .unwrap()
+                .expires_in,
+            None
+        );
+        assert!(TokenResponse::from_json(r#"{"access_token":"at","expires_in":"soon"}"#).is_err());
+        assert!(TokenResponse::from_json(r#"{"access_token":"at","expires_in":true}"#).is_err());
     }
 
     #[test]

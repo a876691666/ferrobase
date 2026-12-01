@@ -1,0 +1,497 @@
+{
+  "schema": 1,
+  "description": "OAuth2 provider matrix against a local fake provider (tests/compat/fake-oauth2-provider.mjs). The users collection's oauth2.providers entries override authURL/tokenURL/userInfoURL to ${oauth2_base}, so both servers exercise the real token exchange, user-info fetch and mapped-field/record creation path without touching the public network. Cases compare the redirect envelope from /auth-methods and the full {token, meta, record} auth response for oidc, google, github (+ /emails re-fetch), notion (bot.owner.user), twitch (data[0]) and microsoft (Graph mail).",
+  "defaults": {
+    "compare_body": "json"
+  },
+  "fixtures": [
+    {
+      "name": "login_superuser",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-password",
+      "body": {
+        "identity": "${su_email}",
+        "password": "${su_password}"
+      },
+      "expect_status": 200,
+      "extract": {
+        "su_token": "token"
+      }
+    },
+    {
+      "name": "configure_oauth2_providers",
+      "description": "Enable OAuth2 on users and point every provider at the local fake provider.",
+      "method": "PATCH",
+      "path": "/api/collections/users",
+      "headers": {
+        "Authorization": "Bearer ${su_token}"
+      },
+      "body": {
+        "oauth2": {
+          "enabled": true,
+          "providers": [
+            {
+              "name": "oidc",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/oidc/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/oidc/userinfo"
+            },
+            {
+              "name": "google",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/google/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/google/user"
+            },
+            {
+              "name": "github",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/github/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/github/user"
+            },
+            {
+              "name": "notion",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/notion/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/notion/user"
+            },
+            {
+              "name": "twitch",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/twitch/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/twitch/user"
+            },
+            {
+              "name": "microsoft",
+              "clientId": "compat-client",
+              "clientSecret": "compat-secret",
+              "authURL": "${oauth2_base}/microsoft/authorize",
+              "tokenURL": "${oauth2_base}/token",
+              "userInfoURL": "${oauth2_base}/microsoft/user"
+            }
+          ]
+        }
+      },
+      "expect_status": 200
+    }
+  ],
+  "cases": [
+    {
+      "name": "oauth2.auth_methods_provider_envelope",
+      "description": "GET /auth-methods echoes every configured provider with a fresh state/PKCE pair, the legacy authUrl alias and the authProviders array. State and PKCE values are per-call random; normalize_keys replaces the bare values and mask_oauth2 the query-string copies, so the URL shape (client_id, scopes, redirect_uri, S256) is still compared.",
+      "method": "GET",
+      "path": "/api/collections/users/auth-methods",
+      "expected_status": 200,
+      "compare_content_length": false,
+      "normalize_keys": [
+        "id",
+        "created",
+        "updated",
+        "token",
+        "adminToken",
+        "refreshToken",
+        "accessToken",
+        "state",
+        "codeVerifier",
+        "codeChallenge"
+      ],
+      "normalizers": [
+        "mask_ids",
+        "mask_timestamps",
+        "mask_jwt",
+        "mask_oauth2"
+      ]
+    },
+    {
+      "name": "oauth2.oidc_profile_creates_record",
+      "description": "OIDC standard claims map to id/name/username/email/avatar and create a verified users record; the response is Go's {meta, record, token} envelope.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-profile",
+        "redirectURL": "https://app.example.com/api/oauth2-redirect"
+      },
+      "expected_status": 200,
+      "extract": {
+        "oidc_record": "record.id"
+      }
+    },
+    {
+      "name": "oauth2.oidc_profile_existing_relation",
+      "description": "Repeating the flow finds the stored _externalAuths relation and logs into the same record instead of creating a second user.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-profile",
+        "redirectURL": "https://app.example.com/api/oauth2-redirect"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.oidc_unverified_email_is_not_trusted",
+      "description": "OIDC email_verified=false leaves the email empty, so the required users email fails record creation with Go's validation envelope.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-unverified"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.oidc_invalid_email",
+      "description": "A verified but syntactically invalid email fails the users email field validation.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-bad-email"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.oidc_string_email_verified",
+      "description": "OIDC decodes email_verified as `any` and casts it, so the string \"true\" is trusted exactly like Go's cast.ToBool.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-string-verified"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.oidc_avatar_download_failure_omits_avatar",
+      "description": "An unreachable avatar URL is logged and the avatar field is omitted; the login still succeeds (fixture limitation: a loopback avatar URL is deliberately refused by Ferrobase's SSRF guard, so only the failure branch can be compared locally).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-avatar-fail"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.google_mapping",
+      "description": "Google's flat {sub,name,picture,email,email_verified} payload maps to the same record fields as Go's typed struct.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "google",
+        "code": "google-profile"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.github_mapping_and_email_refetch",
+      "description": "GitHub's integer id becomes the external providerId and the verified primary address is re-fetched from /user/emails (the user-info email is not trusted).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "github",
+        "code": "github-profile"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.github_without_verified_primary_email",
+      "description": "GitHub /emails without a verified primary entry leaves the email empty and fails users record validation.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "github",
+        "code": "github-unverified-email"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.notion_nested_owner_mapping",
+      "description": "Notion's /users/me bot payload maps the external id/name/email/avatar from bot.owner.user, not from the top-level bot id.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "notion",
+        "code": "notion-profile"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.twitch_first_data_entry",
+      "description": "Twitch Helix wraps the profile in data[]; id/login/display_name/email/profile_image_url come from data[0].",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "twitch",
+        "code": "twitch-profile"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.twitch_empty_data_array",
+      "description": "An empty Twitch data array is a user-fetch failure (Go's 'failed to fetch AuthUser data').",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "twitch",
+        "code": "twitch-empty"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.microsoft_graph_mail",
+      "description": "Microsoft maps id/displayName and only Graph's mail (never an unverified id_token claim).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "microsoft",
+        "code": "microsoft-profile"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.token_endpoint_400",
+      "description": "A provider token-endpoint error becomes Go's 400 'Failed to fetch OAuth2 token.' envelope.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "bad-token"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.token_endpoint_500",
+      "description": "A provider 5xx is also a 400 token envelope; the provider status is not leaked.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "server-token"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.token_endpoint_empty_body",
+      "description": "A 200 token response without access_token fails closed.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "empty-token"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.token_endpoint_error_field",
+      "description": "GitHub-style 200 {error:...} without access_token fails closed.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "error-token"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.form_encoded_token_response",
+      "description": "application/x-www-form-urlencoded token responses (access_token/token_type/expires_in) are accepted like golang.org/x/oauth2; the login proceeds to user-info and succeeds.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "form-token"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.string_expires_in",
+      "description": "A JSON token response with expires_in serialized as a string is accepted (Go's decoder accepts both shapes).",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "string-expiry"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "oauth2.missing_expires_in",
+      "description": "A token response without expires_in keeps Go's empty `meta.expiry` string instead of dropping the key.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "no-expiry"
+      },
+      "expected_status": 200,
+      "compare_content_length": false
+    },
+    {
+      "name": "oauth2.userinfo_401",
+      "description": "A user-info 401 becomes Go's 400 'Failed to fetch OAuth2 user.' envelope.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "userinfo-401"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.userinfo_invalid_json",
+      "description": "Non-JSON user-info fails closed.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "userinfo-bad-json"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.validation_empty_body",
+      "description": "Go's login-form validation reports both missing provider and code, with the load-error message.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {},
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.validation_unknown_provider",
+      "description": "An unconfigured provider name is a validation_invalid_provider error naming the provider.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "nope",
+        "code": "x"
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "oauth2.oidc_numeric_sub_is_rejected_by_go",
+      "description": "Tracked delta: Go decodes OIDC claims into typed strings, so a numeric `sub` fails the user fetch (400). Ferrobase's shared mapper stringifies numbers and completes the login (200). OIDC providers must send `sub` as a string, so only non-conforming payloads differ; see docs/REMAINING_ALIGNMENT.md W8.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-typed-id"
+      },
+      "expected_status": 400,
+      "xfail": {
+        "reason": "Go's typed OIDC struct rejects a non-string sub; Ferrobase's generic mapper coerces the number and creates the record.",
+        "expected_diff_kinds": [
+          "status",
+          "body"
+        ]
+      },
+      "compare_content_length": false
+    },
+    {
+      "name": "oauth2.oidc_missing_sub_envelope",
+      "description": "Tracked delta: without a provider user id both sides answer 400, but Go continues into the external-auth save and reports {providerId: validation_required} under 'Failed to authenticate.', while Ferrobase rejects the user fetch earlier with 'Failed to fetch OAuth2 user.'. Providers are required to return an id; see docs/REMAINING_ALIGNMENT.md W8.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "oidc",
+        "code": "oidc-no-id"
+      },
+      "expected_status": 400,
+      "xfail": {
+        "reason": "Go validates the empty providerId during the transactional external-auth save; Ferrobase fails the user fetch earlier, so the 400 data payload differs.",
+        "expected_diff_kinds": [
+          "body"
+        ]
+      },
+      "compare_content_length": false
+    }
+  ]
+}

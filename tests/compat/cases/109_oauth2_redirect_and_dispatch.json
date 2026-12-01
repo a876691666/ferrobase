@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "description": "OAuth2 redirect relay and auth-with-oauth2 dispatch/validation before any provider is configured. This file must sort before 110_oauth2_provider_matrix.json, which enables OAuth2 on the users collection. Only deterministic, provider-free requests are covered here; the successful redirect relay needs a live realtime subscription client, which this request/response runner cannot hold (Ferrobase covers that path in crates/ferrobase-api unit tests).",
+  "defaults": {
+    "compare_body": "auto",
+    "compare_headers": ["content-type", "location", "vary"]
+  },
+  "cases": [
+    {
+      "name": "oauth2_redirect.get_missing_state",
+      "description": "GET without a state redirects (307) to the dashboard failure page with an empty body.",
+      "method": "GET",
+      "path": "/api/oauth2-redirect",
+      "expected_status": 307
+    },
+    {
+      "name": "oauth2_redirect.post_missing_state",
+      "description": "POST (Apple form_post shape) without a state answers 303 See Other.",
+      "method": "POST",
+      "path": "/api/oauth2-redirect",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "code=some-code",
+      "expected_status": 303
+    },
+    {
+      "name": "oauth2_redirect.get_unknown_state",
+      "description": "A state that names no realtime client redirects to the failure page (no SSE subscription exists in the test run).",
+      "method": "GET",
+      "path": "/api/oauth2-redirect?state=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&code=some-code",
+      "expected_status": 307
+    },
+    {
+      "name": "oauth2_redirect.post_unknown_state_provider_error",
+      "description": "POST JSON provider error with an unknown state still answers the 303 failure redirect and relays nothing.",
+      "method": "POST",
+      "path": "/api/oauth2-redirect",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "state": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+        "error": "access_denied"
+      },
+      "expected_status": 303
+    },
+    {
+      "name": "oauth2_redirect.post_non_form_body",
+      "description": "A POST body Go's BindBody cannot decode fails closed to the same redirect.",
+      "method": "POST",
+      "path": "/api/oauth2-redirect",
+      "headers": {
+        "Content-Type": "text/plain"
+      },
+      "body": "state=x",
+      "expected_status": 303
+    },
+    {
+      "name": "oauth2_auth.disabled_users_collection",
+      "description": "Before the provider matrix enables OAuth2, auth-with-oauth2 answers Go's 403 disabled envelope.",
+      "method": "POST",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "github",
+        "code": "x"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "oauth2_auth.superusers_collection_forced_off",
+      "description": "_superusers can never authenticate via OAuth2 (collection save hook), so the disabled envelope is returned.",
+      "method": "POST",
+      "path": "/api/collections/_superusers/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "provider": "github",
+        "code": "x"
+      },
+      "expected_status": 403
+    },
+    {
+      "name": "oauth2_auth.unknown_collection",
+      "description": "Unknown auth collection context envelope.",
+      "method": "POST",
+      "path": "/api/collections/compat_missing/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {},
+      "expected_status": 404
+    },
+    {
+      "name": "oauth2_auth.get_falls_through_to_static",
+      "description": "Only POST is registered; GET falls through to the static file dispatch (404 envelope for /api paths).",
+      "method": "GET",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "expected_status": 404
+    },
+    {
+      "name": "oauth2_auth.put_not_found",
+      "description": "Unregistered methods keep the generic 404 envelope.",
+      "method": "PUT",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {},
+      "expected_status": 404
+    },
+    {
+      "name": "oauth2_auth.options_no_content",
+      "description": "CORS preflight answers 204 for the auth endpoint.",
+      "method": "OPTIONS",
+      "path": "/api/collections/users/auth-with-oauth2",
+      "expected_status": 204
+    }
+  ]
+}

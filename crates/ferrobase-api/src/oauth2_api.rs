@@ -2444,6 +2444,14 @@ pub(crate) async fn with_oauth2(
     let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));
     if let Some(object) = meta.as_object_mut() {
         object.insert("isNew".to_owned(), json!(is_new));
+        // Go's `auth.AuthUser.Expiry` is a `types.DateTime` that always
+        // marshals, and its zero value is an empty string. A provider token
+        // response without `expires_in` therefore still yields
+        // `"expiry": ""` in the meta envelope; keep that key present instead of
+        // dropping it (the auth meta is part of the response contract).
+        object
+            .entry("expiry".to_owned())
+            .or_insert_with(|| json!(""));
     }
 
     // The just-authenticated record is its own owner: its email is always
