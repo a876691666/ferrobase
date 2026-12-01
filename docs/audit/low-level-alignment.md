@@ -40,13 +40,13 @@ ACME, backups), **internal** (not observable by clients).
 |---:|---|---|---|---|---|---|
 | 1 | SQL engine + query builder | `core/db*.go`, `core/db_builder.go`; `dbx v1.13.0`; `modernc.org/sqlite v1.62.0` (SQLite 3.54.1) | `ferrobase-db` (pool, transactions, migrations); `rusqlite 0.43.0` + `libsqlite3-sys 0.40.0` (bundled SQLite 3.54.1), `deadpool 0.13.1` | **DR** engine, **MX** production builder (T01 scaffold) | internal / ops | No dbx analogue; pragma, pool and timeout profile differ |
 | 2 | Filter engine | `tools/search/*`; `fexpr v0.7.0` | `ferrobase-filter` (lexer/parser/AST/render/resolver); `ferrobase-schema/src/filter.rs` resolver | **CR** | wire | Custom parser diagnostics; two accepted extensions |
-| 3 | Schema / collections / records | `core/*_model.go`, `collection_query.go`, `record_query*.go`, `collection_record_table_sync.go`; `ozzo-validation v4.4.1`; 88 `On*` hooks | `ferrobase-schema`, `ferrobase-core/{collections,system,view_fields}`, `ferrobase-api/{records,collections,cascade,view_query}` | **CR** | wire / data | 88 hooks → 2 wired; validation parity asserted, not fully proven |
+| 3 | Schema / collections / records | `core/*_model.go`, `collection_query.go`, `record_query*.go`, `collection_record_table_sync.go`; `ozzo-validation v4.4.1`; 88 `On*` hooks | `ferrobase-schema`, `ferrobase-core/{collections,system,view_fields}`, `ferrobase-api/{records,collections,cascade,view_query}` | **CR** | wire / data | 88 PB hooks; public API exposes only Bootstrap/Terminate (record variants removed, ABI v2); validation parity asserted, not fully proven |
 | 4 | Auth / JWT / crypto / password / OTP / OAuth2 / rate limit | `core/record_tokens.go`, `record_model_auth.go`, `mfa_model.go`, `otp_model.go`; `tools/security/*`; `tools/auth/*`; `golang-jwt/jwt/v5`, `x/crypto` | `ferrobase-auth`, `ferrobase-api/{auth,oauth2,mfa,otp,rate_limit}`, `ferrobase-core/crypto`; `jsonwebtoken 12.0.0`, `bcrypt 0.19.3`, `aes-gcm 0.10.3`, `totp-rs 6.0.0`, `reqwest 0.12.28` | **DR + CR** | wire | JWT string not byte-identical; TOTP is a Ferrobase extension |
-| 5 | Files / S3 / thumbnails / MIME | `tools/filesystem/*`, `apis/file.go`; `imaging v1.6.2`, `x/image`, `mimetype v1.4.16` | `ferrobase-files` (storage, S3, object store, thumbs, codecs, deflate, MIME), `ferrobase-api/files.rs`; `image 0.25.10`, `infer 0.22.0`, `mime_guess 2.0.5`, `reqwest` | **CR + DR** | wire / data / ops | MIME signature DB differs; thumbnail byte identity is Go/arch-bound |
+| 5 | Files / S3 / thumbnails / MIME | `tools/filesystem/*`, `apis/file.go`; `imaging v1.6.2`, `x/image`, `mimetype v1.4.16` | `ferrobase-files` (storage, S3, object store, thumbs, codecs, deflate, MIME), `ferrobase-api/files.rs`; `image 0.25.10`, `infer 0.22.0`, `mime_guess 2.0.5`, `reqwest` | **CR + DR** | wire / data / ops | content-only MIME ported from mimetype v1.4.16 (documented exotic fallbacks); thumbnail byte identity is Go/arch-bound |
 | 6 | Realtime SSE / broker | `apis/realtime.go`, `tools/subscriptions/*` | `ferrobase-realtime`, `ferrobase-api/realtime.rs`; `tokio` channels | **CR** | wire | Slow-client default now blocks like PB (drop is opt-in) |
 | 7 | Mail / SMTP / templates | `tools/mailer/*`, `mails/*`, `tools/template/*`; `mailyak/v3`, `x/net` | `ferrobase-jobs/mailer/*`, `ferrobase-api/{mail_templates,record_mails,email_api}`; `lettre 0.11.24` for SMTP primitives | **CR** | wire / ops | Hand-built MIME; no general template engine |
-| 8 | Cron / backups / ZIP / logs / settings | `tools/cron/*`, `core/backup*.go`, `tools/archive/*`, `tools/logger/*`, `core/settings_model.go` | `ferrobase-jobs/{cron,backup,logs}`, `ferrobase-core/{cron,backup,restore,settings,store}`, `ferrobase-api/{ops,logs,settings,request_log}`; `zip`, `crc32fast`, `md-5`, `chrono-tz` | **CR** | data / ops | No notify watcher; console log format differs |
-| 9 | TLS / ACME / HTTP middleware / CORS / limits | `apis/serve.go`, `apis/middlewares*.go`; Go `net/http`, `x/crypto/acme/autocert` | `ferrobase-cli/{tls,main}`, `ferrobase-api/{router,body_limit,rate_limit,connection,request_log}`; `axum`, `axum-server`, `rustls`, `rustls-acme`, `rcgen`, `tower-http` | **DR + CR** | wire / ops | ACME cache format; streamed 413 behaviour |
+| 8 | Cron / backups / ZIP / logs / settings | `tools/cron/*`, `core/backup*.go`, `tools/archive/*`, `tools/logger/*`, `core/settings_model.go` | `ferrobase-jobs/{cron,backup,logs}`, `ferrobase-core/{cron,backup,restore,settings,store}`, `ferrobase-api/{ops,logs,settings,request_log}`; `zip`, `crc32fast`, `md-5`, `chrono-tz` | **CR** | data / ops | Notify watcher implemented (T09); console format aligned (T14); backup drill pending |
+| 9 | TLS / ACME / HTTP middleware / CORS / limits | `apis/serve.go`, `apis/middlewares*.go`; Go `net/http`, `x/crypto/acme/autocert` | `ferrobase-cli/{tls,main}`, `ferrobase-api/{router,body_limit,rate_limit,connection,request_log}`; `axum`, `axum-server`, `rustls`, `rustls-acme`, `rcgen`, `tower-http` | **DR + CR** | wire / ops | Go autocert.DirCache interop implemented (T12); per-host Go cache merge limitation documented; streamed 413 behaviour |
 | 10 | CLI / migrations | `cmd/*`, `plugins/migratecmd/*`, `core/migrations_runner.go`; `cobra`, `goja` | `ferrobase-cli/{main,migrate,tls}`, `ferrobase-db` migrations; `clap 4.6.10` | **DR + CR** | data / ops | No JS/TS migrations; `update` refuses by design |
 | 11 | Dashboard / UI | PocketBase dashboard (Go `embed`) | `ferrobase-ui` embeds a rebranded PocketBase dashboard | **UI** | wire (static) | Branding only; not a library-parity target |
 | 12 | Docs site / test tooling | SvelteKit upstream site; Go tests | `website/` SvelteKit; Node compat harness, Playwright | **UI** | none (not shipped) | Not a server-runtime dependency |
@@ -76,35 +76,37 @@ ACME, backups), **internal** (not observable by clients).
 
 ### P0 — silent correctness traps
 
-1. **Record hooks are declared but never fired.**
-   `HookKind` declares `RecordCreate`, `RecordUpdate`, `RecordDelete` and
-   `RecordsListQuery`, but `AppHooks` only wires `on_bootstrap` and
-   `on_terminate` (`crates/ferrobase-core/src/app.rs`). A plugin can compile
-   against a hook that never runs. This must be fixed before advertising a
-   public plugin API, or the variants must be removed.
+1. **Record hooks — resolved by removal (T08).**
+   `HookKind` now exposes only `Bootstrap` and `Terminate`; the never-wired
+   record/list variants were removed in plugin ABI version 2. There is no
+   silent no-op hook. JavaScript `pb_hooks` record interception remains
+   intentionally unsupported.
 2. **Notify watcher (resolved by T09).**
    PocketBase watches `<dataDir>/.notify/` and reloads settings/collections
    when another process writes them. Ferrobase now watches the same directory
    with the `notify` crate and writes the matching marker files from
    `save_settings`/collection saves, so out-of-band CLI/API changes are
    hot-reloaded.
-3. **SQLite operating profile differs.**
-   Missing `journal_size_limit(200000000)`, `cache_size(-32000)` and
-   `_defensive=1`; `busy_timeout` is derived from `--queryTimeout` (30 s
-   default) rather than PocketBase's fixed 10 s; no app-level
-   `SQLITE_BUSY` retry loop; read pool is hardcoded at 8 rather than
-   PocketBase's 120 data / 20 auxiliary connections. This affects long-running
-   concurrency, WAL growth and lock behaviour.
+3. **SQLite operating profile — resolved at the DB layer (T10).**
+   Pragmas (`journal_size_limit(200000000)`, `cache_size(-32000)`,
+   `_defensive=1`, WAL), fixed 10-second `busy_timeout` separate from
+   `--queryTimeout`, the 12-attempt busy retry API and the 120-connection read
+   pool are implemented and tested. The auxiliary database still uses direct
+   `rusqlite` connections (no pool); request-path adoption of the retry
+   helpers is incremental.
 
 ### P1 — observable wire/data differences
 
-4. **MIME detection.** `mimetype v1.4.16` is replaced by `infer` +
-   `mime_guess` + a UTF-8 heuristic. Exotic formats can get a different stored
-   `Content-Type`, changing `.attrs`, `Content-Disposition` and thumbnail
-   eligibility.
-5. **ACME cache format.** Both use `<dataDir>/.autocert_cache`, but the
-   `rustls-acme` directory format is not Go `autocert.DirCache`. Switching
-   binaries may force re-issuance.
+4. **MIME detection — resolved for the main formats (T11).** Detection is
+   content-only and ports `mimetype v1.4.16`'s ZIP/Ogg/APNG/EOT/TTC/text
+   signatures; a documented fallback list covers exotic `infer`-only formats.
+   `Content-Type`, `.attrs` and `Content-Disposition` now ignore filename
+   extensions and client hints, matching PocketBase.
+5. **ACME cache format — resolved with a documented edge (T12).** Go
+   `autocert.DirCache` names/contents are read and mirrored; a normal binary
+   switch reuses the certificate. A PocketBase cache with separate per-host
+   certificates cannot be merged without re-issuance; startup warns
+   explicitly instead of silently ignoring it.
 6. **Realtime slow clients — resolved (T13).** PocketBase's channel is
    unbuffered/blocking; Ferrobase now defaults to the same
    blocking/backpressure delivery (no deadline, no silent drop). The previous
