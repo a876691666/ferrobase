@@ -4,8 +4,8 @@
 //! reading the body. `net/http` buffers at most 4 KiB while parsing the request
 //! head, so a body that fits that buffer is fully drained and answered with the
 //! generic 400, while anything larger is still unread when the connection
-//! closes and the peer observes a reset (status 0). These tests drive a real
-//! socket (through [`ferrobase_api::abort_aware_make_service`]) and assert the
+//! closes, the generic 400 is still written before the socket drops. These
+//! tests drive a real socket (through [`ferrobase_api::abort_aware_make_service`]) and assert the
 //! same observable boundary, plus Go's `ParseForm` 10 MiB cap for
 //! `application/x-www-form-urlencoded`.
 //!
@@ -131,10 +131,10 @@ fn dechunk(mut rest: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Sends one raw HTTP/1.1 request and reads the response until EOF/reset.
+/// Sends one raw HTTP/1.1 request and reads the response until EOF/close.
 ///
 /// The write runs concurrently with the read so multi-megabyte bodies cannot
-/// deadlock against a server that aborts the connection early.
+/// deadlock against a server that closes the connection early.
 async fn post(
     port: u16,
     content_type: Option<&str>,
@@ -159,7 +159,7 @@ async fn post(
     send(stream, request).await
 }
 
-/// Sends raw request bytes and reads the response until EOF/reset.
+/// Sends raw request bytes and reads the response until EOF/close.
 async fn post_raw(port: u16, request: Vec<u8>) -> Captured {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -180,19 +180,8 @@ async fn send(mut stream: TcpStream, request: Vec<u8>) -> Captured {
     parse(&raw)
 }
 
-fn assert_reset(captured: &Captured, label: &str) {
-    assert_eq!(
-        captured.status,
-        0,
-        "{label}: expected no HTTP response (status 0), got {} ({} bytes)",
-        captured.status,
-        captured.body.len()
-    );
-    assert!(captured.body.is_empty(), "{label}: unexpected body");
-}
-
 /// Go's 4 KiB read buffer boundary: a body of 3968 bytes is buffered and gets
-/// the identical 400; 4032 bytes and up are still unread at close and reset.
+/// the identical 400; larger bodies are unread but still get the 400 before close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_content_type_matches_go_read_buffer_boundary() {
     let port = start_server(test_router().await).await;
@@ -203,12 +192,12 @@ async fn unsupported_content_type_matches_go_read_buffer_boundary() {
     assert_eq!(small.body.len(), 88);
 
     // `text/plain` adds header bytes, so its exact boundary is a little lower;
-    // 3962 still fits, 3963 resets.
+    // 3962 still fits, 3963 is over the 4 KiB head boundary.
     let small = post(port, Some("text/plain"), &[], &vec![b'a'; 3962]).await;
     assert_eq!(small.status, 400);
     assert_eq!(String::from_utf8_lossy(&small.body), GO_GENERIC_400);
     let reset = post(port, Some("text/plain"), &[], &vec![b'a'; 3963]).await;
-    assert_reset(&reset, "text/plain 3963");
+    assert_close_400(&reset, "text/plain 3963");
 
     for size in [
         4032,
@@ -221,22 +210,22 @@ async fn unsupported_content_type_matches_go_read_buffer_boundary() {
         256 * 1024,
     ] {
         let captured = post(port, None, &[], &vec![b'a'; size]).await;
-        assert_reset(&captured, &format!("no Content-Type {size}"));
+        assert_close_400(&captured, &format!("no Content-Type {size}"));
     }
 
-    // The oracle's S13 regression: 12 MiB without a Content-Type resets.
+    // The oracle's S13 regression: 12 MiB without a Content-Type still gets 400.
     let captured = post(port, None, &[], &vec![b'a'; 12 * 1024 * 1024]).await;
-    assert_reset(&captured, "no Content-Type 12 MiB");
+    assert_close_400(&captured, "no Content-Type 12 MiB");
 }
 
-/// The abort must be deterministic where Go is deterministic: 20 identical
-/// trials at the first over-boundary size all reset.
+/// The 400 must be deterministic: 20 identical trials at the first
+/// over-boundary size all return it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_unsupported_body_resets_twenty_out_of_twenty() {
+async fn oversized_unsupported_body_answers_400_twenty_out_of_twenty() {
     let port = start_server(test_router().await).await;
     for trial in 0..20 {
         let captured = post(port, Some("text/plain"), &[], &vec![b'a'; 4032]).await;
-        assert_reset(&captured, &format!("trial {trial}"));
+        assert_close_400(&captured, &format!("trial {trial}"));
     }
 }
 
@@ -265,7 +254,7 @@ async fn json_twelve_mib_still_returns_the_validation_envelope() {
 
 /// Go's `net/http` `maxFormSize` (10 MiB) applied by `request.ParseForm`:
 /// a body of exactly 10 MiB + 1 is fully consumed (generic 400), anything
-/// longer leaves the remainder unread and aborts the connection.
+/// longer leaves the remainder unread but still answers the generic 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn form_urlencoded_matches_go_parse_form_ten_mib_cap() {
     let port = start_server(test_router().await).await;
@@ -283,7 +272,7 @@ async fn form_urlencoded_matches_go_parse_form_ten_mib_cap() {
 
     for size in [10 * mib + 2, 11 * mib, 32 * mib] {
         let captured = post(port, form, &[], &vec![b'a'; size]).await;
-        assert_reset(&captured, &format!("form {size}"));
+        assert_close_400(&captured, &format!("form {size}"));
     }
 }
 
@@ -297,7 +286,7 @@ async fn extra_head_bytes_move_the_boundary() {
     let captured = post(port, None, &[("X-Probe", "abcd")], &vec![b'a'; 3970]).await;
     assert_eq!(captured.status, 400);
     let captured = post(port, None, &[("X-Probe", "abcd")], &vec![b'a'; 3976]).await;
-    assert_reset(&captured, "extra header 3976");
+    assert_close_400(&captured, "extra header 3976");
 }
 
 /// A body that fits the boundary must still be drained so the connection is
@@ -680,10 +669,9 @@ async fn tls_connect(port: u16) -> tokio_rustls::client::TlsStream<TcpStream> {
         .expect("tls handshake")
 }
 
-/// TLS uses the same per-connection abort handle as plain HTTP
-/// (`abort_aware_acceptor`): `Connection: close` bodies above the 4 KiB buffer
-/// abort with no HTTP response, while keep-alive bodies follow the 256 KiB
-/// drain/reuse rule.
+/// TLS follows the same rules as plain HTTP: `Connection: close` bodies above
+/// the 4 KiB buffer still receive the 400 before close, while keep-alive bodies
+/// follow the 256 KiB drain/reuse rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_listener_matches_plain_abort_and_keep_alive_rules() {
     let port = start_tls_server(test_router().await).await;
@@ -699,11 +687,7 @@ async fn tls_listener_matches_plain_abort_and_keep_alive_rules() {
         let captured = live
             .send(request_bytes(port, None, &vec![b'a'; size], false, true))
             .await;
-        assert_eq!(
-            captured.status, 0,
-            "TLS close {size}: expected no HTTP response"
-        );
-        assert!(captured.body.is_empty(), "TLS close {size}: body");
+        assert_close_400(&captured, &format!("TLS close {size}"));
     }
 
     for size in [64 * 1024usize, 256 * 1024] {

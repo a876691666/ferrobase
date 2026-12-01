@@ -24,7 +24,7 @@
             --accentAlt1Color: #6058ea;
             --accentAlt2Color: #7169ee;
             --accentTxtColor: #fbf8f1;
-            --accentTxtHintColor: rgba(251, 248, 241, 0.62);
+            --accentTxtHintColor: rgba(251, 248, 241, 0.82);
             --accentTxtDisabledColor: rgba(251, 248, 241, 0.44);
             --surfaceColor: #fbf8f1;
             --surfaceAlt1Color: #f5f0e5;
@@ -54,12 +54,12 @@
         }
 
         [data-color-scheme="dark"] {
-            --accentColor: #8b84ff;
-            --accentAlt1Color: #9d97ff;
-            --accentAlt2Color: #aea9ff;
-            --accentTxtColor: #171522;
-            --accentTxtHintColor: rgba(23, 21, 34, 0.66);
-            --accentTxtDisabledColor: rgba(23, 21, 34, 0.48);
+            --accentColor: #4f46e5;
+            --accentAlt1Color: #6058ea;
+            --accentAlt2Color: #7169ee;
+            --accentTxtColor: #fbf8f1;
+            --accentTxtHintColor: rgba(251, 248, 241, 0.82);
+            --accentTxtDisabledColor: rgba(251, 248, 241, 0.55);
             --surfaceColor: #17151f;
             --surfaceAlt1Color: #1f1c29;
             --surfaceAlt2Color: #292535;
@@ -88,6 +88,11 @@
         }
 
         /* Keep the login/header mark legible on both themes. */
+        /* Footer credits are informational text, not disabled controls. */
+        .page-footer {
+            color: var(--surfaceTxtHintColor);
+        }
+
         img[src*="images/logo.svg"],
         img[src*="images/logo_white.svg"] {
             object-fit: contain;

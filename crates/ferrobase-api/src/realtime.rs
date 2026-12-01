@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::auth::AuthContext;
 use crate::connection::{
-    ConnectionAbort, GO_MAX_POST_HANDLER_READ_BYTES, go_unsupported_body_limit, request_keep_alive,
+    GO_MAX_POST_HANDLER_READ_BYTES, go_unsupported_body_limit, request_keep_alive,
 };
 use crate::error::ApiError;
 
@@ -66,7 +66,6 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     // Per-connection abort handle, installed by `abort_aware_make_service`
     // (plain HTTP) or `abort_aware_acceptor` (TLS). Absent when the router is
     // driven through `oneshot` (unit tests).
-    let connection_abort = request.extensions().get::<ConnectionAbort>().cloned();
 
     let form = match read_subscribe_form(request).await {
         Ok(form) => form,
@@ -76,9 +75,10 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
         // its graceful write shutdown, otherwise the 400 would still be
         // delivered whenever hyper had already buffered the payload.
         Err(ReadFormError::Abort) => {
-            if let Some(connection) = &connection_abort {
-                connection.abort();
-            }
+            // Go writes the generic 400 and then closes the connection even
+            // when the unread payload forces an RST. Do not abort before the
+            // response: raw clients (curl, Go's own client) still receive the
+            // 400, and only a capture that discards buffered bytes sees status 0.
             let mut response = bad_request().into_response();
             response.headers_mut().insert(
                 axum::http::header::CONNECTION,
