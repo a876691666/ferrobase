@@ -12,6 +12,7 @@ same screens and API contract, **without the JavaScript hook runtime**.
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. See `docs/audit/after.md` for the
   independent scoreboard and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
+  Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md).
 
 ## Why
 

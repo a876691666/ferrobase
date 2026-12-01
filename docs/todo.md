@@ -1,0 +1,206 @@
+# Ferrobase — open work and release checklist
+
+**As of:** 2026-12-01  
+**HEAD:** `be23104`  
+**Status:** core non-JS functionality complete; remaining work is release
+engineering, external certification, migration tooling and a small set of
+documented edge differences.
+
+Related evidence:
+
+- [Audit scoreboard](audit/after.md)
+- [Query fuzz semantic report](audit/query-fuzz-semantic.md)
+- [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
+- [Licensing guide](licensing.md)
+
+Current verified headline:
+
+| Check | Result |
+|---|---:|
+| Curated differential | 272 / 272 |
+| Query fuzz (semantic) | 10,900 / 10,900 |
+| Schema fuzz (semantic) | 19,947 / 19,947 |
+| Workspace tests | 55 groups / 1,502 passing |
+| Playwright | 23 / 23 |
+| Static site | https://a876691666.github.io/ferrobase/ (200) |
+
+---
+
+## P0 — required before calling production-ready
+
+### P0.1 Rebuild and verify the Docker image
+
+**Status:** blocked by registry network at the last attempt  
+**Owner:** release
+
+- [ ] Retry `docker build -t ferrobase:local .` after network recovery.
+- [ ] Confirm `/usr/share/licenses/ferrobase/LICENSE` and
+      `THIRD_PARTY_NOTICES.md` exist in the runtime image.
+- [ ] Run the container as uid 1000 with a fresh `/pb_data` volume.
+- [ ] Check `/api/health`, `/_/`, and a create/read/restart cycle.
+- [ ] Record the image digest and the exact build command in
+      [production.md](production.md).
+
+**Done when:** image builds from a clean context and the above smoke checks pass.
+
+### P0.2 Produce and verify release archives
+
+**Status:** workflow exists; not exercised after the license/branding changes  
+**Owner:** release
+
+- [ ] Run `.github/workflows/release.yml` for all four targets
+      (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+      `aarch64-apple-darwin`, `x86_64-apple-darwin`).
+- [ ] Confirm each tarball contains `ferrobase`, `README.md`, `LICENSE`,
+      `THIRD_PARTY_NOTICES.md`, `production.md` and the `.sha256` file.
+- [ ] Install each archive on a clean machine/container and run
+      `serve --http 127.0.0.1:8090`; verify health and dashboard.
+- [ ] Attach the archives to a GitHub release or document the manual publish
+      step.
+
+**Done when:** all four archives exist, checksums match, and each passes the
+smoke test.
+
+### P0.3 Certify public external integrations
+
+**Status:** mock/private-CA/MinIO only  
+**Owner:** integrations
+
+- [ ] **ACME**: real domain, HTTP-01 and/or DNS-01, issuance, renewal and
+      failure fallback.
+- [ ] **OAuth2**: at least Google and GitHub; callback, state/PKCE, account
+      linking, denial and provider-error paths.
+- [ ] **SMTP**: real relay with STARTTLS/AUTH; verification, reset, email-change,
+      auth-alert and OTP templates; bounce/limit behavior.
+- [ ] **S3**: real provider (AWS or compatible); signed PUT/GET/LIST/DELETE,
+      multipart ≥6 MiB, 403/5xx, timeout and cleanup.
+- [ ] Record provider, region, date and observed behavior in
+      [production.md](production.md) or a new certification note.
+
+**Done when:** each integration has a dated, reproducible test against a real
+vendor, including at least one failure path.
+
+### P0.4 Decide and implement the JS-migration path
+
+**Status:** `.js`/`.ts` migrations are refused loudly; no replacement tool  
+**Owner:** migration / product decision
+
+Existing PocketBase projects usually contain `pb_migrations/*.js`. Today
+Ferrobase refuses to boot rather than silently skipping them. Choose one:
+
+- [ ] **Option A — new projects only:** document that Ferrobase cannot adopt a
+      JS-migration project; no code change.
+- [ ] **Option B — one-time runner:** provide a tool that runs PocketBase once,
+      exports the resulting schema, and tells the user which migrations were
+      applied.
+- [ ] **Option C — port/assist:** generate a Rust/DDL migration skeleton from
+      the applied JS history and require manual review.
+- [ ] Add the chosen behavior to [production.md](production.md) and the dashboard
+      docs page.
+
+**Done when:** a user with a stock `pb_migrations/` directory has a documented,
+tested path forward.
+
+### P0.5 Security review, soak and disaster recovery
+
+**Status:** functional tests and differential fuzzing only  
+**Owner:** security / ops
+
+- [ ] Independent review of authentication, authorization/rules, file uploads,
+      S3 signing, SSRF surface, CORS, rate limits and secret storage.
+- [ ] 72-hour soak with concurrent reads/writes, realtime clients, file uploads
+      and cron.
+- [ ] Failure drills: disk full, SQLite lock contention, process crash, power
+      loss, interrupted restore, S3 outage, SMTP outage.
+- [ ] Restore a backup into a clean directory and verify records/files/settings.
+- [ ] Document RPO/RTO and the recovery commands.
+
+**Done when:** findings are triaged, no open high/critical issue remains, and a
+restore drill has a dated record.
+
+### P0.6 Complete the Rust dependency license bundle
+
+**Status:** PocketBase, dashboard and bundled frontend libraries covered  
+**Owner:** release / legal
+
+- [ ] Generate a third-party license report from `Cargo.lock`
+      (`cargo-about`, `cargo-deny`, or equivalent).
+- [ ] Include it in release archives and the Docker image.
+- [ ] Confirm all licenses are compatible with the chosen distribution model.
+- [ ] Keep [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
+      [licensing.md](licensing.md) in sync.
+
+**Done when:** a formal distribution contains the complete Rust dependency
+notice bundle.
+
+### P0.7 Resolve the SDK package name
+
+**Status:** dashboard examples use `ferrobase`; the package is not published  
+**Owner:** SDK / docs
+
+- [ ] Publish `ferrobase` on npm and pub.dev, **or**
+- [ ] change dashboard SDK examples back to the upstream `pocketbase` package
+      until `ferrobase` exists.
+- [ ] Make the static site, README and dashboard examples agree.
+- [ ] Add a CI check that forbids importing an unpublished package name in
+      examples.
+
+**Done when:** every documented import resolves from a public registry, or the
+examples clearly use the upstream package.
+
+---
+
+## P1 — compatibility and operational edges
+
+| # | Item | Action |
+|---:|---|---|
+| P1.1 | 5 multi-relation sort cases | Semantic results match, but page boundaries can differ by 1–4 records. Document `sort=<field>,id` as the stable pagination recipe; optionally add a server-side deterministic tie-breaker. |
+| P1.2 | Phantom cache audit text | `docs/audit/after.md` still describes two deliberately different statuses, while current code/tests expect Go's 400/404 parity. Reconcile the doc with the test. |
+| P1.3 | SMTP text-only errors | TLS “not trusted” and connection-reset messages differ in wording; status/envelope already match. Decide whether to match Go's exact strings. |
+| P1.4 | Panic stack | Both return 500 with the same stable message; Rust omits Go's goroutine stack. Optional: capture a Rust backtrace at `panic=abort` build time. |
+| P1.5 | ZIP64 layout | Valid and restorable but not byte-identical to Go. Only pursue if byte-level backup parity is a requirement. |
+| P1.6 | S3 wire shape | Request count/part order differs; bytes, status and cleanup match. Document or align if billing/request-count parity matters. |
+| P1.7 | Record-dir cleanup timing | Rust removes synchronously, Go after ~25–30 ms; final state identical. No action unless a client depends on the window. |
+| P1.8 | WAL/SHM side files | Logical data identical; file presence depends on SQLite state. Document for backup tooling. |
+
+---
+
+## P2 — intentionally out of scope
+
+These are either explicitly excluded by the product decision or not required for
+the current single-node BaaS target:
+
+- JavaScript hooks, JSVM and `pb_hooks/*.js`.
+- JavaScript migration execution.
+- `--automigrate`, `migrate collections`, `history-sync` and Go migration rollback.
+- `update` online self-update (replace the binary instead).
+- Installer auto-opening a browser URL (installer row and `.notify/` are implemented).
+- Go plugin ABI (Rust `Plugin` is the extension model).
+- Windows build/service integration (not tested; add only if Windows is a target).
+- Hosted demo and custom domain (the project publishes a static GitHub Pages site only).
+- Multi-node clustering (PocketBase is single-node SQLite; Ferrobase matches that architecture).
+
+---
+
+## Open product decisions
+
+1. **JS migration policy**: new projects only, one-time PocketBase runner, or
+   assisted port? This is the biggest adoption blocker for existing PocketBase
+   users.
+2. **SDK identity**: publish `ferrobase`, or keep `pocketbase` imports until a
+   real package exists.
+3. **Windows**: in scope or not?
+4. **Exact backup parity**: is ZIP64 byte layout a requirement, or is
+   “valid/restorable and normal ZIP byte-identical” sufficient?
+
+---
+
+## Suggested order
+
+1. Docker + release archives (P0.1, P0.2).
+2. SDK package/name (P0.7).
+3. Real ACME/OAuth/SMTP/S3 certification (P0.3).
+4. JS migration decision/tool (P0.4).
+5. Security review, soak and restore drill (P0.5).
+6. Rust dependency license bundle (P0.6).
+7. P1 items as needed; leave P2 excluded unless the product scope changes.

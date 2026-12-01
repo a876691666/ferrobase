@@ -7,6 +7,8 @@ This file reports **independent** probes and fuzzers, not the curated
 compatibility suite. JavaScript hooks, JSVM, `pb_hooks` and JS migration
 execution are **excluded by design**, so their probes are not part of the score.
 
+Remaining release work and open decisions: [todo.md](../todo.md).
+
 ## Scoreboard
 
 | Surface | Result | Notes |

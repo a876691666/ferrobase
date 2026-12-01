@@ -1682,3 +1682,12 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   vs `/max` 20/50); Ferrobase deterministic `/min`. Both are normalized only in
   the error message, with status/code/envelope still strict. See
   [schema-fuzz-semantic.md](audit/schema-fuzz-semantic.md).
+
+
+## 2026-12-01 — open work recorded in docs/todo.md
+
+- Added [todo.md](todo.md) as the canonical release checklist: P0 Docker/release
+  artifacts, public ACME/OAuth/SMTP/S3 certification, JS-migration policy,
+  security/soak/restore drills, Rust dependency license bundle and SDK package
+  name; P1 compatibility edges; P2 intentional exclusions.
+- README, the audit index and the static docs sidebar now link to it.
