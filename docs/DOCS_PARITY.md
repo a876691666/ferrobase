@@ -66,7 +66,7 @@ compile-time Rust stack, so the page names are not identical.
 | Overview | [`rust-overview.html`](../website/src/lib/content/rust-overview.html) | Aligned concept, Rust ABI |
 | Event hooks | [`rust-event-hooks.html`](../website/src/lib/content/rust-event-hooks.html) | ABI v3 with 36 `HookKind` variants: lifecycle, settings/backup/collection, model, record (HTTP + `RecordService`), request-level record (HTTP), mailer, file and realtime. Auto-backup fires `on_backup_create`; the five `OnRecord*Request` hooks fire at the start of the HTTP REST handlers, before body/query/row work ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Database | [`rust-database.html`](../website/src/lib/content/rust-database.html) | Aligned |
-| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3 and request-level hooks fire on the HTTP path; plugin-ABI re-export, staged uploads and a transaction handle pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Record operations | [`rust-record-operations.html`](../website/src/lib/content/rust-record-operations.html) | Public `Record` + `RecordService` find/save/delete in `ferrobase-api`; record hooks fire from the shared pipeline (HTTP + service) in ABI v3 and request-level hooks fire on the HTTP path; staged file uploads in `save` reuse the multipart selection/validation/storage pipeline and metadata-only files return `400`; plugin-ABI re-export and a transaction handle pending (W22, [RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Collection operations | [`rust-collections.html`](../website/src/lib/content/rust-collections.html) | Aligned |
 | Migrations | [`rust-migrations.html`](../website/src/lib/content/rust-migrations.html) | Aligned; JavaScript migrations intentionally unsupported |
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
@@ -79,7 +79,7 @@ compile-time Rust stack, so the page names are not identical.
 | Logging | [`rust-logging.html`](../website/src/lib/content/rust-logging.html) | Aligned |
 | Testing | [`rust-testing.html`](../website/src/lib/content/rust-testing.html) | Aligned |
 | Miscellaneous | [`rust-miscellaneous.html`](../website/src/lib/content/rust-miscellaneous.html) | Aligned |
-| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Rust-native `RecordProxy`/`ProxyRecord` plus the `#[derive(RecordProxy)]` macro implemented under W23 (no Go reflection); `RecordService` wired and record hooks fire for HTTP + service; staged uploads and the plugin-ABI re-export pending ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
+| Record proxy | [`rust-record-proxy.html`](../website/src/lib/content/rust-record-proxy.html) | Rust-native `RecordProxy`/`ProxyRecord` plus the `#[derive(RecordProxy)]` macro implemented under W23 (no Go reflection); `RecordService` wired and record hooks fire for HTTP + service; staged file uploads in `save` implemented (create/update via the shared pipeline); the plugin-ABI re-export pending ([RFC 0003](rfc/0003-record-service-and-proxy.md)) |
 | Sending HTTP requests (JS) | — | JS-only; use a Rust HTTP client such as `reqwest` in your plugin |
 | Types reference (JS) | — | JS-only; Rust types are checked at compile time |
 

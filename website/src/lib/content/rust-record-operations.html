@@ -5,15 +5,17 @@ authoritative <code>ferrobase_record::Record</code> and a public
 <code>RecordService</code> for find/save/delete, backed by the same pipeline as
 the REST endpoints. The frozen plugin ABI does not re-export them yet.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service and record hooks implemented; plugin re-export pending (W22/W23, RFC 0003).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service, hooks and staged file uploads implemented; plugin re-export pending (W22/W23, RFC 0003).</strong>
 <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete}</code>
 is public in <code>ferrobase-api</code> and tested, and the
 <code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from
 the shared pipeline for both HTTP and this service. The five request-level
 <code>OnRecord*Request</code> hooks have also landed and fire at the start of
-the HTTP REST handlers. Remaining
-gaps: the plugin-ABI re-export of the record types and service, staged file
-uploads and transaction handles. The typed `RecordProxy` derive macro has landed.
+the HTTP REST handlers. <code>save</code> stores staged file bytes through the
+same select/validate/store pipeline as multipart HTTP; metadata-only staged
+files return <code>400</code>. Remaining
+gaps: the plugin-ABI re-export of the record types and service and transaction
+handles. The typed `RecordProxy` derive macro has landed.
 This is not a shipped plugin API yet.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
@@ -28,7 +30,7 @@ pipeline.</p>
 <h2 id="ferrobase">What Ferrobase provides</h2>
 <p><code>crates/ferrobase-record/</code> owns the authoritative record model:
 collection-backed schema fields, custom data, expand, the original snapshot,
-staged files and deterministic JSON. <code>crates/ferrobase-api/src/record_service.rs</code>
+staged files with optional upload bytes and deterministic JSON. <code>crates/ferrobase-api/src/record_service.rs</code>
 adds the public facade and deliberately reuses the existing HTTP pipeline
 instead of reimplementing it:</p>
 <ul>
@@ -54,6 +56,41 @@ app.record_service().delete(&amp;found.expect(&quot;saved record&quot;), None).a
 <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a> for a
 <code>ProxyRecord</code> example and the exact field/expand semantics.</p>
 
+<h2 id="files">Staged file uploads</h2>
+<p><code>ferrobase_record::StagedFile</code> holds the target field, original
+file name, size and optional content type; attach bytes with
+<code>with_bytes(...)</code> (which keeps <code>size</code> in sync). The record
+crate never interprets the bytes; <code>save</code> forwards them to the shared
+upload pipeline:</p>
+<ul>
+  <li><strong>Create.</strong> <code>save</code> generates an id when the record
+  has none, runs the same <code>apply_uploads</code> selection, validation and
+  storage used by multipart HTTP, then persists the generated file names
+  through <code>create_record_internal</code>. If a later create step fails, the
+  files already stored and the empty record directories are cleaned up.</li>
+  <li><strong>Update.</strong> The staged files become plain
+  <code>UploadPart</code>s handed to <code>update_record_with_rules</code>,
+  which works against the existing row's files (so <code>field+</code>/append
+  semantics are preserved) and owns upload cleanup.</li>
+  <li><strong>Metadata only.</strong> A staged file without bytes returns the
+  <code>400</code> <code>"Staged file uploads require bytes."</code> error
+  instead of being silently dropped. Validation failures use the usual nested
+  <code>Failed to create record.</code> / <code>Failed to update record.</code>
+  envelope.</li>
+</ul>
+
+<pre><code>use ferrobase_record::{Record, StagedFile};
+
+let mut record = Record::new(collection);
+record.set(&quot;title&quot;, &quot;Quarterly report&quot;);
+record.stage_file(
+    StagedFile::new(&quot;document&quot;, &quot;report.pdf&quot;)
+        .with_content_type(&quot;application/pdf&quot;)
+        .with_bytes(std::fs::read(&quot;report.pdf&quot;)?),
+);
+let outcome = app.record_service().save(&amp;mut record, None).await?;
+assert_eq!(outcome.record.get_files(&quot;document&quot;).len(), 1);</code></pre>
+
 <h2 id="rules">Rules, errors and visibility</h2>
 <p><code>save</code> and <code>delete</code> enforce
 <code>createRule</code>/<code>updateRule</code>/<code>deleteRule</code> exactly
@@ -74,9 +111,13 @@ must be rule-scoped.</p>
   in ABI v3) and the dbx subset, but not the record event payload types, the
   record model or the service. Re-exporting them is the remaining ABI stage;
   plugins that depend only on the stable ABI keep using dbx or HTTP.</li>
-  <li><strong>Staged uploads are rejected.</strong> <code>save</code> returns
-  <code>400</code> for a record with staged files because the record model does
-  not carry upload bytes yet; multipart records still go through the HTTP API.</li>
+  <li><strong>Staged uploads need bytes.</strong> <code>StagedFile</code> can
+  carry upload bytes via <code>with_bytes(...)</code>; <code>save</code> then
+  uses the shared multipart selection/validation/storage pipeline on create and
+  update. A metadata-only staged file (no bytes) is rejected with
+  <code>400 "Staged file uploads require bytes."</code> rather than silently
+  dropped. On create, a later failure removes the files already stored and the
+  empty record directories.</li>
   <li><strong>Hooks are wired on both paths.</strong> The
   <code>on_record_*</code> slots exist and are in ABI v3, and the shared pipeline
   triggers them for HTTP create/update/delete and <code>RecordService</code>.
@@ -94,8 +135,10 @@ must be rule-scoped.</p>
 
 <h2 id="planned">What remains</h2>
 <p>RFC 0003 tracks the remaining path: the plugin-ABI re-export of the record
-types/service, staged-file support, a transaction/batch surface and the derive
-macro. The request-level <code>OnRecord*Request</code> hooks have landed on the
+types/service and a transaction/batch surface. Staged
+file uploads in <code>save</code> have landed, as has the typed
+<code>RecordProxy</code> derive. The request-level
+<code>OnRecord*Request</code> hooks have landed on the
 HTTP path. The HTTP
 contract stays the invariant at every stage. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003 — RecordService and the W23 proxy</a>

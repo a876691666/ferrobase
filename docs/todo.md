@@ -40,14 +40,16 @@ Current verified headline (historical merged-tree gates are kept as the baseline
 of record; after the record/mailer/file/realtime/auto-backup hook merges the
 integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
 the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
-ignored, and the oracle was reported 537/537 exact at the request-hooks commit):
+ignored, and a master run before the staged-upload commit passed 2,045 / 0 / 9;
+the current tree at `6e6c39c` passes **2,047 / 0 / 9** with the oracle re-run at
+**537/537 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); reported at the request-hooks commit |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); re-run at the staged-upload commit `6e6c39c` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | 1,790 passing / 0 failed (3 ignored slow runs) historical; docs5 re-run **2,026 passing / 0 failed / 8 ignored**; earlier integration report 2,016 |
+| Workspace tests | **2,047 passing / 0 failed / 9 ignored** at `6e6c39c`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -223,17 +225,19 @@ is tracked work, not a product boundary:
 
 - **W23 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
   `ferrobase-record` authoritative `Record`, Rust-native projection (no Go
-  reflection), `ProxyRecord`, and through `RecordService`: find/save/delete,
-  record hooks (before/success/error, `ABI_VERSION = 3`, wired for HTTP and the
-  service via `record_hooks.rs`), staged-file rejection (`400`), custom data not
-  persisted and `find_by_id` bypassing `viewRule`. Remaining: a derive macro,
-  staged uploads, HTTP read-path migration.
+  reflection), `ProxyRecord`, the `RecordProxy` derive, and through
+  `RecordService`: find/save/delete, record hooks (before/success/error,
+  `ABI_VERSION = 3`, wired for HTTP and the service via `record_hooks.rs`),
+  staged file uploads in `save` (bytes through the shared multipart
+  select/validate/store pipeline on create and update; metadata-only files
+  `400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
+  Remaining: HTTP read-path migration to `Record`.
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
   `OnRecord*Request` hooks on the HTTP path, and the mailer/file/realtime/
-  auto-backup hooks. Remaining: model
-  hooks, the `ferrobase-plugin-api` re-export of
+  auto-backup hooks. Remaining: generic model hooks for arbitrary tables, the
+  `ferrobase-plugin-api` re-export of
   `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
   `ServerBuilder` host lifecycle (bind → OnServe → freeze → accept →
@@ -249,15 +253,16 @@ is tracked work, not a product boundary:
   `transaction_immediate`, JS still rejected), collection-delete reference
   pre-scan and truncate-via-cascade. Remaining: the two-phase CLI registry and
   plugin template API; `html/template` autoescaping is a deliberate limit.
-- **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots fire
-  for records only; collection writes keep `on_collection_*`), the plugin
-  `RouteSpec`/`on_serve` ABI, TLS `OnServe` and the CLI command registry.
+- **Not landed anywhere:** generic model hooks for arbitrary tables (the `OnModel*` slots cover
+  records and collection writes), the plugin
+  `RouteSpec`/`on_serve` ABI, TLS `OnServe`, hook priority ordering and the CLI
+  command registry.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record; after the hook merges the integration branch reported 2,016 / 0
-failed / 8 ignored, the request-hooks commit adds 9 tests, and the oracle was
-reported 537/537 at that commit. A `cargo test --workspace` re-run in this docs5
-worktree passed **2,026 / 0 failed / 8 ignored**; the oracle was not re-run.
+of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
+commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The current
+tree at `6e6c39c` passed **2,047 / 0 / 9 ignored** with the curated oracle
+re-run at **537/537 exact**.
 
 ---
 

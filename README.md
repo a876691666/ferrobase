@@ -12,10 +12,10 @@ same screens and API contract, **without the JavaScript hook runtime**.
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. After the
   record/mailer/file/realtime/auto-backup hook merges, the integration branch
   reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
-  request hooks, model hooks and typed `RecordProxy` derive the current
-  `master` suite is **2,045 passed / 0 failed / 9 ignored**, with the
-  differential oracle still **537/537 exact** (historical merged-tree gate:
-  1,790). See `docs/audit/after.md` for the independent scoreboard
+  request hooks, model hooks, typed `RecordProxy` derive and staged file
+  uploads the current `master` suite is **2,047 passed / 0 failed / 9
+  ignored** at `6e6c39c`, with the differential oracle **537/537 exact**
+  (historical merged-tree gate: 1,790). See `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
@@ -232,7 +232,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds), typed `RecordProxy` derive, template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, collection model hooks, CLI registry and staged uploads remain |
+| Core alignment | Host `ServerBuilder`/OnServe, `RecordService` + record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout, startup migrations | 🚧 partial — plugin `RouteSpec`/TLS OnServe, generic model hooks for arbitrary tables, CLI registry and hook priority ordering remain |
 
 ## Compatibility contract
 

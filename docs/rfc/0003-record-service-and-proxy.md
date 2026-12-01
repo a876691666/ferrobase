@@ -2,8 +2,9 @@
 
 - **Status:** Accepted design (2026-12-02); model, proxy, `RecordService`,
   record hooks, the request-level `OnRecord*Request` hooks, the typed
-  `RecordProxy` derive and the record-pipeline `OnModel*` hooks implemented;
-  plugin ABI re-export and staged uploads still pending (updated 2026-12-02).
+  `RecordProxy` derive, the record-pipeline `OnModel*` hooks and staged file
+  uploads in `save` implemented; the plugin ABI re-export and a transaction
+  handle still pending (updated 2026-12-02).
 - **Baseline:** Ferrobase `feat/docs5` (from `integration/pb-core-alignment`,
   `fad2245`; request-hooks commit `cca4a1f`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
@@ -23,8 +24,20 @@
   `save` and `delete` in `ferrobase-api::record_service`, over the shared HTTP
   pipeline; `save_proxy_record`/`delete_proxy_record` are the proxy helpers.
   `find_by_id` is a raw point read that bypasses `viewRule` (Go's
-  `FindRecordById`); staged files are rejected with `400`; custom data is not
-  persisted because `save` serialises through `Record::json`.
+  `FindRecordById`); custom data is not persisted because `save` serialises
+  through `Record::json`.
+- **Landed — staged file uploads:** `ferrobase_record::StagedFile` can carry
+  bytes (`with_bytes`; `#[serde(skip)]`, `size` kept in sync). `save` feeds
+  them through the shared `apply_uploads` selection/validation/storage path used
+  by multipart HTTP. On create it assigns an id when needed, stores the selected
+  files first and persists the generated names through
+  `create_record_internal`; if that later create fails it removes the stored
+  files and empty record directories. On update it hands the plain
+  `UploadPart`s to `update_record_with_rules`, which keeps the existing row's
+  files for `field+`/append semantics and owns cleanup. Metadata-only staged
+  files (no bytes) still return `400 "Staged file uploads require bytes."`;
+  validation failures use the ordinary nested
+  `Failed to create/update record.` envelopes.
 - **Landed — hooks and ABI v3, both paths:** `AppHooks` has
   `on_record_create` / `_success` / `_error`, `on_record_update*` and
   `on_record_delete*` (`AsyncHook`). `ferrobase-plugin-api` `ABI_VERSION` is
@@ -57,24 +70,24 @@
   `bool`, `i64`, `f64`, `Vec<String>`, `serde_json::Value`,
   `chrono::DateTime<Utc>` and `Option` of those. There is no reflection and no
   schema inference.
-- **Not landed:** staged-file support in `save`,
-  a public transaction/batch handle, an ABI-v3 re-export of
+- **Not landed:** a public transaction/batch handle, an ABI-v3 re-export of
   `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
-  frozen plugin surface still re-exports only dbx plus the event kinds),
-  hook priority ordering. The record-pipeline
-  model hooks (`OnModel*`) are wired and tested.
+  frozen plugin surface still re-exports only dbx plus the event kinds) and
+  hook priority ordering. The record-pipeline model hooks (`OnModel*`) are
+  wired and tested; custom data is still not persisted.
 - **Evidence:** `crates/ferrobase-api/tests/record_hooks.rs` (eight tests:
   HTTP before/success/error ordering, validation/rule failure, `RecordService`
   parity, collection tagging, and hook-error semantics),
   `crates/ferrobase-api/tests/request_hooks.rs` (nine tests: per-operation
   aborts, list/view, tags and coexistence with the pipeline hooks),
-  `crates/ferrobase-api/tests/record_service.rs`,
-  `crates/ferrobase-record/src/tests.rs` and the crate unit tests. After the
-  hook merges the integration branch reported **2,016 workspace tests passed /
-  0 failed / 8 ignored**; the request-hooks commit adds **9** tests, a docs5
-  worktree re-run passed **2,026 / 0 / 8 ignored**, and the
-  curated oracle was reported **537/537 exact** at that commit. This docs-only
-  note makes no new differential claim.
+  `crates/ferrobase-api/tests/record_service.rs` (13 tests, including
+  create-with-bytes and update/replace-with-bytes),
+  `crates/ferrobase-record/src/tests.rs` and the crate unit tests. Current
+  evidence at `6e6c39c`: `cargo test --workspace` **2,047 passed / 0 failed /
+  9 ignored** and the curated oracle **537/537 exact**. Earlier figures remain
+  historical: the integration branch reported **2,016 / 0 / 8 ignored**, the
+  docs5 worktree re-run passed **2,026 / 0 / 8 ignored**, and a master run
+  before this commit reported **2,045 / 0 / 9**.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
 
@@ -104,7 +117,7 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    derive macro landed in `ferrobase-record-derive`. The 13 `Model*` kinds are
    in ABI v3 and fire from the same record pipeline for create/update/delete
    (records and collection writes; arbitrary table models remain). **Still pending:** the
-   plugin-visible `Record`/`RecordService` re-export, staged uploads and
+   plugin-visible `Record`/`RecordService` re-export, a transaction handle and
    generic model interception for arbitrary tables.
 
 ## Context and current state
@@ -113,11 +126,11 @@ PocketBase's record path is a real model plus an event pipeline:
 
 | Concern | PocketBase v0.42.3 | Ferrobase today |
 |---|---|---|
-| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | `ferrobase_record::Record` (collection, id, sorted data, original snapshot, expand, staged-file metadata). The HTTP read path still builds a `serde_json::Map` in `row_to_record` (`crates/ferrobase-api/src/records.rs:3245+`) |
+| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | `ferrobase_record::Record` (collection, id, sorted data, original snapshot, expand, staged-file metadata plus optional upload bytes). The HTTP read path still builds a `serde_json::Map` in `row_to_record` (`crates/ferrobase-api/src/records.rs:3245+`) |
 | Dynamic field access | `Record.Get` / `Record.Set` with field normalization (`core/record_model.go:895-948`) | `Record::get`/`set` with collection-field normalization plus typed accessors; HTTP handlers still use `Map` indexing with per-handler coercion |
 | Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `RecordProxy` trait, generic `ProxyRecord`, and the `#[derive(RecordProxy)]` macro; no reflection; HTTP still uses `row_to_record` |
 | Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | `ferrobase_record::{RecordProxy, ProxyRecord, TableName}` |
-| Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | public `RecordService` reuses `create_record_internal`, `update_record_with_rules` and `delete_record_with_rules`/cascade; the HTTP handlers still call those internals directly |
+| Create/update/delete | create/update at `core/db.go:265-448`, delete at `:110-170`: validate → model event → execute → after-success/error; after hooks are delayed to transaction completion (`:343-363`, `:427-447`, delete `:152-168`) | public `RecordService` reuses `create_record_internal`, `update_record_with_rules` and `delete_record_with_rules`/cascade; staged uploads reuse `apply_uploads` (create) and the update pipeline's upload handling, exactly as multipart HTTP does; the HTTP handlers still call those internals directly |
 | Hook surface | `OnModel*` plus record-proxy `OnRecord*` (`core/app.go:1025-1120`), bridged at priority `-99` (`core/record_model.go:57-230`) | `AppHooks` has the before/success/error record slots (`AsyncHook`), the five request-level `RecordRequestEvent` slots and the 13 `on_model_*` slots (`ModelEvent`/`ModelErrorEvent`). `HookKind` has `RecordCreate`/`RecordUpdate`/`RecordDelete`, the request kinds and the `Model*` kinds in ABI v3. `record_hooks.rs` fires both the record and model hooks from the shared pipeline, so HTTP and `RecordService` both trigger them; the request hooks fire from the HTTP handlers only. Model hooks cover records; collection writes keep `on_collection_*` |
 | Realtime effects | emitted after successful persistence | `PendingRecordEvent` + `RealtimeEffectQueue` (`records.rs:4268-4368`) |
 
@@ -291,8 +304,8 @@ a service operation so truncate and collection delete share it (RFC 0004).
   `RecordService` calls.
 - **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
   through `ferrobase-plugin-api` (a plugin still cannot call the service
-  through the frozen ABI), staged-file support in `save`, a public
-  transaction/batch handle and hook priority ordering.
+  through the frozen ABI), a public transaction/batch handle and hook priority
+  ordering. Staged file uploads in `save` landed (see the status note).
 
 ### 6. Staged extraction
 
@@ -301,7 +314,7 @@ a service operation so truncate and collection delete share it (RFC 0004).
 | 0 | This RFC | docs accepted | done |
 | 1 | Create `ferrobase-record`: `Record`, `RecordData`, typed accessors, `public_export`, projection traits; no call-site changes | crate unit/property tests; workspace green | done |
 | 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | **not done** — the HTTP read path still builds `Map<String, Value>` |
-| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial — `RecordService` reuses the shared internals; the HTTP handlers were not converted |
+| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial — `RecordService` reuses the shared internals, including staged uploads through `apply_uploads` (create) and the update pipeline's upload handling; the HTTP handlers were not converted |
 | 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — `RecordService` and the shared hook trigger landed; handlers still call the internals directly instead of the service facade |
 | 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | partial — ABI v3 and the hook kinds landed; the record-type re-export and a public transaction handle did not |
 | 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | in progress (this pass) |
@@ -314,8 +327,9 @@ actually pinned today:
 
 - model/proxy: get/set normalization, deterministic export, proxy table
   mismatch and expand access in the `ferrobase-record` unit tests;
-- service: `crates/ferrobase-api/tests/record_service.rs` covers save, find,
-  delete, rules, staged-file rejection, custom data and the HTTP envelope;
+- service: `crates/ferrobase-api/tests/record_service.rs` (13 tests) covers
+  save, find, delete, rules, staged-file create/update uploads, the
+  metadata-only `400`, custom data and the HTTP envelope;
 - hooks: `crates/ferrobase-api/tests/record_hooks.rs` (eight tests) covers
   HTTP before/success/error ordering, validation/rule failures, service parity,
   collection tagging and hook-error semantics; the in-module
@@ -368,12 +382,11 @@ Pipeline:
 
 Compatibility:
 
-- `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
-  failed**; after the hook merges the integration branch reported **2,016
-  passed / 0 failed / 8 ignored**, and the request-hooks commit adds **9**
-  tests.
-- `SKIP_BUILD=1 npm run compat:oracle` **537/537 exact**, reported at the
-  request-hooks commit.
+- `cargo test --workspace`: current tree at `6e6c39c` **2,047 passed / 0
+  failed / 9 ignored**; historical merged-tree gate **1,790 passed / 0
+  failed**, integration report **2,016 / 0 / 8 ignored**, docs5 re-run
+  **2,026 / 0 / 8**, previous master **2,045 / 0 / 9**.
+- `SKIP_BUILD=1 npm run compat:oracle`: current tree **537/537 exact**;
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 - `npm run drill:backup` 72/72.
 

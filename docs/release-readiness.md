@@ -24,9 +24,11 @@ tests and the oracle was reported **537/537 exact** at that commit. That report
 is evidence about the
 branch, not a re-certification of the release artifacts, which were built from
 the earlier tree. A `cargo test --workspace` re-run in the docs5 worktree passed
-**2,026 / 0 failed / 8 ignored**; after the request hooks, model hooks and typed
+**2,026 / 0 failed / 8 ignored**; after the request hooks, model hooks, typed
 `RecordProxy` derive and collection model hooks, a fresh `master` run passed
-**2,045 / 0 failed / 9 ignored** and the oracle was re-run at **537/537 exact**. Those are current-tree
+**2,045 / 0 failed / 9 ignored**, and at the staged-upload commit `6e6c39c` the
+workspace passed **2,047 / 0 failed / 9 ignored** with the oracle re-run at
+**537/537 exact**. Those are current-tree
 evidence, not a re-certification of the older release archives.
 
 ## Pass / fail checklist
@@ -109,14 +111,16 @@ evidence, not a re-certification of the older release archives.
     `RouteTable`/`RouteContext`/`Response` API are implemented. Plugin
     `RouteSpec`/`on_serve` ABI, hook priority ordering and TLS OnServe remain;
     the HTTPS CLI path keeps its own listener and does not run `OnServe`.
-  - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord`, public `RecordService`
-    find/save/delete, the record hooks wired from the shared pipeline for HTTP
+  - RFC 0003 — `Record`, `RecordProxy`/`ProxyRecord` and the derive macro,
+    public `RecordService` find/save/delete, the record hooks wired from the
+    shared pipeline for HTTP
     and the service (8 tests in `record_hooks.rs`), the five request-level
     `OnRecord*Request` hooks on the HTTP path (9 tests in `request_hooks.rs`),
-    and the mailer/file/realtime
+    staged file uploads in `save` (bytes through the shared multipart
+    select/validate/store pipeline on create/update; metadata-only files
+    `400`; 13 tests in `record_service.rs`), and the mailer/file/realtime
     hooks plus automatic-backup `on_backup_create` (ABI v3) are implemented.
-    The plugin-ABI re-export, staged
-    uploads, a transaction handle and the derive macro remain.
+    The plugin-ABI re-export and a transaction handle remain.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), startup-applied compiled Rust migrations,
     collection-delete reference pre-scan and truncate-via-cascade are

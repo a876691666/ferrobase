@@ -2,6 +2,38 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — staged file uploads landed in `RecordService`
+
+- **Landed on master `6e6c39c` (`feat/record-staged-files`):**
+  `ferrobase_record::StagedFile` now carries optional raw bytes in a
+  `#[serde(skip)] pub bytes: Vec<u8>` plus `with_bytes(...)` (which keeps
+  `size` in sync); `new`, `with_size` and `with_content_type` are unchanged.
+  The record crate still never interprets the bytes.
+- **Create path:** `RecordService::save` assigns an id when needed, runs the
+  shared `apply_uploads` selection/validation/storage used by multipart HTTP,
+  and persists the generated file names through `create_record_internal`. If a
+  later create step fails, the stored files and empty record directories are
+  cleaned up.
+- **Update path:** the staged files become plain `UploadPart`s handed to
+  `update_record_with_rules`, which uses the existing row's files (so
+  `field+`/append semantics are preserved) and owns upload cleanup.
+- **Unchanged behaviour:** metadata-only staged files (no bytes) still return
+  `400` `"Staged file uploads require bytes."`; validation failures keep the
+  nested `Failed to create/update record.` envelopes; custom data is still not
+  persisted; the plugin-ABI re-export and a transaction handle remain open.
+- **Tests:** `crates/ferrobase-api/tests/record_service.rs` now has 13 tests,
+  including create-with-bytes and update/replace-with-bytes. Current evidence:
+  `cargo test --workspace` **2,047 passed / 0 failed / 9 ignored**; curated
+  oracle **537/537 exact** at this commit.
+- **Docs corrected:** the earlier pending/rejected wording is removed from RFC
+  0003, `REMAINING_ALIGNMENT` (W22/W23), `PARITY_STATUS`, `DOCS_PARITY`,
+  `todo`, `release-readiness`, the README and the website
+  `rust-record-operations`, `rust-record-proxy` and `rust-overview` pages.
+  Remaining list unchanged: plugin ABI, TLS `OnServe`, CLI registry, hook
+  priority ordering, `html/template` autoescaping, generic arbitrary-table
+  model hooks, and the GA blockers P0.3/P0.4 (P0.2's four archives are 4/4
+  PASS).
+
 ## 2026-12-02 — model lifecycle hooks landed for the record pipeline
 
 - **Landed on `feat/model-hooks` (from master `d4c46d6`):** core `ModelEvent`,
@@ -31,10 +63,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   success-hook error logging. Two tests in
   `crates/ferrobase-api/tests/collection_model_hooks.rs` cover the
   collection-backed set and the pre-write abort/error slot.
-- **Still not landed (unchanged):** plugin `RouteSpec`/`on_serve` ABI, TLS
-  `OnServe`, CLI registry, hook priority
-  ordering, `html/template` autoescaping, staged uploads in `RecordService`
-  (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
+- **Still not landed (unchanged at this commit):** plugin `RouteSpec`/`on_serve`
+  ABI, TLS `OnServe`, CLI registry, hook priority
+  ordering, `html/template` autoescaping (staged uploads in `RecordService`
+  landed afterwards — see the entry above; the `RouteAuth` split landed
+  subsequently: none/optional/guest/record/superuser).
 - **Suite evidence on master after merge:** `cargo test --workspace` **2,045
   passed / 0 failed / 9 ignored**; curated oracle **537/537 exact**; clippy and
   fmt clean; `npm run site:build` checks 40 HTML pages. A local offline Docker
@@ -55,10 +88,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - `HookKind` now has **23** variants (previous 18 + `RecordCreateRequest`,
   `RecordUpdateRequest`, `RecordDeleteRequest`, `RecordsListRequest`,
   `RecordViewRequest`); `ABI_VERSION` stays **3** (additive kinds).
-- **Still not landed (unchanged):** PocketBase model hooks, plugin
+- **Still not landed at that commit:** PocketBase model hooks, plugin
   `RouteSpec`/`on_serve` ABI, TLS `OnServe`, CLI registry, hook priority
   ordering, W23 derive macro, `html/template` autoescaping, staged uploads in
-  `RecordService` (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
+  `RecordService` (all of the record-side items except staged uploads landed
+  afterwards; staged uploads landed last — see the entry above; the `RouteAuth`
+  split landed subsequently: none/optional/guest/record/superuser).
 - **Suite evidence:** `cargo test --workspace` re-run in this worktree:
   **2,026 passed / 0 failed / 8 ignored** (88 test targets), including the nine
   request-hook tests. The earlier integration report was **2,016 / 0 / 8
@@ -110,7 +145,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   hooks (landed afterwards, see the docs5 entry), model hooks, plugin
   `RouteSpec`/`on_serve` ABI, CLI registry, TLS
   `OnServe`, W23 derive macro, `html/template` autoescaping, staged uploads in
-  `RecordService` (the `RouteAuth` split landed subsequently: none/optional/guest/record/superuser).
+  `RecordService` (landed later — see the latest entry; the `RouteAuth` split
+  landed subsequently: none/optional/guest/record/superuser).
 - **Suite evidence (reported, not re-run here):** after the hook merges the
   integration branch reported **2,016 workspace tests passed / 0 failed / 8
   ignored**; the curated oracle was **537/537 exact** before the final
@@ -158,7 +194,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `serve` applies compiled Rust migrations after bootstrap and before listen
   (one `transaction_immediate` transaction per migration); JS migrations stay
   rejected. `feat/record-service`: public find/save/delete, W23 `ProxyRecord`,
-  staged uploads rejected `400`, custom data not persisted, `find_by_id`
+  staged uploads rejected `400` at that point (implemented later — see the
+  latest entry), custom data not persisted, `find_by_id`
   bypasses `viewRule`.
 - **Still not complete:** HTTP record hooks, mailer/file/realtime hooks,
   auto-backup hook, CLI command registry, plugin `RouteSpec`/`on_serve` ABI, TLS
