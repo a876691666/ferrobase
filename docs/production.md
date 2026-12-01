@@ -21,7 +21,15 @@ and the two settings that can lock you out (`--encryptionEnv` and
   that did not change.
 - **Health check:** `GET /api/health` returns
   `{"message":"API is healthy.","code":200,"data":{}}` with HTTP 200.
-- **Admin UI:** `/_/` (same dashboard as PocketBase v0.42.3).
+- **Admin UI:** `/_/` serves the Ferrobase-branded dashboard. It keeps
+  PocketBase v0.42.3's routes, login flow, collections/records/settings/logs/
+  backups screens and API calls; only the branding (title, logo, favicons and
+  the indigo/cream theme) differs. See [branding.md](branding.md).
+- **Dashboard sessions:** the browser auth record is stored under
+  `localStorage["ferrobase_auth"]` (upstream used `pocketbase_auth`). A browser
+  that was logged into a PocketBase dashboard logs out once after switching to
+  Ferrobase; signing in again is the only migration step. API tokens and
+  record/superuser data are unaffected.
 - **Logs:** structured `tracing` output on stdout/stderr and request rows in the
   logs database (`/api/logs`). Run under systemd/Docker and ship stdout, or
   scrape `/api/logs` as a superuser.

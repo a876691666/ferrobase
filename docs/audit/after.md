@@ -21,11 +21,18 @@ execution are **excluded by design**, so their probes are not part of the score.
 | Auth / OAuth2 security | **42 / 42 effective** | no security-negative case returns 200; one planningcenter case is a Go-side parse bug |
 | Admin settings | **54 / 54** | logs list 23/23; details 15/16 (panic stack only) |
 | Admin logs retention / backups / SPA | **4/4 · 26/26 · 28/28** | archive layout 16/16 |
-| Admin browser suite | **23 / 23** | Playwright, real Chromium |
+| Admin browser suite | **23 / 23** | Playwright, real Chromium (Ferrobase-branded build) |
 | Ops / CLI (non-JS) | **53 / 53** | 5 JS-migration probes excluded |
 | Official JS SDK | **46 / 46** | `pocketbase@0.29.0`, two rounds, **0 diffs** |
 | Go ↔ Rust data-dir interop | **0 deterministic diffs** | 747 records, 181/181 files byte-identical, backup 415,492 B both, cross restores clean |
 | Coverage gap suite | **273 checkpoints, 1 timing diff** | 42/42 Go-parity paths exercised live |
+
+The admin UI is the Ferrobase-branded build described in
+[../branding.md](../branding.md): 97 files / 3,041,284 bytes, indigo/cream
+light+dark theme, new iron-box “F” logo and favicons. Its bytes are
+intentionally **not** identical to PocketBase's `ui/dist`; routes, API calls
+and the 23/23 Playwright result are unchanged. Branding is a presentation-layer
+divergence, not a compatibility defect.
 
 ## What was closed in this round
 
@@ -111,12 +118,19 @@ execution are **excluded by design**, so their probes are not part of the score.
     does not open a browser URL (PocketBase's installer convenience).
 15. **`--automigrate`/`migrate collections`/`history-sync`/`update`** remain
     unimplemented (JS migration or online self-update surfaces).
+16. **Admin UI branding.** The dashboard is a rebranded copy of the v0.42.3
+    bundle (strings, docs URLs, SDK examples, logo/favicons, inline theme,
+    `ferrobase_auth`). Routes and API calls are unchanged, so byte-identical
+    asset parity no longer applies; an existing PocketBase dashboard session
+    logs out once. This is intentional and excluded from the compatibility
+    score.
 
 ## Verdict
 
 - **Audited non-JS observable parity: ~99.5 %.**
-- **Strict byte/contract parity: ~99.5 %** (remaining: 5 order-only queries,
-  1 transport reset, SMTP text, panic stack, zip64).
+- **Strict byte/contract parity (non-UI): ~99.5 %** (remaining: 5 order-only
+  queries, 1 transport reset, SMTP text, panic stack, zip64; the admin UI is
+  intentionally branded, as noted above).
 - **Production readiness: ~95 %** (core data/auth/files/realtime/admin/ops are
   solid; external vendor certification and the JS migration boot policy are the
   remaining gates).

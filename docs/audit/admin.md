@@ -12,6 +12,12 @@ Product code was **not modified**; this report is the only added file.
 - Chromium (Playwright 1.65 + cached Chromium 1234) used for the admin-UI walk. Screenshots and raw
   probe artifacts are in `/tmp/fb-admin-audit/` (`ui-*.png`, `patch_probe2.out`, `logs_probe.py`, ...).
 
+> **Post-branding note (2026-12-01):** this report predates the Ferrobase
+> dashboard rebrand. The `/_/` asset-byte findings below (including
+> "97/97 files byte-identical") describe the pre-branding v0.42.3 copy; the
+> shipped dashboard is now branded and intentionally not byte-identical. See
+> [../branding.md](../branding.md).
+
 ## Verdict
 
 **Not drop-in for the audited surfaces yet.** The dashboard renders and most admin forms work, but

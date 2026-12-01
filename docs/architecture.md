@@ -10,7 +10,8 @@
 
 1. Open an existing PocketBase `pb_data` directory and serve it.
 2. Speak the same REST/SSE protocol, JSON envelopes, filter DSL and JWT format.
-3. Serve the same admin UI assets, so the dashboard works unchanged.
+3. Serve the upstream dashboard's routes and features under a Ferrobase brand
+   layer, so existing dashboard workflows keep working without a UI rewrite.
 4. Keep the single-binary, SQLite-first operational model.
 5. Replace Go/JS extensions with typed, compile-time Rust hooks.
 
@@ -221,19 +222,51 @@ replace the re-exec with `App::set_restart_handler`; the non-destructive paths
 tests, and a regression test asserts that an S3 `GET` `500` answers `204`,
 keeps the database pools open and never invokes the restart handler.
 
-## 9. Verification strategy
+## 9. Admin UI: vendored dashboard + brand layer
+
+Ferrobase does not reimplement the dashboard. `ferrobase-ui` embeds the
+PocketBase v0.42.3 Vite build (97 files, 3,041,284 bytes) and serves it at
+`/_/` with PocketBase's routing, cache and `Range`/conditional behavior. The
+repository has no Svelte sources, so branding is a post-build layer over the
+shipped bundle:
+
+- **Text / URL / SDK rewrite.** `scripts/brand-ui.py` deterministically
+  rewrites `PocketBase` → `Ferrobase`, `pocketbase` → `ferrobase`,
+  `https://pocketbase.io` and `https://ganigeorgiev.com/pocketbase` →
+  `https://ferrobase.dev`, the SDK example imports (`ferrobase`) and the
+  browser auth key (`ferrobase_auth`). It only touches `.html`, `.js`, `.css`,
+  `.json` and `.svg` files.
+- **Visual overrides.** `index.html` carries an inline `#ferrobase-theme` CSS
+  block with the indigo/cream tokens for the `light` and `dark` schemes;
+  `images/logo.svg`, `images/logo_white.svg` and both favicons are replaced
+  with the iron-box “F” mark. These are tracked overrides, not output of the
+  rewrite script.
+- **Contract boundary.** Routes, JSON, SSE, JWT, data-directory names and the
+  dashboard→API calls are unchanged. The only persisted browser state that
+  changes is the auth key, which logs an existing PocketBase dashboard session
+  out once on first load.
+
+Refreshing the vendored UI is therefore: copy the new `ui/dist` into
+`crates/ferrobase-ui/assets/ui`, run `python3 scripts/brand-ui.py`, re-apply the
+tracked theme/logo/favicon overrides, then run `cargo test -p ferrobase-ui`
+and the Playwright suite. The inventory guards assert 97 files / 3,041,284
+bytes. See [branding.md](branding.md) for the palette, logo concept, scope and
+the URL/package placeholders that need confirmation before publishing.
+
+## 10. Verification strategy
 
 1. **Contract tests** (`cargo test`): status, headers, exact JSON.
 2. **Differential oracle** (`scripts/oracle.sh`): run Go PocketBase and
    Ferrobase on cloned data dirs, replay requests, normalize volatile fields
    (ids/timestamps), diff JSON and `sqlite_master`.
 3. **Official SDK**: `pocketbase` npm client as a black box.
-4. **Admin UI**: Playwright over the reused `ui/dist` assets.
+4. **Admin UI**: Playwright over the embedded, Ferrobase-branded dashboard
+   (23/23).
 5. **Filter fuzzing**: random expressions compared between both servers.
 
 No endpoint is considered done without an oracle case.
 
-## 10. Milestone map
+## 11. Milestone map
 
 | Phase | Crates touched | Key deliverable |
 |---|---|---|

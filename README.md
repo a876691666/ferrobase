@@ -1,8 +1,8 @@
 # Ferrobase · 铁盒
 
 A **drop-in, PocketBase-compatible BaaS written in Rust** — same `pb_data`
-directory, same REST/SSE contract, same admin UI, **without the JavaScript hook
-runtime**.
+directory, same REST/SSE contract, a Ferrobase-branded admin dashboard with the
+same screens and API contract, **without the JavaScript hook runtime**.
 
 - Compatibility target: **PocketBase v0.42.3** (`022d53e` in the reference tree)
 - License: MIT
@@ -22,7 +22,9 @@ UI) and replaces the extension surface with compile-time Rust plugins.
 
 **Non-goals**: goja, `pb_hooks/*.js`, Go plugin ABI, a second scripting runtime.
 The admin UI itself stays JavaScript — that is a browser asset, not a server
-hook runtime.
+hook runtime. It keeps PocketBase v0.42.3's screens, routes and API calls but
+ships Ferrobase branding (indigo/cream light+dark theme, iron-box “F” logo and
+favicons); see [docs/branding.md](docs/branding.md).
 
 ## Quick start
 
@@ -160,6 +162,7 @@ crates/
 docs/
   architecture.md       Design and request pipeline
   compat-matrix.md      What “1:1” means and the current checklist
+  branding.md           Dashboard palette, logo, scope and upgrade workflow
   generated/            Go-derived inventories (methods, hooks, routes, fields)
 scripts/
   gen_compat_matrix.py  Rebuild docs/generated from the Go tree
@@ -185,10 +188,13 @@ Ferrobase is verified against the Go implementation, not against prose:
 - byte-level HTTP body parity for contract endpoints;
 - schema dump parity for the SQLite data directory;
 - the official `pocketbase` JS SDK running unchanged;
-- the shipped admin UI (`ui/dist`) driven by Playwright.
+- the embedded, Ferrobase-branded dashboard driven by Playwright (23/23):
+  routes and API calls are identical, branding is intentionally not.
 
 See [docs/compat-matrix.md](docs/compat-matrix.md) for the current status and
-[docs/architecture.md](docs/architecture.md) for the design.
+[docs/architecture.md](docs/architecture.md) for the design. The dashboard's
+palette, logo, replacement scope and upgrade workflow are documented in
+[docs/branding.md](docs/branding.md).
 
 ## Build, test, release, Docker
 

@@ -1,11 +1,14 @@
 # ferrobase-ui
 
-Embedded PocketBase admin UI (dashboard) for Ferrobase, served at `/_/`.
+Embedded, Ferrobase-branded PocketBase admin UI (dashboard), served at `/_/`.
 
-The crate bundles PocketBase v0.42.3's browser build (`ui/dist`, copied verbatim
-into [`assets/ui/`](assets/ui)) inside the binary and serves it from axum. There
-is **no JavaScript runtime**: the dashboard is a static browser application that
-talks to the REST API over `fetch`.
+The crate bundles PocketBase v0.42.3's browser build (`ui/dist`) inside the
+binary and serves it from axum with a Ferrobase brand layer applied (strings,
+docs URLs, SDK examples, logo/favicons, inline light+dark theme and the
+`ferrobase_auth` storage key). The assets are **not** byte-identical to
+upstream; see [`docs/branding.md`](../../docs/branding.md). There is **no
+JavaScript runtime**: the dashboard is a static browser application that talks
+to the REST API over `fetch`.
 
 ```rust
 // main integration point — merge (do not nest), the routes are absolute
@@ -21,7 +24,7 @@ let app = axum::Router::new()
 | `src/lib.rs` | crate docs, re-exports |
 | `src/assets.rs` | `rust-embed` store, MIME table, path normalization, inventory |
 | `src/router.rs` | `Ui`/`UiOptions`/`CachePolicy`, routes, cache + CSP headers, redirects, SPA fallback |
-| `assets/ui/` | verbatim PocketBase v0.42.3 `ui/dist` (97 files, 3,038,676 bytes) |
+| `assets/ui/` | Ferrobase-branded PocketBase v0.42.3 `ui/dist` (97 files, 3,041,284 bytes) |
 | `tests/router.rs` | 24 contract tests over `tower::ServiceExt` |
 | `NOTICE.md` | upstream provenance + MIT / third-party licenses |
 
@@ -123,10 +126,12 @@ including the `If-None-Match: *` quirk.
 
 `GET` responses were compared against PocketBase v0.42.3 (`/tmp/pb-oracle`) for
 20 paths (`/_`, `/_/`, `/_/index.html`, directories, assets, fonts, images,
-libs, `extensions.js`, `extensions/*`, missing files, traversal). With
-`UiOptions::pocketbase()` **18/20 are identical** (status, body bytes,
-`Content-Type`, `Cache-Control`, `Location`, gzip decompression); only these
-differences remain, all deliberate or transport-level:
+libs, `extensions.js`, `extensions/*`, missing files, traversal). Before the
+brand layer, `UiOptions::pocketbase()` matched **18/20** exactly (status, body
+bytes, `Content-Type`, `Cache-Control`, `Location`, gzip decompression). With
+branding, the `/_/` HTML and rewritten asset bodies intentionally differ;
+status, headers, redirects and cache behavior are unchanged. The remaining
+route-level differences are deliberate or transport-level:
 
 | Difference | Reason |
 |---|---|
@@ -143,17 +148,20 @@ differences remain, all deliberate or transport-level:
 | | |
 |---|---|
 | Files | **97** |
-| Total size | **3,038,676 bytes** (2.90 MiB) |
-| Largest | `assets/index-C2y6DcSI.js` — 636,343 bytes |
+| Total size | **3,041,284 bytes** (2.90 MiB) |
+| Largest | `assets/index-C2y6DcSI.js` — 636,544 bytes |
 | By type | 45 `.js`, 32 `.svg`, 7 `.woff2`, 7 `.css`, 3 `.md`, 2 `.png`, 1 `.html` |
-| Source | PocketBase v0.42.3 (`022d53e`) `ui/dist` |
+| Source | PocketBase v0.42.3 (`022d53e`) `ui/dist` + Ferrobase brand layer |
 
 `Assets::count()`, `Assets::total_bytes()`, `Assets::paths()`,
 `Assets::get(path)`, `Assets::is_dir(path)` and `Assets::contains(path)` expose
-the inventory at runtime; `index.html`, CSS and JS are served byte-for-byte.
+the inventory at runtime; `index.html`, CSS and JS are served byte-for-byte from
+the embedded (branded) tree.
 
-Do not edit `assets/ui/` by hand — re-copy it from the matching upstream release
-and update `NOTICE.md`.
+Do not edit `assets/ui/` by hand — re-copy it from the matching upstream release,
+run `python3 scripts/brand-ui.py`, re-apply the tracked visual overrides, and
+update `NOTICE.md` and the inventory guards if the upstream build changes. See
+[`docs/branding.md`](../../docs/branding.md).
 
 ## Integration notes
 
@@ -191,4 +199,4 @@ serving, exact asset bytes, MIME types, all three cache policies, directory and
 `index.html` redirects, SPA fallback, JSON 404, traversal rejection, the
 extension endpoints, gzip, `HEAD`, `Range`/`If-Range`, `ETag`/
 `If-None-Match`, `Last-Modified`/`If-Modified-Since`, the manual-mount
-primitives and the asset inventory (97 files / 3,038,676 bytes).
+primitives and the asset inventory (97 files / 3,041,284 bytes).
