@@ -72,20 +72,32 @@ second <code>bootstrap</code> calls <code>shutdown</code> first and then runs
 process instead.</p>
 <h2 id="abi">Hook ABI</h2>
 <p><code>ferrobase-plugin-api</code> is the stable, independently versioned
-boundary. It contains <code>ABI_VERSION</code> (currently <code>1</code>), the
-<code>#[non_exhaustive]</code> <code>HookKind</code> enum and a re-export of the
-opaque filter type <code>Expr</code>. The declared kinds are
-<code>Bootstrap</code>, <code>Terminate</code>, <code>RecordCreate</code>,
-<code>RecordUpdate</code>, <code>RecordDelete</code> and
-<code>RecordsListQuery</code>.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Only two kinds are wired.</strong> <code>AppHooks</code> exposes <code>on_bootstrap</code> and <code>on_terminate</code>; the record and list-query kinds have no event payload type and no trigger site, so they cannot be bound today. They are reserved names, not an API.</p></div></div>
+boundary. It contains <code>ABI_VERSION</code> (currently <code>2</code>), the
+<code>#[non_exhaustive]</code> <code>HookKind</code> enum, a re-export of the
+opaque filter type <code>Expr</code> and the frozen
+<code>ferrobase_plugin_api::dbx</code> query API. The declared hook kinds are
+exactly <code>Bootstrap</code> and <code>Terminate</code>.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Record hooks are not exposed.</strong> The never-wired <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>/<code>RecordsListQuery</code> variants were removed in ABI v2 rather than left as silent no-ops. Ferrobase does not emulate JavaScript <code>pb_hooks</code>; use <code>dbx</code> or the HTTP API for record-side logic.</p></div></div>
+<h2 id="dbx">Public dbx query API</h2>
+<p>Plugins that need typed database access should use
+<code>ferrobase_plugin_api::dbx</code> rather than hand-built SQL. It is the
+frozen subset of <code>ferrobase-dbx</code>: <code>Builder</code>,
+<code>SqliteBuilder</code>, <code>DualBuilder</code>, <code>Query</code>,
+<code>SelectQuery</code>, <code>RawExpr</code>, expressions such as
+<code>HashExp</code> and <code>like</code>, <code>Params</code>, typed
+<code>Model</code>/<code>ModelQuery</code> and the derive macro, DDL helpers
+(<code>create_table</code>, <code>create_index</code>, …),
+<code>CancellationToken</code> and <code>DbxError</code>. Values are always
+bound as <code>?N</code>; <code>RawExpr</code> is the explicit bridge for a
+pre-rendered <code>SqlExpr</code> from <code>ferrobase-filter</code>. Internal
+rendering helpers such as <code>BuildContext</code> are not re-exported.</p>
 <h2 id="pb-surface">PocketBase extension surface</h2>
 <p>Ferrobase mirrors PocketBase's extension taxonomy, but only where it has a
 real Rust extension point. Everything below maps a PocketBase doc page to its
 Ferrobase equivalent.</p>
 <div class="table-wrap"><table><thead><tr><th>PocketBase (Go / JS)</th><th>Ferrobase</th></tr></thead><tbody>
 <tr><td>Overview, Event hooks</td><td>Subset: <code>Plugin</code> plus the bootstrap/terminate hooks in <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
-<tr><td>Database</td><td><code>app.db()</code>: pooled reads, serialized writes, transactions in <a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
+<tr><td>Database</td><td><code>app.db()</code>: 120 pooled readers, serialized writes, transactions and the public <code>dbx</code> query API in <a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
 <tr><td>Collection operations</td><td>Schema cache plus save/delete/truncate in <a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
 <tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>, see <a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>
 <tr><td>Jobs scheduling</td><td><code>app.cron()</code> and <code>start_cron()</code>, see <a href="/ferrobase/docs/rust-jobs-scheduling/">Jobs scheduling</a></td></tr>
@@ -98,13 +110,15 @@ Ferrobase equivalent.</p>
 <tr><td>Routing / middleware</td><td>Not supported: no plugin router, route or middleware registration; see <a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
 <tr><td>Rendering templates</td><td>Not supported: no template engine and no render hook; see <a href="/ferrobase/docs/rust-templates/">Templates</a></td></tr>
 <tr><td>Console commands</td><td>Not supported: no command registry on <code>App</code>; see <a href="/ferrobase/docs/rust-console/">Console commands</a></td></tr>
-<tr><td>Record operations / Record proxy</td><td>Not supported: no <code>Record</code> model, no <code>app.dao()</code>; use SQL or the HTTP record API. See <a href="/ferrobase/docs/rust-record-operations/">Record operations</a> and <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
+<tr><td>Record operations / Record proxy</td><td>Partial: no public <code>app.Save</code>/<code>Record</code> pipeline and no proxy; typed reads/writes use <code>dbx</code> <code>Model</code>/<code>ModelQuery</code> or the HTTP record API. See <a href="/ferrobase/docs/rust-record-operations/">Record operations</a> and <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
 <tr><td>JS HTTP requests / JS types</td><td>Not supported: no JavaScript host, no <code>$http</code>, no plugin-visible <code>types.d.ts</code></td></tr>
 </tbody></table></div>
 <p>The unsupported rows have no extension point yet; they are not hidden behind
 a differently named Rust method. Adding one is a core change, so do not invent
 wrappers that look like PocketBase APIs. Where a feature is missing, the honest
-plugin design is to keep that logic outside Ferrobase.</p>
+plugin design is to keep that logic outside Ferrobase. Record operations are
+partial: the public dbx layer gives typed row access, but not PocketBase's
+<code>app.Save</code> validation/rule/file/realtime pipeline.</p>
 <h2 id="why">Why not Go plugins or JavaScript?</h2>
 <div class="table-wrap"><table><thead><tr><th>Model</th><th>Ferrobase</th></tr></thead><tbody><tr><td>goja / <code>pb_hooks/*.js</code></td><td>Not embedded; no scripting runtime</td></tr><tr><td>Go plugin ABI</td><td>Not supported</td></tr><tr><td>Dynamic native loading</td><td>Not supported; link the plugin at build time</td></tr><tr><td>Rust code in the binary</td><td>Supported first-class extension model</td></tr></tbody></table></div>
 <h2 id="app">App at a glance</h2>
