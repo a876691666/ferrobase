@@ -1133,6 +1133,7 @@ dependencies = [
  "ferrobase-jobs",
  "ferrobase-plugin-api",
  "ferrobase-realtime",
+ "ferrobase-record",
  "ferrobase-schema",
  "ferrobase-ui",
  "futures-util",

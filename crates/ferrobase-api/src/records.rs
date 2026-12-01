@@ -109,7 +109,7 @@ pub(crate) fn note_lock_contention() {
 /// failures and mirrors the 404 for the two states where Go's behavior is
 /// observable in the API: a `--queryTimeout` cancellation and a phantom-cache
 /// collection whose physical table is missing (SQLite's `no such table`).
-fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
+pub(crate) fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
     if error.is_lock_error() {
         // The fetch already exhausted the per-read retry budget; the batch
         // owner is the only layer that can retry the enclosing transaction.
@@ -893,7 +893,7 @@ async fn update(
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     // Go's `recordUpdate` resolves `e.RequestInfo()` (body parse) before the
     // nil update-rule gate, so malformed bodies win over the 403.
-    let (raw, mut uploads) = match read_record_body(request, &collection).await {
+    let (raw, uploads) = match read_record_body(request, &collection).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
@@ -904,15 +904,80 @@ async fn update(
     // before evaluating the update rule.
     let request_info = request_info.with_body(raw.clone());
 
-    let statement = match record_by_id_select(&collection, &id) {
-        Ok(statement) => statement,
-        Err(error) => {
-            tracing::warn!(%error, "load record query build failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+    let outcome = update_record_with_rules(
+        &app,
+        &collection,
+        &id,
+        raw,
+        uploads,
+        auth.as_ref(),
+        Some(&request_info),
+        expand_spec.as_deref(),
+        true,
+    )
+    .await;
+
+    match outcome {
+        Ok(record) => {
+            let record = crate::record_visibility::visible_record(
+                &app,
+                &collection,
+                &record,
+                auth.as_ref(),
+                Some(&request_info),
+            )
+            .await;
+            Json(Value::Object(record)).into_response()
         }
-    };
-    let collection_for_query = Arc::clone(&collection);
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Applies PocketBase's update pipeline to one existing record.
+///
+/// This is the shared core of the HTTP `PATCH
+/// /api/collections/{collection}/records/{id}` handler and
+/// [`crate::record_service::RecordService::save`]. It enforces the collection's
+/// `updateRule` (a `nil` rule means "superusers only"), loads the existing row,
+/// runs the form/preparation/validation steps and writes inside the same
+/// transaction shape the HTTP handler used.
+///
+/// `form_patch` selects the HTTP form semantics: `prepare_input` (hidden-field
+/// filtering for non-superusers) and the `field+`/`+field`/`field-` modifier
+/// resolution against the existing row. The record service passes `false`
+/// because a [`ferrobase_record::Record`] already holds prepared values and no
+/// form keys.
+///
+/// The returned map is the stored row (plus `collectionId`/`collectionName`),
+/// already expanded and broadcast, but **before** the per-viewer visibility
+/// pass; the HTTP handler applies
+/// [`crate::record_visibility::visible_record`] to keep the wire output
+/// unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_record_with_rules(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    data: Map<String, Value>,
+    mut uploads: Vec<UploadPart>,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+    expand_spec: Option<&str>,
+    form_patch: bool,
+) -> Result<Map<String, Value>, ApiError> {
+    let superuser = is_superuser(auth);
+    // `nil` means "superusers only" (Go's priority-0 record update gate). The
+    // HTTP handler already rejected this case before parsing the body; the
+    // check stays here so the record service enforces the same rule.
+    if collection.update_rule.is_none() && !superuser {
+        return Err(only_superusers());
+    }
+
+    let statement = record_by_id_select(collection, id).map_err(|error| {
+        tracing::warn!(%error, "load record query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let collection_for_query = Arc::new(collection.clone());
     let existing = app
         .db()
         .with_conn_retry(move |conn| {
@@ -927,49 +992,45 @@ async fn update(
 
     let existing = match existing {
         Ok(Some(record)) => record,
-        Ok(None) => return ApiError::not_found_row().into_response(),
+        Ok(None) => return Err(ApiError::not_found_row()),
         Err(error) => {
             tracing::warn!(%error, "load record failed");
-            return record_fetch_db_error(error).into_response();
+            return Err(record_fetch_db_error(error));
         }
     };
 
-    if !is_superuser(auth.as_ref())
+    if !superuser
         && let Some(rule) = collection
             .update_rule
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match record_satisfies_rule(
-            &app,
-            &collection,
-            &id,
-            rule,
-            auth.as_ref(),
-            Some(&request_info),
-        )
-        .await
-        {
+        match record_satisfies_rule(app, collection, id, rule, auth, request).await {
             Ok(true) => {}
-            Ok(false) => return ApiError::not_found().into_response(),
-            Err(error) => return ApiError::bad_request(error).into_response(),
+            Ok(false) => return Err(ApiError::not_found()),
+            Err(error) => return Err(ApiError::bad_request(error)),
         }
     }
 
-    let raw = prepare_input(&collection, raw, superuser);
-    if !superuser {
-        uploads.retain(|part| !is_hidden_upload(&collection, &part.field));
-    }
-    // Go resolves the `field+`/`+field`/`field-` form modifiers against the
-    // already loaded record before the patch is applied.
-    let mut patch = resolve_modifiers(&collection, &existing, raw.clone());
-    prepare_record_values(&collection, &mut patch);
+    let (raw, mut patch) = if form_patch {
+        let raw = prepare_input(collection, data, superuser);
+        if !superuser {
+            uploads.retain(|part| !is_hidden_upload(collection, &part.field));
+        }
+        // Go resolves the `field+`/`+field`/`field-` form modifiers against
+        // the already loaded record before the patch is applied.
+        let patch = resolve_modifiers(collection, &existing, raw.clone());
+        (raw, patch)
+    } else {
+        (data.clone(), data)
+    };
+    prepare_record_values(collection, &mut patch);
     // `forms.RecordUpsert` reads the special auth password fields from the
     // submitted data (not from the merged record).
-    let auth_form = take_auth_password_form(&collection, &mut patch);
+    let auth_form = take_auth_password_form(collection, &mut patch);
     // Password values submitted by the client: the merged record also contains
     // restored (already hashed) columns that must not be hashed again.
-    let submitted_passwords = submitted_password_fields(&collection, &patch);
+    let submitted_passwords = submitted_password_fields(collection, &patch);
 
     let original_record = existing.clone();
     let submitted_id = patch.get("id").cloned();
@@ -977,7 +1038,7 @@ async fn update(
         .get("email")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let existing_files = record_file_names(&collection, &existing);
+    let existing_files = record_file_names(collection, &existing);
     let mut merged = existing;
     for (key, value) in patch {
         merged.insert(key, value);
@@ -989,21 +1050,21 @@ async fn update(
     // the loaded model values through the partial-update validation pass.
     // Restore them so an update without a password does not fail the required
     // check; `prepare_auth_values` keeps an existing hash untouched.
-    let raw_auth = restore_raw_auth_columns(&app, &collection, &id, &mut merged).await;
-    prepare_auth_values(&collection, &mut merged, false);
+    let raw_auth = restore_raw_auth_columns(app, collection, id, &mut merged).await;
+    prepare_auth_values(collection, &mut merged, false);
     if let Some(raw) = &raw_auth {
-        refresh_token_key_on_auth_change(&collection, raw, &mut merged);
+        refresh_token_key_on_auth_change(collection, raw, &mut merged);
     }
     merged.insert("id".to_owned(), json!(id));
-    populate_autodate_values(&collection, &mut merged, false);
+    populate_autodate_values(collection, &mut merged, false);
 
     // `RecordUpsert.Submit` validates the special password fields before the
     // record fields. `oldPassword` is only required for a self-service change:
     // superusers and records satisfying `manageRule` may set it directly.
-    let has_manage_access = superuser
-        || auth_has_manage_access(&app, &collection, &id, auth.as_ref(), Some(&request_info)).await;
+    let has_manage_access =
+        superuser || auth_has_manage_access(app, collection, id, auth, request).await;
     let password_form_errors = auth_password_form_errors(
-        &collection,
+        collection,
         &auth_form,
         false,
         has_manage_access,
@@ -1012,18 +1073,17 @@ async fn update(
         Some(&original_record),
     );
     if !password_form_errors.is_empty() {
-        return ApiError::new(
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Failed to update record.",
             Value::Object(password_form_errors),
-        )
-        .into_response();
+        ));
     }
 
-    let outcome = match apply_uploads(
-        &app,
-        &collection,
-        &id,
+    let outcome = apply_uploads(
+        app,
+        collection,
+        id,
         &raw,
         &mut merged,
         uploads,
@@ -1031,11 +1091,7 @@ async fn update(
         "Failed to update record.",
         false,
     )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => return error.into_response(),
-    };
+    .await?;
     let saved_files = outcome.saved;
 
     let mut schema_errors = collection.validate_record_values(&merged).err();
@@ -1054,13 +1110,13 @@ async fn update(
         schema_errors.get_or_insert_with(Vec::new).insert(0, error);
     }
     let mut errors = schema_errors.unwrap_or_default();
-    errors.extend(validate_storage_constraints(&app, &collection, &merged, Some(&id)).await);
+    errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
     if !outcome.errors.is_empty() {
         errors = combine_upload_errors(outcome.errors, Some(errors));
     }
     if !errors.is_empty() {
-        cleanup_uploads(&app, &collection, &id, &saved_files).await;
-        return validation_errors(errors, "Failed to update record.").into_response();
+        cleanup_uploads(app, collection, id, &saved_files).await;
+        return Err(validation_errors(errors, "Failed to update record."));
     }
     // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
     // the email changes so previously issued JWTs (REST and realtime) die.
@@ -1073,13 +1129,13 @@ async fn update(
         }
     }
     if let Err(error) = hash_password_fields_before_write(
-        &collection,
+        collection,
         &mut merged,
         &submitted_passwords,
         "Failed to update record.",
     ) {
-        cleanup_uploads(&app, &collection, &id, &saved_files).await;
-        return error.into_response();
+        cleanup_uploads(app, collection, id, &saved_files).await;
+        return Err(error);
     }
 
     let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
@@ -1090,19 +1146,20 @@ async fn update(
             != raw.token_key
     });
 
-    let statement = match update_statement(&collection, &merged, &id) {
+    let statement = match update_statement(collection, &merged, id) {
         Ok(statement) => statement,
         Err(error) => {
             tracing::warn!(%error, "update record query build failed");
-            cleanup_uploads(&app, &collection, &id, &saved_files).await;
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            return Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ));
         }
     };
     let values = dbx_bind_values(&statement);
     let sql = statement.sql;
-    let collection_for_query = Arc::clone(&collection);
-    let id_for_query = id.clone();
+    let collection_for_query = Arc::new(collection.clone());
+    let id_for_query = id.to_owned();
     let otp_collection_id = collection.id.clone();
     let result = app
         .db()
@@ -1121,53 +1178,37 @@ async fn update(
         Ok(Some(mut record)) => {
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
-            cleanup_replaced_files(&app, &collection, &id, &existing_files, &record).await;
+            cleanup_replaced_files(app, collection, id, &existing_files, &record).await;
             // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
             // broadcast hook: a rotated token key detaches the record's live
             // clients, so they no longer receive auth-gated events.
             if token_key_rotated {
-                unset_clients_auth_for_record(&app, &collection, &id);
+                unset_clients_auth_for_record(app, collection, id);
             }
-            if let Some(spec) = expand_spec.as_deref() {
-                expand_record(
-                    &app,
-                    &collection,
-                    &mut record,
-                    spec,
-                    auth.as_ref(),
-                    Some(&request_info),
-                )
-                .await;
+            if let Some(spec) = expand_spec {
+                expand_record(app, collection, &mut record, spec, auth, request).await;
             }
             broadcast_record(
-                &app,
-                &collection,
+                app,
+                collection,
                 &record,
                 ferrobase_realtime::RecordAction::Update,
             )
             .await;
-            let record = crate::record_visibility::visible_record(
-                &app,
-                &collection,
-                &record,
-                auth.as_ref(),
-                Some(&request_info),
-            )
-            .await;
-            Json(Value::Object(record)).into_response()
+            Ok(record)
         }
-        Ok(None) => ApiError::not_found().into_response(),
+        Ok(None) => Err(ApiError::not_found()),
         Err(error) => {
             tracing::warn!(%error, "update record failed");
             if error.is_lock_error() {
                 note_lock_contention();
             }
-            cleanup_uploads(&app, &collection, &id, &saved_files).await;
-            let unique_errors = normalize_unique_constraint_error(&error, &collection);
+            cleanup_uploads(app, collection, id, &saved_files).await;
+            let unique_errors = normalize_unique_constraint_error(&error, collection);
             if unique_errors.is_empty() {
-                ApiError::bad_request("Failed to update record.").into_response()
+                Err(ApiError::bad_request("Failed to update record."))
             } else {
-                validation_errors(unique_errors, "Failed to update record.").into_response()
+                Err(validation_errors(unique_errors, "Failed to update record."))
             }
         }
     }
@@ -1686,47 +1727,67 @@ async fn delete(
 
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
 
-    if !is_superuser(auth.as_ref())
+    match delete_record_with_rules(&app, &collection, &id, auth.as_ref(), Some(&request_info)).await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Applies PocketBase's delete pipeline to one record.
+///
+/// This is the shared core of the HTTP `DELETE
+/// /api/collections/{collection}/records/{id}` handler and
+/// [`crate::record_service::RecordService::delete`]. It enforces the
+/// collection's `deleteRule` (a `nil` rule means "superusers only"), maps a
+/// failed rule to Go's `recordFetchError` 404 distinction, loads the row and
+/// runs the existing cascade delete path with the same transaction scope,
+/// lock-retry schedule and realtime effect dispatch as the HTTP handler.
+///
+/// The HTTP handler keeps its early `nil`-rule gate and the `is_view` check so
+/// the wire ordering (403 before any lookup) stays byte-identical; the
+/// duplicate checks here make the service enforce the same contract.
+pub(crate) async fn delete_record_with_rules(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> Result<(), ApiError> {
+    if collection.is_view() {
+        return Err(ApiError::bad_request("Unsupported collection type."));
+    }
+    if collection.delete_rule.is_none() && !is_superuser(auth) {
+        return Err(only_superusers());
+    }
+
+    if !is_superuser(auth)
         && let Some(rule) = collection
             .delete_rule
             .as_deref()
             .filter(|rule| !rule.is_empty())
     {
-        match record_satisfies_rule(
-            &app,
-            &collection,
-            &id,
-            rule,
-            auth.as_ref(),
-            Some(&request_info),
-        )
-        .await
-        {
+        match record_satisfies_rule(app, collection, id, rule, auth, request).await {
             Ok(true) => {}
             // Go loads the record with the rule as a query filter, so the raw
             // error still distinguishes "row missing" (`sql.ErrNoRows`) from
             // "row exists but is not deletable" (nil raw data).
             Ok(false) => {
-                return if record_exists(&app, &collection, &id).await {
+                return Err(if record_exists(app, collection, id).await {
                     ApiError::not_found()
                 } else {
                     ApiError::not_found_row()
-                }
-                .into_response();
+                });
             }
-            Err(error) => return ApiError::bad_request(error).into_response(),
+            Err(error) => return Err(ApiError::bad_request(error)),
         }
     }
 
-    let statement = match record_by_id_select(&collection, &id) {
-        Ok(statement) => statement,
-        Err(error) => {
-            tracing::warn!(%error, "load record for delete query build failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
-        }
-    };
-    let collection_for_query = Arc::clone(&collection);
+    let statement = record_by_id_select(collection, id).map_err(|error| {
+        tracing::warn!(%error, "load record for delete query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let collection_for_query = Arc::new(collection.clone());
     let existing = app
         .db()
         .with_conn_retry(move |conn| {
@@ -1740,10 +1801,10 @@ async fn delete(
         .await;
     let existing = match existing {
         Ok(Some(record)) => record,
-        Ok(None) => return ApiError::not_found_row().into_response(),
+        Ok(None) => return Err(ApiError::not_found_row()),
         Err(error) => {
             tracing::warn!(%error, "load record for delete failed");
-            return record_fetch_db_error(error).into_response();
+            return Err(record_fetch_db_error(error));
         }
     };
 
@@ -1757,9 +1818,9 @@ async fn delete(
     let mut attempt = 0;
     let outcome = loop {
         let result = if in_scope {
-            crate::cascade::delete_record(&app, &collection, &existing).await
+            crate::cascade::delete_record(app, collection, &existing).await
         } else {
-            delete_in_own_transaction(&app, &collection, &existing).await
+            delete_in_own_transaction(app, collection, &existing).await
         };
         match result {
             Ok(effects) => break Ok(effects),
@@ -1784,7 +1845,7 @@ async fn delete(
                 note_lock_contention();
             }
             tracing::warn!(%error, "delete record failed");
-            return ApiError::bad_request(DELETE_FAILED_MESSAGE).into_response();
+            return Err(ApiError::bad_request(DELETE_FAILED_MESSAGE));
         }
     };
 
@@ -1792,14 +1853,14 @@ async fn delete(
         // Inside `POST /api/batch` the effects are buffered and only applied
         // after the batch transaction commits (or dropped on rollback).
         for effect in effects {
-            dispatch_realtime_effect(&app, effect);
+            dispatch_realtime_effect(app, effect);
         }
     } else {
         for effect in effects {
-            apply_realtime_effect(&app, effect).await;
+            apply_realtime_effect(app, effect).await;
         }
     }
-    StatusCode::NO_CONTENT.into_response()
+    Ok(())
 }
 
 /// Runs one standalone DELETE inside its own `BEGIN IMMEDIATE` scope.
@@ -5397,7 +5458,7 @@ fn merge_expand_value(existing: &Value, incoming: &Value) -> Value {
     }
 }
 
-struct UploadPart {
+pub(crate) struct UploadPart {
     field: String,
     upload: ferrobase_files::Upload,
 }

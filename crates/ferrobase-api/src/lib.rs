@@ -35,6 +35,7 @@ mod public_static;
 pub mod rate_limit;
 pub mod realtime;
 mod record_mails;
+pub mod record_service;
 mod record_visibility;
 pub mod records;
 mod request_body;
