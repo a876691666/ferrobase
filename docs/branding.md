@@ -19,7 +19,7 @@ The embedded tree is `crates/ferrobase-ui/assets/ui/`, served at `/_/` by
 | | |
 |---|---:|
 | Files | **97** |
-| Total size | **3,042,264 bytes** |
+| Total size | **3,042,315 bytes** |
 | `index.html` | **3,767 bytes** (upstream: 656 bytes) |
 | Title | `<title>Ferrobase</title>` |
 
@@ -98,7 +98,7 @@ source or design-spec file in this repository.
 | Area | Treatment |
 |---|---|
 | Visible product name | `PocketBase` → `Ferrobase` in `.html`/`.js`/`.css`/`.json`/`.svg` |
-| Docs URLs | `https://pocketbase.io`, `https://ganigeorgiev.com/pocketbase` → `https://ferrobase.github.io/ferrobase` |
+| Docs URLs | `https://pocketbase.io`, `https://ganigeorgiev.com/pocketbase` → `https://a876691666.github.io/ferrobase` |
 | SDK examples | JavaScript import `ferrobase`; Dart `package:ferrobase/ferrobase` |
 | Dashboard title | `<title>Ferrobase</title>` |
 | Logo and favicons | iron-box “F” mark, light and white variants |
@@ -154,7 +154,7 @@ tests/playwright/run-local.sh
 ```
 
 Checks that should pass: `Assets::count() == 97`,
-`Assets::total_bytes() == 3_042_264`, `GET /_/` contains
+`Assets::total_bytes() == 3_042_315`, `GET /_/` contains
 `<title>Ferrobase</title>`, the SDK default store is `ferrobase_auth` (the dashboard superuser store keeps `__pb_superusers__/`), and Playwright
 stays at **23/23**. The rewrite script is idempotent: a second run reports
 `rebranded 0 file(s)`.
@@ -162,7 +162,7 @@ stays at **23/23**. The rewrite script is idempotent: a second run reports
 ## Static site (GitHub Pages)
 
 The project publishes **only a static site** at
-`https://ferrobase.github.io/ferrobase/`. There is no hosted demo, no demo
+`https://a876691666.github.io/ferrobase/`. There is no hosted demo, no demo
 backend and no custom domain.
 
 - Source: `site/` (`index.html`, `docs/index.html`, `assets/`, `404.html`).
@@ -186,7 +186,7 @@ must be confirmed before a public release:
   then `site/docs/index.html` tells users to use the upstream `pocketbase`
   package.
 
-The static site URL is fixed (`https://ferrobase.github.io/ferrobase/`), not a
+The static site URL is fixed (`https://a876691666.github.io/ferrobase/`), not a
 placeholder. The rewrite is a blind string substitution, so it cannot
 distinguish a real product name from a placeholder; the SDK package needs an
 explicit release check rather than being trusted because the build is green.

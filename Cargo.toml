@@ -21,7 +21,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 authors = ["Ferrobase contributors"]
-repository = "https://github.com/ferrobase/ferrobase"
+repository = "https://github.com/a876691666/ferrobase"
 description = "Ferrobase — a drop-in, PocketBase-compatible BaaS written in Rust, without JS hooks."
 
 [workspace.dependencies]

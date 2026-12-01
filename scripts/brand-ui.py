@@ -23,9 +23,9 @@ UI = ROOT / "crates/ferrobase-ui/assets/ui"
 
 # The project publishes only a static GitHub Pages site; there is no hosted
 # demo and no custom domain. Keep these in sync with docs/branding.md.
-SITE = "https://ferrobase.github.io/ferrobase"
+SITE = "https://a876691666.github.io/ferrobase"
 DOCS = f"{SITE}/docs/"
-RELEASES = "https://github.com/ferrobase/ferrobase/releases"
+RELEASES = "https://github.com/a876691666/ferrobase/releases"
 
 # Dashboard deep links point at anchors on the single static docs page. The
 # upstream paths and the old ferrobase.dev paths are both mapped, so the

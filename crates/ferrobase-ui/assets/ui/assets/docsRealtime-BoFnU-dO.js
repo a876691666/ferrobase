@@ -30,7 +30,7 @@ function e(e){let n=app.utils.getApiExampleURL(),r=Object.assign({collectionId:e
 
                         // unsubscribe - remove all collection subscriptions
                         pb.collection('${e.name}').unsubscribe();
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#js-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`JS SDK docs`}))},{title:`Dart SDK`,language:`dart`,value:`
                         import 'package:ferrobase/ferrobase.dart';
 
                         final pb = Ferrobase('${n}');
@@ -62,7 +62,7 @@ function e(e){let n=app.utils.getApiExampleURL(),r=Object.assign({collectionId:e
 
                         // unsubscribe - remove all collection subscriptions
                         pb.collection('${e.name}').unsubscribe();
-                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
+                    `,footnote:t.div({className:`txt-right`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#dart-sdk`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Dart SDK docs`}))},{title:`curl`,language:`bash`,value:`
                         # init an SSE connection and start listening for messages
                         # (the first message is always PB_CONNECT with the connection "clientId")
                         curl -N '${n}/api/realtime'
@@ -78,4 +78,4 @@ function e(e){let n=app.utils.getApiExampleURL(),r=Object.assign({collectionId:e
                         # create/update/delete a record in the ${e.name} collection and
                         # you should see the event message(s) in the first terminal
                         # (as long as your client satisfies the topic API rule)
-                    `}]}),t.div({className:`block m-t-base`},t.strong(null,`API details`)),t.div({className:`alert api-preview-alert`},t.span({className:`label method`},`GET/POST`),t.span({className:`path`},`/api/realtime`),t.div({className:`extra`},t.a({href:`https://ferrobase.github.io/ferrobase/docs/#realtime`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Realtime docs`}))),t.div({className:`block m-t-base m-b-sm`},t.strong(null,`Event data format`)),app.components.codeBlock({value:JSON.stringify({action:`create`,record:r},null,2).replace(`"action": "create",`,`"action": "create", // create, update or delete`)}))}export{e as docsRealtime};
+                    `}]}),t.div({className:`block m-t-base`},t.strong(null,`API details`)),t.div({className:`alert api-preview-alert`},t.span({className:`label method`},`GET/POST`),t.span({className:`path`},`/api/realtime`),t.div({className:`extra`},t.a({href:`https://a876691666.github.io/ferrobase/docs/#realtime`,target:`_blank`,rel:`noopener noreferrer`,textContent:`Realtime docs`}))),t.div({className:`block m-t-base m-b-sm`},t.strong(null,`Event data format`)),app.components.codeBlock({value:JSON.stringify({action:`create`,record:r},null,2).replace(`"action": "create",`,`"action": "create", // create, update or delete`)}))}export{e as docsRealtime};

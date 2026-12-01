@@ -225,7 +225,7 @@ keeps the database pools open and never invokes the restart handler.
 ## 9. Admin UI: vendored dashboard + brand layer
 
 Ferrobase does not reimplement the dashboard. `ferrobase-ui` embeds the
-PocketBase v0.42.3 Vite build (97 files, 3,042,264 bytes) and serves it at
+PocketBase v0.42.3 Vite build (97 files, 3,042,315 bytes) and serves it at
 `/_/` with PocketBase's routing, cache and `Range`/conditional behavior. The
 repository has no Svelte sources, so branding is a post-build layer over the
 shipped bundle:
@@ -233,7 +233,7 @@ shipped bundle:
 - **Text / URL / SDK rewrite.** `scripts/brand-ui.py` deterministically
   rewrites `PocketBase` → `Ferrobase`, `pocketbase` → `ferrobase`,
   `https://pocketbase.io` and `https://ganigeorgiev.com/pocketbase` →
-  `https://ferrobase.github.io/ferrobase`, the SDK example imports (`ferrobase`) and the
+  `https://a876691666.github.io/ferrobase`, the SDK example imports (`ferrobase`) and the
   browser SDK default key (`ferrobase_auth`; dashboard superuser store keeps
   `__pb_superusers__/`). It only touches `.html`, `.js`, `.css`,
   `.json` and `.svg` files.
@@ -250,7 +250,7 @@ shipped bundle:
 Refreshing the vendored UI is therefore: copy the new `ui/dist` into
 `crates/ferrobase-ui/assets/ui`, run `python3 scripts/brand-ui.py`, re-apply the
 tracked theme/logo/favicon overrides, then run `cargo test -p ferrobase-ui`
-and the Playwright suite. The inventory guards assert 97 files / 3,042,264
+and the Playwright suite. The inventory guards assert 97 files / 3,042,315
 bytes. See [branding.md](branding.md) for the palette, logo concept, scope and
 the URL/package placeholders that need confirmation before publishing.
 

@@ -28,7 +28,7 @@ execution are **excluded by design**, so their probes are not part of the score.
 | Coverage gap suite | **273 checkpoints, 1 timing diff** | 42/42 Go-parity paths exercised live |
 
 The admin UI is the Ferrobase-branded build described in
-[../branding.md](../branding.md): 97 files / 3,042,264 bytes, indigo/cream
+[../branding.md](../branding.md): 97 files / 3,042,315 bytes, indigo/cream
 light+dark theme, new iron-box “F” logo and favicons. Its bytes are
 intentionally **not** identical to PocketBase's `ui/dist`; routes, API calls
 and the 23/23 Playwright result are unchanged. Branding is a presentation-layer

@@ -328,7 +328,7 @@ mod tests {
     fn asset_inventory_is_complete() {
         // Guard against a partial copy of `ui/dist`.
         assert_eq!(Assets::count(), 97);
-        assert_eq!(Assets::total_bytes(), 3_042_264);
+        assert_eq!(Assets::total_bytes(), 3_042_315);
     }
 
     #[test]

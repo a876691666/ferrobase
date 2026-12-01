@@ -42,7 +42,7 @@ LABEL org.opencontainers.image.title="ferrobase" \
       org.opencontainers.image.description="PocketBase-compatible BaaS written in Rust" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/ferrobase/ferrobase"
+      org.opencontainers.image.source="https://github.com/a876691666/ferrobase"
 
 # `ca-certificates` is required for outbound TLS (OAuth2 providers, SMTP,
 # webhooks). Everything else is provided by the static Rust binary.

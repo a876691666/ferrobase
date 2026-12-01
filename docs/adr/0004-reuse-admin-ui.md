@@ -35,7 +35,7 @@ API contract is broadly right.
 
 The decision to reuse the upstream dashboard stands, but the shipped bundle is
 no longer verbatim. It carries a Ferrobase brand layer: visible strings, docs
-URLs (https://ferrobase.github.io/ferrobase), SDK example imports (`ferrobase`), the
+URLs (https://a876691666.github.io/ferrobase), SDK example imports (`ferrobase`), the
 `ferrobase_auth` browser storage key, the iron-box “F” logo/favicons and an
 inline indigo/cream light+dark theme. Routes, screens and the API contract are
 unchanged, so the dashboard remains the primary end-to-end acceptance test.

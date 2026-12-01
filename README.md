@@ -31,7 +31,7 @@ favicons); see [docs/branding.md](docs/branding.md).
 Documentation is published as a static GitHub Pages site — there is no hosted
 demo and no demo backend:
 
-- Site: https://ferrobase.github.io/ferrobase/
+- Site: https://a876691666.github.io/ferrobase/
 - Source: [`site/`](site/)
 - Deploy: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on pushes
   to `master` (enable **Settings → Pages → Source: GitHub Actions** once).
