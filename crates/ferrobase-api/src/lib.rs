@@ -40,6 +40,7 @@ pub mod records;
 mod request_body;
 pub mod request_log;
 pub mod router;
+pub mod server;
 pub mod settings_api;
 pub mod settings_test;
 pub mod sql_api;
@@ -56,6 +57,7 @@ pub use connection::{
 };
 pub use error::ApiError;
 pub use router::{router, router_with_request_log};
+pub use server::{RouteAuth, RouteContext, RouteTable, ServerBuilder, router_with_custom};
 
 /// Content type used by PocketBase for JSON responses (no charset suffix).
 pub const JSON_CONTENT_TYPE: &str = "application/json";

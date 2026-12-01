@@ -1,0 +1,1113 @@
+//! Route table used by [`crate::server::ServerBuilder`].
+//!
+//! PocketBase builds its HTTP surface from nested router groups, route
+//! middleware and a single catch-all. Ferrobase's legacy [`crate::router`]
+//! registers every built-in route directly on an `axum::Router`; this module
+//! introduces the data model needed to let embedders extend that surface
+//! without editing the core router.
+//!
+//! P0 only moves *custom* routes through the table. The built-in routes stay
+//! untouched and are described by [`crate::server::manifest`].
+//!
+//! The table is deliberately fallible at build time, not registration time:
+//!
+//! * registering a duplicate `method + path` records both handlers and surfaces
+//!   [`BuildError::DuplicateRoute`] from [`RouteTable::validate`],
+//! * wildcard names are compared per path segment and a mismatch returns
+//!   [`BuildError::WildcardNameMismatch`] instead of letting `matchit` panic,
+//! * reserved prefixes are rejected before they can shadow a built-in route,
+//! * only one global fallback can be registered.
+//!
+//! This is important for embedders: a malformed route table must produce a
+//! typed error, never an `axum` panic during router construction.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fmt;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::Method;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response as AxumResponse};
+use axum::routing::{MethodRouter, delete, get, head, options, patch, post, put};
+use ferrobase_core::App;
+use thiserror::Error;
+use tower::{Service, ServiceExt};
+
+use crate::auth::AuthContext;
+use crate::error::ApiError;
+use crate::server::manifest::RouteManifest;
+
+/// Authentication policy enforced by a route.
+///
+/// Route-level middleware runs after PocketBase's global layers (auth token
+/// loading, rate limiting and body limit) and before the handler. This mirrors
+/// the priority-0 `RequireAuth` / `RequireSuperuserAuth` bindings in
+/// PocketBase's route groups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RouteAuth {
+    /// Public route.
+    #[default]
+    None,
+    /// Requires a valid auth record from any auth collection.
+    Record,
+    /// Requires a valid `_superusers` record.
+    Superuser,
+}
+
+/// Set of HTTP methods registered on one route.
+///
+/// `MethodSet` is a small bitset so route metadata can be cheaply inspected
+/// from tests, manifests and diagnostics without keeping the axum routing
+/// structures alive.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MethodSet(u16);
+
+impl MethodSet {
+    /// Empty set.
+    pub const EMPTY: Self = Self(0);
+    /// `GET`.
+    pub const GET: Self = Self(1 << 0);
+    /// `HEAD`.
+    pub const HEAD: Self = Self(1 << 1);
+    /// `POST`.
+    pub const POST: Self = Self(1 << 2);
+    /// `PUT`.
+    pub const PUT: Self = Self(1 << 3);
+    /// `PATCH`.
+    pub const PATCH: Self = Self(1 << 4);
+    /// `DELETE`.
+    pub const DELETE: Self = Self(1 << 5);
+    /// `OPTIONS`.
+    pub const OPTIONS: Self = Self(1 << 6);
+    /// `TRACE`.
+    pub const TRACE: Self = Self(1 << 7);
+    /// `CONNECT`.
+    pub const CONNECT: Self = Self(1 << 8);
+    /// Matches every method (used by built-in `any(...)` dispatchers).
+    pub const ANY: Self = Self(u16::MAX);
+
+    /// Returns `true` when no method is registered.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when this set is [`Self::ANY`].
+    #[must_use]
+    pub const fn is_any(self) -> bool {
+        self.0 == Self::ANY.0
+    }
+
+    /// Inserts `method`, returning `false` when it was already present.
+    pub fn insert(&mut self, method: &Method) -> bool {
+        let bit = Self::for_method(method);
+        let already = self.0 & bit.0 != 0;
+        self.0 |= bit.0;
+        !already
+    }
+
+    /// Returns `true` when `method` is registered.
+    #[must_use]
+    pub fn contains(self, method: &Method) -> bool {
+        self.0 & Self::for_method(method).0 != 0
+    }
+
+    /// Number of registered methods.
+    #[must_use]
+    pub fn len(self) -> usize {
+        self.iter().count()
+    }
+
+    /// Iterates over the registered methods in a stable order.
+    pub fn iter(self) -> impl Iterator<Item = Method> {
+        [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::TRACE,
+            Method::CONNECT,
+        ]
+        .into_iter()
+        .filter(move |method| self.contains(method))
+    }
+
+    fn for_method(method: &Method) -> Self {
+        match *method {
+            Method::GET => Self::GET,
+            Method::HEAD => Self::HEAD,
+            Method::POST => Self::POST,
+            Method::PUT => Self::PUT,
+            Method::PATCH => Self::PATCH,
+            Method::DELETE => Self::DELETE,
+            Method::OPTIONS => Self::OPTIONS,
+            Method::TRACE => Self::TRACE,
+            Method::CONNECT => Self::CONNECT,
+            _ => Self::EMPTY,
+        }
+    }
+}
+
+impl fmt::Debug for MethodSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("MethodSet")
+            .field(&self.to_string())
+            .finish()
+    }
+}
+
+impl fmt::Display for MethodSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_any() {
+            return formatter.write_str("*");
+        }
+        let mut first = true;
+        for method in self.iter() {
+            if !first {
+                formatter.write_str(",")?;
+            }
+            first = false;
+            formatter.write_str(method.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+/// Errors detected while validating or building a [`RouteTable`].
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum BuildError {
+    /// The same method was registered twice for one path.
+    #[error("duplicate route `{method} {path}`")]
+    DuplicateRoute {
+        /// HTTP method.
+        method: String,
+        /// Route path.
+        path: String,
+    },
+    /// Two routes use different wildcard names at the same path position.
+    #[error("route `{path}` conflicts with `{existing}`: wildcard names must match")]
+    WildcardNameMismatch {
+        /// Route being validated.
+        path: String,
+        /// Previously registered route that owns the wildcard name.
+        existing: String,
+    },
+    /// Two paths conflict in a way `matchit` would reject.
+    #[error("route `{path}` conflicts with `{existing}`")]
+    RouteConflict {
+        /// Route being validated.
+        path: String,
+        /// Previously registered route.
+        existing: String,
+    },
+    /// The path falls under a reserved prefix.
+    #[error("route `{path}` is reserved by `{reserved}`")]
+    ReservedPath {
+        /// Route being validated.
+        path: String,
+        /// Reserved prefix.
+        reserved: String,
+    },
+    /// The route path is not valid for axum.
+    #[error("invalid route path `{path}`: {reason}")]
+    InvalidPath {
+        /// Invalid path.
+        path: String,
+        /// Why the path is invalid.
+        reason: String,
+    },
+    /// A reserved path is not a valid path pattern.
+    #[error("invalid reserved path `{path}`: {reason}")]
+    InvalidReservation {
+        /// Invalid reservation.
+        path: String,
+        /// Why the reservation is invalid.
+        reason: String,
+    },
+    /// More than one global fallback was registered.
+    #[error("only one fallback route can be registered")]
+    DuplicateFallback,
+}
+
+#[derive(Default)]
+struct RouteHandler {
+    method: Method,
+    router: MethodRouter<Arc<App>>,
+}
+
+/// One path with one or more method handlers.
+///
+/// Auth is route-wide: registering `GET` and `POST` for the same path shares
+/// the policy set through [`Route::with_auth`]. This matches PocketBase route
+/// groups, where middleware binds to a route/path rather than to a method.
+pub struct Route {
+    path: String,
+    methods: MethodSet,
+    auth: RouteAuth,
+    name: Option<String>,
+    handlers: Vec<RouteHandler>,
+}
+
+impl Route {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            methods: MethodSet::EMPTY,
+            auth: RouteAuth::None,
+            name: None,
+            handlers: Vec::new(),
+        }
+    }
+
+    /// Full path, including the parent group prefix.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Registered methods.
+    #[must_use]
+    pub fn methods(&self) -> MethodSet {
+        self.methods
+    }
+
+    /// Authentication policy.
+    #[must_use]
+    pub fn auth(&self) -> RouteAuth {
+        self.auth
+    }
+
+    /// Sets the authentication policy for every method of this route.
+    pub fn with_auth(&mut self, auth: RouteAuth) -> &mut Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Optional human-readable name used by manifests.
+    pub fn named(&mut self, name: impl Into<String>) -> &mut Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Manifest name, if one was registered.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+impl fmt::Debug for Route {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Route")
+            .field("path", &self.path)
+            .field("methods", &self.methods)
+            .field("auth", &self.auth)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Reservation {
+    path: String,
+    /// `true` reserves `path` and every descendant, `false` only `path`.
+    subtree: bool,
+}
+
+/// Custom-route router plus the optional global fallback router.
+type RouterParts = (Router<Arc<App>>, Option<Router<Arc<App>>>);
+
+/// Builder-side route table.
+///
+/// ```ignore
+/// let mut builder = ServerBuilder::new(app);
+/// builder.route_table().get("/custom/ping", ping);
+/// builder.route_table().post("/custom/echo", echo);
+/// let router = builder.build()?;
+/// ```
+#[derive(Default)]
+pub struct RouteTable {
+    routes: Vec<Route>,
+    fallbacks: Vec<Router<Arc<App>>>,
+    reservations: Vec<Reservation>,
+}
+
+impl RouteTable {
+    /// Creates an empty table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a `GET` handler.
+    pub fn get<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::GET, path.into(), get(handler))
+    }
+
+    /// Registers a `POST` handler.
+    pub fn post<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::POST, path.into(), post(handler))
+    }
+
+    /// Registers a `PUT` handler.
+    pub fn put<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::PUT, path.into(), put(handler))
+    }
+
+    /// Registers a `PATCH` handler.
+    pub fn patch<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::PATCH, path.into(), patch(handler))
+    }
+
+    /// Registers a `DELETE` handler.
+    pub fn delete<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::DELETE, path.into(), delete(handler))
+    }
+
+    /// Registers a `HEAD` handler.
+    pub fn head<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::HEAD, path.into(), head(handler))
+    }
+
+    /// Registers an `OPTIONS` handler.
+    pub fn options<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.register(Method::OPTIONS, path.into(), options(handler))
+    }
+
+    /// Registers a global fallback.
+    ///
+    /// The fallback is only considered after every registered route. Registering
+    /// two fallbacks makes [`RouteTable::validate`] return
+    /// [`BuildError::DuplicateFallback`].
+    pub fn fallback<H, T>(&mut self, handler: H) -> &mut Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.fallbacks
+            .push(Router::<Arc<App>>::new().fallback(handler));
+        self
+    }
+
+    /// Reserves `path` and every descendant for the built-in router.
+    ///
+    /// Custom routes that match the reservation (or fall below it) fail
+    /// validation with [`BuildError::ReservedPath`].
+    pub fn reserve(&mut self, path: impl Into<String>) -> &mut Self {
+        self.reservations.push(Reservation {
+            path: path.into(),
+            subtree: true,
+        });
+        self
+    }
+
+    /// Reserves exactly `path` for the built-in router.
+    pub fn reserve_exact(&mut self, path: impl Into<String>) -> &mut Self {
+        self.reservations.push(Reservation {
+            path: path.into(),
+            subtree: false,
+        });
+        self
+    }
+
+    /// Moves every route of `table` under `prefix`.
+    ///
+    /// Fallbacks are global and are therefore moved as-is. A table with a
+    /// fallback should only be mounted at the root for P0; mounting one with a
+    /// fallback makes the fallback apply to the whole parent router.
+    pub fn mount(&mut self, prefix: impl Into<String>, mut table: Self) -> &mut Self {
+        let prefix = prefix.into();
+        for route in &mut table.routes {
+            route.path = join_paths(&prefix, &route.path);
+        }
+        for reservation in &mut table.reservations {
+            reservation.path = join_paths(&prefix, &reservation.path);
+        }
+        self.routes.append(&mut table.routes);
+        self.reservations.append(&mut table.reservations);
+        self.fallbacks.append(&mut table.fallbacks);
+        self
+    }
+
+    /// Creates a nested route group sharing this table.
+    pub fn group(&mut self, prefix: impl Into<String>) -> RouteGroup<'_> {
+        RouteGroup {
+            table: self,
+            prefix: prefix.into(),
+        }
+    }
+
+    /// Returns the registered fallback count.
+    #[must_use]
+    pub fn fallback_count(&self) -> usize {
+        self.fallbacks.len()
+    }
+
+    /// Manifest describing the routes currently registered in this table.
+    #[must_use]
+    pub fn manifest(&self) -> RouteManifest {
+        RouteManifest::from_table(self)
+    }
+
+    pub(crate) fn manifest_entries(
+        &self,
+    ) -> impl Iterator<Item = (&str, MethodSet, RouteAuth, Option<&str>)> {
+        self.routes.iter().map(|route| {
+            (
+                route.path.as_str(),
+                route.methods,
+                route.auth,
+                route.name.as_deref(),
+            )
+        })
+    }
+
+    /// Validates the table without building an `axum::Router`.
+    ///
+    /// No panic can escape this method for any path string.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        if self.fallbacks.len() > 1 {
+            return Err(BuildError::DuplicateFallback);
+        }
+
+        let mut parsed_routes = Vec::with_capacity(self.routes.len());
+        for route in &self.routes {
+            parsed_routes.push(parse_path(&route.path).map_err(|reason| {
+                BuildError::InvalidPath {
+                    path: route.path.clone(),
+                    reason,
+                }
+            })?);
+        }
+
+        let mut parsed_reservations = Vec::with_capacity(self.reservations.len());
+        for reservation in &self.reservations {
+            parsed_reservations.push(parse_path(&reservation.path).map_err(|reason| {
+                BuildError::InvalidReservation {
+                    path: reservation.path.clone(),
+                    reason,
+                }
+            })?);
+        }
+
+        for route in &self.routes {
+            if let Some(reservation) = self
+                .reservations
+                .iter()
+                .find(|reservation| reservation_matches(reservation, &route.path))
+            {
+                return Err(BuildError::ReservedPath {
+                    path: route.path.clone(),
+                    reserved: reservation.path.clone(),
+                });
+            }
+
+            let mut methods = BTreeMap::new();
+            for handler in &route.handlers {
+                let count = methods.entry(handler.method.as_str()).or_insert(0usize);
+                *count += 1;
+                if *count > 1 {
+                    return Err(BuildError::DuplicateRoute {
+                        method: handler.method.as_str().to_owned(),
+                        path: route.path.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut trie = TrieNode::default();
+        for (reservation, parsed) in self.reservations.iter().zip(&parsed_reservations) {
+            insert_trie(&mut trie, parsed, &reservation.path)?;
+        }
+        for (route, parsed) in self.routes.iter().zip(&parsed_routes) {
+            insert_trie(&mut trie, parsed, &route.path)?;
+        }
+
+        Ok(())
+    }
+
+    /// Consumes the table and produces the custom route router plus an optional
+    /// fallback router.
+    ///
+    /// Keeping the fallback as a separate router lets
+    /// [`crate::router::router_with_request_log_custom`] merge it before the
+    /// built-in fallback is installed, avoiding axum's "both routers have a
+    /// fallback" panic.
+    pub(crate) fn into_router_parts(self, app: Arc<App>) -> Result<RouterParts, BuildError> {
+        self.validate()?;
+
+        let mut router = Router::<Arc<App>>::new();
+        for route in self.routes {
+            let path = route.path;
+            let auth = route.auth;
+            let handlers: Vec<(Method, MethodRouter<()>)> = route
+                .handlers
+                .into_iter()
+                .map(|handler| {
+                    let mut method_router = handler.router;
+                    if auth != RouteAuth::None {
+                        method_router = method_router
+                            .layer(middleware::from_fn_with_state(auth, route_auth_guard));
+                    }
+                    (handler.method, method_router.with_state(Arc::clone(&app)))
+                })
+                .collect();
+            router = router.route_service(&path, dispatch_service(handlers));
+        }
+
+        let fallback = self.fallbacks.into_iter().next();
+        Ok((router, fallback))
+    }
+
+    fn register(
+        &mut self,
+        method: Method,
+        path: String,
+        router: MethodRouter<Arc<App>>,
+    ) -> &mut Route {
+        let index = match self.routes.iter().position(|route| route.path == path) {
+            Some(index) => index,
+            None => {
+                self.routes.push(Route::new(path));
+                self.routes.len() - 1
+            }
+        };
+
+        let route = &mut self.routes[index];
+        route.methods.insert(&method);
+        route.handlers.push(RouteHandler { method, router });
+        route
+    }
+}
+
+impl fmt::Debug for RouteTable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RouteTable")
+            .field("routes", &self.routes)
+            .field("fallbacks", &self.fallbacks.len())
+            .field("reservations", &self.reservations)
+            .finish()
+    }
+}
+
+/// A nested registration group.
+///
+/// Groups only contribute a prefix; middleware/auth still binds to individual
+/// routes in P0.
+pub struct RouteGroup<'a> {
+    table: &'a mut RouteTable,
+    prefix: String,
+}
+
+impl<'a> RouteGroup<'a> {
+    /// Creates a nested group by appending `prefix` to this group's prefix.
+    pub fn group(&mut self, prefix: impl Into<String>) -> RouteGroup<'_> {
+        RouteGroup {
+            table: &mut *self.table,
+            prefix: join_paths(&self.prefix, &prefix.into()),
+        }
+    }
+
+    /// Registers a `GET` handler under this group.
+    pub fn get<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::GET, self.path(path), get(handler))
+    }
+
+    /// Registers a `POST` handler under this group.
+    pub fn post<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::POST, self.path(path), post(handler))
+    }
+
+    /// Registers a `PUT` handler under this group.
+    pub fn put<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::PUT, self.path(path), put(handler))
+    }
+
+    /// Registers a `PATCH` handler under this group.
+    pub fn patch<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::PATCH, self.path(path), patch(handler))
+    }
+
+    /// Registers a `DELETE` handler under this group.
+    pub fn delete<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::DELETE, self.path(path), delete(handler))
+    }
+
+    /// Registers a `HEAD` handler under this group.
+    pub fn head<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::HEAD, self.path(path), head(handler))
+    }
+
+    /// Registers an `OPTIONS` handler under this group.
+    pub fn options<H, T>(&mut self, path: impl Into<String>, handler: H) -> &mut Route
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.table
+            .register(Method::OPTIONS, self.path(path), options(handler))
+    }
+
+    /// Reserves a built-in subtree below this group.
+    pub fn reserve(&mut self, path: impl Into<String>) -> &mut Self {
+        self.table.reserve(join_paths(&self.prefix, &path.into()));
+        self
+    }
+
+    fn path(&self, path: impl Into<String>) -> String {
+        join_paths(&self.prefix, &path.into())
+    }
+}
+
+/// Joins a group prefix and a route path, preserving a deliberate trailing `/`.
+fn join_paths(prefix: &str, path: &str) -> String {
+    if prefix.is_empty() || prefix == "/" {
+        return if path.is_empty() {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        };
+    }
+
+    let prefix = prefix.trim_end_matches('/');
+    if path.is_empty() {
+        return prefix.to_owned();
+    }
+    if path == "/" {
+        return format!("{prefix}/");
+    }
+    format!("{prefix}/{}", path.trim_start_matches('/'))
+}
+
+#[derive(Clone, Debug)]
+enum Segment {
+    Static(String),
+    Param { name: String, catch_all: bool },
+}
+
+fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
+    if !path.starts_with('/') {
+        return Err("path must start with `/`".to_owned());
+    }
+    if path == "/" {
+        return Ok(Vec::new());
+    }
+
+    let mut segments = Vec::new();
+    let mut iter = path[1..].split('/').peekable();
+    while let Some(raw) = iter.next() {
+        if raw.is_empty() {
+            return Err("empty path segment".to_owned());
+        }
+
+        let segment = parse_segment(raw)?;
+        if matches!(
+            segment,
+            Segment::Param {
+                catch_all: true,
+                ..
+            }
+        ) && iter.peek().is_some()
+        {
+            return Err("catch-all wildcard must be the last segment".to_owned());
+        }
+        segments.push(segment);
+    }
+    Ok(segments)
+}
+
+fn parse_segment(raw: &str) -> Result<Segment, String> {
+    let starts = raw.starts_with('{');
+    let ends = raw.ends_with('}');
+    if !starts && !ends {
+        if raw.contains('{') || raw.contains('}') {
+            return Err(format!("malformed wildcard segment `{raw}`"));
+        }
+        return Ok(Segment::Static(raw.to_owned()));
+    }
+    if !starts || !ends {
+        return Err(format!("malformed wildcard segment `{raw}`"));
+    }
+
+    let inner = &raw[1..raw.len() - 1];
+    if inner.is_empty() {
+        return Err("wildcard name cannot be empty".to_owned());
+    }
+    if inner.contains('{') || inner.contains('}') || inner.contains('/') {
+        return Err(format!("malformed wildcard name `{inner}`"));
+    }
+
+    if let Some(name) = inner.strip_prefix('*') {
+        if name.is_empty() {
+            return Err("catch-all wildcard name cannot be empty".to_owned());
+        }
+        return Ok(Segment::Param {
+            name: name.to_owned(),
+            catch_all: true,
+        });
+    }
+
+    Ok(Segment::Param {
+        name: inner.to_owned(),
+        catch_all: false,
+    })
+}
+
+fn reservation_matches(reservation: &Reservation, path: &str) -> bool {
+    if !reservation.subtree {
+        return path == reservation.path;
+    }
+    if reservation.path == "/" {
+        return path.starts_with('/');
+    }
+    path == reservation.path
+        || path
+            .strip_prefix(&reservation.path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Default)]
+struct TrieNode {
+    children: BTreeMap<String, TrieNode>,
+    param: Option<ParamNode>,
+}
+
+struct ParamNode {
+    name: String,
+    catch_all: bool,
+    owner: String,
+    node: Box<TrieNode>,
+}
+
+fn insert_trie(root: &mut TrieNode, segments: &[Segment], owner: &str) -> Result<(), BuildError> {
+    let mut node = root;
+    for (index, segment) in segments.iter().enumerate() {
+        let is_last = index + 1 == segments.len();
+        match segment {
+            Segment::Static(value) => {
+                node = node.children.entry(value.clone()).or_default();
+            }
+            Segment::Param { name, catch_all } => {
+                if *catch_all && !is_last {
+                    return Err(BuildError::InvalidPath {
+                        path: owner.to_owned(),
+                        reason: "catch-all wildcard must be the last segment".to_owned(),
+                    });
+                }
+
+                let slot = node.param.get_or_insert_with(|| ParamNode {
+                    name: name.clone(),
+                    catch_all: *catch_all,
+                    owner: owner.to_owned(),
+                    node: Box::new(TrieNode::default()),
+                });
+
+                if slot.name != *name {
+                    return Err(BuildError::WildcardNameMismatch {
+                        path: owner.to_owned(),
+                        existing: slot.owner.clone(),
+                    });
+                }
+                if slot.catch_all != *catch_all {
+                    return Err(BuildError::RouteConflict {
+                        path: owner.to_owned(),
+                        existing: slot.owner.clone(),
+                    });
+                }
+                if slot.catch_all && !is_last {
+                    return Err(BuildError::RouteConflict {
+                        path: owner.to_owned(),
+                        existing: slot.owner.clone(),
+                    });
+                }
+                node = &mut slot.node;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-route auth guard, mirroring PocketBase's priority-0 auth middleware.
+async fn route_auth_guard(
+    State(required): State<RouteAuth>,
+    request: Request,
+    next: Next,
+) -> AxumResponse {
+    match authorize(required, request.extensions().get::<AuthContext>()) {
+        Ok(()) => next.run(request).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Pure auth-policy decision shared by the middleware and unit tests.
+fn authorize(required: RouteAuth, auth: Option<&AuthContext>) -> Result<(), ApiError> {
+    let is_superuser = auth.is_some_and(|auth| auth.record.is_superuser());
+
+    match required {
+        RouteAuth::None => Ok(()),
+        RouteAuth::Record if auth.is_some() => Ok(()),
+        RouteAuth::Record => Err(ApiError::unauthorized(
+            "The request requires valid record authorization token.",
+        )),
+        RouteAuth::Superuser if is_superuser => Ok(()),
+        RouteAuth::Superuser if auth.is_some() => Err(ApiError::forbidden(
+            "The authorized record is not allowed to perform this action.",
+        )),
+        RouteAuth::Superuser => Err(ApiError::unauthorized(
+            "The request requires valid record authorization token.",
+        )),
+    }
+}
+
+/// A ready-to-serve per-path dispatcher.
+///
+/// Using `Router::route_service` (instead of registering a `MethodRouter`
+/// directly) keeps us outside axum's automatic `405 + Allow` behavior: an
+/// unsupported method falls through to PocketBase's 404 envelope, just like the
+/// built-in `any(...)` dispatchers.
+fn dispatch_service(
+    handlers: Vec<(Method, MethodRouter<()>)>,
+) -> impl Service<Request, Response = AxumResponse, Error = Infallible, Future: Send>
++ Clone
++ Send
++ Sync
++ 'static {
+    let handlers = Arc::new(handlers);
+
+    tower::service_fn(move |request: Request| {
+        let handlers = Arc::clone(&handlers);
+        async move {
+            let method = request.method().clone();
+            match find_service(&handlers, &method) {
+                Some(service) => service.clone().oneshot(request).await,
+                None => Ok(ApiError::unsupported_method(&method).into_response()),
+            }
+        }
+    })
+}
+
+fn find_service<'a>(
+    handlers: &'a [(Method, MethodRouter<()>)],
+    method: &Method,
+) -> Option<&'a MethodRouter<()>> {
+    handlers
+        .iter()
+        .find(|(registered, _)| registered == method)
+        .map(|(_, service)| service)
+        .or_else(|| {
+            // axum's `get` also serves `HEAD` (with the body stripped); the
+            // `MethodRouter` service itself performs that HEAD handling.
+            (*method == Method::HEAD)
+                .then(|| {
+                    handlers
+                        .iter()
+                        .find(|(registered, _)| *registered == Method::GET)
+                        .map(|(_, service)| service)
+                })
+                .flatten()
+        })
+}
+
+#[allow(dead_code)]
+fn _assert_future_send() {
+    fn is_send<T: Send>() {}
+    is_send::<tower::util::Oneshot<MethodRouter<()>, Request>>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    async fn ping() -> &'static str {
+        "pong"
+    }
+
+    #[test]
+    fn method_set_round_trips_methods() {
+        let mut methods = MethodSet::EMPTY;
+        assert!(methods.insert(&Method::GET));
+        assert!(methods.insert(&Method::POST));
+        assert!(!methods.insert(&Method::GET));
+        assert!(methods.contains(&Method::GET));
+        assert!(methods.contains(&Method::POST));
+        assert!(!methods.contains(&Method::DELETE));
+        assert_eq!(methods.to_string(), "GET,POST");
+        assert_eq!(methods.len(), 2);
+    }
+
+    #[test]
+    fn join_paths_handles_group_edges() {
+        assert_eq!(join_paths("/api", "/ping"), "/api/ping");
+        assert_eq!(join_paths("/api/", "ping"), "/api/ping");
+        assert_eq!(join_paths("/api", "/"), "/api/");
+        assert_eq!(join_paths("", "/ping"), "/ping");
+        assert_eq!(join_paths("/api", ""), "/api");
+    }
+
+    #[tokio::test]
+    async fn duplicate_method_is_a_build_error() {
+        let mut table = RouteTable::new();
+        table.get("/dup", ping);
+        table.get("/dup", ping);
+        assert_eq!(
+            table.validate(),
+            Err(BuildError::DuplicateRoute {
+                method: "GET".to_owned(),
+                path: "/dup".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn different_methods_on_one_path_are_allowed() {
+        let mut table = RouteTable::new();
+        table.get("/multi", ping);
+        table.post("/multi", ping);
+        assert_eq!(table.validate(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn wildcard_names_must_match_across_routes() {
+        let mut table = RouteTable::new();
+        table.get("/wild/{id}", ping);
+        table.post("/wild/{name}", ping);
+        assert!(matches!(
+            table.validate(),
+            Err(BuildError::WildcardNameMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn reserved_paths_are_rejected() {
+        let mut table = RouteTable::new();
+        table.reserve("/internal");
+        table.get("/internal/secret", ping);
+        assert!(matches!(
+            table.validate(),
+            Err(BuildError::ReservedPath { .. })
+        ));
+    }
+
+    fn auth_context(collection_name: &str) -> AuthContext {
+        AuthContext {
+            record: crate::auth::AuthRecord {
+                id: "record".to_owned(),
+                collection_id: "collection".to_owned(),
+                collection_name: collection_name.to_owned(),
+            },
+            token: "token".to_owned(),
+        }
+    }
+
+    #[test]
+    fn auth_policies_match_pocketbase_statuses() {
+        assert!(authorize(RouteAuth::None, None).is_ok());
+
+        let user = auth_context("users");
+        let superuser = auth_context("_superusers");
+        assert!(authorize(RouteAuth::Record, Some(&user)).is_ok());
+        assert!(authorize(RouteAuth::Record, Some(&superuser)).is_ok());
+        assert_eq!(
+            authorize(RouteAuth::Record, None).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        assert!(authorize(RouteAuth::Superuser, Some(&superuser)).is_ok());
+        assert_eq!(
+            authorize(RouteAuth::Superuser, Some(&user))
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authorize(RouteAuth::Superuser, None).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn invalid_paths_are_typed_errors() {
+        for path in [
+            "relative",
+            "/foo/",
+            "/foo//bar",
+            "/foo/{a",
+            "/foo/{*rest}/tail",
+        ] {
+            let mut table = RouteTable::new();
+            table.get(path, ping);
+            assert!(matches!(
+                table.validate(),
+                Err(BuildError::InvalidPath { .. })
+            ));
+        }
+    }
+}

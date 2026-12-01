@@ -36,6 +36,26 @@ pub fn router_with_request_log(
     app: Arc<App>,
     flush_interval: Duration,
 ) -> (Router, crate::request_log::RequestLogState) {
+    router_with_request_log_custom(app, flush_interval, None)
+        .expect("the built-in router configuration is valid")
+}
+
+/// Builds the router with an optional embedder route table.
+///
+/// Custom routes are merged **before** the global layers are applied, so they
+/// receive the same CORS, security-header, auth-token, rate-limit and
+/// body-limit behavior as the built-in endpoints. Without a custom fallback the
+/// original PocketBase catch-all is preserved; a custom fallback replaces it.
+pub(crate) fn router_with_request_log_custom(
+    app: Arc<App>,
+    flush_interval: Duration,
+    custom_routes: Option<crate::server::RouteTable>,
+) -> Result<(Router, crate::request_log::RequestLogState), crate::server::BuildError> {
+    let (custom_router, custom_fallback) = match custom_routes {
+        Some(table) => table.into_router_parts(Arc::clone(&app))?,
+        None => (Router::<Arc<App>>::new(), None),
+    };
+
     let dev = app.config().dev;
     let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
 
@@ -59,6 +79,8 @@ pub fn router_with_request_log(
     let request_log_handle = request_log.clone();
     let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
 
+    // Keep this list in sync with `server::manifest::BUILTIN_ROUTES`; the
+    // manifest is used to reserve built-in paths before embedder routes merge.
     let router = Router::new()
         .route("/api/health", any(health_dispatch))
         .route("/api/realtime", any(crate::realtime::dispatch))
@@ -173,11 +195,18 @@ pub fn router_with_request_log(
             "/api/collections/{collection}/records/{id}",
             any(crate::records::item),
         )
-        .route("/api/batch", any(crate::batch::dispatch))
-        // The static route is PocketBase's last-registered `GET /{path...}`;
-        // axum's fallback gives it the same "only when nothing else matched"
-        // precedence while explicitly refusing to shadow `/api`/`/_`.
-        .fallback(public_or_not_found)
+        .route("/api/batch", any(crate::batch::dispatch));
+
+    // Merge embedder routes before the global layers are installed. A custom
+    // fallback replaces the built-in static fallback; without one the original
+    // PocketBase catch-all is kept.
+    let router = router.merge(custom_router);
+    let router = match custom_fallback {
+        Some(fallback) => router.merge(fallback),
+        None => router.fallback(public_or_not_found),
+    };
+
+    let router = router
         .with_state(app.clone())
         .merge(ui)
         // PocketBase's `rejectUnknownToken` (priority 9999): after the rate
@@ -228,7 +257,7 @@ pub fn router_with_request_log(
             crate::public_static::canonical_path_redirect,
         ));
 
-    (router, request_log_handle)
+    Ok((router, request_log_handle))
 }
 
 #[derive(Debug, Serialize)]
