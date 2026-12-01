@@ -44,6 +44,18 @@ Version **0.1.0** for every archive. `--version` was executed from the
 Independent checks (`shasum -a 256` vs the shipped `.sha256`) match for all four
 archives.
 
+### Current `r5g` smoke (`efa77ed`)
+
+The current post-HTML-context set was also exercised beyond `--version`:
+
+| Target | Clean data/migrations dir | `/api/health` | `/_/` |
+| --- | --- | --- | --- |
+| `aarch64-apple-darwin` | native macOS process, `serve --http 127.0.0.1:18106 --dir .../data --migrationsDir .../migrations` | `200` healthy envelope | `200` |
+| `x86_64-unknown-linux-gnu` | `debian:bookworm-slim` linux/amd64, archive mounted read-only and extracted in `/run/fb` | `200` healthy envelope | `200` |
+
+The `aarch64-unknown-linux-gnu` and `x86_64-apple-darwin` `r5g` archives pass
+extracted `--version`; they were not re-run under loopback smoke in this pass.
+
 ### Smoke test evidence
 
 Every archive was extracted into an empty directory and served on loopback:

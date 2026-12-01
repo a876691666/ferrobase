@@ -120,9 +120,11 @@ newer build is claimed. GitHub release upload remains the only manual sub-item
 
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
-- [x] Each archive was extracted into an empty directory and served on loopback;
-      `/api/health` and `/_/` pass on all four (see
-      [release-archives.md](release-archives.md)).
+- [x] Historical four-target clean-dir smoke passed (see
+      [release-archives.md](release-archives.md)). For the current `r5g` set,
+      `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` were extracted into
+      an empty data/migrations directory and served: `/api/health` and `/_/`
+      both returned `200`; the other two targets pass extracted `--version`.
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
       The `r5g` set in `/tmp/fb-release-r5g` was built at `efa77ed`. Archives live outside the repository
       and are **not** committed.

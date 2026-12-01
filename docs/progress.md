@@ -36,7 +36,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `efa77ed`.
 - **P0.2 archives:** the four-target set in `/tmp/fb-release-r5g` is
   **4/4 PASS at `efa77ed`** (checksum, members, payload, extracted
-  `--version`).
+  `--version`). Current-set clean-dir smoke also passed for
+  `aarch64-apple-darwin` (native) and `x86_64-unknown-linux-gnu` (container):
+  fresh data/migrations dirs, `/api/health` and `/_/` both `200`.
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002/RFC 0004,
   `release-archives` and the website `rust-templates`,
