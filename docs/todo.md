@@ -1,10 +1,10 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs12` (from `master` `dd2b313`)
+**HEAD at this pass:** `feat/docs13` (from `master` `efa77ed`)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives were rebuilt and verified at `dd2b313`
-(P0.2), the
+work is mostly done: release archives are 4/4 PASS at `dd2b313` (P0.2) and a
+rebuild after `efa77ed` is pending, the
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -19,13 +19,15 @@ record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
-layout, HTML text-context autoescaping, startup migrations, delete/truncate
+layout, basic HTML contextual escaping, startup migrations, delete/truncate
 semantics and the record-pipeline model hooks (`OnModel*`, covering records,
 collection writes and `_logs` request-activity rows). It is
-**not finished**: a generic write pipeline for other arbitrary tables beyond
-`_logs`, the plugin `Plugin::routes`/`Plugin::on_serve` trait
-ABI (the host `RouteSpec` landed) and full `html/template` contextual escaping
-remain. Event-hook
+**not finished**: the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI
+(host `RouteSpec` landed), **full** `html/template` contextual analysis (CSS
+contexts, nuanced URL normalization), a generic write pipeline beyond `_logs`,
+the plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch
+handle, caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2
+upload remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -53,16 +55,17 @@ ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
 the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
 commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
 commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
-`122f1f8` passed **2,052 / 0 / 9**, and the declarative host `RouteSpec` commit
-`dd2b313` passes **2,053 / 0 / 9** with the oracle at **537/537
+`122f1f8` passed **2,052 / 0 / 9**, the declarative host `RouteSpec` commit
+`dd2b313` passed **2,053 / 0 / 9**, and the HTML attribute/script context
+commit `efa77ed` passes **2,055 / 0 / 9** with the oracle at **537/537
 exact**):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `dd2b313` |
+| Curated differential (exact) | 537 / 537 (0 failed, 0 xfail); current at `efa77ed` |
 | Query fuzz (semantic) | 10,900 / 10,900 |
 | Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,053 passing / 0 failed / 9 ignored** at `dd2b313`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052 |
+| Workspace tests | **2,055 passing / 0 failed / 9 ignored** at `efa77ed`; historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053 |
 | Playwright | 23 / 23 |
 | Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
 
@@ -92,9 +95,10 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **PASS at `dd2b313`** — four targets packaged, checksummed and
-verified after the declarative host `RouteSpec`. GitHub release upload remains
-the only manual sub-item
+**Status:** **4/4 PASS at `dd2b313`** — four targets packaged, checksummed and
+verified after the declarative host `RouteSpec`. That set predates `efa77ed`;
+a rebuild after the HTML attribute/script context commit is **pending**, and no
+newer build is claimed. GitHub release upload remains the only manual sub-item
 
 **Owner:** release
 
@@ -120,11 +124,13 @@ the only manual sub-item
       `/api/health` and `/_/` pass on all four (see
       [release-archives.md](release-archives.md)).
 - [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The `r5f` set in `/tmp/fb-release-r5f` was built at `dd2b313`.
-      Archives live outside the repository and are **not** committed.
+      The `r5f` set in `/tmp/fb-release-r5f` was built at `dd2b313`; rebuild it
+      after `efa77ed` before publishing. Archives live outside the repository
+      and are **not** committed.
 
 **Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met. Publishing is the remaining manual step.
+smoke test — met for `dd2b313`; the rebuild after `efa77ed` is pending.
+Publishing is the remaining manual step.
 
 ### P0.3 Certify public external integrations
 
@@ -275,17 +281,24 @@ is tracked work, not a product boundary:
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
-  `TemplateKind::Html` text-context autoescaping (Go-compatible `& < > " '`
-  set; `Value::Html` verbatim), startup-applied compiled Rust migrations
-  (per-migration `transaction_immediate`, JS still rejected), collection-delete
-  reference pre-scan and truncate-via-cascade. Remaining: a plugin template API
-  and full `html/template` contextual escaping (attributes/JS/CSS/URL), which
-  stays a deliberate limit. The CLI-command registry is **N/A / not a
-  PocketBase contract**.
+  `TemplateKind::Html` basic contextual escaping (text/attribute values use the
+  Go-compatible `& < > " '` set; `on*` event attributes and `<script>` bodies
+  use the JS escaper; `<style>` bodies are HTML-escaped; URL attributes reject
+  `javascript:`/`vbscript:` with exactly `#ZgotmplZ`, otherwise HTML-escape;
+  `Value::Html` verbatim and `html` escaped once), startup-applied compiled Rust
+  migrations (per-migration `transaction_immediate`, JS still rejected),
+  collection-delete reference pre-scan and truncate-via-cascade. Remaining: a
+  plugin template API and **full** `html/template` contextual analysis (CSS
+  contexts, nuanced URL normalization), which stays a deliberate limit; the
+  landed version has no CSS parser and no URL sanitization beyond script-scheme
+  rejection. The CLI-command registry is **N/A / not a PocketBase contract**.
 - **Not landed anywhere:** a generic write pipeline for arbitrary tables
   beyond `_logs` (the `OnModel*` slots cover records, collection writes and
-  `_logs` request-activity rows) and the plugin
+  `_logs` request-activity rows), the plugin-ABI `Record`/`RecordService`
+  re-export plus a transaction/batch handle, and the plugin
   `Plugin::routes`/`Plugin::on_serve` trait ABI (the host `RouteSpec` landed).
+  Caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2 upload also
+  remain.
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
 of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
@@ -294,8 +307,9 @@ staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 `OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
 text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
 the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
-the declarative host `RouteSpec` commit `dd2b313` passes **2,053 / 0 / 9
-ignored** with the curated oracle at **537/537 exact**.
+the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
+ignored**; the HTML attribute/script context commit `efa77ed` passes **2,055 /
+0 / 9 ignored**, with the curated oracle at **537/537 exact**.
 
 ---
 

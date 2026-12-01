@@ -91,7 +91,7 @@
   `crates/ferrobase-api/tests/record_service.rs` (13 tests, including
   create-with-bytes and update/replace-with-bytes),
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. Current
-  evidence at `122f1f8`: `cargo test --workspace` **2,052 passed / 0 failed /
+  evidence at `efa77ed`: `cargo test --workspace` **2,055 passed / 0 failed /
   9 ignored** and the curated oracle **537/537 exact**. Earlier figures remain
   historical: the integration branch reported **2,016 / 0 / 8 ignored**, the
   docs5 worktree re-run passed **2,026 / 0 / 8 ignored**, and the staged-upload
@@ -126,7 +126,7 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    in ABI v3 and fire from the same record pipeline for create/update/delete
    (records, collection writes and `_logs` request-activity rows; other
    arbitrary tables have no generic write pipeline yet). **Still pending:** the
-   plugin-visible `Record`/`RecordService` re-export, a transaction handle and
+   plugin-visible `Record`/`RecordService` re-export, a transaction/batch handle and
    a generic write pipeline for arbitrary tables beyond `_logs`.
 
 ## Context and current state
@@ -432,7 +432,7 @@ Compatibility:
    export, so insertion order has no contract value.
 2. Should the first public `RecordService` facade expose transactions to
    plugins (`run_in_transaction`) or only single-record operations? Defer to
-   W22; single-record first, transaction handle later.
+   W22; single-record first, transaction/batch handle later.
 3. Does `RecordProxy` derive need a compile-time schema source, or is runtime
    field validation enough for v1? Recommendation: runtime validation in
    phase 5; a compile-time source is a separate generator project.

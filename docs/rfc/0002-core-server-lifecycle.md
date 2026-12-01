@@ -466,11 +466,12 @@ Compatibility (unchanged historical gates):
   passed **2,047 / 0 / 9**, the TLS `OnServe` commit `ace4964` passed
   **2,048 / 0 / 9 ignored**, HTML text-context autoescaping at `a121979`
   passed **2,051 / 0 / 9 ignored**, model hooks for `_logs` at `122f1f8`
-  passed **2,052 / 0 / 9 ignored**, and the declarative host `RouteSpec`
-  commit `dd2b313` passes **2,053 / 0 / 9 ignored**.
+  passed **2,052 / 0 / 9 ignored**, the declarative host `RouteSpec`
+  commit `dd2b313` passed **2,053 / 0 / 9 ignored**, and the HTML
+  attribute/script context commit `efa77ed` passes **2,055 / 0 / 9 ignored**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed; reported
-  at `dd2b313`/`122f1f8`/`a121979` and at the request-hooks and TLS `OnServe`
-  commits.
+  at `efa77ed`/`dd2b313`/`122f1f8`/`a121979` and at the request-hooks and TLS
+  `OnServe` commits.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 
 ## Risks

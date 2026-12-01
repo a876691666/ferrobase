@@ -32,7 +32,7 @@
 | Migrations (`_migrations`, Go history) | ✅ | ✅ Go baseline accepted, Rust migrations compile-time | compat go-boot + CLI tests |
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ replaced by Rust `Plugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete, ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks on the HTTP path, the derive macro and staged file uploads in `save` (shared multipart pipeline; metadata-only files `400`) exist; the plugin-ABI re-export and a transaction handle are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete, ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks on the HTTP path, the derive macro and staged file uploads in `save` (shared multipart pipeline; metadata-only files `400`) exist; the plugin-ABI re-export and a transaction/batch handle are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
@@ -72,15 +72,20 @@ Landed pieces and remaining work per RFC:
   multipart HTTP on create and update; metadata-only staged files return `400`.
   The record-pipeline model hooks (`OnModel*`) cover records, collection writes
   and `_logs` request-activity rows; other arbitrary tables have no generic
-  write pipeline yet. The ABI re-export and a transaction handle remain.
+  write pipeline yet. The ABI re-export and a transaction/batch handle remain.
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
-  through `ferrobase-template`, `TemplateKind::Html` text-context autoescaping
-  (Go-compatible `& < > " '` set; `Value::Html` verbatim), startup-applied Rust
-  migrations, the collection-delete reference pre-scan and truncate-via-cascade
-  are implemented. Full `html/template` contextual analysis (attributes/JS/CSS/
-  URL) remains a deliberate limit, not planned parity. The CLI-command registry
-  is **N/A / not a PocketBase contract** (v0.42.3 has no `OnConsole`); the fixed
-  clap CLI covers the supported commands and no dynamic registry exists.
+  through `ferrobase-template`, `TemplateKind::Html` basic contextual escaping
+  (text and attribute values use the Go-compatible `& < > " '` set; `on*`
+  event attributes and `<script>` bodies use the JS escaper; `<style>` bodies
+  are HTML-escaped; URL attributes replace `javascript:`/`vbscript:` with
+  exactly `#ZgotmplZ`, otherwise HTML-escape; `Value::Html` verbatim and `html`
+  escaped once), startup-applied Rust migrations, the collection-delete
+  reference pre-scan and truncate-via-cascade are implemented. **Full**
+  `html/template` contextual analysis remains a deliberate limit: no CSS
+  context parser, no URL normalization/sanitization beyond the script-scheme
+  rejection and no JS/CSS parser. The CLI-command registry is **N/A / not a
+  PocketBase contract** (v0.42.3 has no `OnConsole`); the fixed clap CLI covers
+  the supported commands and no dynamic registry exists.
 
 Product boundaries (JS runtime/migrations, Go plugin ABI, self-update, Windows,
 hosted demo) and accepted non-byte-alignable residuals are listed in
@@ -100,8 +105,9 @@ staged-upload commit passed **2,045 / 0 / 9**. The staged-upload commit
 `ace4964` passed **2,048 / 0 / 9 ignored**. The HTML text-context autoescaping
 commit `a121979` passed **2,051 / 0 / 9 ignored**; the model-hooks-for-`_logs`
 commit `122f1f8` passed **2,052 / 0 / 9 ignored**; the declarative host
-`RouteSpec` commit `dd2b313` passes **2,053 / 0 / 9 ignored**, all with the
-oracle at **537/537 exact**.
+`RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9 ignored**; the HTML
+attribute/script context commit `efa77ed` passes **2,055 / 0 / 9 ignored**, all
+with the oracle at **537/537 exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
@@ -112,15 +118,16 @@ oracle at **537/537 exact**.
 | Workspace tests (TLS `OnServe`) | `cargo test --workspace` at `ace4964` | **2,048 passed / 0 failed / 9 ignored** — adds the TLS `OnServe` lifecycle test `prepare_with_listener_runs_tls_on_serve_and_returns_router` (`serve_lifecycle.rs` now has 7 tests) |
 | Workspace tests (HTML autoescaping) | `cargo test --workspace` at `a121979` | **2,051 passed / 0 failed / 9 ignored** — adds HTML text-context autoescaping; `ferrobase-template` lib 25 + rendering 28 + doctests |
 | Workspace tests (model hooks for `_logs`) | `cargo test --workspace` at `122f1f8` | **2,052 passed / 0 failed / 9 ignored** — adds model hooks for `_logs` request-activity rows (`request_logs_fire_other_model_create_hooks`) |
-| Workspace tests (current) | `cargo test --workspace` at `dd2b313` | **2,053 passed / 0 failed / 9 ignored** — adds the declarative host `RouteSpec` and `route_spec_installs_handler_auth_and_manifest_name` in `crates/ferrobase-api/tests/server_router_api.rs` |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at the HTML autoescaping commit `a121979`; also reported at `122f1f8` and `dd2b313` and at the request-hooks and TLS `OnServe` commits |
+| Workspace tests (HTML contextual escaping) | `cargo test --workspace` at `efa77ed` | **2,055 passed / 0 failed / 9 ignored** — adds attribute/event/script-body context selection; `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`, `javascript:` URL, `onclick` JS) and `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes `\u003C/script\u003E…`) |
+| Workspace tests (current) | `cargo test --workspace` at `efa77ed` | **2,055 passed / 0 failed / 9 ignored** — current tree at the HTML attribute/script context commit; full `html/template` analysis is still absent |
+| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail): re-run at `efa77ed`; also reported at `a121979`, `122f1f8` and `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5f` | 4/4 targets PASS at `dd2b313` (checksum, members, payload, extracted `--version`); health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
+| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5f` | 4/4 targets PASS at `dd2b313` (checksum, members, payload, extracted `--version`); that set predates `efa77ed`, so a rebuild after the HTML context commit is pending and no newer build is claimed; health/dashboard smoke is historical — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
-| Site/link check | `npm run site:build` | re-run for this docs pass: build + link/anchor check PASS (see the commit log / `website/build`) |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `dd2b313`; not re-run here |
-| Format | `cargo fmt --all -- --check` | reported clean at `dd2b313`; not re-run here |
+| Site/link check | `npm run site:build` | re-run for this docs pass: 40 HTML pages, build + link/anchor check PASS |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `efa77ed`; not re-run here |
+| Format | `cargo fmt --all -- --check` | reported clean at `efa77ed`; not re-run here |
 
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
@@ -174,7 +181,7 @@ are implemented, with the hook kinds in ABI v3
 ([RFC 0003](rfc/0003-record-service-and-proxy.md)), and staged file uploads in
 `save` are implemented (create/update through the shared upload pipeline;
 metadata-only files return `400`), but the record types/service
-are not yet re-exported through the frozen plugin ABI, and a transaction handle
+are not yet re-exported through the frozen plugin ABI, and a transaction/batch handle
 is still open. Release-readiness is a
 separate question: the RC is buildable and smoke-tested, but GA still requires
 P0.3/P0.4 — see [`release-readiness.md`](release-readiness.md).

@@ -1,10 +1,12 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
-- **Status:** Accepted design (2026-12-02); template mail layout, HTML
-  text-context autoescaping, startup migrations and data semantics
-  implemented; full `html/template` contextual escaping not implemented; the
-  CLI-command registry is N/A / not a PocketBase contract (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/docs10` (from `master` `a121979`); PocketBase
+- **Status:** Accepted design (2026-12-02); template mail layout, basic HTML
+  contextual escaping (text/attribute/event/`<script>`/`<style>`/URL selection),
+  startup migrations and data semantics implemented; **full** `html/template`
+  contextual analysis (CSS contexts, nuanced URL normalization) not implemented;
+  the CLI-command registry is N/A / not a PocketBase contract (updated
+  2026-12-02).
+- **Baseline:** Ferrobase `feat/docs13` (from `master` `efa77ed`); PocketBase
   v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -23,8 +25,8 @@
   `layout_braces.html`, `layout_multiline.html`, plus `layout_source.html`) keep
   the output byte-identical to PocketBase. Per-collection subject/body remain
   literal placeholder substitution and are inserted as raw HTML. There is still
-  no general `App::render`; `TemplateKind::Html` implements **text-context**
-  autoescaping only (see below), not full contextual analysis.
+  no general `App::render`; `TemplateKind::Html` implements **basic contextual**
+  escaping (see below), not Go's full contextual analysis.
 - **Landed — HTML text-context autoescaping (`a121979`):**
   `TemplateKind::Html` escapes every action result with the existing
   Go-compatible `html.EscapeString` set (`& < > " '`) unless the value is
@@ -32,6 +34,22 @@
   verbatim; `html` returns `Value::Html(escaped)`, so it is escaped exactly
   once. `TemplateKind::Text` keeps verbatim interpolation. `raw` is an explicit
   opt-out and must only wrap trusted markup.
+- **Landed — HTML attribute/script context escaping (`efa77ed`):**
+  `TemplateKind::Html` now tracks a minimal HTML state (text, tag,
+  quoted/unquoted attribute value, comment, `<script>`/`<style>` raw body) and
+  selects the escaper by context:
+  - text and attribute values → `html.EscapeString` (`& < > " '`);
+  - `on*` event attributes and `<script>` bodies → the existing JS escaper
+    (`escape_js`, e.g. `</script><b>` becomes `\u003C/script\u003E\u003Cb\u003E`);
+  - `<style>` bodies → HTML escaping (there is **no CSS parser**);
+  - URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`,
+    `background`, `data`, `srcset`) → basic `safe_url`: after removing ASCII
+    whitespace and control characters, `javascript:`/`vbscript:` become exactly
+    `#ZgotmplZ`; everything else is HTML-escaped. There is no URL
+    normalization/sanitization beyond this script-scheme rejection.
+  `Value::Html` remains verbatim; the `html` builtin remains escaped-once. This
+  is still **not** Go's full `html/template`: no CSS context parser and no
+  JS/CSS parser.
 - **Landed — migrations:** `serve` applies the compiled Rust migration registry
   after `App::bootstrap()` and before binding, via
   `crates/ferrobase-cli/src/migrations_startup.rs`; migrations are applied one
@@ -45,17 +63,22 @@
   pre-scan names the referencing collections (`Failed to delete collection
   probably due to existing reference in …`) and truncate deletes through the
   record delete/cascade path inside one transaction.
-- **Not landed:** full `html/template` contextual analysis (HTML attributes,
-  JavaScript, CSS and URL contexts); any template API for plugins. The
+- **Not landed:** **full** `html/template` contextual analysis (CSS contexts,
+  nuanced URL normalization; there is no CSS parser and no JS/CSS parser); any
+  template API for plugins. The
   CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
   no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
   supported commands, and no dynamic registry exists. JavaScript migrations and
   the product boundaries below are unchanged.
 - **Evidence:** `crates/ferrobase-api/src/mail_templates.rs` (golden tests),
-  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 28 +
+  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 30 +
   doctests, including `html_kind_escapes_actions_but_not_safe_html`,
-  `html_kind_html_builtin_is_not_double_escaped` and
-  `text_kind_keeps_verbatim_interpolation`),
+  `html_kind_html_builtin_is_not_double_escaped`,
+  `text_kind_keeps_verbatim_interpolation`,
+  `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
+  `javascript:` URL, `onclick` JS) and
+  `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes
+  `\u003C/script\u003E\u003Cb\u003E`)),
   `crates/ferrobase-api/tests/collection_semantics.rs` (delete pre-scan,
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
@@ -64,9 +87,11 @@
   8 ignored**, and the request-hooks commit adds **9** tests. The docs5
   worktree re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the
   HTML text-context autoescaping commit `a121979` passed **2,051 / 0 / 9
-  ignored**, and the model-hooks-for-`_logs` commit `122f1f8` passes **2,052 /
-  0 / 9 ignored**, both with the curated oracle **537/537 exact**. There is
-  **no
+  ignored**, the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 /
+  0 / 9 ignored** and the declarative host `RouteSpec` commit `dd2b313` passed
+  **2,053 / 0 / 9 ignored**; the HTML attribute/script context commit `efa77ed`
+  passes **2,055 / 0 / 9 ignored**, all with the curated oracle **537/537
+  exact**. There is **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
 
@@ -78,8 +103,9 @@ references are the current worktree.
 1. **Templates.** Per-collection email bodies are **not** Go templates; they
    are placeholder substitution. The fixed HTML layout is a small
    `text/template` program. Ferrobase executes it with a Rust-native
-   `text/template` subset; `TemplateKind::Html` escapes action results in the
-   HTML text context, but there is no `html/template` contextual analyzer. The
+   `text/template` subset; `TemplateKind::Html` selects HTML/JS escaping for
+   text, attributes, `on*`/`<script>` and `<style>` positions plus script-URL
+   rejection, but there is no `html/template` contextual analyzer. The
    wire contract does not change.
 2. **CLI.** PocketBase v0.42.3 has no `OnConsole`; commands are added by
    mutating `RootCmd` before `Execute`. Because that is a Go/Cobra-specific
@@ -141,13 +167,16 @@ Add a Rust-native `text/template` subset used only for the fixed mail layout:
 - supported by the crate: literal text, <code>{{define "name"}}…{{end}}</code>,
   `{{template "name" .}}`, `{{.Field}}`, `{{.}}`, `{{/* comment */}}` and (for
   embedder use) `if`/`range`/`with`, pipelines and the documented built-ins;
-- `HTMLContent` is a distinct `RawHtml` value inserted verbatim; there is no
-  contextual escaping and no `html/template` port;
-- `TemplateKind::Html` enables text-context autoescaping: action results are
-  escaped with the Go-compatible `html.EscapeString` set unless the value is
-  already `Value::Html`. `raw` and `html` yield `Value::Html`; `html` escapes
-  once, so the HTML kind does not escape it again. `TemplateKind::Text` keeps
-  verbatim interpolation;
+- `HTMLContent` is a distinct `RawHtml` value inserted verbatim; that raw body
+  is not context-reparsed and there is no `html/template` port;
+- `TemplateKind::Html` enables basic contextual autoescaping: text and
+  attribute values are escaped with the Go-compatible `html.EscapeString` set;
+  `on*` event attributes and `<script>` bodies use the JS escaper; `<style>`
+  bodies are HTML-escaped; URL attributes replace `javascript:`/`vbscript:`
+  with exactly `#ZgotmplZ`, otherwise HTML-escape. Already-safe `Value::Html`
+  values are emitted verbatim: `raw` and `html` yield `Value::Html`; `html`
+  escapes once, so the HTML kind does not escape it again.
+  `TemplateKind::Text` keeps verbatim interpolation;
 - the layout itself only needs `define`/`template`/field access; its source is
   fixed and compiled once (`OnceLock`), so a parse failure there is a
   programming error, not user input. It is not a startup-validated registry;
@@ -173,21 +202,28 @@ versioned extension surface.
   (`crates/ferrobase-api/src/mail_templates.rs`). There is no
   `unsupported_template_action_is_a_startup_error` test because the layout is
   not parsed from user input.
-- Text-context autoescaping evidence (`a121979`):
+- Contextual-escaping evidence (`efa77ed`):
+  `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
+  `javascript:` URL → `#ZgotmplZ`, `onclick` JS) and
+  `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes
+  `\u003C/script\u003E\u003Cb\u003E`) run alongside the earlier
   `html_kind_escapes_actions_but_not_safe_html`,
   `html_kind_html_builtin_is_not_double_escaped` and
   `text_kind_keeps_verbatim_interpolation`
-  (`crates/ferrobase-template/tests/rendering.rs`). No new dependency; the
-  escape set is the existing Go-compatible `html.EscapeString` one and there is
-  no contextual analyzer.
+  (`crates/ferrobase-template/tests/rendering.rs`, 30 tests). No new dependency;
+  escaping reuses the existing Go-compatible `html.EscapeString` and JS escapers
+  and adds only the minimal HTML state tracker, not Go's analyzer.
 
 ### Explicit limits
 
 - Not a general template engine for plugins.
 - No loops, conditionals, pipelines, functions or nested data traversal.
-- No context-sensitive escaping: HTML attributes, JavaScript, CSS and URL
-  contexts are not analyzed. Use `js`/`urlquery` explicitly there; `raw` is an
-  explicit opt-out for trusted markup.
+- Basic contextual escaping only: text/attribute values use HTML escaping,
+  `on*`/`<script>` use JS escaping, `<style>` uses HTML escaping, and URL
+  attributes reject `javascript:`/`vbscript:`. There is no CSS context parser,
+  no URL normalization/sanitization beyond the script-scheme rejection, and no
+  JS/CSS parser; use `js`/`urlquery` explicitly where nuanced handling is
+  needed. `raw` is an explicit opt-out for trusted markup.
 - The layout source is fixed; user input never becomes a template.
 
 ## 2. CLI command registry
@@ -487,22 +523,29 @@ work and must not be re-opened as unexplained failures:
   ignored**, and the request-hooks commit adds **9** tests. The docs5 worktree
   re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the HTML
   text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**,
-  and `122f1f8` passes **2,052 / 0 / 9 ignored**.
+  `122f1f8` passed **2,052 / 0 / 9 ignored**, `dd2b313` passed **2,053 / 0 / 9
+  ignored**, and the HTML attribute/script context commit `efa77ed` passes
+  **2,055 / 0 / 9 ignored**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 tracked xfail at
-  `a121979` and `122f1f8`; also reported at the request-hooks commit.
+  `efa77ed`; also reported at `a121979`, `122f1f8`, `dd2b313` and the
+  request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
   (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering
-  (lib 25 + rendering 28 + doctests, including the HTML text-context
-  autoescaping tests), delete pre-scan (`collection_semantics.rs` reference
+  (lib 25 + rendering 30 + doctests, including the HTML text-context and
+  attribute/script-context tests), delete pre-scan
+  (`collection_semantics.rs` reference
   messages) and truncate cascade/rollback
   (`truncate_pages_cascades_children_files_and_realtime`,
   `truncate_required_reference_rolls_back_everything`). The CLI `migrate` tests
   cover the shared registry, but **serve-startup migration
   ordering has no dedicated test**.
-- Still open: full `html/template` contextual escaping
-  (attributes/JS/CSS/URL; deliberately out of scope) and a plugin template API.
-  The CLI-command registry is **N/A / not a PocketBase contract**, so it is not
-  on the remaining list.
+- Still open: **full** `html/template` contextual analysis (CSS contexts,
+  nuanced URL normalization; deliberately out of scope), a plugin template API,
+  the plugin `Plugin::routes`/`Plugin::on_serve` trait ABI, a generic write
+  pipeline beyond `_logs`, the plugin-ABI record re-export plus a
+  transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4 and
+  the manual P0.2 upload. The CLI-command registry is **N/A / not a PocketBase
+  contract**, so it is not on the remaining list.
 - `git diff --check` clean; docs and site content only in this pass.

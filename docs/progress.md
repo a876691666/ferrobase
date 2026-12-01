@@ -2,6 +2,54 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — HTML attribute and script context escaping landed
+
+- **Landed on master `efa77ed`:** `TemplateKind::Html` now tracks a minimal HTML
+  state (text, tag, quoted/unquoted attribute value, comment, `<script>`/
+  `<style>` raw body) and selects the action escaper by context:
+  - text and attribute values → the existing `html.EscapeString` set
+    (`& < > " '`);
+  - `on*` event attributes and `<script>` bodies → the existing JS escaper
+    (`escape_js`; e.g. `</script><b>` becomes
+    `\u003C/script\u003E\u003Cb\u003E`);
+  - `<style>` bodies → HTML escaping (**no CSS parser**);
+  - URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`,
+    `background`, `data`, `srcset`) → basic `safe_url`: after removing ASCII
+    whitespace/control characters, `javascript:`/`vbscript:` become exactly
+    `#ZgotmplZ`; otherwise the value is HTML-escaped. There is no URL
+    normalization/sanitization beyond this script-scheme rejection.
+  `Value::Html` remains verbatim and the `html` builtin remains escaped-once.
+- **Still not Go's full `html/template`:** no CSS context parser, no nuanced
+  URL normalization, and no JS/CSS parser. This is basic contextual escaping,
+  not full contextual parity.
+- **Tests:** `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
+  `javascript:` URL, `onclick` JS) and
+  `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes
+  `\u003C/script\u003E\u003Cb\u003E`) in
+  `crates/ferrobase-template/tests/rendering.rs`, alongside the earlier
+  text-context tests (`html_kind_escapes_actions_but_not_safe_html`,
+  `html_kind_html_builtin_is_not_double_escaped`,
+  `text_kind_keeps_verbatim_interpolation`). The crate is now lib **25** +
+  rendering **30** + doctests.
+- **Evidence:** workspace **2,055 passed / 0 failed / 9 ignored** at `efa77ed`;
+  curated oracle **537/537 exact**; clippy/fmt clean. These are reported at
+  `efa77ed`.
+- **P0.2 archives:** the four-target set in `/tmp/fb-release-r5f` is
+  **4/4 PASS at `dd2b313`**, which predates this commit; the rebuild after
+  `efa77ed` is **pending** and no newer build is claimed.
+- **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
+  `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, RFC 0002/RFC 0004,
+  `release-archives` and the website `rust-templates`,
+  `rust-sending-emails` and `rust-overview` pages now describe the precise
+  text/attribute/event/script/style/URL semantics and the remaining limits.
+- **Remaining (current list):** plugin `Plugin::routes`/`Plugin::on_serve` trait
+  ABI (host `RouteSpec` landed), **full** `html/template` contextual analysis
+  (CSS contexts, nuanced URL normalization), a generic write pipeline beyond
+  `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a transaction/batch
+  handle, caller-supplied TLS configuration, P0.3 real vendor certification,
+  P0.4 72-hour soak and the manual P0.2 upload. Do not claim full contextual
+  parity.
+
 ## 2026-12-02 — declarative host `RouteSpec` for embedders
 
 - **Landed on master `dd2b313`:** `ferrobase_api::server::RouteSpec` with
@@ -40,7 +88,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   gates), and the website `rust-routing` / `rust-overview` pages now describe
   the host `RouteSpec` and no longer say "`RouteSpec` pending" in a blanket
   way.
-- **Remaining (current list):** plugin `Plugin::on_serve`/`Plugin::routes`
+- **Remaining (then-current list, superseded by the entry above):** plugin
+  `Plugin::on_serve`/`Plugin::routes`
   trait ABI (host `RouteSpec` landed), full `html/template` contextual
   escaping, a generic write pipeline beyond `_logs`, plugin-ABI `Record`/
   `RecordService` re-export plus a transaction/batch handle, caller-supplied

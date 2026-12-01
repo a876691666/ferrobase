@@ -21,9 +21,11 @@
 > `ace4964` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
 > autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, the
 > model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 failed / 9
-> ignored**, and the declarative host `RouteSpec` commit `dd2b313` passes
-> **2,053 / 0 failed / 9 ignored**, all with the curated oracle at **537/537
-> exact**. Those are reported/re-run evidence, not a new certification.
+> ignored**, the declarative host `RouteSpec` commit `dd2b313` passed
+> **2,053 / 0 failed / 9 ignored**, and the HTML attribute/script context commit
+> `efa77ed` passes **2,055 / 0 failed / 9 ignored**, all with the curated oracle
+> at **537/537 exact**. Those are reported/re-run evidence, not a new
+> certification.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -69,16 +71,29 @@
 > the same custom route table, validation, global layers and manifest. The
 > spec type-erases the axum handler in an installer closure, so compiled
 > plugins/embedders can build `Vec<RouteSpec>` without borrowing the builder.
+> A later commit (`efa77ed`) extended `TemplateKind::Html` to a minimal HTML
+> state (text, tag, quoted/unquoted attribute value, comment, `<script>`/
+> `<style>` raw body) and selects the escaper by context: text/attribute values
+> use `html.EscapeString`; `on*` event attributes and `<script>` bodies use the
+> JS escaper; `<style>` bodies use HTML escaping (no CSS parser); URL
+> attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`,
+> `background`, `data`, `srcset`) replace `javascript:`/`vbscript:` (after
+> removing ASCII whitespace/control chars) with exactly `#ZgotmplZ`, otherwise
+> HTML-escape. `Value::Html` stays verbatim and the `html` builtin stays
+> escaped-once. This is **not** Go's full analyzer: no CSS context parser, no
+> URL normalization/sanitization beyond the script-scheme rejection, and no
+> JS/CSS parser.
 > **Not landed:** the plugin `Plugin::routes`/`Plugin::on_serve` **trait** ABI
 > (the host `RouteSpec` type landed; OnServe callbacks still run in
-> registration order, not PocketBase's priority tiers), a
-> caller-supplied TLS configuration (mTLS, custom certificate sources), full
-> `html/template` contextual escaping (attributes/JS/CSS/URL) and a generic
-> write pipeline for arbitrary tables beyond `_logs` (the `OnModel*` slots
-> cover records, collection writes and `_logs` request-activity rows).
-> Event-hook `Hook`/`AsyncHook` priority ordering is implemented (priority
-> ascending, stable registration order); the CLI-command registry is
-> **N/A / not a PocketBase contract**. Do not describe the program as complete.
+> registration order, not PocketBase's priority tiers), **full**
+> `html/template` contextual analysis (CSS contexts, nuanced URL
+> normalization), a caller-supplied TLS configuration (mTLS, custom certificate
+> sources), a generic write pipeline beyond `_logs`, the plugin-ABI
+> `Record`/`RecordService` re-export plus a transaction/batch handle, P0.3 real
+> vendor certification, P0.4 72-hour soak and the manual P0.2 upload. Event-hook
+> `Hook`/`AsyncHook` priority ordering is implemented (priority ascending,
+> stable registration order); the CLI-command registry is **N/A / not a
+> PocketBase contract**. Do not describe the program as complete.
 
 ## Scope rule
 
@@ -89,7 +104,7 @@ non-intentional architecture gap, plus the approved core-alignment work:
   Rust-native record proxy; model, proxy, service and HTTP/service record hooks
   landed plus the request-level hooks on the HTTP path, the typed
   `RecordProxy` derive and staged file uploads in `save`; the plugin-ABI
-  re-export and a transaction handle remain (RFC 0003).
+  re-export and a transaction/batch handle remain (RFC 0003).
 - Router/lifecycle/plugin route bridge (RFC 0002): route table, host lifecycle
   and request/response API landed on both plain HTTP and HTTPS (the CLI adopts
   `prepare_with_listener`), including the declarative host `RouteSpec`
@@ -98,10 +113,12 @@ non-intentional architecture gap, plus the approved core-alignment work:
   (OnServe callbacks still run in registration order) and a caller-supplied TLS
   configuration remain. Event-hook `Hook`/`AsyncHook` priority ordering is
   implemented. Templates/CLI/migrations/data semantics (RFC 0004): template
-  mail layout, HTML text-context autoescaping, startup migrations, delete
-  pre-scan and truncate-via-cascade landed; a plugin template API and full
-  contextual escaping remain, and the CLI-command registry is **N/A / not a
-  PocketBase contract**.
+  mail layout, basic HTML contextual escaping, startup migrations, delete
+  pre-scan and truncate-via-cascade landed; **full** `html/template` contextual
+  analysis (CSS contexts, nuanced URL normalization), a plugin template API and
+  the plugin-ABI record re-export with a transaction/batch handle remain, and
+  the CLI-command registry is **N/A / not a PocketBase contract**. P0.3, P0.4
+  and the manual P0.2 upload also remain.
 
 Excluded as **product boundaries** (not bugs, not work items unless the
 product changes):
@@ -235,7 +252,7 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** 🚧 partially landed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) now fire from the shared pipeline for **both HTTP create/update/delete and the service** (`record_hooks.rs`, 8 tests) and are in ABI v3; the five request-level `OnRecord*Request` hooks fire at the start of the HTTP REST handlers (`request_hooks.rs`, 9 tests). `save` accepts staged files with bytes and runs the same selection/validation/storage as multipart HTTP (`13` service tests), rejecting metadata-only staged files with `400`. Still open: the plugin-ABI re-export of `Record`/`RecordProxy`/`RecordService` and a transaction handle. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
+| **W22** 🚧 partially landed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) now fire from the shared pipeline for **both HTTP create/update/delete and the service** (`record_hooks.rs`, 8 tests) and are in ABI v3; the five request-level `OnRecord*Request` hooks fire at the start of the HTTP REST handlers (`request_hooks.rs`, 9 tests). `save` accepts staged files with bytes and runs the same selection/validation/storage as multipart HTTP (`13` service tests), rejecting metadata-only staged files with `400`. Still open: the plugin-ABI re-export of `Record`/`RecordProxy`/`RecordService` and a transaction/batch handle. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
 | **W23** 🚧 partially landed (RFC 0003) | `ferrobase-record` owns the authoritative `Record` (`RecordData`, typed accessors, original snapshot, expand, staged-file metadata plus optional bytes via `StagedFile::with_bytes`) plus the Rust-native `RecordProxy` trait and `ProxyRecord` wrapper. There is no Go reflection and no `interface{}` dispatch. `RecordService` saves hydrate through the same pipeline; `find_by_id` bypasses `viewRule` like Go; `save` stores staged file bytes through the shared upload pipeline on create/update (metadata-only files return `400`) and does not persist custom data. Still open: broader HTTP read-path migration to `Record`. **W23 is in scope** and overrides the prior non-goal. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and 1,790 tests; no reflection; HTTP byte-identical. | — |
 | **W24** ✅ closed | **Closed 2026-12-01 (`w24-sql-work`, `w20b-mime-work`).** Record/cascade skeletons render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. `view_query.rs` now renders the view sample through `Query::sample_subquery`, the single file-field probe through `SelectQuery`, and the multi-value `INNER JOIN json_each` probe through `ListQuery`/`Join::inner` with `json_each_source`; trusted identifiers stay quoted and filenames/limits are bound. **Residual:** intentional `RawExpr` wrappers for filter/resolver fragments and test/seed helpers, by design. | Every site represented by a dbx expression/helper; no value interpolation; focused tests pin rendered SQL/params and SQLite error text is unchanged. | — |
 
@@ -289,33 +306,39 @@ pre-scan and truncate-via-cascade are in place
 Still open — do not overclaim: a generic write pipeline for arbitrary tables
 beyond `_logs` (the `OnModel*` slots cover records, collection writes and
 `_logs` request-activity rows), the plugin-ABI re-export
-of the record types/service and a transaction handle, the plugin
+of the record types/service and a transaction/batch handle, the plugin
 `Plugin::routes`/`Plugin::on_serve` **trait** ABI (the host `RouteSpec` type
 landed; OnServe callbacks still run in registration order,
 not PocketBase's priority tiers), a caller-supplied TLS configuration (mTLS,
-custom certificate sources) and full Go `html/template` contextual escaping
-(attributes/JS/CSS/URL). Event-hook `Hook`/`AsyncHook` priority ordering is
+custom certificate sources) and **full** Go `html/template` contextual analysis
+(CSS contexts, nuanced URL normalization; the landed basic version has no CSS
+parser and no URL sanitization beyond `javascript:`/`vbscript:` rejection).
+P0.3 real vendor certification, P0.4 72-hour soak and the manual P0.2 upload
+also remain. Event-hook `Hook`/`AsyncHook` priority ordering is
 implemented (priority ascending, stable registration order); the
 CLI-command registry is **N/A / not a PocketBase contract**.
 The W23 `RecordProxy` derive macro, staged file uploads in `save`, the five
 request-level `OnRecord*Request` hooks, the record-pipeline model hooks
-(including `_logs` rows), HTTPS `OnServe`, HTML text-context autoescaping and
+(including `_logs` rows), HTTPS `OnServe`, basic HTML contextual escaping and
 the declarative host `RouteSpec` have landed.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. Current evidence at `dd2b313`: `cargo test --workspace`
-**2,053 passed / 0 failed / 9 ignored** and the curated oracle **537/537
+merged-tree gates. Current evidence at `efa77ed`: `cargo test --workspace`
+**2,055 passed / 0 failed / 9 ignored** and the curated oracle **537/537
 exact**. Earlier figures stay historical: the integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
 worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
 staged-upload commit reported **2,045 / 0 / 9**, the staged-upload commit
 `6e6c39c` reported **2,047 / 0 / 9**, TLS `OnServe` at `ace4964` reported
-**2,048 / 0 / 9**, HTML autoescaping at `a121979` reported **2,051 / 0 / 9**
-and model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9**. These are
+**2,048 / 0 / 9**, HTML autoescaping at `a121979` reported **2,051 / 0 / 9**,
+model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9** and the host
+`RouteSpec` at `dd2b313` reported **2,053 / 0 / 9**. These are
 evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). Release archives are 4/4 PASS at
-`dd2b313` (P0.2; four-target verify after the host `RouteSpec`). The
+`dd2b313` (P0.2; four-target verify after the host `RouteSpec`); that set
+predates `efa77ed`, so a rebuild after the HTML context commit is pending and no
+newer build is claimed. The
 Docker image is locally verified but its clean-CI build is not
 (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
 [`release-readiness.md`](release-readiness.md).
@@ -326,7 +349,7 @@ W1–W21 and W24–W26 are closed. The following work is open (landed pieces not
 remaining stages are not complete):
 
 1. **W22** — re-export `Record`/`RecordProxy`/`RecordService` through the
-   plugin ABI and add a transaction handle. The service, model,
+   plugin ABI and add a transaction/batch handle. The service, model,
    HTTP/service hooks, request-level hooks and ABI v3 hook kinds exist.
 2. **W23** — finish the HTTP read-path migration to
    `Record`. Staged file uploads in `save` have landed; keep 537/537 and the
@@ -338,9 +361,10 @@ remaining stages are not complete):
    callbacks still run in registration order) and a caller-supplied TLS
    configuration remain. Event-hook `Hook`/`AsyncHook` priority ordering is
    implemented.
-4. **RFC 0004** — template mail layout, HTML text-context autoescaping, startup
+4. **RFC 0004** — template mail layout, basic HTML contextual escaping, startup
    migrations, delete pre-scan and truncate-via-cascade are implemented; a
-   plugin template API and full contextual escaping remain, while the
+   plugin template API and **full** contextual analysis (CSS contexts, nuanced
+   URL normalization) remain, while the
    CLI-command registry is **N/A / not a PocketBase contract**.
 5. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
 6. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
