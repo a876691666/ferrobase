@@ -155,3 +155,39 @@ fn html_to_text_matches_go_template_output() {
         "Hello, \nClick the button. \n[Verify](https://example.com/x)  \nIgnore this. \nThanks,\nAcme team"
     );
 }
+
+/// A server that accepts, sends the banner and then closes with the client's
+/// `EHLO` bytes still unread makes the kernel answer with a RST.
+///
+/// Go's `net` package surfaces this as
+/// `read tcp <local>-><remote>: read: connection reset by peer`: the socket
+/// addresses are per-connection (they even change between two runs of the same
+/// Go binary), so only the stable `read: connection reset by peer` suffix is
+/// portable. Pin that suffix here.
+#[tokio::test]
+async fn smtp_connection_reset_reports_go_stable_suffix() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+        // Wait until the client starts EHLO, read only its first byte and close
+        // with the rest still unread: the kernel answers with RST (instead of a
+        // clean FIN) because the receive buffer is not empty.
+        let mut first = [0u8; 1];
+        let _ = stream.read(&mut first).await;
+        drop(stream);
+    });
+
+    let mut config = SmtpConfig::new("127.0.0.1", port);
+    config.enabled = true;
+    let mailer = SmtpMailer::new(config);
+    let error = mailer.send(&sample_message()).await.unwrap_err();
+    assert_eq!(error.kind(), "mail");
+    match error {
+        JobsError::Mail(message) => assert_eq!(message, "read: connection reset by peer"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let _ = server.await;
+}

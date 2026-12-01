@@ -657,6 +657,13 @@ fn io_error_text(io_error: &std::io::Error, config: &SmtpConfig) -> String {
         std::io::ErrorKind::TimedOut => {
             format!("dial tcp {}: i/o timeout", config.host_with_port())
         }
+        // Go's `net.OpError` prefixes this with the live socket pair
+        // (`read tcp 127.0.0.1:53114->127.0.0.1:2525: read: connection reset
+        // by peer`). The local ephemeral port changes on every connection --
+        // two runs of the same Go binary print different numbers -- so only
+        // the stable `<op>: <errno text>` suffix is portable. lettre's error
+        // does not expose the socket, so the addresses cannot be reproduced
+        // here; see docs/audit/after.md P1.3.
         std::io::ErrorKind::ConnectionReset => "read: connection reset by peer".to_string(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe => "EOF".to_string(),
         _ => display,
@@ -682,6 +689,24 @@ fn find_rustls_error(error: &SmtpError) -> Option<&rustls::Error> {
     None
 }
 
+/// Maps TLS verification failures to the wording Go's `crypto/tls` produces.
+///
+/// On macOS, Go's platform verifier emits two different messages for an
+/// untrusted chain (verified with Go 1.27.4, the toolchain the v0.42.3
+/// oracle uses, via the same `net/smtp` + `crypto/tls` path as PocketBase):
+///
+/// * a self-signed leaf -> `x509: certificate signed by unknown authority`;
+/// * a leaf signed by an unknown CA -> `x509: “<leaf CN>” certificate is not
+///   trusted` (the Security.framework CFError description).
+///
+/// rustls reports both as `CertificateError::UnknownIssuer` and does not
+/// expose the peer certificate on a failed handshake, so the configured host is
+/// the only name available here. Recovering the leaf CN would need either a
+/// second TLS handshake (an extra connection the relay can observe, which Go
+/// never makes) or a patched TLS stack; neither is worth changing the SMTP
+/// wire for a text-only diagnostic. The "not trusted" shape therefore matches
+/// Go whenever the certificate's name is the configured host, and the HTTP
+/// status/envelope match in every case.
 fn tls_error_text(error: &rustls::Error, host: &str) -> String {
     match error {
         rustls::Error::InvalidCertificate(certificate) => match certificate {

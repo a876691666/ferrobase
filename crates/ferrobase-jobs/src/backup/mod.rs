@@ -110,7 +110,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use zip::ZipWriter;
 
 use crate::datetime;
 use crate::error::{JobsError, Result};
@@ -673,38 +672,25 @@ impl BackupManager {
         }
 
         // Go's `archive/zip` writer streams entries (flag 3 + data
-        // descriptor). Reproduce that layout for regular archives; the very
-        // large (>4 GiB) case falls back to the `zip` crate, which handles
-        // zip64.
-        let go_layout = !gozip::archive_requires_zip64(&self.data_dir, &excludes)?;
-
+        // descriptor) and switches to its zip64 layout for entries/archives at
+        // the 32-bit limits. `GoZipWriter` reproduces both layouts, so the
+        // backup path never falls back to a different ZIP implementation.
         let file = File::create(destination)?;
-        let build = if go_layout {
-            let mut writer = GoZipWriter::new(file);
-            let built = (|| -> Result<()> {
-                for (name, path) in &snapshot_entries {
-                    writer.add_path(name, path)?;
-                }
-                writer.add_dir(&self.data_dir, &excludes)
-            })();
-            (built, writer.finish().map(|_| ()))
-        } else {
-            let mut writer = ZipWriter::new(file);
-            let built = (|| -> Result<()> {
-                for (name, path) in &snapshot_entries {
-                    add_file_to_zip(&mut writer, path, name)?;
-                }
-                add_dir_to_zip(&mut writer, &self.data_dir, &excludes)
-            })();
-            (built, writer.finish().map(|_| ()).map_err(JobsError::from))
-        };
+        let mut writer = GoZipWriter::new(file);
+        let built = (|| -> Result<()> {
+            for (name, path) in &snapshot_entries {
+                writer.add_path(name, path)?;
+            }
+            writer.add_dir(&self.data_dir, &excludes)
+        })();
+        let finished = writer.finish().map(|_| ());
 
         for temporary in &temporaries {
             let _ = fs::remove_file(temporary);
         }
 
-        build.0?;
-        build.1?;
+        built?;
+        finished?;
         Ok(())
     }
 

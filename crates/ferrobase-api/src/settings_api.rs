@@ -153,9 +153,17 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
 }
 
 /// The stable prefix of the recover value Go's panic middleware wraps in
-/// `InternalServerError` (`apis/middlewares.go`). The remainder is a live
-/// goroutine stack (addresses, goroutine id and build paths), so only the
-/// runtime error text can be matched deterministically.
+/// `InternalServerError` (`apis/middlewares.go`).
+///
+/// Go appends a 2 KiB `runtime.Stack(all=true)` snapshot: goroutine ids,
+/// program counters, goroutine states and build paths. That snapshot differs
+/// between two runs of the same Go binary, so it is process diagnostics, not
+/// part of the observable contract (the status, message and this prefix are).
+/// Ferrobase deliberately stops here instead of fabricating a Go stack. A Rust
+/// backtrace is not possible on this path either: the request never panics in
+/// Ferrobase (the Go-compatible 500 is synthesized below), and the release
+/// profile builds with `panic = "abort"`, so there is no unwinding recovery
+/// layer that could attach one without changing the process crash policy.
 const PANIC_RECOVER_DETAIL: &str =
     "[PANIC RECOVER] runtime error: invalid memory address or nil pointer dereference";
 

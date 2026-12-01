@@ -965,6 +965,43 @@ mod tests {
         assert!(server.is_empty());
     }
 
+    /// A1b: a reset connection keeps Go's stable `read: connection reset by
+    /// peer` suffix. Go's actual message prefixes the live socket pair
+    /// (`read tcp <local>-><remote>: ...`); those addresses differ on every
+    /// connection, so the port cannot reproduce them from lettre's error and
+    /// only the stable part is contract. Status/envelope match Go's 400.
+    #[tokio::test]
+    async fn smtp_connection_reset_keeps_go_stable_suffix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+            // Read one byte of EHLO, then close with the rest unread so the
+            // kernel answers with RST.
+            let mut first = [0u8; 1];
+            let _ = stream.read(&mut first).await;
+            drop(stream);
+        });
+
+        let test = test_app(Arc::new(MemoryMailer::new())).await;
+        configure_smtp(&test, "127.0.0.1", port, "", "", "PLAIN").await;
+
+        let (status, body) = post_test_email(&test).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "Failed to send the test email. Raw error: \nread: connection reset by peer."
+        );
+        assert_eq!(body["data"], json!({}));
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("SMTP mock timed out")
+            .unwrap();
+    }
+
     /// A2: the configured mechanism is attempted even when the server hides it.
     #[tokio::test]
     async fn smtp_attempts_configured_auth_without_advertisement() {
