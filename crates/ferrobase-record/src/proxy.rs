@@ -21,8 +21,9 @@ pub trait TableName {
 ///
 /// This is the Rust-native counterpart of PocketBase's `RecordProxy`
 /// interface. It deliberately has no reflection: a projection implements this
-/// trait explicitly, and the defaults delegate to the authoritative record
-/// model. A proc macro for generating projections is future work.
+/// trait explicitly (or derives it with
+/// [`ferrobase_record_derive::RecordProxy`]), and the defaults delegate to the
+/// authoritative record model.
 ///
 /// Implementors usually store a [`Record`] and delegate
 /// [`RecordProxy::proxy_record`] / [`RecordProxy::proxy_record_mut`]. The

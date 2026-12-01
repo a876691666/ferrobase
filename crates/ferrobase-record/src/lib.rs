@@ -112,3 +112,9 @@ pub use error::{ProxyError, RecordError};
 pub use ferrobase_schema::FieldType;
 pub use proxy::{ProxyRecord, RecordProxy, TableName};
 pub use record::{Record, StagedFile};
+
+/// Derive a typed [`RecordProxy`] projection.
+pub use ferrobase_record_derive::RecordProxy;
+
+/// Re-exported for derive-generated code and typed projections.
+pub use serde_json;

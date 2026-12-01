@@ -7,6 +7,7 @@ license.workspace = true
 description = "Rust-native authoritative record model and dynamic proxy for Ferrobase"
 
 [dependencies]
+ferrobase-record-derive.workspace = true
 ferrobase-schema.workspace = true
 ferrobase-dbx.workspace = true
 ferrobase-filter.workspace = true

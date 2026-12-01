@@ -14,7 +14,7 @@ find_by_id_with_expand, save, delete}</code> exist and are tested, and
 <code>RecordService</code> fires the record hooks from the shared pipeline, as do the
 HTTP record handlers (plugin ABI v3), and the five request-level
 <code>OnRecord*Request</code> hooks have landed on the HTTP path. Still
-pending: a <code>RecordProxy</code> derive macro, staged file uploads in
+pending: staged file uploads in
 <code>save</code> and the
 record types' re-export through the frozen plugin ABI. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>
@@ -24,6 +24,7 @@ for the staged design.</p></div></div>
 <div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it provides</th></tr></thead><tbody>
 <tr><td><code>Record</code></td><td>Collection-backed id, schema-typed data, custom data, expand map, original snapshot, staged files and deterministic JSON serialization.</td></tr>
 <tr><td><code>RecordProxy</code></td><td>A Rust trait for typed projections: <code>proxy_record</code>, <code>proxy_record_mut</code>, <code>set_proxy_record</code>, field getters/setters, relation ids, date-time and file access, and explicit expand accessors.</td></tr>
+<tr><td><code>#[derive(RecordProxy)]</code></td><td>Generates a typed projection over `Record`: explicit <code>#[pb(collection = "...")]</code>, <code>#[pb(field = "...")]</code>, <code>#[pb(record)]</code> and <code>#[pb(skip)]</code> attributes; no reflection or schema inference.</td></tr>
 <tr><td><code>ProxyRecord</code></td><td>The generic dynamic implementation used until a typed projection is written. It dereferences to <code>Record</code>, so <code>proxy.get_str("title")</code> and <code>proxy.set(...)</code> work directly.</td></tr>
 <tr><td><code>RecordService</code></td><td>Public find/save/delete facade in <code>ferrobase-api::record_service</code>. Saves reuse the HTTP create/update pipeline, including API rules, field preparation, validation, token-key rotation and realtime broadcast; deletes reuse the cascade/lock-retry path. It is also the trigger point for the <code>on_record_*</code> before/success/error hooks.</td></tr>
 <tr><td>Proxy helpers</td><td><code>save_proxy_record</code> and <code>delete_proxy_record</code> apply the service to a <code>ProxyRecord</code> without a cross-crate inherent impl.</td></tr>
@@ -135,7 +136,7 @@ impl RecordProxy for PostRecord {
 <ul>
   <li><strong>No Go reflection.</strong> There is no <code>interface{}</code>
   dynamic dispatch, no runtime field registry and no <code>#[derive(RecordProxy)]</code>
-  macro yet. A typed projection is a hand-written explicit impl, and field
+  macro (landed in <code>ferrobase-record-derive</code>): a typed projection can be hand-written or derived, and field
   names are validated against the collection at runtime.</li>
   <li><strong>Staged file uploads are not supported by <code>save</code> yet.</strong>
   <code>StagedFile</code> records metadata only; the multipart upload path needs

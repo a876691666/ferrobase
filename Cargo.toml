@@ -13,6 +13,7 @@ members = [
     "crates/ferrobase-plugin-api",
     "crates/ferrobase-realtime",
     "crates/ferrobase-record",
+    "crates/ferrobase-record-derive",
     "crates/ferrobase-schema",
     "crates/ferrobase-template",
     "crates/ferrobase-testkit",
@@ -42,6 +43,7 @@ ferrobase-jobs = { path = "crates/ferrobase-jobs" }
 ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
 ferrobase-schema = { path = "crates/ferrobase-schema" }
 ferrobase-record = { path = "crates/ferrobase-record" }
+ferrobase-record-derive = { path = "crates/ferrobase-record-derive" }
 ferrobase-template = { path = "crates/ferrobase-template" }
 ferrobase-realtime = { path = "crates/ferrobase-realtime" }
 ferrobase-ui = { path = "crates/ferrobase-ui" }

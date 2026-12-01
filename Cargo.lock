@@ -1369,10 +1369,20 @@ dependencies = [
  "chrono",
  "ferrobase-dbx",
  "ferrobase-filter",
+ "ferrobase-record-derive",
  "ferrobase-schema",
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "ferrobase-record-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
