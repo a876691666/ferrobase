@@ -22,11 +22,19 @@ stable facade; this is not a new plugin ABI version).</p>
 <p>The W23 HTTP read path now hydrates through <code>Record</code>
 (<code>row_to_record</code> → <code>Record::from_data</code>, converted with
 <code>Record::to_api_map()</code> at the HTTP boundary, <code>1d8bf0f</code>;
-oracle 537/537, wire risk LOW). The remaining W23 residual is the create/update
-<strong>write</strong> pipeline (still assembling/merging
-<code>Map&lt;String, Value&gt;</code>, including the auth password/tokenKey
-merge) and post-hydration read processing (expand/visibility/fields still on
-maps); no byte-level purity is claimed.</p></div></div>
+oracle 537/537, wire risk LOW). W23-T1..T6 then made the create/update path
+Record-aware: one <code>Record</code> is hydrated for validation and hook
+payloads (<code>42b3800</code>, <code>fea1dfd</code>), the auth
+password/tokenKey merge is a single <code>merge_auth_record</code> helper shared
+by the internal and HTTP paths (<code>0b5853f</code>, <code>ba7213a</code>,
+<code>7e57c0f</code>), and record/model before+validate hook payloads carry the
+bcrypt hash and final tokenKey like PocketBase's <code>forms.RecordUpsert</code>
+(<code>18034a4</code>/<code>2e5b9d8</code>). The remaining W23 residual is the
+<strong>storage/validation/SQL boundary</strong> and post-hydration read
+processing: those still assemble/merge <code>Map&lt;String, Value&gt;</code>
+(expand/visibility/fields run on maps), which is an architectural boundary, not
+a behavioral divergence — no byte-level <code>Record</code> purity is
+claimed.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>A Go extension works with <code>*core.Record</code> and the app methods
@@ -169,20 +177,22 @@ must be rule-scoped.</p>
   <code>row_to_record</code> decodes a SQL row and calls
   <code>Record::from_data</code>; list/view/update/delete/expand convert with
   <code>Record::to_api_map()</code> only at the HTTP boundary
-  (<code>1d8bf0f</code>). The remaining W23 residual is the create/update
-  write pipeline (still maps, including the auth password/tokenKey merge) and
-  post-hydration read processing (expand/visibility/fields on maps); no
-  byte-level purity is claimed.</li>
+  (<code>1d8bf0f</code>). W23-T1..T6 made the create/update hooks and the auth
+  password/tokenKey merge Record-aware, so the remaining W23 residual is the
+  storage/validation/SQL boundary and post-hydration read processing (still
+  <code>Map&lt;String, Value&gt;</code>, including expand/visibility/fields);
+  it is an architectural boundary, and no byte-level purity is claimed.</li>
   <li><strong>Custom data is not persisted.</strong> <code>save</code> uses
   <code>Record::json</code>, which omits the custom (unknown field) map.</li>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0003 tracks the remaining path: the create/update
-<strong>write</strong> pipeline migration to <code>Record</code> (still
-assembling/merging <code>Map&lt;String, Value&gt;</code>, including the auth
-password/tokenKey merge) and moving post-hydration read processing
-(expand/visibility/fields) off maps. The HTTP read-path hydration has landed
+<p>RFC 0003 tracks the remaining path: the
+<strong>storage/validation/SQL boundary</strong> still assembles/merges
+<code>Map&lt;String, Value&gt;</code>, and post-hydration read processing
+(expand/visibility/fields) still runs on maps. The create/update hooks and the
+auth password/tokenKey merge became Record-aware in W23-T1..T6, and the HTTP
+read-path hydration has landed
 (<code>1d8bf0f</code>); the plugin facade and
 <code>RecordService::transaction</code> have landed, as have staged
 file uploads in <code>save</code> and the typed
