@@ -344,7 +344,11 @@ impl crate::server::ServerBuilder {
             return Ok(());
         }
 
-        let hooks = std::mem::take(&mut self.hooks);
+        let mut hooks = std::mem::take(&mut self.hooks);
+        // PocketBase sorts its hook handlers by Priority with a stable sort on
+        // Bind; sorting here reproduces that order for every serve path
+        // (including `prepare_with_listener`).
+        hooks.sort_by_key(|hook| hook.priority);
         let mut banner = std::mem::take(&mut self.banner);
         for hook in hooks {
             let mut event = ServeEvent {
@@ -354,7 +358,7 @@ impl crate::server::ServerBuilder {
                 installer: self.installer,
                 banner: &mut banner,
             };
-            hook(&mut event).map_err(ServeError::OnServe)?;
+            (hook.hook)(&mut event).map_err(ServeError::OnServe)?;
         }
         self.banner = banner;
         Ok(())

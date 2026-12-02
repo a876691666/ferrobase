@@ -410,3 +410,41 @@ async fn prepare_with_listener_runs_tls_on_serve_and_returns_router() {
     request_log.shutdown().await;
     app.terminate().await;
 }
+
+#[tokio::test]
+async fn on_serve_hooks_run_by_priority_then_registration_order() {
+    let app = test_app("on-serve-priority").await;
+    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let mut builder = ServerBuilder::new(app);
+
+    let high = Arc::clone(&order);
+    builder.on_serve_with_priority(999, move |_event: &mut ServeEvent<'_>| {
+        high.lock().unwrap().push("high");
+        Ok(())
+    });
+    let zero_a = Arc::clone(&order);
+    builder.on_serve(move |_event: &mut ServeEvent<'_>| {
+        zero_a.lock().unwrap().push("zero-a");
+        Ok(())
+    });
+    let low = Arc::clone(&order);
+    builder.on_serve_with_priority(-99, move |_event: &mut ServeEvent<'_>| {
+        low.lock().unwrap().push("low");
+        Ok(())
+    });
+    let zero_b = Arc::clone(&order);
+    builder.on_serve(move |_event: &mut ServeEvent<'_>| {
+        zero_b.lock().unwrap().push("zero-b");
+        Ok(())
+    });
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = builder
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare router");
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["low", "zero-a", "zero-b", "high"]
+    );
+}

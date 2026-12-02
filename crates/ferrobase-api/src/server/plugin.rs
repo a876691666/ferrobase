@@ -33,6 +33,12 @@ pub trait RoutePlugin: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Priority for [`Self::on_serve`] (lower runs first, ties keep
+    /// registration order), mirroring PocketBase's `Handler.Priority`.
+    fn on_serve_priority(&self) -> i32 {
+        0
+    }
+
     /// Startup hook run after bind and before the route table freezes.
     ///
     /// Returning an error aborts startup exactly like a direct `OnServe` hook.

@@ -61,8 +61,14 @@ use crate::request_log::RequestLogState;
 type ListenerFactory = Box<dyn FnOnce() -> std::io::Result<std::net::TcpListener> + Send + 'static>;
 
 /// One synchronous `OnServe` hook, run after bind and before freeze.
-type ServeHook =
+type ServeHookFn =
     Box<dyn for<'a, 'e> FnOnce(&'a mut ServeEvent<'e>) -> Result<(), ApiError> + Send + 'static>;
+
+/// One synchronous `OnServe` hook plus PocketBase's `Handler.Priority`.
+struct ServeHook {
+    priority: i32,
+    hook: ServeHookFn,
+}
 
 /// Builder for the full PocketBase-compatible router with embedder routes.
 pub struct ServerBuilder {
@@ -152,7 +158,9 @@ impl ServerBuilder {
     {
         let specs = plugin.routes();
         self.route_specs(specs);
-        self.on_serve(move |event| plugin.on_serve(event));
+        self.on_serve_with_priority(plugin.on_serve_priority(), move |event| {
+            plugin.on_serve(event)
+        });
         self
     }
 
@@ -178,7 +186,23 @@ impl ServerBuilder {
     where
         F: for<'a, 'e> FnOnce(&'a mut ServeEvent<'e>) -> Result<(), ApiError> + Send + 'static,
     {
-        self.hooks.push(Box::new(hook));
+        self.on_serve_with_priority(0, hook)
+    }
+
+    /// Registers an `OnServe` hook with an explicit PocketBase priority.
+    ///
+    /// Lower priorities run first and equal priorities preserve registration
+    /// order, matching `tools/hook.Hook` (`sort.SliceStable`). PocketBase's
+    /// built-in hooks use `-99` (file-delete cleanup) and `999` (cron start);
+    /// embedders can use the same bands without racing registration order.
+    pub fn on_serve_with_priority<F>(&mut self, priority: i32, hook: F) -> &mut Self
+    where
+        F: for<'a, 'e> FnOnce(&'a mut ServeEvent<'e>) -> Result<(), ApiError> + Send + 'static,
+    {
+        self.hooks.push(ServeHook {
+            priority,
+            hook: Box::new(hook),
+        });
         self
     }
 
