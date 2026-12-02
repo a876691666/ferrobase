@@ -585,6 +585,183 @@ fn html_kind_escapes_attribute_and_event_contexts() {
     );
 }
 
+fn render_html_with(source: &str, data: Value) -> String {
+    let registry = TemplateRegistry::new();
+    registry
+        .load_string_with_kind(source, TemplateKind::Html)
+        .render(&data)
+        .unwrap()
+}
+
+#[test]
+fn html_kind_attribute_name_actions_use_go_name_filter() {
+    // Go oracle: `html/template`'s `htmlNameFilter`. A dynamic attribute name
+    // is lowercased and must be a non-empty plain attribute name made only of
+    // ASCII digits and lowercase letters; anything else becomes `ZgotmplZ`
+    // (no `#`), because otherwise it could inject a whole new attribute.
+    let name = |key: &str| {
+        render_html_with(
+            r#"<div {{.K}}="x">"#,
+            map(&[("K", Value::Str(key.to_owned()))]),
+        )
+    };
+    // Go vector from the ticket: the space would smuggle in `onload`.
+    assert_eq!(name("class onload"), r#"<div ZgotmplZ="x">"#);
+    // Plain attribute names survive (Go lowercases them).
+    assert_eq!(name("class"), r#"<div class="x">"#);
+    assert_eq!(name("CLASS"), r#"<div class="x">"#);
+    assert_eq!(name("title"), r#"<div title="x">"#);
+    // `attrType` is not plain for event handlers, URL/CSS/srcset attributes
+    // and values that can mask other content.
+    for key in [
+        "onclick", "href", "src", "url", "style", "srcset", "content", "type",
+    ] {
+        assert_eq!(name(key), r#"<div ZgotmplZ="x">"#, "attribute name {key:?}");
+    }
+    // The name filter is also a strict character filter (`data-*` names,
+    // colons, punctuation, non-letters are rejected) and empty names fail
+    // closed rather than turning the following `=value` into a valueless
+    // attribute.
+    for key in [
+        "",
+        "data-x",
+        "data-foo",
+        "xlink:href",
+        "my-attr",
+        "alert(1)",
+    ] {
+        assert_eq!(name(key), r#"<div ZgotmplZ="x">"#, "attribute name {key:?}");
+    }
+    // Go's `htmlNameFilter` filters `template.HTML` too: a name is structure,
+    // not content, so an "already safe" value is still checked here.
+    assert_eq!(
+        render_html_with(
+            r#"<div {{.K}}="x">"#,
+            map(&[("K", Value::Html("class onload".to_owned()))]),
+        ),
+        r#"<div ZgotmplZ="x">"#
+    );
+}
+
+#[test]
+fn html_kind_meta_content_url_uses_go_url_filter() {
+    // Go oracle: `stateMetaContentURL`. Inside `<meta content>` an action
+    // whose literal prefix ends in a case-insensitive `url=` is filtered with
+    // `urlFilter`; every other action in the attribute stays ordinary text.
+    let meta = |value: &str| render_html(r#"<meta content="0; url={{.V}}">"#, value);
+    // Go vector from the ticket.
+    assert_eq!(
+        meta("javascript:alert(1)"),
+        r#"<meta content="0; url=#ZgotmplZ">"#
+    );
+    assert_eq!(
+        meta("data:text/html,x"),
+        r#"<meta content="0; url=#ZgotmplZ">"#
+    );
+    // Relative and http(s)/mailto URLs pass, preserving case.
+    assert_eq!(meta("/rel"), r#"<meta content="0; url=/rel">"#);
+    assert_eq!(
+        meta("http://example.com/a?b=c"),
+        r#"<meta content="0; url=http://example.com/a?b=c">"#
+    );
+    assert_eq!(
+        meta("HTTPS://Example.com/A"),
+        r#"<meta content="0; url=HTTPS://Example.com/A">"#
+    );
+    assert_eq!(meta("mailto:a@b"), r#"<meta content="0; url=mailto:a@b">"#);
+    // A quote-free, entity-obfuscated scheme has no literal `:` so Go's
+    // `urlFilter` passes it and the attribute escaper neutralizes the `&`.
+    assert_eq!(
+        meta("javascript&colon;alert(1)"),
+        r#"<meta content="0; url=javascript&amp;colon;alert(1)">"#
+    );
+
+    // Ordinary meta content is still plain text, HTML-escaped once.
+    assert_eq!(
+        render_html(r#"<meta content="{{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content="javascript:alert(1)">"#
+    );
+    assert_eq!(
+        render_html(r#"<meta content="{{.V}}">"#, "hello <world>"),
+        r#"<meta content="hello &lt;world&gt;">"#
+    );
+
+    // The `url=` scan is case-insensitive, tolerates whitespace before `=`,
+    // and matches `url` at the end of a longer name (`xurl=`).
+    assert_eq!(
+        render_html(r#"<meta content="0; URL={{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content="0; URL=#ZgotmplZ">"#
+    );
+    assert_eq!(
+        render_html(r#"<meta content="0; url = {{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content="0; url = #ZgotmplZ">"#
+    );
+    // Whitespace between the attribute name and `=` is still the `content`
+    // attribute, as in Go's `tAfterName`.
+    assert_eq!(
+        render_html(r#"<meta content = "0; url={{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content = "0; url=#ZgotmplZ">"#
+    );
+    assert_eq!(
+        render_html(r#"<meta content="xurl={{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content="xurl=#ZgotmplZ">"#
+    );
+    // Without an actual `url=` tag the value is not treated as a URL.
+    assert_eq!(
+        render_html(r#"<meta content="urlx={{.V}}">"#, "javascript:alert(1)"),
+        r#"<meta content="urlx=javascript:alert(1)">"#
+    );
+    // An unquoted attribute value never gets the URL filter: Go's `nudge`
+    // maps `content={{...}}` to `stateMetaContent`, not
+    // `stateMetaContentURL`.
+    assert_eq!(
+        render_html(r#"<meta content={{.V}}>"#, "javascript:alert(1)"),
+        r#"<meta content=javascript:alert(1)>"#
+    );
+    // Action output is never rescanned for `url=`: only literal template text
+    // sets the phase, so a safe value cannot turn the next action into a URL.
+    assert_eq!(
+        render_html_with(
+            r#"<meta content="{{.A}}{{.B}}">"#,
+            map(&[
+                ("A", Value::Str("url=x".to_owned())),
+                ("B", Value::Str("javascript:alert(1)".to_owned())),
+            ]),
+        ),
+        r#"<meta content="url=xjavascript:alert(1)">"#
+    );
+
+    // `;` ends the URL part; later content is ordinary meta content again.
+    assert_eq!(
+        render_html(
+            r#"<meta content="0; url={{.V}}; foo">"#,
+            "javascript:alert(1)"
+        ),
+        r#"<meta content="0; url=#ZgotmplZ; foo">"#
+    );
+    // Each action in the URL part is filtered independently: a safe first
+    // fragment cannot make an unsafe second fragment acceptable.
+    assert_eq!(
+        render_html_with(
+            r#"<meta content="0; url={{.A}}{{.B}}">"#,
+            map(&[
+                ("A", Value::Str("java".to_owned())),
+                ("B", Value::Str("script:alert(1)".to_owned())),
+            ]),
+        ),
+        r#"<meta content="0; url=java#ZgotmplZ">"#
+    );
+    // Go's `urlFilter` also filters a value marked as safe HTML in this
+    // structural URL position.
+    assert_eq!(
+        render_html_with(
+            r#"<meta content="0; url={{.V}}">"#,
+            map(&[("V", Value::Html("javascript:alert(1)".to_owned()))]),
+        ),
+        r#"<meta content="0; url=#ZgotmplZ">"#
+    );
+}
+
 #[test]
 fn html_kind_script_body_uses_javascript_escaping() {
     let registry = TemplateRegistry::new();

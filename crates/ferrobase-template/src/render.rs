@@ -92,9 +92,10 @@ impl Execution<'_> {
                 }
                 Node::Action { pipe, line } => {
                     // The preceding text node ends here, so this is the action
-                    // boundary Go's `tURL` sees.
+                    // boundary Go's `tURL` and `tMetaContent` see.
                     if let Some(state) = &mut self.html {
                         state.commit_url_part();
+                        state.commit_meta_chunk();
                     }
                     let value = self.eval_pipeline(pipe, dot, env)?;
                     if let Some(decl) = &pipe.decl {
@@ -456,6 +457,23 @@ enum HtmlMode {
     Script,
     Style,
     Comment,
+}
+
+/// Position inside a `<meta content>` attribute value, mirroring Go's
+/// `stateMetaContent` and `stateMetaContentURL`.
+///
+/// Go recognizes a case-insensitive `url`, optional HTML whitespace and `=`
+/// in the literal attribute text and treats the value after it as a URL until
+/// the next `;`. Every other position in the attribute is ordinary text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MetaPhase {
+    /// Not inside a `<meta content>` attribute value.
+    #[default]
+    NotContent,
+    /// Inside the attribute value but outside a `url=` part.
+    Content,
+    /// Inside the URL part of a `url=` pair.
+    Url,
 }
 
 /// Position within a CSS `url(...)` value.
@@ -1123,9 +1141,12 @@ fn encode_json_string(text: &str, out: &mut String) {
 /// `srcset` candidate, and uses no-space escaping in unquoted attribute values.
 /// URL attribute values and CSS `url(...)` values also track which URL part an
 /// action lands in ([`UrlPart`]), so query and fragment values use Go's
-/// `urlEscaper` instead of the normalizer.
-/// See [`JsState`] for the JavaScript limits and [`UrlPartChunk`] for the
-/// URL-part tracking limits.
+/// `urlEscaper` instead of the normalizer. Actions where an attribute or tag
+/// name is expected use Go's `htmlNameFilter`, and `<meta content>` values
+/// track Go's `stateMetaContent`/`stateMetaContentURL` so a `url=` part is
+/// URL-filtered ([`MetaPhase`]).
+/// See [`JsState`] for the JavaScript limits, [`UrlPartChunk`] for the
+/// URL-part tracking limits and [`MetaPhase`] for the `<meta content>` limits.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -1143,23 +1164,39 @@ struct HtmlState {
     url_chunk: UrlPartChunk,
     /// False while observing action output, which must not affect the URL part.
     track_url_part: bool,
+    /// Position inside a `<meta content>` attribute value.
+    meta_phase: MetaPhase,
+    /// Literal text of the current meta-content chunk. Go rescans each text
+    /// node (the literal text up to an action) for `url=` with
+    /// `tMetaContent`; buffering the chunk reproduces that boundary instead of
+    /// matching `url` across an action.
+    meta_chunk: String,
+    /// Set after whitespace inside a tag, so the next name character starts a
+    /// new attribute name while `=` still belongs to the preceding one
+    /// (`<meta content = "...">`).
+    attr_after_name: bool,
+    /// The attribute value has started. Go's `tBeforeValue` skips whitespace
+    /// between `=` and the value, and only whitespace after the value starts
+    /// ends an unquoted value.
+    value_started: bool,
 }
 
 impl HtmlState {
     fn observe(&mut self, text: &str) {
         for ch in text.chars() {
-            self.advance(ch);
+            self.advance(ch, true);
         }
     }
 
     /// Observes action output. Escapers already neutralize structure, so the
     /// HTML/CSS/JS context is kept in sync without letting the output change
-    /// the URL part (Go's analyzer never scans action output for that).
+    /// the URL part or the `<meta content>` `url=` scan (Go's analyzer never
+    /// scans action output for either).
     fn observe_action_output(&mut self, text: &str) {
         let previous = self.track_url_part;
         self.track_url_part = false;
         for ch in text.chars() {
-            self.advance(ch);
+            self.advance(ch, false);
         }
         self.track_url_part = previous;
     }
@@ -1168,6 +1205,45 @@ impl HtmlState {
     /// Go's `tURL` at an action boundary.
     fn commit_url_part(&mut self) {
         self.url_chunk.commit(&mut self.url_part);
+    }
+
+    /// Applies the buffered literal text to the `<meta content>` phase,
+    /// matching Go's `tMetaContent`/`tMetaContentURL` at an action boundary.
+    fn commit_meta_chunk(&mut self) {
+        if self.meta_chunk.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(&mut self.meta_chunk);
+        self.apply_meta_chunk(&chunk);
+    }
+
+    fn apply_meta_chunk(&mut self, chunk: &str) {
+        let mut rest = chunk;
+        loop {
+            match self.meta_phase {
+                MetaPhase::NotContent => return,
+                MetaPhase::Content => {
+                    let Some(after_eq) = find_meta_url_value(rest) else {
+                        return;
+                    };
+                    self.meta_phase = MetaPhase::Url;
+                    rest = &rest[after_eq..];
+                }
+                MetaPhase::Url => {
+                    let Some(semicolon) = rest.find(';') else {
+                        return;
+                    };
+                    self.meta_phase = MetaPhase::Content;
+                    rest = &rest[semicolon + 1..];
+                }
+            }
+        }
+    }
+
+    /// Resets the `<meta content>` tracking at the end of an attribute value.
+    fn reset_meta_context(&mut self) {
+        self.meta_phase = MetaPhase::NotContent;
+        self.meta_chunk.clear();
     }
 
     fn push_url_char(&mut self, ch: char) {
@@ -1189,7 +1265,7 @@ impl HtmlState {
         self.url_chunk.clear();
     }
 
-    fn advance(&mut self, ch: char) {
+    fn advance(&mut self, ch: char, literal: bool) {
         match self.mode {
             HtmlMode::Text => {
                 if ch == '<' {
@@ -1198,12 +1274,15 @@ impl HtmlState {
                     self.attr.clear();
                     self.in_tag_name = true;
                     self.quote = None;
+                    self.attr_after_name = false;
+                    self.value_started = false;
                     self.css = CssState::default();
                     self.reset_url_context();
+                    self.reset_meta_context();
                 }
             }
             HtmlMode::Tag => self.advance_tag(ch),
-            HtmlMode::AttrValue => self.advance_attr(ch),
+            HtmlMode::AttrValue => self.advance_attr(ch, literal),
             HtmlMode::Script => {
                 self.js.advance(ch);
                 self.advance_raw(ch, HtmlMode::Script, "script");
@@ -1258,58 +1337,98 @@ impl HtmlState {
                 // A fresh attribute value, like Go's `tBeforeValue`, which
                 // starts from a context whose `urlPart` is `None`.
                 self.reset_url_context();
+                // Go picks the start state from the element and attribute
+                // name (`attrStartStates`); only `<meta content>` gets the
+                // `url=`-aware state.
+                self.meta_phase = if self.tag == "meta" && self.attr == "content" {
+                    MetaPhase::Content
+                } else {
+                    MetaPhase::NotContent
+                };
+                self.meta_chunk.clear();
+                self.attr_after_name = false;
+                self.value_started = false;
             }
             '"' | '\'' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = Some(ch);
                 self.js = JsState::default();
                 self.reset_url_context();
+                self.reset_meta_context();
+                self.attr_after_name = false;
+                self.value_started = true;
             }
             _ if ch.is_whitespace() => {
-                self.attr.clear();
+                // Keep the name so `<meta content = "...">` still recognizes
+                // `content` as the attribute named by the following `=`.
+                self.attr_after_name = true;
                 self.reset_url_context();
             }
             '/' => {}
-            _ => self.attr.push(ch.to_ascii_lowercase()),
+            _ => {
+                if self.attr_after_name {
+                    self.attr.clear();
+                    self.attr_after_name = false;
+                }
+                self.attr.push(ch.to_ascii_lowercase());
+            }
         }
     }
 
-    fn advance_attr(&mut self, ch: char) {
+    fn advance_attr(&mut self, ch: char, literal: bool) {
         if let Some(quote) = self.quote {
             if ch == quote {
                 self.mode = HtmlMode::Tag;
                 self.quote = None;
                 self.attr.clear();
+                self.attr_after_name = false;
+                self.value_started = false;
                 self.css = CssState::default();
                 self.js = JsState::default();
                 // Exiting an attribute discards all context except state and
                 // element, including `urlPart` (Go's `contextAfterText`).
                 self.reset_url_context();
+                self.reset_meta_context();
             } else if self.attr == "style" {
                 self.push_css(ch);
             } else if self.is_event_attribute() {
                 self.js.advance(ch);
             } else if self.is_url_attribute() {
                 self.push_url_char(ch);
+            } else if literal && self.meta_phase != MetaPhase::NotContent {
+                self.meta_chunk.push(ch);
             }
+        } else if !self.value_started && ch.is_whitespace() {
+            // Go's `tBeforeValue` skips whitespace between `=` and the value;
+            // it neither ends the value nor starts a new attribute.
         } else if ch == '"' || ch == '\'' {
             // This quote delimits the HTML attribute, not a CSS string, so it
             // must not enter the CSS lexical state.
+            self.value_started = true;
             self.quote = Some(ch);
         } else if ch == '>' {
             self.finish_tag();
         } else if ch.is_whitespace() {
+            // Whitespace only ends an unquoted value once it has started.
             self.mode = HtmlMode::Tag;
             self.attr.clear();
+            self.attr_after_name = false;
+            self.value_started = false;
             self.css = CssState::default();
             self.js = JsState::default();
             self.reset_url_context();
-        } else if self.attr == "style" {
-            self.push_css(ch);
-        } else if self.is_event_attribute() {
-            self.js.advance(ch);
-        } else if self.is_url_attribute() {
-            self.push_url_char(ch);
+            self.reset_meta_context();
+        } else {
+            self.value_started = true;
+            if self.attr == "style" {
+                self.push_css(ch);
+            } else if self.is_event_attribute() {
+                self.js.advance(ch);
+            } else if self.is_url_attribute() {
+                self.push_url_char(ch);
+            } else if literal && self.meta_phase != MetaPhase::NotContent {
+                self.meta_chunk.push(ch);
+            }
         }
     }
 
@@ -1353,10 +1472,13 @@ impl HtmlState {
         self.attr.clear();
         self.quote = None;
         self.in_tag_name = false;
+        self.attr_after_name = false;
+        self.value_started = false;
         self.closing.clear();
         self.css = CssState::default();
         self.js = JsState::default();
         self.reset_url_context();
+        self.reset_meta_context();
     }
 
     /// True when an action value lands in a CSS `url(...)` argument.
@@ -1397,11 +1519,25 @@ impl HtmlState {
 }
 
 fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
-    if matches!(value, Value::Html(_)) {
-        return text.to_owned();
+    // Attribute and tag names are structure, not content: Go's
+    // `htmlNameFilter` filters them, and so does this, including for
+    // [`Value::Html`] (this crate has no `HTMLAttr` content type that Go
+    // would pass through).
+    if state.mode == HtmlMode::Tag {
+        return html_name_filter(text);
     }
     let in_attribute = state.mode == HtmlMode::AttrValue;
     let unquoted = in_attribute && state.quote.is_none();
+    // `<meta content="... url=...">` is a URL position even though `content`
+    // is not a URL attribute: Go's `stateMetaContentURL` runs `urlFilter`
+    // here for every action, including a [`Value::Html`] one.
+    if state.meta_phase == MetaPhase::Url {
+        let processed = filter_meta_content_url(text);
+        return escape_attribute_value(&processed, unquoted);
+    }
+    if matches!(value, Value::Html(_)) {
+        return text.to_owned();
+    }
     if state.in_css_url() {
         let processed = url_part_escape(state.url_part, text);
         // Go appends the attribute escaper only when the value sits in an
@@ -1519,6 +1655,61 @@ fn filter_url(text: &str) -> String {
         return "#ZgotmplZ".to_owned();
     }
     text.to_owned()
+}
+
+/// Applies Go's `urlFilter` to the URL part of a `<meta content>` attribute.
+///
+/// Go's `stateMetaContentURL` runs `urlFilter`, which returns the value
+/// unchanged for a relative URL or one whose scheme is `http`, `https` or
+/// `mailto`, and otherwise substitutes `#ZgotmplZ`. Unlike [`filter_url`]
+/// (used for URL attributes, which this crate deliberately extends with
+/// `tel`/`ftp` and whitespace tolerance), this follows Go's `isSafeURL`
+/// exactly: whitespace is not stripped and only those three schemes pass.
+fn filter_meta_content_url(text: &str) -> String {
+    if is_go_safe_url(text) {
+        text.to_owned()
+    } else {
+        "#ZgotmplZ".to_owned()
+    }
+}
+
+/// Go's `isSafeURL`: a relative URL, or an `http`, `https` or `mailto` scheme.
+fn is_go_safe_url(url: &str) -> bool {
+    match url.split_once(':') {
+        Some((scheme, _)) if !scheme.contains('/') => {
+            scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("mailto")
+        }
+        _ => true,
+    }
+}
+
+/// Finds Go `tMetaContent`'s `url` `=` tag in one literal chunk and returns
+/// the byte offset just past the `=`.
+///
+/// The scan checks every byte offset (so `xurl=` matches), compares `url`
+/// case-insensitively, allows HTML whitespace between `url` and `=`, and, like
+/// Go, requires at least one byte after `url` within the same chunk.
+fn find_meta_url_value(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        if bytes[index].eq_ignore_ascii_case(&b'u')
+            && bytes[index + 1].eq_ignore_ascii_case(&b'r')
+            && bytes[index + 2].eq_ignore_ascii_case(&b'l')
+        {
+            let mut after = index + 3;
+            while after < bytes.len() && is_html_space(bytes[after]) {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b'=' {
+                return Some(after + 1);
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Filters a `srcset` attribute value candidate by candidate, following Go's
@@ -1688,6 +1879,103 @@ fn escape_html_nospace(value: &str) -> String {
         }
     }
     escaped
+}
+
+/// Filters an action that lands where an HTML attribute or tag name belongs,
+/// following Go's `html/template` `htmlNameFilter`.
+///
+/// The value is lowercased and must be a non-empty plain attribute name (see
+/// [`is_plain_attr_name`]) consisting only of ASCII digits and lowercase
+/// letters. Anything else becomes the failsafe word `ZgotmplZ` (without the
+/// `#` used by the URL filter), because a name is structure, not text: a space
+/// could otherwise start a second attribute such as `onload`. Go passes an
+/// `HTMLAttr` value through unfiltered, but this crate has no such content
+/// type, so every value is checked, including [`Value::Html`].
+fn html_name_filter(value: &str) -> String {
+    if value.is_empty() {
+        return "ZgotmplZ".to_owned();
+    }
+    let name = value.to_ascii_lowercase();
+    let characters_ok = name
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'z'));
+    if !characters_ok || !is_plain_attr_name(&name) {
+        return "ZgotmplZ".to_owned();
+    }
+    name
+}
+
+/// Reports whether `name` (already lowercased) is a plain attribute name,
+/// following Go's `attrType` in `html/template/attr.go`.
+///
+/// URL, CSS, srcset, script/event, `srcdoc` and "unsafe" attributes are not
+/// plain; everything else is. `data-` and `xmlns:` prefixes and the
+/// `on*`/`*src*`/`*uri*`/`*url*` heuristics are applied like Go.
+fn is_plain_attr_name(name: &str) -> bool {
+    let name = if let Some(rest) = name.strip_prefix("data-") {
+        rest
+    } else if let Some((prefix, rest)) = name.split_once(':') {
+        if prefix == "xmlns" {
+            return false;
+        }
+        rest
+    } else {
+        name
+    };
+    // Go's non-plain entries from `attrTypeMap`: contentTypeUnsafe (which
+    // includes `content` and `type`), contentTypeURL, contentTypeCSS,
+    // contentTypeSrcset and contentTypeHTML (`srcdoc`).
+    if matches!(
+        name,
+        "accept-charset"
+            | "async"
+            | "challenge"
+            | "charset"
+            | "content"
+            | "crossorigin"
+            | "defer"
+            | "enctype"
+            | "form"
+            | "formenctype"
+            | "formmethod"
+            | "formnovalidate"
+            | "http-equiv"
+            | "keytype"
+            | "language"
+            | "method"
+            | "novalidate"
+            | "pattern"
+            | "rel"
+            | "sandbox"
+            | "type"
+            | "value"
+            | "action"
+            | "archive"
+            | "background"
+            | "cite"
+            | "classid"
+            | "codebase"
+            | "data"
+            | "formaction"
+            | "href"
+            | "icon"
+            | "longdesc"
+            | "manifest"
+            | "poster"
+            | "profile"
+            | "src"
+            | "usemap"
+            | "xmlns"
+            | "srcdoc"
+            | "srcset"
+            | "style"
+    ) {
+        return false;
+    }
+    if name.starts_with("on") {
+        return false;
+    }
+    !name.contains("src") && !name.contains("uri") && !name.contains("url")
 }
 
 /// Escapes a value inside a CSS string, following Go's `cssEscaper`.
