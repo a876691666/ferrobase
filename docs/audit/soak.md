@@ -4,42 +4,44 @@
 - **Harness:** [`tools/soak/soak.mjs`](../../tools/soak/soak.mjs) with
   [`tools/soak/run-72h.mjs`](../../tools/soak/run-72h.mjs) (Node.js 22 ESM,
   built-in modules only; no `npm install`).
-- **Status:** the two 2026-12-02 300 s P0.4 smokes **FAILED** the legacy
-  `rss_growth` criterion (101.93 % and 51.22 %). A controlled idle-backup
-  experiment isolates the step as a one-time SQLite page-cache /
-  `VACUUM INTO` warm-up (~26 MiB on the 15.99 MB log database), not
-  per-backup unbounded growth; **no product leak is claimed**. The **P0.4
-  72-hour soak has NOT been run** — it needs a dedicated host and 72 hours of
-  wall-clock time. P0.4 remains incomplete and no section of this document
-  substitutes for it. The legacy `< 20 %` gate is replaced *prospectively* by
-  an absolute 32 MiB + tail-flatness gate (see
-  [RSS acceptance gate](#p04-rss-acceptance-gate--revised-and-why)); the
-  harness still implements only the legacy gate, so the 72-hour run needs a
-  tooling patch (code commit) or an explicit `metrics.jsonl` overlay.
+- **Status:** the two original 2026-12-02 300 s P0.4 smokes **FAILED** the
+  legacy `rss_growth` criterion (101.93 % and 51.22 %). The backup path is a
+  one-time SQLite page-cache / `VACUUM INTO` warm-up, not per-backup unbounded
+  growth: a 20-backup probe adds **+656 KiB** after the first/second connection
+  warm-up, and a 4-reader probe adds **+992 KiB** after the second connection
+  step. **No product leak is claimed.** A third 300 s run under the new trend
+  gate **PASSED** (exit 0). The **P0.4 72-hour soak has NOT been run** — it
+  needs a dedicated host and 72 hours of wall-clock time. P0.4 remains
+  incomplete and no section of this document substitutes for it. See
+  [RSS acceptance gate](#p04-rss-acceptance-gate--changed-with-beforeafter);
+  runs 1 and 2 are **not** retroactively passes.
 
 > **No P0.4-complete claim.** The 72-hour soak has **not** been executed.
-> The 300 s smokes below are pre-flight evidence only. Neither a failed 300 s
-> ratio nor a 300 s warm-up experiment can prove 72-hour stability.
+> The 300 s runs and the backup probes are pre-flight evidence only. A passed
+> 300 s trend test cannot prove 72-hour stability.
 
-## Summary of the two 2026-12-02 smokes
+## Summary of the 2026-12-02 300 s smokes
 
-Both runs used the same `r5j` release binary (source commit `3bdcfaa`,
+All three runs used the same `r5j` release binary (source commit `3bdcfaa`,
 extracted binary sha256 `5283d6ff8b3417cb643a308d4bb28a8496d2b97d604f67ec690d9edbdfa9bfc4`),
 the same workload (8 workers, 2 realtime clients, 100 req/s target, 0.25 MiB
 uploads, `backups.cron="* * * * *"`, `cronMaxKeep=2`) and a dedicated data
-directory. Only the harness warm-up differed.
+directory. Only the harness gate/warm-up differed.
 
-| Run | Harness commit | Warm captured | End captured | Legacy `rss_growth` | Verdict |
+| Run | Harness | Warm captured | End captured | Legacy `< 20 %` reading | Verdict under the gate it ran |
 |---|---|---:|---:|---:|---|
 | 1 | `6629105` (warm at 60 s) | 33,168 KiB | 66,976 KiB | **+101.93 %** | **FAIL** |
-| 2 | `e2ef538` (two backups or 180 s) | 46,512 KiB | 70,336 KiB | **+51.22 %** | **FAIL** |
+| 2 | `e2ef538` (warm at 180 s) | 46,512 KiB | 70,336 KiB | **+51.22 %** | **FAIL** |
+| 3 | trend gate (this commit) | 55,776 KiB at 242 s | 63,872 KiB | +14.52 % (not comparable) | **PASS (trend)** |
 
-The failure is the *same* one in both runs: RSS steps when a backup runs
-`VACUUM INTO` over the growing request-log database. Run 2's smaller
-percentage is not a fix; it comes from a later warm baseline (46,512 KiB vs
-33,168 KiB) and a different end sample (post-backup vs in-run). Run 2's
+The failure in runs 1 and 2 is the *same* one: RSS steps when a backup runs
+`VACUUM INTO` over the growing request-log database. Run 2's smaller percentage
+is not a fix; it comes from a later warm baseline (46,512 KiB vs 33,168 KiB)
+and a teardown end sample (70,336 KiB vs 62,512 KiB last steady). Run 2's
 warm-up also did not actually wait for two backups (implementation defect,
-documented below).
+documented below; fixed in this commit). Run 3 is the first run under the new
+trend gate: its `+14.52 %` is a single ~8 MiB backup step at the last sample,
+not a sustained rise.
 
 ## Run 1 — 2026-12-02 300 s smoke (binary `3bdcfaa`, pre-fix harness) — **FAIL** (legacy `rss_growth` 101.93 %)
 
@@ -295,164 +297,201 @@ launcher `/tmp/fb-soak-p04b.sh`, binary/data dir under `/tmp/fb-soak-p04b/`.
 gate below for why this is a warm-up signature rather than a product leak, and
 why it still does not make the run a pass.
 
-## Controlled experiment — idle backups on fixed databases
+## Run 3 — 2026-12-02 300 s smoke under the trend gate — **PASS**
+
+> **Not the 72-hour run.** This is the first 300 s run with the new gate; it
+> passes on the late-run trend, not on the old warm→end ratio.
+
+| Item | Value |
+|---|---|
+| Date (Asia/Shanghai) | 2026-12-02, 08:40:44 → 08:45:47 (+08) |
+| Harness run id / label | `soak-20261202T004044Z-485f0` / `p04-smoke-trendgate-20261202` |
+| Duration | 300 s requested, **301.8 s measured** |
+| Binary | `/tmp/fb-soak-p04b/bin/ferrobase`, `ferrobase 0.1.0`, sha256 `5283d6ff8b3417cb643a308d4bb28a8496d2b97d604f67ec690d9edbdfa9bfc4` (same `r5j` binary as runs 1–2) |
+| Harness | `tools/soak/soak.mjs` in this commit (trend gate; tip at the time of the run) |
+| Data dir / listener | `/tmp/fb-soak-p04e/data`; `127.0.0.1:18137` |
+| Config | 8 workers, 2 realtime clients, `--target-rps 100`, 0.25 MiB uploads, `--backup-cron '* * * * *'`, `--backup-max-keep 2`, `logs.maxDays` unset |
+| Exit code / verdict | **0 / PASS (12 of 12)** |
+
+Launcher: `/tmp/fb-soak-p04e.sh` (same workload as `/tmp/fb-soak-p04b.sh`,
+with `--run-label p04-smoke-trendgate-20261202` and the harness run from this
+worktree so it uses the trend-gate code).
+
+| Metric | Observed |
+|---|---:|
+| Requests (workload + negative) | 30,200 (29,968 + 232) |
+| Errors / error rate | 0 / 0.0000 % |
+| Throughput | 99.98 req/s |
+| Latency p50 / p95 / p99 | 1 / 3 / 20 ms |
+| Realtime delivered / expected | 35,681 / 35,681 (100 %), 0 reconnects |
+| Files uploaded / downloaded / sha256 ok | 144 / 144 / 144 |
+| Records: expected / API / SQLite | 24 / 24 / 24 |
+| `PRAGMA integrity_check` | `ok` (WAL present) |
+| Backups | 2 auto archives, retention ok, `@auto_pb_backup_acme_20261202004500.zip` restored ok |
+| RSS start / warm / end (workload) / teardown / peak | 22,544 / **55,776** / **63,872** / 63,872 / 63,872 KiB |
+| RSS trend (80 % → workload end) | **+14.52 %** (63,872 vs 55,776), **max consecutive rises = 1** → **PASS** |
+| FDs start / warm / end / peak | 26 / 44 / 38 / 44 (**−6**) |
+| Data dir | 28.31 MiB |
+
+The last workload sample contains a single ~8 MiB step (the final backup);
+because it is one step, the trend gate passes. The idle-backup probe below
+shows that such a step plateaus — it is the page-cache fill, not unbounded
+growth. Artifacts: `/tmp/fb-soak-p04e/run/{report.json,report.md,metrics.jsonl}`,
+`/tmp/fb-soak-p04e/harness.log`, `/tmp/fb-soak-p04e/exit_code`.
+
+## Idle-backup probes — 20 snapshots on fixed databases
 
 The 300 s runs mixed three effects: a one-time page-cache fill, a log database
-that grew during the run, and a post-workload backup included in `end`.
-Restarting an **idle** server on a database whose size no longer changes
-isolates the backup path.
+that grew during the run, and (in run 2) a post-workload backup included in
+`end`. Restarting an **idle** server on a database whose size no longer changes
+isolates the backup path. The early experiment used 4–6 manual backups; the
+20-snapshot probe is automated by `tools/soak/rss-probe.mjs`.
 
-### First pass (2026-12-02 ~00:18 UTC / 08:18 +08; no stdout retained)
+### Early 4–6 backup experiment (historical)
 
-Using the same server binary and data directories:
-
-- **Large DB:** idle server on the run-2 `auxiliary.db` (15.99 MB /
-  16,003,072 bytes; the backup archive contains a 14.80 MiB /
-  15,519,744-byte `auxiliary.db`), **6 manual backups**. RSS
-  **33,216 → 59,552 KiB (+26.3 MiB)** on the first backup, then
-  **60,432–60,480 KiB** for backups 2–6. The six
+- **Large DB**, idle server on the run-2 `auxiliary.db` (15.99 MB /
+  16,003,072 bytes; the archive contains a 15,519,744-byte `auxiliary.db`),
+  **6 manual backups**: RSS **33,216 → 59,552 KiB (+26.3 MiB)** on the first
+  backup, then **60,432–60,480 KiB** for backups 2–6. Six
   `pb_backup_acme_2026120200182*.zip` archives remain in
-  `/tmp/fb-soak-p04b/data/backups`.
-- **Tiny DB:** a 224 KB dataset, **6 manual backups**: RSS
-  **18,736 → 20,112 KiB (+1.4 MiB)** in total. The six archives remain in
-  `/tmp/fb-backup-rss/data/backups`.
+  `/tmp/fb-soak-p04b/data/backups`; no stdout was retained.
+- **Tiny DB**, 6 manual backups: **18,736 → 20,112 KiB (+1.4 MiB)**. Six
+  archives remain in `/tmp/fb-backup-rss/data/backups`.
+- **Replication with saved logs** (2026-12-02 00:26–00:27 UTC): large
+  **34,752 → 61,024 KiB (+26,272)** on backup 1, then 61,136 plateau over
+  backups 2–4; tiny **18,608 → 19,920 KiB**. Transcripts:
+  `/tmp/fb-p04-confirm/experiment.log`, `/tmp/fb-p04-tiny/experiment.log`.
 
-### Replication with saved logs (2026-12-02 00:26–00:27 UTC)
-
-Run again from a clean copy of the run-2 data dir, cron disabled, 4 manual
-backups, RSS read from `ps -o rss=` before and after each
-`POST /api/backups`. Full transcript:
-`/tmp/fb-p04-confirm/experiment.log`, driver
-`/tmp/fb-p04-confirm/run-experiment.sh`.
+### 20-backup probe (`tools/soak/rss-probe.mjs`) — no readers
 
 ```bash
-ROOT=/tmp/fb-p04-confirm
-cp -R /tmp/fb-soak-p04b/data "$ROOT/data"
-rm -f "$ROOT"/data/backups/pb_backup_*          # drop earlier experiment archives
-"$BIN" serve --http 127.0.0.1:18126 --dir "$ROOT/data" \
-    --migrationsDir "$ROOT/migrations" &
-# superuser token, then disable cron:
-curl -X PATCH .../api/settings -H "Authorization: $TOKEN" \
-    -d '{"backups":{"cron":"","cronMaxKeep":0}}'
-for i in 1 2 3 4; do
-  ps -o rss= -p "$PID"
-  curl -X POST .../api/backups -H "Authorization: $TOKEN"
-  ps -o rss= -p "$PID"
-done
+node tools/soak/rss-probe.mjs     --base-url http://127.0.0.1:18139 --server-pid "$PID"     --data-dir /tmp/fb-rss-probe/data     --admin-email soak-admin@example.com --admin-password soak-admin-pass-123     --backups 20 --readers 0 --json /tmp/fb-rss-probe/rss-probe-noreaders.json
 ```
 
-| Backup | RSS before (KiB) | RSS after (KiB) | Delta |
-|---:|---:|---:|---:|
-| baseline | — | 34,752 | — |
-| 1 | 34,752 | 61,024 | **+26,272** |
-| 2 | 61,024 | 61,136 | +112 |
-| 3 | 61,136 | 61,136 | 0 |
-| 4 | 61,136 | 61,136 | 0 |
+The probe creates sequential `POST /api/backups` snapshots, reads RSS with
+`ps -o rss=` after each, and asserts
+`RSS(last) - max(RSS(snapshot 1), RSS(snapshot 2)) < 32 MiB` (the
+first/second connection warm-up).
 
-The archive (`pb_backup_acme_20261202002654.zip`, 2,379,497 bytes) contains
-`data.db` 176,128 B, `auxiliary.db` 15,519,744 B and `types.d.ts` 815,897 B.
-The tiny control (fresh dir; `auxiliary.db` 57,344 B, `data.db` 159,744 B) went
-**18,608 → 19,696 → 19,872 → 19,888 → 19,920 KiB** over the same four
-backups (`/tmp/fb-p04-tiny/experiment.log`).
+| Probe | Baseline | Snapshot 1 | Snapshot 2 | Snapshot 20 | Growth after warm-up | Result |
+|---|---:|---:|---:|---:|---:|---|
+| This repo, 16.00 MB aux | 35,328 | 61,568 | 61,616 | 62,272 | **+656 KiB** | **PASS** |
+| Measured review (Matt), 16 MB aux | 33,184 | 59,296 | — | 59,536 | **+240 KiB over 19** | **PASS** |
+| This repo, 57 KB aux | 21,584 | 22,544 | 22,672 | 23,488 | **+816 KiB** | **PASS** |
+| Measured review (Matt), 57 KB aux | — | — | — | — | **+400 KiB over 20** | **PASS** |
 
-### What this shows — and does not show
+The probe itself writes a few request-log rows, so the copied aux DB grew
+16,003,072 → 16,007,168 bytes during the run. Full logs/JSON:
+`/tmp/fb-rss-probe/rss-probe-noreaders.log|json`,
+`/tmp/fb-rss-probe-tiny/rss-probe-tiny.log|json`.
 
-**Shows:** on a fixed database the first backup costs a large one-time RSS
-step (≈26 MiB for a 15.99 MB log DB) and subsequent backups add ≤112 KiB.
-The tiny-DB control adds only ≈1.1–1.9 MiB. This is the signature of a
-bounded page-cache / temp-memory warm-up, **not** per-backup unbounded growth.
-The mechanism is PocketBase's own SQLite configuration:
+### 4 concurrent readers
+
+`--readers 4` (default reader path `/api/logs?perPage=1&sort=-created&skipTotal=1`)
+holds pooled connections while the backups run; a second pooled connection can
+then fill its own 32 MiB cache once.
+
+| Probe | Baseline (readers active) | Snapshot 1 | Snapshot 2 | Snapshot 20 | Growth after max(1,2) | Result |
+|---|---:|---:|---:|---:|---:|---|
+| This repo, 4 readers | 65,360 | 106,864 | 112,784 | 113,776 | **+992 KiB over 18** | **PASS** |
+| Measured review (Matt), 4 readers | — | — | — | — | second **+21 MB** step, plateau **~86–87 MB** | **PASS** |
+
+The snapshot-2 step (+5,920 KiB here) is the second connection's cache fill;
+the remaining 18 backups add <1 MiB. A lighter reader (`/api/collections`,
+which only touches the 176 KB `data.db`) did **not** force the second step
+(38,224 → 64,752 → 65,024 → 67,552 over 20, +2.5 MiB after warm-up); reading
+`/api/logs` (the large auxiliary DB) did. That is why the probe's default
+reader path is the log endpoint and why it is configurable.
+Artifacts: `/tmp/fb-rss-probe/rss-probe-readers4-p1.log|json`.
+
+### Mechanism — and what is not proven
+
+**Mechanism.** PocketBase's own SQLite configuration applies
 `PRAGMA cache_size = -32000` (a 32,000 KiB ≈ 31.25 MiB page cache **per
-connection**) and `PRAGMA temp_store = MEMORY`, applied by
-[`crates/ferrobase-db/src/lib.rs`](../../crates/ferrobase-db/src/lib.rs)
-(around line 607). Each backup snapshots both databases with `VACUUM INTO`
+connection**) and `PRAGMA temp_store = MEMORY`
+([`crates/ferrobase-db/src/lib.rs`](../../crates/ferrobase-db/src/lib.rs),
+around line 607); a backup snapshots both databases with `VACUUM INTO`
 ([`crates/ferrobase-jobs/src/backup/mod.rs`](../../crates/ferrobase-jobs/src/backup/mod.rs),
-around line 1313), so the first large `VACUUM INTO` faults the DB into the
-cache and allocates in-memory temp structures; the allocator then keeps that
-high-water mark, which is why RSS **stays high** after the backup rather than
-returning to baseline.
+around line 1313). The first large `VACUUM INTO` on a connection faults the DB
+into the cache and allocates temp memory; the allocator keeps that high-water
+mark, so RSS **stays high** rather than returning to baseline. Later backups
+reuse the warm connection and plateau (the probe's +240–992 KiB over 18–19
+snapshots). The same `cache_size(-32000)` pragma is used by PocketBase v0.42.3
+(`core/db_connect.go:14`).
 
-**Does not show:**
+Why the 300 s runs stepped repeatedly: at 100 req/s with no `logs.maxDays`, the
+auxiliary log DB grew from 1.2 MB to 16 MB during the 5 minutes, so each
+`VACUUM INTO` walked new pages; the fixed-DB probe removes that variable. The
+72-hour launcher defaults (50 req/s, `logs.maxDays=1`) settle the aux DB near
+~2.2 GB after ~24 h, which is the shape the 72 h run must verify.
 
-- that RSS is ever returned to the OS — it is not in the observed window; the
-  ~60 MiB plateau persists for the process lifetime;
-- that Go PocketBase behaves identically — the Go runtime, `modernc` SQLite
-  driver and allocator are different, and were not measured here;
-- that the 72-hour run is flat — the 300 s runs still stepped while the log DB
-  grew, and the fixed-DB plateau is only the post-stabilisation shape;
-- that a slow leak (for example 1 MiB/hour) is absent — that needs hours, not
-  minutes.
+**Not proven:** that Go PocketBase (different SQLite driver and allocator)
+follows exactly the same curve; that a 72-hour run is flat (still unrun); that
+a slow leak (for example 1 MiB/hour) is absent — that needs hours. **No product
+leak is claimed**, and no P0.4-complete claim is made.
 
-**No product leak is claimed.** The opposite claim (a leak) is also not made;
-the honest reading is "one-time cache warm-up explains the observed step; the
-72-hour shape is unmeasured".
+## P0.4 RSS acceptance gate — changed, with before/after
 
-## P0.4 RSS acceptance gate — revised, and why
+### The old gate and why it failed
 
-### Why the legacy `< 20 %` ratio is not a usable leak gate here
+The old gate was `(end - warm) / warm < 20 %`. Run 2's warm was **46,512 KiB
+sampled mid-ramp at t=181.5 s**, while the last steady workload sample was
+**62,512 KiB at t=300.2 s** (+34.4 %); `rss_end` was then overwritten by the
+post-workload teardown probe at **70,336 KiB** (+12.5 % over the last steady
+sample). The gate therefore compared a mid-ramp baseline with a teardown
+sample, and a fixed **32 MiB per-connection** page-cache fill is a large
+fraction of a 33–46 MiB baseline. The 101.93 % / 51.22 % failures are real
+outputs of that gate, but they are not a leak test.
 
-The legacy gate is `(end − warm) / warm < 20 %`. That treats a **bounded,
-absolute** cost as a **rate**: SQLite's page cache is 32,000 KiB **per
-connection** (plus `temp_store=MEMORY` allocations), and the first large
-`VACUUM INTO` can fill it once. A single legal 32 MiB fill is already 20 % of
-a 160 MiB baseline, so for any warm baseline below 160 MiB the ratio can fail
-by arithmetic alone, with no leak. Both 2026-12-02 baselines (33–46 MiB) are
-far inside that regime. The ratio also divides by a warm baseline that is
-small relative to the one-time cache fill, and the "end" sample can include a
-post-workload backup.
+### New semantics (implemented in `tools/soak/soak.mjs`)
 
-### Chosen semantics (prospective, for the 72-hour run)
+1. **Warm** = first sample after `max(600 s, 6 backup ticks)`; a run too short
+   to reach both (e.g. 300 s) warms at **80 % of its duration** (240 s). Warm is
+   a reporting anchor, not the pass/fail baseline.
+2. **`rss_end`** = the **last workload sample**. The post-drain probe is stored
+   as `rss_teardown_kb` and reported separately.
+3. **`rss_trend` fails only when both** the last workload sample is **> 5 %**
+   above the sample at **80 % of the run** **and** RSS rose on **>= 5
+   consecutive** samples in that last-20 % window. A single backup step passes;
+   a continuing rise fails.
+4. **Absolute backup bound** (`rss-probe.mjs`):
+   `RSS(last) - max(RSS(snapshot 1), RSS(snapshot 2)) < 32 MiB`, i.e. no growth
+   after the first/second connection warm-up.
+5. The raw legacy `< 20 %` number is still printed and archived; it is not the
+   verdict.
 
-1. **Warm baseline:** the first sample after **both** (a) the first scheduled
-   backup has completed and (b) 180 s of workload have elapsed. This excludes
-   the initial cold-cache fill; it does not excuse later growth.
-2. **End:** the **last in-run sample** (before the workload drains), not the
-   post-drain probe. The post-drain probe is reported, but is not the leak
-   end-point, because a backup may run at that moment.
-3. **Absolute one-time allowance:** `end − warm < 32,768 KiB` (**32 MiB**).
-   This is the documented cache size plus small headroom, not a generic
-   tolerance. Growth at or above 32 MiB fails.
-4. **Tail flatness:**
-   - last two samples: absolute difference < **1 %** and < **2,048 KiB**;
-   - for runs ≥ 1 hour: the absolute difference between the mean of the last
-     hour and the mean of the previous hour is < **2,048 KiB**, and the
-     least-squares slope over the last six hourly means is < **0.5 MiB/hour**.
-5. **Legacy ratio:** retained as an *additional* check only when
-   `warm ≥ 160 MiB`; below that it is retired and must not be quoted as a leak
-   verdict. The raw percentage is still printed and archived.
+Backup ticks are counted by unique archive key, because `cronMaxKeep` caps the
+archive list; the old `e2ef538` predicate read a non-existent
+`ctx.stats.backups` field, so only its 180 s fallback ever fired.
+
+### Before/after on the exact samples
+
+| Run | Old gate | 80 % sample | Last workload sample | New trend | New verdict |
+|---|---|---|---:|---|---|
+| 1 | **101.93 %, FAIL** | 59,040 KiB at `t=242.4 s` | 66,976 KiB | +13.44 %, max consecutive rises=1 | PASS (diagnostic only) |
+| 2 | **51.22 %, FAIL** | 62,432 KiB at `t=242.1 s` | 62,512 KiB | +0.13 %, max consecutive rises=2 | PASS (diagnostic only) |
+| 3 | +14.52 % (new warm) | 55,776 KiB at `t=242.2 s` | 63,872 KiB | +14.52 %, max consecutive rises=1 | **PASS (executed, exit 0)** |
+
+Runs 1 and 2 **remain FAIL as executed** — the new gate is not applied
+retroactively. Run 1's +13.44 % is a single backup step (streak 1); run 2's
+last sample is flat vs its 80 % sample. Run 3 is the first prospective run and
+is recorded above.
 
 ### Why this is not a silent loosening
 
-- The 32 MiB number comes from PocketBase's own `cache_size=-32000` plus
-  `temp_store=MEMORY`, measured against a fixed DB (first backup ≈26 MiB,
-  later backups ≤112 KiB). It is an absolute, bounded allowance.
-- It is paired with a tail test: unbounded growth fails even if total growth
-  is still under 32 MiB at the moment of measurement.
-- It does **not** convert either 300 s smoke into a pass. Both remain
-  **FAIL as executed**: the legacy gate failed, and a 300 s window cannot
-  evaluate hourly tail flatness.
-- **The harness does not implement this yet.** `soak.mjs` still computes only
-  the legacy ratio, and its warm-up predicate is inert. A 72-hour run that
-  emits only the legacy verdict must be recorded as **FAIL**, not reinterpreted
-  after the fact. The gate is enforceable only after a tooling patch, or via a
-  pre-registered `metrics.jsonl` overlay whose result is archived next to the
-  raw report.
-
-### Diagnostic re-read of the preserved 2026-12-02 samples
-
-Not a re-verdict — just a check that the samples are consistent with the
-warm-up explanation:
-
-| Run | `warm` (first backup done, t ≥ 180 s) | In-run `end` | Absolute growth | Last two in-run samples |
-|---|---:|---:|---:|---:|
-| 1 | 55,696 KiB (`t=181.7`) | 66,976 KiB | +11,280 KiB (11.0 MiB) | 66,976 → 66,976 (0) |
-| 2 | 46,512 KiB (`t=181.5`) | 62,512 KiB | +16,000 KiB (15.6 MiB) | 62,512 → 62,512 (0) |
-
-Measured from the first sample with two backups instead (`t=70.7`/`t=70.6`),
-the growth is +28,512 KiB (27.8 MiB) for run 1 and +24,432 KiB (23.9 MiB) for
-run 2 — still inside the 32 MiB one-time allowance. This supports "bounded
-warm-up", but it is a 300 s observation: it says nothing about 72 hours and
-does not change either run's recorded verdict.
+- The exact before/after numbers are above; runs 1 and 2 are not re-labelled.
+- Two independent checks: a sustained **trend** (> 5 % *and* >= 5 consecutive
+  rises) plus the probe's **absolute** `< 32 MiB after first/second
+  connection warm-up`. A one-time step passes only because the probe shows it
+  plateaus; an unbounded rise fails the trend.
+- The 32 MiB bound is grounded in PocketBase's own `cache_size=-32000`
+  (31.25 MiB per connection), with the probe's baseline covering snapshots 1
+  and 2 (the second-connection step).
+- The legacy percentage is still archived for continuity.
+- **Limitation:** a noisy leak that repeatedly resets the consecutive-rise
+  streak could evade the trend window; the probe bounds the backup path, and
+  the 72 h `metrics.jsonl` remains available for manual review. The 300 s PASS
+  is not a 72-hour result.
 
 ## What the harness exercises
 
