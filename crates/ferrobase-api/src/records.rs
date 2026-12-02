@@ -1461,6 +1461,31 @@ pub(crate) async fn update_record_with_rules(
     }
 }
 
+/// Hydrates the prepared create input into the [`Record`] delivered to every
+/// create-pipeline hook.
+///
+/// The create write path keeps `Map<String, Value>` as its storage
+/// representation: SQL parameters, file bookkeeping and the response are still
+/// built from the map. The `on_record_create*`/`on_model_*` hooks consume the
+/// authoritative record model instead, and this is the single hydration point
+/// for one create operation (re-hydrating per hook stage is not needed).
+fn create_hook_record(collection: &Collection, data: &Map<String, Value>) -> Option<Record> {
+    record_hooks::submitted_record(collection, data)
+}
+
+/// Mirrors one value the create pipeline fills into the storage map after the
+/// `on_record_create` slot into the already-hydrated hook [`Record`].
+///
+/// The values covered are the forced `_superusers` `verified` flag, the
+/// autodate fields and the hashed password fields. A field missing from the map
+/// is a no-op, so callers can sync unconditionally.
+fn sync_create_hook_record(record: &mut Option<Record>, data: &Map<String, Value>, field: &str) {
+    let Some((record, value)) = record.as_mut().zip(data.get(field)) else {
+        return;
+    };
+    record.set(field, value.clone());
+}
+
 /// Creates a record without file uploads, as PocketBase's internal
 /// `POST /api/collections/{collection}/records` request (used by the OAuth2
 /// flow and other server-side writes).
@@ -1518,7 +1543,11 @@ pub(crate) async fn create_record_internal(
     // yet. A hook error aborts before anything is written.
     let hook_actor = record_hooks::actor_from_auth(auth);
     let hook_context = record_hooks::request_context(auth, Some(&request_info));
-    let mut hook_record = record_hooks::submitted_record(collection, &data);
+    let mut hook_record = create_hook_record(collection, &data);
+    // The error slot reports the record as submitted at the before stage
+    // (before the pipeline fills autodates or hashes passwords), while the
+    // working record below stays in sync for the later model hook stages.
+    let error_record = hook_record.clone();
     if let Some(record) = hook_record.as_ref()
         && let Err(error) = record_hooks::trigger_before(
             app,
@@ -1560,6 +1589,7 @@ pub(crate) async fn create_record_internal(
             ));
         }
         force_superuser_verified(collection, &mut data);
+        sync_create_hook_record(&mut hook_record, &data, "verified");
         // Same create-rule dummy-export error as the HTTP create path (the OAuth2
         // internal create runs the real `recordCreate` handler).
         if !is_superuser(auth)
@@ -1570,9 +1600,14 @@ pub(crate) async fn create_record_internal(
         }
 
         populate_autodate_values(collection, &mut data, true);
+        for field in &collection.fields {
+            if field.field_type == FieldType::Autodate {
+                sync_create_hook_record(&mut hook_record, &data, &field.name);
+            }
+        }
 
         // PocketBase's `OnModelValidate` stage (see the HTTP create path).
-        if let Some(record) = record_hooks::submitted_record(collection, &data)
+        if let Some(record) = hook_record.clone()
             && let Err(error) =
                 record_hooks::trigger_model_validate(app, RecordAction::Create, record).await
         {
@@ -1593,9 +1628,12 @@ pub(crate) async fn create_record_internal(
             &submitted_passwords,
             "Failed to create record.",
         )?;
+        for field in &submitted_passwords {
+            sync_create_hook_record(&mut hook_record, &data, field);
+        }
 
         // PocketBase's `OnModelCreateExecute` stage (see the HTTP create path).
-        if let Some(record) = record_hooks::submitted_record(collection, &data)
+        if let Some(record) = hook_record.clone()
             && let Err(error) =
                 record_hooks::trigger_model_execute(app, RecordAction::Create, record).await
         {
@@ -1690,7 +1728,9 @@ pub(crate) async fn create_record_internal(
             Ok(record)
         }
         Err(error) => {
-            if let Some(hook_record) = hook_record.take() {
+            // The error slot keeps the before-stage submitted record, exactly
+            // like the HTTP create path's error slot.
+            if let Some(hook_record) = error_record {
                 record_hooks::trigger_model_error(
                     app,
                     RecordAction::Create,
@@ -16266,5 +16306,75 @@ mod cascade_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["totalItems"], 2, "{body:?}");
+    }
+}
+
+/// The create pipeline's single hook/model hydration point.
+///
+/// The create write path keeps `Map<String, Value>` as its storage
+/// representation (SQL parameters, file bookkeeping and the response), but the
+/// `on_record_create*` and `on_model_*` hooks consume the authoritative
+/// [`Record`]. These tests pin that the record is hydrated once from the
+/// prepared submitted values and then kept in sync with the values the pipeline
+/// fills into the storage map after the `on_record_create` slot.
+#[cfg(test)]
+mod create_hook_record_tests {
+    use super::*;
+
+    fn collection() -> Collection {
+        let mut collection = Collection::new_base("create_hook_record");
+        collection.add_field(Field::text("title"));
+        collection.add_field(Field::number("score"));
+        collection.add_field(Field::autodate_created("created"));
+        collection
+    }
+
+    #[test]
+    fn create_hook_record_carries_submitted_values_and_prepared_updates() {
+        let collection = collection();
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("hookrecord01"));
+        data.insert("title".to_owned(), json!("submitted"));
+        data.insert("score".to_owned(), json!(42));
+
+        // One hydration for the whole hook/validation phase.
+        let mut record = create_hook_record(&collection, &data);
+        {
+            let record = record.as_ref().expect("hydrated hook record");
+            assert_eq!(record.id(), "hookrecord01");
+            assert_eq!(record.get_str("title"), "submitted");
+            assert_eq!(record.get_i64("score"), 42);
+            assert!(
+                record.original_id().is_empty(),
+                "the before-stage record is not a persisted snapshot"
+            );
+            assert!(
+                !record
+                    .json()
+                    .as_object()
+                    .expect("record json object")
+                    .contains_key("created"),
+                "the create hook runs before autodates are filled"
+            );
+        }
+
+        // The pipeline fills the autodate in the storage map; the already
+        // hydrated record is updated in place rather than hydrated again.
+        if let Some(record) = record.as_mut() {
+            // Simulate state set after hydration (e.g. a before-hook value):
+            // syncing a prepared value must not re-hydrate the record and
+            // discard it.
+            record.set("title", "kept");
+        }
+        populate_autodate_values(&collection, &mut data, true);
+        for field in &collection.fields {
+            if field.field_type == FieldType::Autodate {
+                sync_create_hook_record(&mut record, &data, &field.name);
+            }
+        }
+        let record = record.expect("record is still the hydrated one");
+        assert_eq!(record.json()["created"], data["created"]);
+        assert_eq!(record.get_str("title"), "kept");
+        assert_eq!(record.get_i64("score"), 42);
     }
 }
