@@ -2,6 +2,64 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Template URL parts, CSS `url()` and attribute `+` at `3bda5b4`
+
+- **Verification (current tree):** `cargo test -p ferrobase-template` **82
+  passed / 0 failed / 0 ignored** (25 lib + 55 integration + 2 doctests);
+  `cargo test --workspace` **2,092 passed / 0 failed / 10 ignored** (96 suites,
+  +9 template tests); `cargo clippy --workspace --all-targets -- -D warnings`
+  exit 0; `cargo fmt --all -- --check` exit 0. Differential oracle: a temporary
+  700-vector Go-vs-Rust harness (20 templates × 35 values covering URL
+  attributes, CSS `url()` quoting forms, style attributes, generic attrs,
+  `srcset` and event handlers) had **681/700 exact** matches; the 19 diffs are
+  text-context `+` (3, intentional) and the pre-existing JS string-escaper
+  spelling in `onclick="x('{{.V}}')"` (16; Go's `jsStrEscaper` writes
+  `\u0027`/`\u0022`/`\/`, this crate's `escape_js` writes `\'`/`\"`/`/`).
+- **Landed (`3bda5b4`):**
+  - URL-part tracking for URL attributes and CSS `url(...)`, following Go's
+    `tURL`: `urlFilter`+`urlNormalizer` at the start of the URL, only
+    `urlNormalizer` in the scheme/authority/path part, and `urlEscaper` after
+    `?`/`#` (so `&`, `=`, `%XX`, spaces and non-ASCII are all percent-encoded;
+    `javascript:` becomes `javascript%3a…`, not `#ZgotmplZ`, in a query or
+    fragment). Evidence is taken only from literal text since the last action
+    and committed at the action boundary, so action output cannot change a
+    later action's part.
+  - CSS `url(...)` (`url("…")`, `url('…')`, `url(…)`) is URL-filtered then
+    normalized instead of HTML-escaped; query/fragment values use
+    `urlEscaper`; a `<style>` body emits the URL output unescaped while a
+    `style` attribute still appends the attribute escaper; a leading space
+    after `url(` is skipped and an unquoted URL ends at CSS whitespace or `)`.
+    CSS strings also follow Go's URL-part-dependent escaper selection.
+  - `escape_html_attr` (`attrEscaper`'s `htmlReplacementTable`) for quoted
+    attribute values: `+` → `&#43;`, NUL → U+FFFD, plus `& < > " '`. Unquoted
+    values already used the no-space table. Text-context escaping deliberately
+    keeps `+` raw.
+- **Tests added (9):** `html_kind_url_attribute_query_and_fragment_parts_use_url_escaper`,
+  `html_kind_url_attribute_path_part_normalizes_without_url_filter`,
+  `html_kind_url_attribute_start_part_filters_then_normalizes`,
+  `html_kind_url_part_ignores_action_output`,
+  `html_kind_css_url_matches_go_normalization`,
+  `html_kind_css_url_in_style_attribute_gets_attribute_escaper`,
+  `html_kind_css_url_parts_select_escaper`,
+  `html_kind_css_url_parts_persist_like_go_analyzer`,
+  `html_kind_quoted_attributes_escape_plus_like_go`; plus
+  `escape_html_attr` unit assertions.
+- **Remaining limits (accurate):** no full CSS parser and Go's CSS comment
+  removal is not reproduced; URL-part tracking is character-based, so CSS `\`
+  escapes and HTML character references in literal text are not decoded before
+  choosing the part, and an ambiguous cross-branch part renders instead of
+  returning Go's `ErrAmbigContext`; a committed part persists across URLs in a
+  `<style>` body exactly like Go's analyzer artifact; quoted event-handler
+  strings keep this crate's JS escaper spelling (layered attribute escaping can
+  emit `\&#39;` where Go emits `\u0027`); text-context `+` stays unescaped by
+  design.
+- **Docs updated in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
+  `DOCS_PARITY`, `todo`, `release-readiness` and this log. The website
+  `rust-templates` page was not re-edited; `npm run site:build` was not re-run.
+- **Unchanged:** W23 create/update write pipelines and post-hydration map
+  processing, caller-supplied TLS configuration, P0.3/P0.4 and the P0.2
+  upload/rebuild still stand.
+
 ## 2026-12-02 — Documentation truth pass at `master` `1d8bf0f`
 
 - **Verification (current tree):** `cargo test --workspace` **2,083 passed / 0

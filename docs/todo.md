@@ -42,9 +42,10 @@ assembling/merging `Map<String, Value>`, including the auth password/tokenKey
 merge) and post-hydration read processing (expand/visibility/fields still on
 maps), **full** Go `html/template` contextual analysis (no full JS parser;
 regexp heuristic; comments neutralized; `on*` character references not
-decoded; `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL
-gaps (CSS `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`,
-`+` not emitted as `&#43;`, no full CSS parser/comment removal),
+decoded; `Value::Html` trusted; `srcset` comma split; no full CSS parser or
+CSS comment removal; character-based URL-part tracking without CSS-escape/
+character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
+unchanged by design),
 caller-supplied TLS configuration, P0.3, P0.4
 and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload remain. The W23 HTTP
 read path now hydrates through `Record` (`1d8bf0f`; oracle 537/537, wire risk
@@ -346,25 +347,29 @@ is tracked work, not a product boundary:
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
-  `TemplateKind::Html` contextual escaping (text/attribute values use the
-  Go-compatible `& < > " '` set with no-space escaping when unquoted;
-  `on*` event attributes and `<script>` bodies track JS value/string/template
+  `TemplateKind::Html` contextual escaping (text values use the Go-compatible
+  `& < > " '` set, quoted attribute values use Go's `attrEscaper` (`+` →
+  `&#43;`, NUL → U+FFFD) and unquoted values use no-space escaping; `on*`
+  event attributes and `<script>` bodies track JS value/string/template
   literal/comment/regexp contexts and JSON-encode value position; quoted
   `<style>`/`style` CSS strings use Go's `cssEscaper` and bare values use Go's
-  `cssValueFilter`; a CSS `url(...)` value uses the URL filter; URL attributes
-  use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
-  `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`
-  and HTML-escaped, any other scheme including `javascript:`, `vbscript:`,
-  `data:` becomes `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html`
+  `cssValueFilter`; a CSS `url(...)` value is URL-filtered then normalized like
+  Go's `urlNormalizer` and tracks the RFC 3986 part so `?`/`#` values use
+  `urlEscaper`; URL attributes use a scheme allowlist only at the start of the
+  URL — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
+  `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`,
+  any other scheme including `javascript:`, `vbscript:`, `data:` becomes
+  `#ZgotmplZ`, and after `?`/`#` the value is percent-encoded with
+  `urlEscaper`; `srcset` is filtered per candidate; `Value::Html`
   verbatim and `html` escaped once), startup-applied compiled Rust
   migrations (per-migration `transaction_immediate`, JS still rejected),
   collection-delete reference pre-scan and truncate-via-cascade. Remaining:
   **full** Go `html/template` contextual analysis (no full JS parser; regexp
   heuristic; comments neutralized; `on*` character references not decoded;
-  `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS
-  `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
-  emitted as `&#43;`, no full CSS parser/comment removal), which stays a
-  deliberate limit. The CLI-command registry is
+  `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS
+  comment removal; character-based URL-part tracking without CSS-escape/
+  character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
+  unchanged by design), which stays a deliberate limit. The CLI-command registry is
   **N/A / not a PocketBase contract**.
 - **Not landed anywhere:** the W23 create/update **write** pipelines (still
   assembling/merging `Map<String, Value>`, including the auth password/tokenKey

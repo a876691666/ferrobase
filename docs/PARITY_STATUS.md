@@ -124,17 +124,27 @@ Landed pieces and remaining work per RFC:
   as `red;}` and `expression(...)`/`-moz-binding` become `ZgotmplZ`). URL
   attributes normalize like Go's `urlNormalizer` (spaces, quotes and non-ASCII
   bytes percent-encoded; existing `%XX` preserved; `&` preserved and then
-  HTML-escaped; unquoted values are escaped once, not twice). Inside a CSS
-  `url(...)` the value still uses the URL filter plus HTML escaping
-  (`4507629`) rather than the URL normalizer; `srcset` is filtered candidate by
-  candidate, `Value::Html` is verbatim and `html` escapes once. This is still
-  **not** Go's full `html/template`: there is no full JS parser (the
-  regexp-vs-division test is a heuristic, comments are neutralized and
-  character references in `on*` attributes are not decoded), `Value::Html` is
-  trusted, `srcset` is split on commas, and the four remaining CSS/URL limits
-  are: CSS `url(...)` is not URL-normalized, there is no URL-part tracking
-  after `?`/`#`, `+` is not emitted as `&#43;`, and there is no full CSS parser
-  or comment removal. See [`rust-templates.html`](../website/src/lib/content/rust-templates.html)
+  HTML-escaped; unquoted values are escaped once, not twice). A CSS `url(...)`
+  value (quoted, single-quoted or unquoted) is URL-filtered at the start and
+  then normalized like Go's `urlNormalizer`; URL attributes and CSS `url(...)`
+  values track the RFC 3986 part, so a value after `?`/`#` uses Go's
+  `urlEscaper` and the scheme/authority/path part uses only the normalizer
+  (no URL filter). A `<style>` body emits URL output unescaped while a `style`
+  attribute appends the attribute escaper; quoted attribute values use Go's
+  `attrEscaper` (`+` → `&#43;`, NUL → U+FFFD) and text-context escaping keeps
+  `+` raw by design. `srcset` is filtered candidate by candidate, `Value::Html`
+  is verbatim and `html` escapes once. This is still **not** Go's full
+  `html/template`: there is no full JS parser (the regexp-vs-division test is a
+  heuristic, comments are neutralized and character references in `on*`
+  attributes are not decoded), `Value::Html` is trusted, `srcset` is split on
+  commas, and the remaining CSS/URL limits are: there is no full CSS parser or
+  CSS comment removal; URL-part tracking is character-based, so CSS `\`
+  escapes and HTML character references in literal text are not decoded before
+  choosing the part, and an ambiguous cross-branch part renders instead of
+  returning Go's `ErrAmbigContext`; the committed part persists across URLs in
+  a `<style>` body like Go's analyzer artifact; quoted event-handler strings
+  keep this crate's JS escaper spelling; text-context `+` stays unescaped by
+  design. See [`rust-templates.html`](../website/src/lib/content/rust-templates.html)
   for the per-context table.
   The CLI-command registry is **N/A / not a PocketBase contract** (v0.42.3 has
   no `OnConsole`); the fixed clap CLI covers the supported commands and no
@@ -204,7 +214,8 @@ exact**.
 | Workspace tests (CSS contexts/URL schemes) | `cargo test --workspace` at `0df86e2` | **2,057 passed / 0 failed / 9 ignored** — adds `html_kind_escapes_css_contexts_and_url_schemes`: a `red;}</style><script>` `style` attribute is CSS-escaped (no literal `</style>`), a `data:` URL becomes `#ZgotmplZ`, and `https://example.com/a?b=1` is preserved; `ferrobase-template` lib 25 + rendering 31 + doctests |
 | Workspace tests (generic other-model pipeline) | `cargo test --workspace` at `3bdcfaa` | **2,059 passed / 0 failed / 9 ignored** — adds `write_other_model_runs_update_hooks_around_the_write` (exact order update → validate → update-execute → update-success on table `widgets`, action `Update`) and `write_other_model_fires_error_and_skips_write_when_a_hook_rejects` (write error fires update-error with `hook error: boom`; a delete before-hook error skips the write) |
 | Workspace tests (docs truth pass) | `cargo test --workspace` at `23db619` | **2,075 passed / 0 failed / 10 ignored** — previous docs baseline, before `c594595`/`1d8bf0f`; template package had 71 tests |
-| Workspace tests (URL/CSS escaping + W23 hydration) | `cargo test --workspace` at `1d8bf0f` | **2,083 passed / 0 failed / 10 ignored** — current; adds the URL-normalization/CSS-escaping template tests (`c594595`; 73 template tests = 25 lib + 46 integration + 2 doctests) and the W23 read-path hydration tests (`1d8bf0f`) |
+| Workspace tests (URL/CSS escaping + W23 hydration) | `cargo test --workspace` at `1d8bf0f` | **2,083 passed / 0 failed / 10 ignored** — adds the URL-normalization/CSS-escaping template tests (`c594595`; 73 template tests = 25 lib + 46 integration + 2 doctests) and the W23 read-path hydration tests (`1d8bf0f`) |
+| Workspace tests (URL parts + CSS `url()` + attribute `+`) | `cargo test --workspace` at `3bda5b4` | **2,092 passed / 0 failed / 10 ignored** (96 suites) — current; template package 82 tests = 25 lib + 55 integration + 2 doctests (+9): URL-part tracking for URL attributes and CSS `url(...)` (`?`/`#` use Go's `urlEscaper`; the scheme/authority/path part uses the normalizer without the URL filter), CSS `url(...)` normalization plus style-attribute escaping, and `attrEscaper`'s `+` → `&#43;`; a 700-vector Go differential (20 templates × 35 values) differs only on text-context `+` (intentional) and the pre-existing JS string-escaper spelling |
 | Differential oracle (historical) | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) on the immediate rerun at `3bdcfaa`; the first run reported 536/537, with only `import.unknown_field_type` body length 341 vs 338 (known nondeterministic map-error text). Also reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
@@ -221,8 +232,8 @@ still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
 
 | Class | Items |
 |---|---|
-| **Closed** | W22 public record service + hooks; `ferrobase_api::plugin_api` facade (`b13673e`); `RecordService::transaction` (`3ed9843`; a separate batch handle is not needed); `OnServe` priority ordering (`f506cd6`); CSS `url(...)` (`4507629`); JS/HTML contextual hardening (`0aa9329`); event-hook priority ordering; CSS contexts and the URL scheme allowlist; URL normalization + CSS string/value escaping (`c594595`); **W23 HTTP read-path hydration** through `Record` (`1d8bf0f`; oracle 537/537, wire risk LOW) |
-| **Accepted residual** | W23 create/update write pipelines still assemble/merge `Map<String, Value>` (including the auth password/tokenKey merge) and post-hydration read processing (expand/visibility/fields) still runs on maps (internal; read-path hydration is closed, no byte-level purity claim); the full Go `html/template` analyzer limits (no full JS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps: CSS `url(...)` is not URL-normalized, no URL-part tracking after `?`/`#`, `+` is not emitted as `&#43;`, no full CSS parser/comment removal; caller-supplied TLS configuration; the accepted P1.x residuals in [release-readiness.md](release-readiness.md#known-residuals-accepted-not-ga-blockers-by-themselves) |
+| **Closed** | W22 public record service + hooks; `ferrobase_api::plugin_api` facade (`b13673e`); `RecordService::transaction` (`3ed9843`; a separate batch handle is not needed); `OnServe` priority ordering (`f506cd6`); CSS `url(...)` (`4507629`); JS/HTML contextual hardening (`0aa9329`); event-hook priority ordering; CSS contexts and the URL scheme allowlist; URL normalization + CSS string/value escaping (`c594595`); URL-part tracking, CSS `url(...)` normalization and the quoted-attribute `+` → `&#43;` table (`3bda5b4`); **W23 HTTP read-path hydration** through `Record` (`1d8bf0f`; oracle 537/537, wire risk LOW) |
+| **Accepted residual** | W23 create/update write pipelines still assemble/merge `Map<String, Value>` (including the auth password/tokenKey merge) and post-hydration read processing (expand/visibility/fields) still runs on maps (internal; read-path hydration is closed, no byte-level purity claim); the full Go `html/template` analyzer limits (no full JS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS comment removal; URL-part tracking is character-based, so CSS `\` escapes and HTML character references in literal text are not decoded before choosing the part, and an ambiguous cross-branch URL part renders instead of Go's `ErrAmbigContext`; `+` stays unescaped in text nodes by design; quoted event-handler strings keep this crate's JS escaper spelling); caller-supplied TLS configuration; the accepted P1.x residuals in [release-readiness.md](release-readiness.md#known-residuals-accepted-not-ga-blockers-by-themselves) |
 | **External / not run** | **P0.4** 72-hour soak (**NOT run**; the passed 300 s trend-gate run and bounded backup probes are pre-flight evidence only); **P0.3** real vendor certification (ACME/OAuth2/SMTP/S3); **P0.2** upload/tag and the Linux half of the `r5k` rebuild (2/4: both macOS targets rebuilt from `1d8bf0f` and verified, Linux blocked by the unavailable Docker daemon); **P0.1** clean-CI Docker build |
 
 ## Performance

@@ -200,11 +200,30 @@
 > `Map<String, Value>`, including the auth password/tokenKey merge) and for
 > post-hydration read processing (expand/visibility/fields still run on maps);
 > no byte-level purity is claimed.
+> A later commit (`3bda5b4`) closed the remaining URL/CSS gaps. URL
+> attributes and CSS `url(...)` values now track Go's `urlPart`: a value after
+> `?`/`#` uses `urlEscaper` (`&`, `=`, `%XX`, spaces and non-ASCII are all
+> percent-encoded), the scheme/authority/path part uses only the normalizer
+> (no URL filter), and the start of the URL keeps filter+normalizer. CSS
+> `url(...)` is normalized instead of HTML-escaped in all three quoting forms;
+> `<style>` body output is not HTML-escaped while `style` attributes still get
+> the attribute escaper; CSS strings follow Go's URL-part-dependent escaper
+> selection. Quoted attribute values use Go's `attrEscaper` table, so `+`
+> becomes `&#43;` and NUL becomes U+FFFD; text nodes deliberately keep `+`
+> unescaped. The commit adds 9 integration tests (82 template tests = 25 lib +
+> 55 integration + 2 doctests); a 700-vector Go differential (20 templates ×
+> 35 values) differs only on text-context `+` (intentional) and the
+> pre-existing JS string-escaper spelling. Remaining limits: no full CSS
+> parser or CSS comment removal; URL-part tracking is character-based (CSS
+> `\` escapes and HTML character references are not decoded before choosing
+> the part) and renders ambiguous cross-branch parts instead of returning
+> `ErrAmbigContext`; the committed part persists across URLs in a `<style>`
+> body exactly like Go's analyzer artifact.
 > **Not landed:** **full** Go `html/template` contextual analysis — there is
 > no full JS parser (the regexp-vs-division test is a heuristic, comments are
 > neutralized rather than rejected, character references in `on*` attributes
 > are not decoded before tracking), `Value::Html` is trusted, `srcset` is split
-> on commas, and the four CSS/URL gaps above remain. Still open too: the
+> on commas, and the remaining CSS/URL limits above remain. Still open too: the
 > create/update W23 write-pipeline migration and post-hydration read processing,
 > a caller-supplied TLS configuration (mTLS, custom certificate sources), P0.3
 > real vendor certification, P0.4 72-hour soak and the manual P0.2
@@ -238,15 +257,16 @@ non-intentional architecture gap, plus the approved core-alignment work:
   stable ties). A caller-supplied TLS configuration remains. Event-hook
   `Hook`/`AsyncHook` priority ordering is implemented. Templates/CLI/migrations/
   data semantics (RFC 0004): template mail layout, HTML/JS/CSS contextual
-  escaping (including CSS `url(...)`, URL normalization, CSS string/value
-  escaping and per-candidate `srcset`), startup
+  escaping (including CSS `url(...)`, URL normalization, URL-part tracking,
+  CSS string/value escaping and per-candidate `srcset`), startup
   migrations, delete pre-scan and truncate-via-cascade landed; **full** Go
   `html/template` contextual analysis (no full JS parser; regexp heuristic;
   comment neutralization; `on*` character references not decoded;
-  `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS
-  `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
-  emitted as `&#43;`, no full CSS parser/comment removal)
-  remains, and the CLI-command registry is **N/A / not a PocketBase contract**.
+  `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS
+  comment removal; character-based URL-part tracking does not decode CSS
+  escapes/HTML character references and does not reproduce Go's
+  `ErrAmbigContext`) remains, and the CLI-command registry is **N/A / not a
+  PocketBase contract**.
   P0.3, P0.4 and the manual P0.2 upload/rebuild also remain.
 
 Excluded as **product boundaries** (not bugs, not work items unless the
@@ -446,10 +466,10 @@ maps); the HTTP read path itself hydrates through `Record` (`row_to_record` →
 stayed 537/537, but **no byte-level purity** is claimed. Also open: **full** Go
 `html/template` contextual analysis (no full JS parser; regexp heuristic;
 comment neutralization; `on*` character references not decoded; `Value::Html`
-trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS `url(...)` not
-URL-normalized, no URL-part tracking after `?`/`#`, `+` not emitted as
-`&#43;`, no full CSS parser/comment removal), and a caller-supplied TLS
-configuration (mTLS, custom certificate sources). P0.3 real vendor
+trusted; `srcset` comma split; no full CSS parser or CSS comment removal;
+character-based URL-part tracking without CSS-escape/character-reference
+decoding or Go's `ErrAmbigContext`; text-context `+` unchanged by design), and
+a caller-supplied TLS configuration (mTLS, custom certificate sources). P0.3 real vendor
 certification, P0.4 72-hour soak and the manual P0.2 upload/rebuild also
 remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented (priority ascending, stable
@@ -514,10 +534,11 @@ remaining stages are not complete):
    event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 3. **RFC 0004** — **full** Go contextual analysis (no full JS parser; regexp
    heuristic; comment neutralization; `on*` character references not decoded;
-   `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS
-   `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
-   emitted as `&#43;`, no full CSS parser/comment removal) remains, while the
-   CLI-command registry is **N/A / not a PocketBase contract**.
+   `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS
+   comment removal; character-based URL-part tracking without CSS-escape/
+   character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
+   unchanged by design) remains, while the CLI-command registry is **N/A / not
+   a PocketBase contract**.
 4. **P0.3** — real ACME/OAuth2/SMTP/S3 vendor certification (GA blocker).
 5. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
 6. **P0.1** — clean-CI Docker build and image-digest record.

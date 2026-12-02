@@ -72,7 +72,7 @@ compile-time Rust stack, so the page names are not identical.
 | Jobs scheduling | [`rust-jobs-scheduling.html`](../website/src/lib/content/rust-jobs-scheduling.html) | Aligned |
 | Sending emails | [`rust-sending-emails.html`](../website/src/lib/content/rust-sending-emails.html) | Aligned; `App::send_mail` fires `on_mailer_send` |
 | Routing | [`rust-routing.html`](../website/src/lib/content/rust-routing.html) | Host API implemented: `ServerBuilder` lifecycle (bind → OnServe → freeze → accept → terminate), `ServeEvent`/`ServeTls`, `RouteTable`/`RouteContext`/`Response` and the declarative host `RouteSpec` (`get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)` plus `with_auth`/`named`/`body_limit`, installed with `route_spec`/`route_specs` into the same table, validation, layers and manifest); the HTTPS CLI path now uses `prepare_with_listener` so OnServe runs there after bind, while TLS/ACME termination stays in the CLI; the API-level compile-time `RoutePlugin` trait (`name`/`routes`/`on_serve`, installed with `ServerBuilder::route_plugin`) is implemented and core `Plugin` stays registration-only; caller-supplied TLS configuration remains ([RFC 0002](rfc/0002-core-server-lifecycle.md)) |
-| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements contextual escaping: text/attribute values use the Go-compatible `& < > " '` set (no-space escaping in unquoted attributes); `<script>` bodies and `on*` attributes track JS value/string/template-literal/comment/regexp contexts (value position JSON-encoded); quoted `<style>`/`style` CSS strings use Go's `cssEscaper` and bare values use Go's `cssValueFilter` (`red;}`/`expression(...)`/`-moz-binding` become `ZgotmplZ`), and a CSS `url(...)` value uses the URL filter; URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer` (spaces/quotes/non-ASCII percent-encoded; `%XX` preserved; `&` preserved then HTML-escaped; unquoted values escaped once) and HTML-escaped, any other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html` is verbatim and `html` escapes once. **Full** Go `html/template` contextual analysis remains unimplemented — no full JS parser (regexp-vs-division heuristic, comments neutralized, `on*` character references not decoded), `Value::Html` trusted, `srcset` comma split, plus four CSS/URL gaps (CSS `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not emitted as `&#43;`, no full CSS parser/comment removal) — and a general `App::render` remains absent ([RFC 0004](rfc/0004-extension-surfaces.md)) |
+| Rendering templates | [`rust-templates.html`](../website/src/lib/content/rust-templates.html) | Rust `text/template` subset implemented; fixed mail layout renders through it with byte-identical fixtures; per-collection bodies stay placeholder substitution; `TemplateKind::Html` implements contextual escaping: text values use the Go-compatible `& < > " '` set, quoted attribute values use Go's `attrEscaper` (same set plus `+` → `&#43;` and NUL → U+FFFD), and unquoted values use the no-space table; `<script>` bodies and `on*` attributes track JS value/string/template-literal/comment/regexp contexts (value position JSON-encoded); quoted `<style>`/`style` CSS strings use Go's `cssEscaper` and bare values use Go's `cssValueFilter` (`red;}`/`expression(...)`/`-moz-binding` become `ZgotmplZ`), a CSS `url(...)` value is URL-filtered then normalized like Go's `urlNormalizer` (quoted, single-quoted and unquoted) and tracks the RFC 3986 part so a value after `?`/`#` uses `urlEscaper`; URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist only at the start of the URL — relative (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer` (spaces/quotes/non-ASCII percent-encoded; `%XX` preserved; `&` preserved then HTML-escaped; unquoted values escaped once), any other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`, and after `?`/`#` the value is percent-encoded with `urlEscaper`; `srcset` is filtered per candidate; `Value::Html` is verbatim and `html` escapes once. **Full** Go `html/template` contextual analysis remains unimplemented — no full JS parser (regexp-vs-division heuristic, comments neutralized, `on*` character references not decoded), `Value::Html` trusted, `srcset` comma split, no full CSS parser or CSS comment removal; URL-part tracking is character-based (CSS `\` escapes and HTML character references in literal text are not decoded before choosing the part) and does not reproduce Go's `ErrAmbigContext`; text-context `+` stays unescaped by design; quoted event-handler strings keep this crate's JS escaper spelling — and a general `App::render` remains absent ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Console commands | [`rust-console.html`](../website/src/lib/content/rust-console.html) | **N/A — not a PocketBase contract**: v0.42.3 exposes no `OnConsole`/CLI-command extension point; Ferrobase's fixed clap CLI covers the supported commands. No dynamic registry exists ([RFC 0004](rfc/0004-extension-surfaces.md)) |
 | Realtime messaging | [`rust-realtime.html`](../website/src/lib/content/rust-realtime.html) | Aligned; realtime connect/subscribe/message hooks exposed |
 | Filesystem | [`rust-filesystem.html`](../website/src/lib/content/rust-filesystem.html) | Aligned; file download/token hooks exposed |
@@ -113,9 +113,10 @@ relevant page rather than hidden:
   (`on_serve_with_priority`/`on_serve_priority`, stable ties). What remains is
   **full** Go `html/template` contextual analysis (no full JS parser; regexp
   heuristic; comments neutralized; `on*` character references not decoded;
-  `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS
-  `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
-  emitted as `&#43;`, no full CSS parser/comment removal), the W23 create/
+  `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS
+  comment removal; character-based URL-part tracking without CSS-escape/
+  character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
+  unchanged by design), the W23 create/
   update write pipeline and post-hydration map processing (the HTTP read path
   itself now hydrates through `Record`, `1d8bf0f`), and caller-supplied TLS
   configuration. The request-level record hooks have landed
@@ -159,8 +160,11 @@ with no-space escaping when unquoted; `on*`/`<script>` JS contexts including
 quoted strings, template literals, comments, regexp heuristic and JSON-encoded
 value position; quoted `<style>`/`style` CSS strings using Go's `cssEscaper`
 and bare values using Go's `cssValueFilter`; CSS `url(...)` using the URL
-filter; relative/`http`/`https`/`mailto`/`tel`/`ftp` URL allowlist with Go's
-`urlNormalizer` and `#ZgotmplZ` otherwise; per-candidate `srcset`), template
+filter then Go's `urlNormalizer` with URL-part tracking to `urlEscaper` after
+`?`/`#`; relative/`http`/`https`/`mailto`/`tel`/`ftp` URL allowlist with Go's
+`urlNormalizer` at the start of a URL and `#ZgotmplZ` otherwise, plus Go's
+`attrEscaper` table for quoted attribute values (`+` → `&#43;`);
+per-candidate `srcset`), template
 mail layout, HTTP read-path hydration through `Record` (`1d8bf0f`), startup
 migrations and
 delete/truncate semantics have landed, including the API-level compile-time
@@ -168,9 +172,12 @@ delete/truncate semantics have landed, including the API-level compile-time
 registration-only; `OnServe` hooks run by PocketBase priority). **Full** Go
 `html/template` contextual analysis (no full JS parser; regexp heuristic;
 comments neutralized; `on*` character references not decoded; `Value::Html`
-trusted; `srcset` comma split) plus the four CSS/URL gaps, the W23 create/
-update write pipeline and post-hydration map processing, and caller-supplied TLS
-configuration are still in progress; none are described as shipped behavior.
+trusted; `srcset` comma split; no full CSS parser or CSS comment removal;
+character-based URL-part tracking without CSS-escape/character-reference
+decoding or Go's `ErrAmbigContext`; text-context `+` unchanged by design), the
+W23 create/update write pipeline and post-hydration map processing, and
+caller-supplied TLS configuration are still in progress; none are described as
+shipped behavior.
 Event-hook `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command
 registry is **N/A / not a PocketBase contract**.
 

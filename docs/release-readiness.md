@@ -171,27 +171,31 @@ archives.
     no byte-level purity is claimed.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), `TemplateKind::Html` contextual escaping
-    (text/attribute values HTML-escaped with the Go-compatible `& < > " '` set
-    and no-space escaping when unquoted; `on*` and `<script>` bodies track JS
+    (text values use the Go-compatible `& < > " '` set, quoted attribute
+    values use Go's `attrEscaper` (`+` → `&#43;`, NUL → U+FFFD) and unquoted
+    values use no-space escaping; `on*` and `<script>` bodies track JS
     value/string/template-literal/comment/regexp contexts and JSON-encode value
     position; quoted `<style>`/`style` CSS strings use Go's `cssEscaper`
     (`\22`, `\27`, `\3c`, ...) and bare values use Go's `cssValueFilter`
     (`red;}`/`expression(...)`/`-moz-binding` become `ZgotmplZ`); a CSS
-    `url(...)` value uses the URL filter; URL attributes use a scheme allowlist
-    — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
+    `url(...)` value is URL-filtered then normalized like Go's `urlNormalizer`
+    in every quoting form and tracks the RFC 3986 part so `?`/`#` values use
+    `urlEscaper`; URL attributes use a scheme allowlist only at the start of
+    the URL — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
     `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`
     (spaces/quotes/non-ASCII percent-encoded; existing `%XX` preserved; `&`
-    preserved then HTML-escaped; unquoted values escaped once) and HTML-escaped,
-    any other scheme becomes `#ZgotmplZ`; `srcset` is filtered per candidate;
+    preserved then HTML-escaped; unquoted values escaped once), any other
+    scheme becomes `#ZgotmplZ`, and after `?`/`#` the value is percent-encoded
+    with `urlEscaper`; `srcset` is filtered per candidate;
     `Value::Html` verbatim and `html` escaped once),
     startup-applied compiled Rust migrations, collection-delete reference
     pre-scan and truncate-via-cascade are implemented. **Full** Go
     `html/template` contextual analysis remains a deliberate limit: no full JS
     parser (regexp heuristic, comments neutralized, `on*` character references
-    not decoded), `Value::Html` trusted, `srcset` comma split, plus four
-    CSS/URL gaps — CSS `url(...)` is not URL-normalized, there is no URL-part
-    tracking after `?`/`#`, `+` is not emitted as `&#43;`, and there is no full
-    CSS parser/comment removal. The CLI-command registry is
+    not decoded), `Value::Html` trusted, `srcset` comma split, no full CSS
+    parser or CSS comment removal, and character-based URL-part tracking
+    without CSS-escape/character-reference decoding or Go's `ErrAmbigContext`
+    (text-context `+` stays unescaped by design). The CLI-command registry is
     **N/A / not a PocketBase contract**.
 
   These do not change the RC verdict for the shipped surface, and no new
