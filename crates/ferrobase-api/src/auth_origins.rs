@@ -162,7 +162,10 @@ async fn load_record(
             let mut statement = conn.prepare(&sql)?;
             let mut rows = statement.query([&record_id])?;
             rows.next()?
-                .map(|row| crate::records::row_to_record(&collection, row))
+                .map(|row| {
+                    crate::records::row_to_record(&collection, row)
+                        .map(|record| record.to_api_map())
+                })
                 .transpose()
         })
         .await

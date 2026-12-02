@@ -39,7 +39,7 @@ use crate::auth_api::{
 };
 use crate::error::ApiError;
 use crate::record_mails;
-use crate::records::{generate_id, now_timestamp, query_one, query_one_by_id};
+use crate::records::{generate_id, now_timestamp, query_one_by_id, query_one_map};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -431,7 +431,7 @@ async fn find_auth_record_by_email(
 
     app.db()
         .with_conn_retry(move |conn| {
-            query_one(
+            query_one_map(
                 conn,
                 &sql,
                 &[SqlValue::Text(value.clone())],

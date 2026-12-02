@@ -649,6 +649,35 @@ impl Record {
         Value::Object(map)
     }
 
+    /// Builds the full record payload the HTTP API returns.
+    ///
+    /// Unlike [`Record::json`], which mirrors PocketBase's default
+    /// `WithCustomData(false)` serialization, this emits every persisted
+    /// value: `id`, the schema-backed `data` map, the `custom` (unknown
+    /// column) map and `expand` when non-empty. Unknown columns are preserved
+    /// because PocketBase's `SELECT *` row loader keeps them even when the
+    /// collection does not define them.
+    ///
+    /// The API crate calls this at the HTTP boundary after hydrating a stored
+    /// row through [`Record::from_data`]; read paths keep returning the same
+    /// JSON object they returned before the record model owned hydration.
+    pub fn to_api_map(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        // Unknown columns first so the model-owned values win if a key ever
+        // exists in both maps (the custom map is the fallback for `get`).
+        for (field, value) in self.custom.as_map() {
+            map.insert(field.clone(), value.clone());
+        }
+        map.insert("id".to_owned(), Value::String(self.id.clone()));
+        for (field, value) in self.data.as_map() {
+            map.insert(field.clone(), value.clone());
+        }
+        if !self.expand.is_empty() {
+            map.insert("expand".to_owned(), Value::Object(self.expand.clone()));
+        }
+        map
+    }
+
     /// Returns the expand value for `field`, normalizing a single object to the
     /// first element of a multiple relation.
     ///

@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use crate::auth::{AuthContext, AuthRecord, load_token_key};
 use crate::error::ApiError;
 use crate::records::{
-    REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one, query_one_by_id, record_satisfies_rule,
+    REQUEST_CONTEXT_PROTECTED_FILE, RequestInfo, query_one_by_id, query_one_map,
+    record_satisfies_rule,
 };
 
 /// Environment override for [`DEFAULT_THUMB_WORKER_FALLBACK`]:
@@ -324,7 +325,7 @@ pub(crate) async fn serve(
     let record = app
         .db()
         .with_conn_retry(move |conn| {
-            query_one(
+            query_one_map(
                 conn,
                 &sql,
                 &[SqlValue::Text(id.clone())],

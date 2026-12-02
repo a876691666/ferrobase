@@ -17,7 +17,7 @@ use ferrobase_dbx::{
 use ferrobase_filter::{
     FilterError, RelationConstraint, RelationJoin, quote_identifier as quote_order_identifier,
 };
-use ferrobase_record::Record;
+use ferrobase_record::{Record, RecordError};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 #[cfg(test)]
 use ferrobase_schema::quote_identifier;
@@ -476,10 +476,7 @@ async fn list(
             };
             let mut items: Vec<Map<String, Value>> = items
                 .into_iter()
-                .filter_map(|item| match item {
-                    Value::Object(map) => Some(map),
-                    _ => None,
-                })
+                .map(|record| record.to_api_map())
                 .collect();
             for item in &mut items {
                 item.insert("collectionId".to_owned(), json!(collection.id));
@@ -618,7 +615,8 @@ async fn view(
         .await;
 
     match result {
-        Ok(Some(mut record)) => {
+        Ok(Some(record)) => {
+            let mut record = record.to_api_map();
             record.insert("collectionId".to_owned(), json!(collection.id));
             record.insert("collectionName".to_owned(), json!(collection.name));
             if let Some(spec) = expand_spec.as_deref() {
@@ -1177,7 +1175,7 @@ pub(crate) async fn update_record_with_rules(
             .await;
 
         let existing = match existing {
-            Ok(Some(record)) => record,
+            Ok(Some(record)) => record.to_api_map(),
             Ok(None) => return Err(ApiError::not_found_row()),
             Err(error) => {
                 tracing::warn!(%error, "load record failed");
@@ -1865,9 +1863,10 @@ pub(crate) async fn update_record_internal(
             ApiError::internal("Something went wrong while processing your request.")
         })?;
 
-    let Some(mut existing) = existing else {
+    let Some(existing) = existing else {
         return Err(ApiError::not_found());
     };
+    let mut existing = existing.to_api_map();
 
     let existing_email = existing
         .get("email")
@@ -2181,7 +2180,7 @@ pub(crate) async fn delete_record_with_rules(
             })
             .await;
         let existing = match existing {
-            Ok(Some(record)) => record,
+            Ok(Some(record)) => record.to_api_map(),
             Ok(None) => return Err(ApiError::not_found_row()),
             Err(error) => {
                 tracing::warn!(%error, "load record for delete failed");
@@ -3023,16 +3022,12 @@ fn query_records(
     sql: &str,
     values: &[SqlValue],
     collection: &Collection,
-) -> rusqlite::Result<Vec<Value>> {
+) -> rusqlite::Result<Vec<Record>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
         row_to_record(collection, row)
     })?;
-    let mut records = Vec::new();
-    for row in rows {
-        records.push(Value::Object(row?));
-    }
-    Ok(records)
+    rows.collect()
 }
 
 pub(crate) fn query_one(
@@ -3040,12 +3035,26 @@ pub(crate) fn query_one(
     sql: &str,
     values: &[SqlValue],
     collection: &Collection,
-) -> rusqlite::Result<Option<Map<String, Value>>> {
+) -> rusqlite::Result<Option<Record>> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params_from_iter(values.iter()))?;
     rows.next()?
         .map(|row| row_to_record(collection, row))
         .transpose()
+}
+
+/// Runs a point read and serializes the hydrated record to the API JSON map.
+///
+/// Callers that are not the record read endpoints still consume plain maps
+/// (auth lookups, file/view probes); they share this adapter so the hydrating
+/// [`query_one`] stays the single row-decoding path.
+pub(crate) fn query_one_map(
+    conn: &Connection,
+    sql: &str,
+    values: &[SqlValue],
+    collection: &Collection,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
+    query_one(conn, sql, values, collection).map(|record| record.map(|record| record.to_api_map()))
 }
 
 /// Combine the rule and client-filter fragments of the list endpoint.
@@ -3139,7 +3148,7 @@ pub(crate) fn query_one_by_id(
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
     let statement = record_by_id_select(collection, id)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    query_one(
+    query_one_map(
         conn,
         &statement.sql,
         &dbx_bind_values(&statement),
@@ -3674,7 +3683,7 @@ mod t06a_query_tests {
 pub(crate) fn row_to_record(
     collection: &Collection,
     row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Map<String, Value>> {
+) -> rusqlite::Result<Record> {
     let mut record = Map::new();
     let columns = row.as_ref().column_count();
     for index in 0..columns {
@@ -3736,7 +3745,17 @@ pub(crate) fn row_to_record(
         };
         record.insert(name, value);
     }
-    Ok(record)
+    // Hand the decoded row to the authoritative model: schema-backed columns
+    // land in `data`, unknown columns in `custom`, and `id`/`expand` keep
+    // their special handling. The HTTP endpoints call `to_api_map` at the
+    // boundary to reproduce this exact JSON object.
+    Record::from_data(Arc::new(collection.clone()), record).map_err(hydration_error)
+}
+
+/// Converts a record-model hydration failure into the rusqlite error channel
+/// the row mappers return.
+fn hydration_error(error: RecordError) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }
 
 /// Builds the SQL conversion error a malformed stored `geoPoint` produces.
@@ -5726,7 +5745,8 @@ async fn expand_path(
                 let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
                     row_to_record(&target_for_query, row)
                 })?;
-                rows.collect()
+                rows.map(|row| row.map(|record| record.to_api_map()))
+                    .collect()
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -14036,6 +14056,269 @@ mod realtime_tests {
             raw_geo_column(&app, "geo_go_rows", "gorow0000000001").await,
             r#"{"lon":-179,"lat":-89}"#,
             "an omitted geoPoint must stay byte-identical"
+        );
+    }
+
+    /// W23 read-path hydration: a column the collection does not define is
+    /// decoded by `row_to_record` and hydrated as `Record::custom` data, so
+    /// `to_api_map` keeps it available to the API layer.
+    ///
+    /// The HTTP list/detail handlers still run `PublicExport`
+    /// ([`crate::record_visibility`]), which exports schema fields only — the
+    /// same thing Go does — so the unknown column must *not* appear on the
+    /// wire.
+    #[tokio::test]
+    async fn row_hydration_keeps_unknown_columns_as_custom_data() {
+        let app = Arc::new(test_app().await);
+        let mut collection = base_collection(
+            "read_hydrate_posts",
+            vec![
+                Field::text("title"),
+                Field::number("views"),
+                Field::bool("published"),
+                Field::date("published_at"),
+                Field::select("tags", ["rust", "go"], 2),
+                Field::json("meta"),
+                Field::geo_point("location"),
+            ],
+        );
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        let collection = save_collection(&app, collection).await;
+
+        // An unknown column (a legacy/Go-written row) that PocketBase's
+        // `SELECT *` loader keeps even though the collection has no field.
+        let table = quote_identifier(&collection.name);
+        app.db()
+            .with_write(move |conn| {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN legacy_custom TEXT DEFAULT '' NOT NULL"
+                    ),
+                    [],
+                )?;
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table}
+                            (id, title, views, published, published_at, tags, meta, location, legacy_custom)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                    ),
+                    rusqlite::params![
+                        "rhread00000001",
+                        "Hello",
+                        7,
+                        1,
+                        "2024-06-01 12:00:00.000Z",
+                        r#"["rust","go"]"#,
+                        r#"{"a":1}"#,
+                        r#"{"lon":1.5,"lat":-2}"#,
+                        "kept",
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed read row");
+
+        let table = quote_identifier(&collection.name);
+        let collection_for_query = collection.clone();
+        let record = app
+            .db()
+            .with_conn(move |conn| {
+                query_one(
+                    conn,
+                    &format!("SELECT * FROM {table} WHERE id = 'rhread00000001'"),
+                    &[],
+                    &collection_for_query,
+                )
+            })
+            .await
+            .expect("hydrate row")
+            .expect("hydrated record");
+
+        assert_eq!(record.id(), "rhread00000001");
+        assert_eq!(record.get("title"), json!("Hello"));
+        assert_eq!(
+            record.custom().get("legacy_custom"),
+            Some(&json!("kept")),
+            "the SQL row decoder must hand unknown columns to the record model"
+        );
+        let api = record.to_api_map();
+        assert_eq!(api["legacy_custom"], json!("kept"));
+        assert!(
+            record.json().get("legacy_custom").is_none(),
+            "Record::json keeps WithCustomData(false) semantics"
+        );
+
+        // PublicExport exports schema fields only (Go parity), so the wire
+        // record does not expose the unknown column.
+        let router = crate::router(Arc::clone(&app));
+        let (status, detail) = send(
+            &router,
+            get_request(
+                "/api/collections/read_hydrate_posts/records/rhread00000001".to_owned(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail:?}");
+        assert_eq!(detail["title"], json!("Hello"));
+        assert!(detail.get("legacy_custom").is_none(), "{detail:?}");
+    }
+
+    /// List and detail must serialize the same record object byte-for-byte
+    /// after the read path started hydrating through `Record`.
+    #[tokio::test]
+    async fn list_and_detail_serialize_the_same_record_bytes() {
+        let app = Arc::new(test_app().await);
+        let mut collection = base_collection(
+            "read_bytes_posts",
+            vec![
+                Field::text("title"),
+                Field::number("views"),
+                Field::bool("published"),
+                Field::date("published_at"),
+                Field::select("tags", ["rust", "go"], 2),
+                Field::json("meta"),
+                Field::geo_point("location"),
+            ],
+        );
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        let collection = save_collection(&app, collection).await;
+
+        insert_record(
+            &app,
+            &collection,
+            json!({
+                "id": "rhbytes0000001",
+                "title": "Hello",
+                "views": 7,
+                "published": true,
+                "published_at": "2024-06-01 12:00:00.000Z",
+                "tags": ["rust", "go"],
+                "meta": {"a": 1},
+                "location": {"lon": 1.5, "lat": -2},
+            }),
+        )
+        .await;
+
+        let router = crate::router(Arc::clone(&app));
+        let (status, detail) = send(
+            &router,
+            get_request(
+                "/api/collections/read_bytes_posts/records/rhbytes0000001".to_owned(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail:?}");
+
+        let (status, list) = send(
+            &router,
+            get_request("/api/collections/read_bytes_posts/records".to_owned(), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list:?}");
+        let items = list["items"].as_array().expect("items array");
+        let item = item_by_id(items, "rhbytes0000001");
+
+        assert_eq!(item["id"], json!("rhbytes0000001"));
+        assert_eq!(item["title"], json!("Hello"));
+        assert_eq!(item["views"], json!(7));
+        assert_eq!(item["published"], json!(true));
+        assert_eq!(item["published_at"], json!("2024-06-01 12:00:00.000Z"));
+        assert_eq!(item["tags"], json!(["rust", "go"]));
+        assert_eq!(item["meta"], json!({"a": 1}));
+        assert_eq!(item["location"], json!({"lon": 1.5, "lat": -2}));
+        assert_eq!(
+            serde_json::to_string(item).expect("list item json"),
+            serde_json::to_string(&detail).expect("detail json"),
+            "list and detail must serialize the same record bytes"
+        );
+    }
+
+    /// Auth reads keep omitting `password`/`tokenKey` after hydration moves
+    /// through `Record` (the API row decoder owns that redaction).
+    #[tokio::test]
+    async fn auth_reads_keep_omitting_password_and_token_key() {
+        let app = Arc::new(test_app().await);
+        let mut collection = Collection::new_auth("read_hydrate_users");
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        let collection = save_collection(&app, collection).await;
+        seed_auth_record(
+            &app,
+            &collection,
+            "authread000001",
+            "authread@example.com",
+            true,
+        )
+        .await;
+
+        let table = quote_identifier(&collection.name);
+        let stored_token_key: String = app
+            .db()
+            .with_conn(move |conn| {
+                conn.query_row(
+                    &format!("SELECT tokenKey FROM {table} WHERE id = 'authread000001'"),
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("stored tokenKey");
+        assert_eq!(stored_token_key, "tokenkey_authread000001");
+
+        let router = crate::router(Arc::clone(&app));
+        let (status, detail) = send(
+            &router,
+            get_request(
+                "/api/collections/read_hydrate_users/records/authread000001".to_owned(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail:?}");
+        assert_eq!(detail["email"], json!("authread@example.com"));
+        assert!(detail.get("password").is_none(), "{detail:?}");
+        assert!(detail.get("tokenKey").is_none(), "{detail:?}");
+
+        let (status, list) = send(
+            &router,
+            get_request(
+                "/api/collections/read_hydrate_users/records".to_owned(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list:?}");
+        let item = item_by_id(list["items"].as_array().expect("items"), "authread000001");
+        assert!(item.get("password").is_none(), "{item:?}");
+        assert!(item.get("tokenKey").is_none(), "{item:?}");
+    }
+
+    /// A corrupt stored `geoPoint` still fails as an internal error: the SQL
+    /// decode runs before `Record::from_data`, so the error channel is intact.
+    #[tokio::test]
+    async fn malformed_geopoint_read_still_returns_internal_error() {
+        let app = Arc::new(test_app().await);
+        let collection = save_collection(&app, geo_collection("geo_bad_rows", false)).await;
+        insert_go_geo_row(&app, &collection, "badgeo000000001", "bad", "not-json").await;
+
+        let router = crate::router(Arc::clone(&app));
+        let (status, body) = send(
+            &router,
+            get_request(
+                "/api/collections/geo_bad_rows/records/badgeo000000001".to_owned(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
+        assert_eq!(
+            body["message"],
+            json!("Something went wrong while processing your request.")
         );
     }
 

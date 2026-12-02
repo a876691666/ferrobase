@@ -21,7 +21,7 @@ use rusqlite::Connection;
 use rusqlite::params_from_iter;
 use serde_json::{Map, Value, json};
 
-use crate::records::{dbx_bind_values, query_one};
+use crate::records::{dbx_bind_values, query_one_map};
 
 /// Result of a successful dry-run.
 pub struct DryRunViewResult {
@@ -110,8 +110,9 @@ fn sample_records(
     let mut seen_ids = HashSet::new();
 
     while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        let mut record =
+        let record =
             crate::records::row_to_record(collection, row).map_err(|error| error.to_string())?;
+        let mut record = record.to_api_map();
         normalize_number_values(&mut record, &collection.fields);
 
         let id = match record.get("id") {
@@ -353,7 +354,7 @@ pub(crate) async fn find_view_file_record(
     let collection = Arc::new(source.collection.clone());
     let record = app
         .db()
-        .with_conn_retry(move |conn| query_one(conn, &sql, &values, &collection))
+        .with_conn_retry(move |conn| query_one_map(conn, &sql, &values, &collection))
         .await
         .ok()??;
 

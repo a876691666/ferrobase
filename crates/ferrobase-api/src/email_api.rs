@@ -763,7 +763,7 @@ async fn load_by_email(
     let collection_for_query = Arc::new(collection.clone());
     app.db()
         .with_conn_retry(move |conn| {
-            crate::records::query_one(conn, &sql, &values, &collection_for_query)
+            crate::records::query_one_map(conn, &sql, &values, &collection_for_query)
         })
         .await
         .ok()

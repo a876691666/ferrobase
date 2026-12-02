@@ -151,6 +151,46 @@ fn file_fields_are_normalized_and_read_back() {
 }
 
 #[test]
+fn api_map_includes_custom_and_expand_while_json_omits_custom() {
+    let collection = posts_collection();
+    let mut data = Map::new();
+    data.insert("id".to_owned(), json!("p1"));
+    data.insert("title".to_owned(), json!("Hello"));
+    data.insert("legacy_column".to_owned(), json!("kept"));
+    data.insert("expand".to_owned(), json!({"author": {"id": "u1"}}));
+
+    let record = Record::from_data(collection, data).expect("record loads");
+
+    // `json()` keeps the documented `WithCustomData(false)` shape.
+    assert!(record.json().get("legacy_column").is_none());
+    assert_eq!(record.json()["title"], json!("Hello"));
+
+    let api = record.to_api_map();
+    assert_eq!(api["id"], json!("p1"));
+    assert_eq!(api["title"], json!("Hello"));
+    assert_eq!(api["legacy_column"], json!("kept"));
+    assert_eq!(api["expand"]["author"]["id"], json!("u1"));
+    assert_eq!(
+        Value::Object(api),
+        json!({
+            "id": "p1",
+            "title": "Hello",
+            "legacy_column": "kept",
+            "expand": {"author": {"id": "u1"}},
+        })
+    );
+}
+
+#[test]
+fn api_map_omits_expand_when_empty() {
+    let collection = posts_collection();
+    let record = Record::with_id(collection, "p1");
+
+    let api = record.to_api_map();
+    assert_eq!(Value::Object(api), json!({"id": "p1"}));
+}
+
+#[test]
 fn expanded_lookup_handles_single_and_many() {
     let collection = posts_collection();
     let mut record = Record::with_id(collection.clone(), "post1");
