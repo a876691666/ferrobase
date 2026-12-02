@@ -1190,14 +1190,18 @@ pub(crate) async fn update_record_with_rules(
             })
             .await;
 
-        let existing = match existing {
-            Ok(Some(record)) => record.to_api_map(),
+        let existing_record = match existing {
+            Ok(Some(record)) => record,
             Ok(None) => return Err(ApiError::not_found_row()),
             Err(error) => {
                 tracing::warn!(%error, "load record failed");
                 return Err(record_fetch_db_error(error));
             }
         };
+        // The hydrated row is kept as the merge base for the auth preparation
+        // below; its API map stays the view the rules/modifiers and the file
+        // bookkeeping work on, and the SQL/response boundary stays a map.
+        let existing = existing_record.to_api_map();
 
         if !superuser
             && let Some(rule) = collection
@@ -1228,34 +1232,39 @@ pub(crate) async fn update_record_with_rules(
         // `forms.RecordUpsert` reads the special auth password fields from the
         // submitted data (not from the merged record).
         let auth_form = take_auth_password_form(collection, &mut patch);
-        // Password values submitted by the client: the merged record also contains
-        // restored (already hashed) columns that must not be hashed again.
-        let submitted_passwords = submitted_password_fields(collection, &patch);
 
         let original_record = existing.clone();
         let submitted_id = patch.get("id").cloned();
-        let existing_email = existing
-            .get("email")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let existing_files = record_file_names(collection, &existing);
-        let mut merged = existing;
-        for (key, value) in patch {
-            merged.insert(key, value);
-        }
-        sanitize_input(&mut merged);
-        // A PATCH with an explicit `null` was already coerced to the field's zero
-        // value by `prepare_record_values` (Go's `PrepareValue`).
-        // `query_one` hides the auth `password`/`tokenKey` columns, but Go keeps
-        // the loaded model values through the partial-update validation pass.
-        // Restore them so an update without a password does not fail the required
-        // check; `prepare_auth_values` keeps an existing hash untouched.
-        let raw_auth = restore_raw_auth_columns(app, collection, id, &mut merged).await;
-        prepare_auth_values(collection, &mut merged, false);
-        if let Some(raw) = &raw_auth {
-            refresh_token_key_on_auth_change(collection, raw, &mut merged);
-        }
-        merged.insert("id".to_owned(), json!(id));
+
+        // `query_one` hides the auth `password`/`tokenKey` columns; load them
+        // before the merge so Go's loaded-model values survive the
+        // partial-update validation pass (the submitted values still win).
+        let raw_auth = if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+            load_raw_auth_columns(app, collection, id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        // The auth password/tokenKey preparation goes through the same
+        // Record-aware merge as the internal update: the hydrated row is the
+        // base, the prepared patch is loaded on top of it, the stored hidden
+        // columns are restored and the storage map below is derived from the
+        // merged record. The password stays plain text through the field
+        // validation pass (so the schema reports Go's min/max/bcrypt errors);
+        // the merge also carries the submitted password fields to the
+        // post-validation hashing step and the stored columns for the
+        // save-hook token-key decision.
+        let AuthMergeOutcome {
+            data: mut merged,
+            raw_auth,
+            submitted_passwords,
+            previous_email,
+            ..
+        } = merge_auth_record(collection, existing_record, patch, raw_auth, false);
+        let existing_email = previous_email;
         populate_autodate_values(collection, &mut merged, false);
 
         // `RecordUpsert.Submit` validates the special password fields before the
@@ -1826,61 +1835,6 @@ async fn load_raw_auth_columns(
         })
 }
 
-/// Restores the hidden auth `password`/`tokenKey` values into a partial-update
-/// map so validation sees the stored record (Go loads the full model), and
-/// returns the stored columns for the token-key rotation check.
-///
-/// Existing keys (e.g. a submitted plaintext password) are never overwritten.
-async fn restore_raw_auth_columns(
-    app: &App,
-    collection: &Collection,
-    id: &str,
-    data: &mut Map<String, Value>,
-) -> Option<RawAuthColumns> {
-    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        return None;
-    }
-    let raw = load_raw_auth_columns(app, collection, id).await.ok()??;
-    data.entry("password".to_owned())
-        .or_insert_with(|| json!(raw.password));
-    data.entry("tokenKey".to_owned())
-        .or_insert_with(|| json!(raw.token_key));
-    Some(raw)
-}
-
-/// Mirrors Go's `onRecordSaveExecute` token-key refresh.
-///
-/// When the stored `tokenKey` is unchanged and the password hash or email
-/// differs from the persisted record, Go calls `RefreshTokenKey()`, which
-/// invalidates every previously issued JWT for that record. An explicitly
-/// submitted `tokenKey` is never overridden (Go compares the keys first).
-fn refresh_token_key_on_auth_change(
-    collection: &Collection,
-    raw: &RawAuthColumns,
-    data: &mut Map<String, Value>,
-) {
-    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        return;
-    }
-
-    let current_key = data
-        .get("tokenKey")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let password = data
-        .get("password")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let email = data
-        .get("email")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    if token_key_needs_refresh(collection, raw, current_key, password, email) {
-        data.insert("tokenKey".to_owned(), json!(random_auth_token()));
-    }
-}
-
 /// The shared `onRecordSaveExecute` decision: the token key is refreshed only
 /// when it was not changed explicitly and the stored password/email differs
 /// from the current values.
@@ -1896,7 +1850,14 @@ fn token_key_needs_refresh(
         && (password != raw.password || email != raw.email)
 }
 
-/// [`refresh_token_key_on_auth_change`] for the Record-aware internal paths.
+/// Mirrors Go's `onRecordSaveExecute` token-key refresh on the merged
+/// [`Record`].
+///
+/// When the stored `tokenKey` is unchanged and the password hash or email
+/// differs from the persisted record, Go calls `RefreshTokenKey()`, which
+/// invalidates every previously issued JWT for that record. An explicitly
+/// submitted `tokenKey` is never overridden (Go compares the keys first).
+/// [`merge_auth_record`] applies this to the merged record on update.
 fn refresh_token_key_on_record(collection: &Collection, raw: &RawAuthColumns, record: &mut Record) {
     let current_key = record.get_str("tokenKey");
     let password = record.get_str("password");
@@ -1968,8 +1929,8 @@ fn merge_auth_record(
     }
 
     if creating {
-        // `prepare_auth_values(..., true)`: an auth record always starts with a
-        // token key.
+        // Go's auth create always starts with a token key; the submitted value
+        // wins when the client set one explicitly.
         if collection.collection_type == ferrobase_schema::CollectionType::Auth
             && record.get_str("tokenKey").is_empty()
         {
@@ -4716,29 +4677,6 @@ fn hash_password_fields_before_write(
         message,
         Value::Object(errors),
     ))
-}
-
-/// Encodes `data["password"]` when it holds a plain-text value.
-///
-/// Returns the bcrypt error without replacing the value (so the record field
-/// validator can report it like Go); callers must never persist the record when
-/// the error is set, and [`ensure_password_hashed`] enforces that.
-fn prepare_auth_values(collection: &Collection, data: &mut Map<String, Value>, creating: bool) {
-    if collection.collection_type != ferrobase_schema::CollectionType::Auth {
-        return;
-    }
-    data.remove("passwordConfirm");
-    data.remove("oldPassword");
-
-    if creating
-        && data
-            .get("tokenKey")
-            .and_then(Value::as_str)
-            .map(str::is_empty)
-            .unwrap_or(true)
-    {
-        data.insert("tokenKey".to_owned(), json!(random_auth_token()));
-    }
 }
 
 fn random_auth_token() -> String {
@@ -8480,56 +8418,51 @@ mod realtime_tests {
             token_key: "stored_token_key".to_owned(),
             email: "member@example.com".to_owned(),
         };
+        let record_with = |fields: Value| {
+            let mut record = Record::new(Arc::new(collection.clone()));
+            record
+                .load(fields.as_object().cloned().expect("object"))
+                .expect("load record");
+            record
+        };
 
         // Password change -> rotation.
-        let mut data = json!({
+        let mut record = record_with(json!({
             "password": "$2b$12$newhash",
             "tokenKey": "stored_token_key",
             "email": "member@example.com",
-        })
-        .as_object()
-        .cloned()
-        .expect("object");
-        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
-        assert_ne!(data["tokenKey"], "stored_token_key");
+        }));
+        refresh_token_key_on_record(&collection, &raw, &mut record);
+        assert_ne!(record.get_str("tokenKey"), "stored_token_key");
 
         // Email change -> rotation.
-        let mut data = json!({
+        let mut record = record_with(json!({
             "password": "$2b$12$storedhash",
             "tokenKey": "stored_token_key",
             "email": "changed@example.com",
-        })
-        .as_object()
-        .cloned()
-        .expect("object");
-        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
-        assert_ne!(data["tokenKey"], "stored_token_key");
+        }));
+        refresh_token_key_on_record(&collection, &raw, &mut record);
+        assert_ne!(record.get_str("tokenKey"), "stored_token_key");
 
         // No password/email change -> the token key is kept.
-        let mut data = json!({
+        let mut record = record_with(json!({
             "password": "$2b$12$storedhash",
             "tokenKey": "stored_token_key",
             "email": "member@example.com",
             "verified": true,
-        })
-        .as_object()
-        .cloned()
-        .expect("object");
-        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
-        assert_eq!(data["tokenKey"], "stored_token_key");
+        }));
+        refresh_token_key_on_record(&collection, &raw, &mut record);
+        assert_eq!(record.get_str("tokenKey"), "stored_token_key");
 
         // An explicitly submitted token key is not overridden (Go compares the
         // keys before refreshing).
-        let mut data = json!({
+        let mut record = record_with(json!({
             "password": "$2b$12$newhash",
             "tokenKey": "explicit_new_key",
             "email": "member@example.com",
-        })
-        .as_object()
-        .cloned()
-        .expect("object");
-        refresh_token_key_on_auth_change(&collection, &raw, &mut data);
-        assert_eq!(data["tokenKey"], "explicit_new_key");
+        }));
+        refresh_token_key_on_record(&collection, &raw, &mut record);
+        assert_eq!(record.get_str("tokenKey"), "explicit_new_key");
     }
 
     /// M1: deleting an auth record clears the realtime auth of its live
@@ -17748,6 +17681,447 @@ mod http_create_auth_merge_tests {
         assert_ne!(
             password, stored.password,
             "the plain hook password is not the stored hash"
+        );
+    }
+}
+
+/// The HTTP record update path's special auth preparation (W23-T5).
+///
+/// `update_record_with_rules` used to prepare the auth `password`/`tokenKey`
+/// state directly on the merged `Map<String, Value>`
+/// (`restore_raw_auth_columns`, `prepare_auth_values(..., false)` and
+/// `refresh_token_key_on_auth_change`) and re-scan the patch with
+/// `submitted_password_fields`. All of that now goes through the same
+/// [`merge_auth_record`] path the internal update uses: the loaded row is the
+/// merge base, the prepared patch is loaded on top of it, the hidden columns
+/// are restored and the storage/hook map is derived from the merged record.
+/// These tests pin the observable auth-update contract: an update without a
+/// password keeps the stored hash and token key, a password change hashes the
+/// value and rotates the token key, an email change rotates the token key
+/// without touching the hash, and the update hooks see the merged record.
+#[cfg(test)]
+mod http_update_auth_merge_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    /// Bootstraps a throw-away app in a unique temp directory.
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-http-update-auth-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    /// An auth collection whose `nil` update rule keeps the writes on the
+    /// superuser path (the form/patch preparation is the same for every actor).
+    async fn auth_collection(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_auth(name);
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save auth collection");
+        collection
+    }
+
+    async fn seed_auth_row(
+        app: &App,
+        collection: &Collection,
+        id: &str,
+        email: &str,
+        password_hash: &str,
+        token_key: &str,
+    ) {
+        let now = now_timestamp();
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!(id));
+        data.insert("email".to_owned(), json!(email));
+        data.insert("password".to_owned(), json!(password_hash));
+        data.insert("tokenKey".to_owned(), json!(token_key));
+        data.insert("emailVisibility".to_owned(), json!(false));
+        data.insert("verified".to_owned(), json!(false));
+        data.insert("created".to_owned(), json!(now));
+        data.insert("updated".to_owned(), json!(now));
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed auth row");
+    }
+
+    async fn stored_auth(app: &App, collection: &Collection, id: &str) -> RawAuthColumns {
+        load_raw_auth_columns(app, collection, id)
+            .await
+            .expect("load raw auth columns")
+            .expect("auth row")
+    }
+
+    async fn stored_row(app: &App, collection: &Collection, id: &str) -> Map<String, Value> {
+        let collection = Arc::new(collection.clone());
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| query_one_by_id(conn, &collection, &id))
+            .await
+            .expect("load stored row")
+            .expect("stored row")
+    }
+
+    fn json_patch(
+        uri: &str,
+        body: Value,
+        authorization: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::AUTHORIZATION, authorization)
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("json request")
+    }
+
+    async fn send(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.expect("request");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        (
+            status,
+            serde_json::from_slice(&body).expect("response json"),
+        )
+    }
+
+    /// Seeds a `_superusers` row whose token key signs the returned JWT,
+    /// bypassing HTTP exactly like `auth::load_record` expects.
+    async fn seed_superuser_token(app: &App, id: &str) -> String {
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        let token_key = format!("tokenkey_{id}");
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!(id));
+        data.insert("email".to_owned(), json!(format!("{id}@example.com")));
+        data.insert("emailVisibility".to_owned(), json!(false));
+        data.insert("verified".to_owned(), json!(true));
+        data.insert("tokenKey".to_owned(), json!(token_key.clone()));
+        data.insert("password".to_owned(), json!(""));
+        data.insert("created".to_owned(), json!(now_timestamp()));
+        data.insert("updated".to_owned(), json!(now_timestamp()));
+        let statement = insert_statement(&superusers, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("insert superuser");
+
+        let secret = superusers
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims(id.to_owned(), superusers.id.clone());
+        ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("{token_key}{secret}"),
+            Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign auth token")
+    }
+
+    fn records_uri(collection: &Collection, id: &str) -> String {
+        format!("/api/collections/{}/records/{id}", collection.name)
+    }
+
+    #[tokio::test]
+    async fn update_without_password_keeps_the_stored_hash_and_token_key() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "http_update_auth_keep").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "httpupdkeep0001",
+            "keep@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+        let superuser = seed_superuser_token(&app, "httpupdatesu0001").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // A partial update that does not submit a password: the stored bcrypt
+        // hash must survive the required-password validation untouched.
+        let (status, body) = send(
+            &router,
+            json_patch(
+                &records_uri(&collection, "httpupdkeep0001"),
+                json!({"verified": true}),
+                &superuser,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["verified"], json!(true), "{body}");
+        assert!(
+            body.get("password").is_none() && body.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {body}"
+        );
+
+        let stored = stored_auth(&app, &collection, "httpupdkeep0001").await;
+        assert_eq!(
+            stored.password, old_hash,
+            "an update without a password must keep the stored bcrypt hash"
+        );
+        assert_eq!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "no password/email change must keep the token key"
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_hashes_the_value_and_rotates_the_token_key() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "http_update_auth_password").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "httpupdpwd00001",
+            "pwd@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+        let superuser = seed_superuser_token(&app, "httpupdatesu0002").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            json_patch(
+                &records_uri(&collection, "httpupdpwd00001"),
+                json!({"password": "newpassword2", "passwordConfirm": "newpassword2"}),
+                &superuser,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.get("password").is_none() && body.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {body}"
+        );
+
+        let stored = stored_auth(&app, &collection, "httpupdpwd00001").await;
+        assert_ne!(stored.password, old_hash);
+        assert_ne!(stored.password, "newpassword2");
+        assert!(
+            stored.password.starts_with("$2"),
+            "the submitted password is bcrypt-hashed before the write"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "newpassword2",
+            &stored.password
+        ));
+        assert!(
+            !ferrobase_auth::password::verify_password("oldpassword1", &stored.password),
+            "the old password no longer verifies"
+        );
+        assert_ne!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "a password change rotates tokenKey"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_change_rotates_the_token_key_and_keeps_the_password_hash() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "http_update_auth_email").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "httpupdemail001",
+            "before@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+        let superuser = seed_superuser_token(&app, "httpupdatesu0003").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            json_patch(
+                &records_uri(&collection, "httpupdemail001"),
+                json!({"email": "after@example.com"}),
+                &superuser,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["email"], json!("after@example.com"), "{body}");
+
+        let stored = stored_auth(&app, &collection, "httpupdemail001").await;
+        assert_eq!(stored.email, "after@example.com");
+        assert_eq!(
+            stored.password, old_hash,
+            "an email change must not touch the password hash"
+        );
+        assert_ne!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "an email change rotates tokenKey"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_hooks_see_the_merged_record() {
+        let mut app = test_app().await;
+        let collection = auth_collection(&app, "http_update_auth_hook").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "httpupdhook0001",
+            "before@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+
+        // (phase, email, tokenKey, password, verified, persisted snapshot)
+        type Seen = Arc<Mutex<Vec<(String, String, String, String, bool, bool)>>>;
+        fn seen_entry(
+            phase: &str,
+            event: &ferrobase_core::ModelEvent,
+        ) -> Option<(String, String, String, String, bool, bool)> {
+            event.model.as_record().map(|record| {
+                (
+                    phase.to_owned(),
+                    record.get_str("email"),
+                    record.get_str("tokenKey"),
+                    record.get_str("password"),
+                    record.get_bool("verified"),
+                    !record.original_id().is_empty(),
+                )
+            })
+        }
+        let seen: Seen = Arc::default();
+        let validate_seen = Arc::clone(&seen);
+        app.hooks_mut().on_model_validate.bind(move |event| {
+            let entry = seen_entry("validate", event);
+            let seen = Arc::clone(&validate_seen);
+            Box::pin(async move {
+                if let Some(entry) = entry {
+                    seen.lock().unwrap().push(entry);
+                }
+                Ok(())
+            })
+        });
+        let execute_seen = Arc::clone(&seen);
+        app.hooks_mut().on_model_update_execute.bind(move |event| {
+            let entry = seen_entry("execute", event);
+            let seen = Arc::clone(&execute_seen);
+            Box::pin(async move {
+                if let Some(entry) = entry {
+                    seen.lock().unwrap().push(entry);
+                }
+                Ok(())
+            })
+        });
+
+        let superuser = seed_superuser_token(&app, "httpupdatesu0004").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // The patch changes the email and the password and flips `verified`:
+        // the validate stage sees the merged plain password, the rotated token
+        // key and the submitted fields; the execute stage sees the hash and the
+        // token key that is actually written.
+        let (status, body) = send(
+            &router,
+            json_patch(
+                &records_uri(&collection, "httpupdhook0001"),
+                json!({
+                    "email": "hook@example.com",
+                    "password": "newpassword2",
+                    "passwordConfirm": "newpassword2",
+                    "verified": true,
+                }),
+                &superuser,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let stored = stored_auth(&app, &collection, "httpupdhook0001").await;
+        let row = stored_row(&app, &collection, "httpupdhook0001").await;
+        assert_eq!(row["email"], json!("hook@example.com"));
+        assert_eq!(row["verified"], json!(true));
+
+        let events = seen.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "validate + execute fired once each: {events:?}"
+        );
+        let (phase, email, token_key, password, verified, persisted) = events[0].clone();
+        assert_eq!(phase, "validate");
+        assert_eq!(email, "hook@example.com", "the hook sees the merged email");
+        assert_eq!(
+            password, "newpassword2",
+            "the validate hook sees the plain submitted password"
+        );
+        assert!(verified, "the hook sees the submitted field");
+        assert!(
+            !token_key.is_empty() && token_key != "stored-token-key-0123456789abcdef",
+            "the merge rotated tokenKey before the hook"
+        );
+        assert!(
+            !persisted,
+            "the validate hook record is not a persisted snapshot"
+        );
+
+        let (phase, email, token_key, password, verified, persisted) = events[1].clone();
+        assert_eq!(phase, "execute");
+        assert_eq!(email, "hook@example.com");
+        assert!(verified);
+        assert!(
+            password.starts_with("$2") && password == stored.password,
+            "the execute hook sees the bcrypt hash that is written"
+        );
+        assert_eq!(
+            token_key, stored.token_key,
+            "the execute hook token key is the one written"
+        );
+        assert!(
+            !persisted,
+            "the execute hook record is not a persisted snapshot"
         );
     }
 }
