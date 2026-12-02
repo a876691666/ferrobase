@@ -67,17 +67,16 @@ historical evidence for `20370af`; `r5k` must repeat these checks.
 The `aarch64-unknown-linux-gnu` and `x86_64-apple-darwin` `r5j` archives pass
 extracted `--version`; they were not re-run under loopback smoke in this pass.
 
-### `r5k` partial rebuild (current tree) — **2/4**
+### `r5k` partial rebuild (final tree) — **2/4**
 
-Built in `/tmp/fb-release-r5k` from the current source tree (`master`
-`3c92f9b`; the docs-only `feat/docs3` branch does not change the binary).
-The two macOS targets are complete and verified; the Linux targets could not be
-packaged because the Docker daemon is unavailable on this host.
+Built in `/tmp/fb-release-final` from the final source tree (`master`
+`693e427`). The two macOS targets are complete and verified; the Linux targets
+could not be packaged because the Docker daemon is unavailable on this host.
 
 | Target | Bytes | SHA-256 | Archive `--version` | Clean-dir smoke |
 | --- | ---: | --- | --- | --- |
-| `aarch64-apple-darwin` | 10,057,468 | `53eeb8f16beb6e57aabf293153b0e59fa78c081392609350edadd7030e9d865f` | PASS | PASS — native macOS process; `/api/health` and `/_/` `200` |
-| `x86_64-apple-darwin` | 10,737,476 | `2b7430e1920e17d5a28b11ae72037693fdfc784ec4ec9fa4b6b321d8e70fd3c5` | PASS | PASS — native/translated macOS process; `/api/health` and `/_/` `200` |
+| `aarch64-apple-darwin` | 10,112,759 | `33c07e4ec18268dfb592fad051e289d9f98423de0f891f388f131b80d6095656` | PASS | PASS — native macOS process; `/api/health` `200`, `/_/` `200` |
+| `x86_64-apple-darwin` | 10,788,324 | `30625d2d9ef903fc2b94cad3b286fa18358ca761d07c10c77df8f225f4b3d8d3` | PASS | PASS — native/translated macOS process; `/api/health` `200`, `/_/` `200` |
 | `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
 | `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
 
