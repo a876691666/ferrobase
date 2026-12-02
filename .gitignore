@@ -11,3 +11,6 @@
 /website/build
 /website/.svelte-kit
 /.codegraph
+
+# Generated dependency diagrams (local artifacts)
+docs/architecture/*.png
