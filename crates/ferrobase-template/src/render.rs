@@ -6,7 +6,7 @@ use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
 use crate::error::TemplateError;
 use crate::func::FuncMap;
 use crate::registry::TemplateKind;
-use crate::value::{Value, escape_html, escape_js, format_float_go};
+use crate::value::{Value, escape_html, escape_html_attr, escape_js, format_float_go};
 use crate::{MAX_OUTPUT_BYTES, MAX_RENDER_STEPS, MAX_TEMPLATE_DEPTH};
 
 /// Everything a renderer owns.
@@ -28,7 +28,10 @@ pub(crate) fn render(inner: &RendererInner, data: &Value) -> Result<String, Temp
         output: String::new(),
         steps: 0,
         template_depth: 0,
-        html: (inner.kind == TemplateKind::Html).then(HtmlState::default),
+        html: (inner.kind == TemplateKind::Html).then(|| HtmlState {
+            track_url_part: true,
+            ..HtmlState::default()
+        }),
     };
     let mut env = Env::new(data.clone());
     execution.exec_nodes(&inner.program.root, data, &mut env)?;
@@ -88,6 +91,11 @@ impl Execution<'_> {
                     self.write(text)?;
                 }
                 Node::Action { pipe, line } => {
+                    // The preceding text node ends here, so this is the action
+                    // boundary Go's `tURL` sees.
+                    if let Some(state) = &mut self.html {
+                        state.commit_url_part();
+                    }
                     let value = self.eval_pipeline(pipe, dot, env)?;
                     if let Some(decl) = &pipe.decl {
                         env.bind(&decl.name, value, decl.assign, *line)?;
@@ -99,7 +107,7 @@ impl Execution<'_> {
                         };
                         self.write(&emitted)?;
                         if let Some(state) = &mut self.html {
-                            state.observe(&emitted);
+                            state.observe_action_output(&emitted);
                         }
                     }
                 }
@@ -453,10 +461,10 @@ enum HtmlMode {
 /// Position within a CSS `url(...)` value.
 ///
 /// This is deliberately not a CSS tokenizer: it recognizes the literal,
-/// case-insensitive `url(` function name and keeps just enough state to find
-/// the quote-parenthesis that closes it. Comments, backslash escapes and
-/// whitespace between `url` and `(` are ignored. The only goal is choosing
-/// between [`filter_url`] and [`escape_css`] for action values.
+/// case-insensitive `url(` function name and keeps just enough state to follow
+/// Go's `stateCSSDqURL`/`stateCSSSqURL`/`stateCSSURL` states. Comments,
+/// backslash escapes and whitespace between `url` and `(` are ignored. The
+/// only goal is choosing the right URL escaper for action values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CssUrlPhase {
     #[default]
@@ -465,12 +473,24 @@ enum CssUrlPhase {
     ScanU,
     ScanUr,
     ScanUrl,
-    /// Inside `url(`, before a quoted argument starts.
+    /// Saw `url(`; skipping CSS whitespace before the value.
+    Start,
+    /// Unquoted value, which ends at CSS whitespace or `)`.
     Unquoted,
-    /// Inside a quoted argument; holds the quote character.
+    /// Quoted value; holds the quote character.
     Quoted(char),
-    /// Closing quote was seen, waiting for the `)`.
-    AfterQuote,
+}
+
+/// Result of feeding one character to [`CssUrlState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CssUrlChar {
+    /// Not part of a `url(...)` value.
+    Outside,
+    /// Content of the `url(...)` value.
+    Content,
+    /// Ended the `url(...)` value: a closing quote, `)`, or (for an unquoted
+    /// value) CSS whitespace.
+    Ended,
 }
 
 /// Minimal tracker for CSS `url(...)` values across literal text and actions.
@@ -478,57 +498,83 @@ enum CssUrlPhase {
 struct CssUrlState {
     phase: CssUrlPhase,
     previous: Option<char>,
+    /// A `\` escape is in progress inside the value.
+    escaped: bool,
 }
 
 impl CssUrlState {
-    fn push(&mut self, ch: char) {
-        use CssUrlPhase::{AfterQuote, Idle, Quoted, ScanU, ScanUr, ScanUrl, Unquoted};
-        self.phase = match self.phase {
-            Idle => Self::start(self.previous, ch),
-            ScanU => {
+    fn push(&mut self, ch: char) -> CssUrlChar {
+        use CssUrlPhase::{Idle, Quoted, ScanU, ScanUr, ScanUrl, Start, Unquoted};
+        let (phase, outcome) = match self.phase {
+            Idle => (Self::start(self.previous, ch), CssUrlChar::Outside),
+            ScanU => (
                 if ch.eq_ignore_ascii_case(&'r') {
                     ScanUr
                 } else {
                     Self::start(self.previous, ch)
-                }
-            }
-            ScanUr => {
+                },
+                CssUrlChar::Outside,
+            ),
+            ScanUr => (
                 if ch.eq_ignore_ascii_case(&'l') {
                     ScanUrl
                 } else {
                     Self::start(self.previous, ch)
-                }
-            }
-            ScanUrl => {
+                },
+                CssUrlChar::Outside,
+            ),
+            ScanUrl => (
                 if ch == '(' {
-                    Unquoted
+                    Start
                 } else {
                     Self::start(self.previous, ch)
+                },
+                CssUrlChar::Outside,
+            ),
+            // Go trims CSS whitespace between `url(` and the value; a quote
+            // directly after it starts a quoted URL, anything else an
+            // unquoted one.
+            Start => {
+                if is_css_space(ch) {
+                    (Start, CssUrlChar::Outside)
+                } else if ch == '"' || ch == '\'' {
+                    self.escaped = false;
+                    (Quoted(ch), CssUrlChar::Outside)
+                } else {
+                    self.escaped = false;
+                    (Unquoted, CssUrlChar::Content)
                 }
             }
-            Unquoted => match ch {
-                ')' => Idle,
-                '"' | '\'' => Quoted(ch),
-                _ => Unquoted,
-            },
+            Unquoted => {
+                if self.escaped {
+                    self.escaped = false;
+                    (Unquoted, CssUrlChar::Content)
+                } else if ch == '\\' {
+                    self.escaped = true;
+                    (Unquoted, CssUrlChar::Content)
+                } else if ch == ')' || is_css_space(ch) {
+                    (Idle, CssUrlChar::Ended)
+                } else {
+                    (Unquoted, CssUrlChar::Content)
+                }
+            }
             Quoted(quote) => {
-                if ch == quote {
-                    AfterQuote
+                if self.escaped {
+                    self.escaped = false;
+                    (Quoted(quote), CssUrlChar::Content)
+                } else if ch == '\\' {
+                    self.escaped = true;
+                    (Quoted(quote), CssUrlChar::Content)
+                } else if ch == quote {
+                    (Idle, CssUrlChar::Ended)
                 } else {
-                    Quoted(quote)
-                }
-            }
-            AfterQuote => {
-                if ch == ')' {
-                    Idle
-                } else if ch.is_whitespace() {
-                    AfterQuote
-                } else {
-                    Self::start(self.previous, ch)
+                    (Quoted(quote), CssUrlChar::Content)
                 }
             }
         };
+        self.phase = phase;
         self.previous = Some(ch);
+        outcome
     }
 
     /// Starts a fresh `url(` match, but only on a CSS identifier boundary so
@@ -545,8 +591,60 @@ impl CssUrlState {
     fn active(&self) -> bool {
         matches!(
             self.phase,
-            CssUrlPhase::Unquoted | CssUrlPhase::Quoted(_) | CssUrlPhase::AfterQuote
+            CssUrlPhase::Start | CssUrlPhase::Unquoted | CssUrlPhase::Quoted(_)
         )
+    }
+}
+
+/// Which part of a URL an action value lands in, mirroring Go's `urlPart`.
+///
+/// Go applies the URL filter and normalizer at the start of a URL, only the
+/// normalizer in the scheme/authority/path part, and the query/fragment escaper
+/// after `?` or `#`. [`UrlPart::None`] means "start of the URL".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UrlPart {
+    #[default]
+    None,
+    PreQuery,
+    QueryOrFrag,
+}
+
+/// URL-part evidence from the literal text since the last action boundary.
+///
+/// Go updates `urlPart` only from text that reaches an action boundary (or the
+/// end of a text node): a URL that closes earlier in the same text node does
+/// not update it. Keeping the evidence separate from the committed [`UrlPart`]
+/// reproduces that behavior: it is committed right before an action is
+/// rendered and dropped when the URL closes first. Action output is never
+/// scanned, so a value that happens to contain `?` or `#` cannot change the
+/// part a later action sees.
+#[derive(Debug, Default)]
+struct UrlPartChunk {
+    non_space: bool,
+    query_or_frag: bool,
+}
+
+impl UrlPartChunk {
+    fn push(&mut self, ch: char) {
+        if matches!(ch, '?' | '#') {
+            self.query_or_frag = true;
+        } else if !is_css_space(ch) {
+            self.non_space = true;
+        }
+    }
+
+    fn commit(&mut self, part: &mut UrlPart) {
+        if self.query_or_frag {
+            *part = UrlPart::QueryOrFrag;
+        } else if self.non_space && *part == UrlPart::None {
+            *part = UrlPart::PreQuery;
+        }
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.non_space = false;
+        self.query_or_frag = false;
     }
 }
 
@@ -571,13 +669,15 @@ struct CssState {
 }
 
 impl CssState {
-    fn push(&mut self, ch: char) {
+    /// Feeds one CSS character and reports whether it was content of a
+    /// `url(...)` value or ended one.
+    fn push(&mut self, ch: char) -> CssUrlChar {
         if self.url.active() {
             // Inside `url(...)`: its own quote tracking covers `url("...")`,
             // so quotes there are not CSS strings.
-            self.url.push(ch);
+            let outcome = self.url.push(ch);
             self.previous = Some(ch);
-            return;
+            return outcome;
         }
         if self.comment {
             if self.previous == Some('*') && ch == '/' {
@@ -588,7 +688,7 @@ impl CssState {
             } else {
                 self.previous = Some(ch);
             }
-            return;
+            return CssUrlChar::Outside;
         }
         if let Some(quote) = self.string_quote {
             if self.escaped {
@@ -599,34 +699,35 @@ impl CssState {
                 self.string_quote = None;
             }
             self.previous = Some(ch);
-            return;
+            return CssUrlChar::Outside;
         }
         if self.escaped {
             self.escaped = false;
             self.url = CssUrlState::default();
             self.previous = Some(ch);
-            return;
+            return CssUrlChar::Outside;
         }
         if ch == '\\' {
             self.escaped = true;
             self.url = CssUrlState::default();
             self.previous = Some(ch);
-            return;
+            return CssUrlChar::Outside;
         }
         if self.previous == Some('/') && ch == '*' {
             self.comment = true;
             self.url = CssUrlState::default();
             self.previous = Some(ch);
-            return;
+            return CssUrlChar::Outside;
         }
         if ch == '"' || ch == '\'' {
             self.string_quote = Some(ch);
             self.url = CssUrlState::default();
             self.previous = Some(ch);
-            return;
+            return CssUrlChar::Outside;
         }
-        self.url.push(ch);
+        let outcome = self.url.push(ch);
         self.previous = Some(ch);
+        outcome
     }
 
     fn in_url(&self) -> bool {
@@ -1020,7 +1121,11 @@ fn encode_json_string(text: &str, out: &mut String) {
 /// `cssValueFilter` for bare CSS values and `cssEscaper` inside CSS strings
 /// (except inside `url(...)`, which uses the URL filter), URL-filters each
 /// `srcset` candidate, and uses no-space escaping in unquoted attribute values.
-/// See [`JsState`] for the JavaScript limits.
+/// URL attribute values and CSS `url(...)` values also track which URL part an
+/// action lands in ([`UrlPart`]), so query and fragment values use Go's
+/// `urlEscaper` instead of the normalizer.
+/// See [`JsState`] for the JavaScript limits and [`UrlPartChunk`] for the
+/// URL-part tracking limits.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -1032,6 +1137,12 @@ struct HtmlState {
     closing: String,
     css: CssState,
     js: JsState,
+    /// Committed URL part for the URL being tracked (attribute or CSS url).
+    url_part: UrlPart,
+    /// Evidence from literal text since the last action boundary.
+    url_chunk: UrlPartChunk,
+    /// False while observing action output, which must not affect the URL part.
+    track_url_part: bool,
 }
 
 impl HtmlState {
@@ -1039,6 +1150,43 @@ impl HtmlState {
         for ch in text.chars() {
             self.advance(ch);
         }
+    }
+
+    /// Observes action output. Escapers already neutralize structure, so the
+    /// HTML/CSS/JS context is kept in sync without letting the output change
+    /// the URL part (Go's analyzer never scans action output for that).
+    fn observe_action_output(&mut self, text: &str) {
+        let previous = self.track_url_part;
+        self.track_url_part = false;
+        for ch in text.chars() {
+            self.advance(ch);
+        }
+        self.track_url_part = previous;
+    }
+
+    /// Commits the URL-part evidence gathered since the last action, matching
+    /// Go's `tURL` at an action boundary.
+    fn commit_url_part(&mut self) {
+        self.url_chunk.commit(&mut self.url_part);
+    }
+
+    fn push_url_char(&mut self, ch: char) {
+        if self.track_url_part {
+            self.url_chunk.push(ch);
+        }
+    }
+
+    /// Drops uncommitted URL content; the committed part is kept because Go
+    /// keeps `urlPart` when a URL closes.
+    fn discard_url_chunk(&mut self) {
+        self.url_chunk.clear();
+    }
+
+    /// Resets the URL part at a new tag or when an attribute value ends, where
+    /// Go builds a fresh context.
+    fn reset_url_context(&mut self) {
+        self.url_part = UrlPart::None;
+        self.url_chunk.clear();
     }
 
     fn advance(&mut self, ch: char) {
@@ -1051,6 +1199,7 @@ impl HtmlState {
                     self.in_tag_name = true;
                     self.quote = None;
                     self.css = CssState::default();
+                    self.reset_url_context();
                 }
             }
             HtmlMode::Tag => self.advance_tag(ch),
@@ -1060,13 +1209,15 @@ impl HtmlState {
                 self.advance_raw(ch, HtmlMode::Script, "script");
                 if self.mode != HtmlMode::Script {
                     self.js = JsState::default();
+                    self.reset_url_context();
                 }
             }
             HtmlMode::Style => {
-                self.css.push(ch);
+                self.push_css(ch);
                 self.advance_raw(ch, HtmlMode::Style, "style");
                 if self.mode != HtmlMode::Style {
                     self.css = CssState::default();
+                    self.reset_url_context();
                 }
             }
             HtmlMode::Comment => {
@@ -1104,13 +1255,20 @@ impl HtmlState {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = None;
                 self.js = JsState::default();
+                // A fresh attribute value, like Go's `tBeforeValue`, which
+                // starts from a context whose `urlPart` is `None`.
+                self.reset_url_context();
             }
             '"' | '\'' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = Some(ch);
                 self.js = JsState::default();
+                self.reset_url_context();
             }
-            _ if ch.is_whitespace() => self.attr.clear(),
+            _ if ch.is_whitespace() => {
+                self.attr.clear();
+                self.reset_url_context();
+            }
             '/' => {}
             _ => self.attr.push(ch.to_ascii_lowercase()),
         }
@@ -1124,10 +1282,15 @@ impl HtmlState {
                 self.attr.clear();
                 self.css = CssState::default();
                 self.js = JsState::default();
+                // Exiting an attribute discards all context except state and
+                // element, including `urlPart` (Go's `contextAfterText`).
+                self.reset_url_context();
             } else if self.attr == "style" {
-                self.css.push(ch);
+                self.push_css(ch);
             } else if self.is_event_attribute() {
                 self.js.advance(ch);
+            } else if self.is_url_attribute() {
+                self.push_url_char(ch);
             }
         } else if ch == '"' || ch == '\'' {
             // This quote delimits the HTML attribute, not a CSS string, so it
@@ -1140,10 +1303,23 @@ impl HtmlState {
             self.attr.clear();
             self.css = CssState::default();
             self.js = JsState::default();
+            self.reset_url_context();
         } else if self.attr == "style" {
-            self.css.push(ch);
+            self.push_css(ch);
         } else if self.is_event_attribute() {
             self.js.advance(ch);
+        } else if self.is_url_attribute() {
+            self.push_url_char(ch);
+        }
+    }
+
+    /// Feeds one character of a CSS value and tracks the URL part when it
+    /// belongs to a `url(...)` argument.
+    fn push_css(&mut self, ch: char) {
+        match self.css.push(ch) {
+            CssUrlChar::Content => self.push_url_char(ch),
+            CssUrlChar::Ended => self.discard_url_chunk(),
+            CssUrlChar::Outside => {}
         }
     }
 
@@ -1180,6 +1356,7 @@ impl HtmlState {
         self.closing.clear();
         self.css = CssState::default();
         self.js = JsState::default();
+        self.reset_url_context();
     }
 
     /// True when an action value lands in a CSS `url(...)` argument.
@@ -1223,23 +1400,32 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
     if matches!(value, Value::Html(_)) {
         return text.to_owned();
     }
-    let unquoted = state.mode == HtmlMode::AttrValue && state.quote.is_none();
+    let in_attribute = state.mode == HtmlMode::AttrValue;
+    let unquoted = in_attribute && state.quote.is_none();
     if state.in_css_url() {
-        let filtered = filter_url(text);
-        return if unquoted {
-            escape_html_nospace(&filtered)
+        let processed = url_part_escape(state.url_part, text);
+        // Go appends the attribute escaper only when the value sits in an
+        // attribute; inside a `<style>` body the URL output is final.
+        return if in_attribute {
+            escape_attribute_value(&processed, unquoted)
         } else {
-            escape_html(&filtered)
+            processed
         };
     }
     if state.in_css_string() {
-        // Go applies the URL filter and then `cssEscaper` inside CSS strings.
-        // `cssEscaper` already encodes the HTML specials as CSS hex escapes,
-        // so quoted attributes need no further escaping; unquoted ones still
-        // get Go's no-space escaping.
-        let escaped = css_escape_string(&filter_url(text));
-        return if unquoted {
-            escape_html_nospace(&escaped)
+        // Go's CSS string pipeline depends on the URL part too: the URL filter
+        // runs only at the start of a URL, `cssEscaper` covers the scheme,
+        // authority and path parts, and the query/fragment part uses the URL
+        // escaper. `cssEscaper` already encodes the HTML specials as CSS hex
+        // escapes, so only unquoted attributes need the no-space pass; in a
+        // `<style>` body the result is final.
+        let escaped = match state.url_part {
+            UrlPart::None => css_escape_string(&filter_url(text)),
+            UrlPart::PreQuery => css_escape_string(text),
+            UrlPart::QueryOrFrag => url_escaper(text),
+        };
+        return if in_attribute {
+            escape_attribute_value(&escaped, unquoted)
         } else {
             escaped
         };
@@ -1250,8 +1436,10 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
         } else {
             escape_js_for(state.js.mode, text)
         };
-        return if unquoted {
-            escape_html_nospace(&escaped)
+        // Go's quoted attribute escaper runs after the JS escaper; it only
+        // changes characters the JS escaper leaves alone (`+` today).
+        return if in_attribute {
+            escape_attribute_value(&escaped, unquoted)
         } else {
             escaped
         };
@@ -1263,41 +1451,55 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
         HtmlMode::Style => css_value_filter(text),
         HtmlMode::AttrValue if state.is_srcset_attribute() => {
             let candidates = filter_srcset(text);
-            if unquoted {
-                escape_html_nospace(&candidates)
-            } else {
-                escape_html(&candidates)
-            }
+            escape_attribute_value(&candidates, unquoted)
         }
         HtmlMode::AttrValue if state.is_url_attribute() => {
-            // Go's URL attribute pipeline is `urlFilter` then `urlNormalizer`;
-            // the normalized value is then attribute-escaped (`&` becomes
-            // `&amp;`, and the value no longer contains HTML specials).
-            let normalized = normalize_url(&filter_url(text));
-            if unquoted {
-                escape_html_nospace(&normalized)
-            } else {
-                escape_html(&normalized)
-            }
+            // Go's URL attribute pipeline is `urlFilter` at the start,
+            // `urlNormalizer` in the scheme/authority/path part and
+            // `urlEscaper` in the query/fragment, followed by the attribute
+            // escaper.
+            let processed = url_part_escape(state.url_part, text);
+            escape_attribute_value(&processed, unquoted)
         }
         HtmlMode::AttrValue if state.attr == "style" => {
             let filtered = css_value_filter(text);
-            if unquoted {
-                escape_html_nospace(&filtered)
-            } else {
-                escape_html(&filtered)
-            }
+            escape_attribute_value(&filtered, unquoted)
         }
         HtmlMode::AttrValue if unquoted => escape_html_nospace(text),
+        HtmlMode::AttrValue => escape_html_attr(text),
+        // Text and the remaining contexts keep this crate's existing text
+        // escaping, which intentionally does not encode `+`.
         _ => escape_html(text),
+    }
+}
+
+/// Applies the URL escaper Go's `escapeAction` selects for `part`.
+///
+/// At the start of a URL the value is URL-filtered first; in the
+/// scheme/authority/path part it is only normalized; in a query or fragment it
+/// is percent-encoded like Go's `urlEscaper`.
+fn url_part_escape(part: UrlPart, text: &str) -> String {
+    match part {
+        UrlPart::None => normalize_url(&filter_url(text)),
+        UrlPart::PreQuery => normalize_url(text),
+        UrlPart::QueryOrFrag => url_escaper(text),
+    }
+}
+
+/// Finishes an attribute value with Go's attribute escaper for its delimiter.
+fn escape_attribute_value(value: &str, unquoted: bool) -> String {
+    if unquoted {
+        escape_html_nospace(value)
+    } else {
+        escape_html_attr(value)
     }
 }
 
 /// Filters a URL, rejecting the schemes Go's `urlFilter` rejects (everything
 /// but `http`, `https` and `mailto`, plus this crate's `tel`/`ftp`) with the
-/// `#ZgotmplZ` placeholder. Relative URLs pass. URL attributes then normalize
-/// and HTML-escape the result; CSS `url(...)` and CSS strings HTML-escape or
-/// CSS-escape it according to their context.
+/// `#ZgotmplZ` placeholder. Relative URLs pass. Go runs this filter only at
+/// the start of a URL (see [`UrlPart`]); later parts are normalized or URL
+/// escaped instead.
 fn filter_url(text: &str) -> String {
     let compact: String = text
         .chars()
@@ -1380,6 +1582,27 @@ fn filter_srcset_candidate(text: &str, left: usize, right: usize, out: &mut Stri
 fn normalize_url(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     push_normalized_url(text, &mut out);
+    out
+}
+
+/// Escapes a URL query or fragment value like Go's `urlEscaper`.
+///
+/// Only RFC 3986 unreserved bytes (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`) pass
+/// through; every other byte — including `&`, `=`, `?`, `#`, `/`, `+`, `'`,
+/// parens, spaces, `%`, and every UTF-8 byte of non-ASCII text — becomes a
+/// lowercase `%XX` escape. Unlike [`normalize_url`] this does not preserve
+/// existing `%XX` sequences (`%20` becomes `%2520`), and unlike
+/// `escape_url_query` a space becomes `%20`, not `+`.
+fn url_escaper(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            byte => out.push_str(&format!("%{byte:02x}")),
+        }
+    }
     out
 }
 

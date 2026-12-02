@@ -282,6 +282,31 @@ pub(crate) fn escape_html(value: &str) -> String {
     escaped
 }
 
+/// Escapes a value for a quoted HTML attribute, following Go's `attrEscaper`.
+///
+/// It uses Go's `htmlReplacementTable`: `&`, `<`, `>`, the two quotes and `+`
+/// become entities, and a NUL byte becomes U+FFFD. Unlike
+/// [`escape_html_nospace`](crate::render) this leaves whitespace and `=`
+/// alone, because the surrounding quotes delimit the value. Go's text escaper
+/// (`htmlEscaper`) uses the same table, but this crate deliberately keeps its
+/// text-context output unchanged (see [`escape_html`]).
+pub(crate) fn escape_html_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\0' => escaped.push('\u{fffd}'),
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&#34;"),
+            '\'' => escaped.push_str("&#39;"),
+            '+' => escaped.push_str("&#43;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 /// Escapes a string for JavaScript, following Go's `JSEscapeString`.
 pub(crate) fn escape_js(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -381,6 +406,15 @@ mod tests {
             escape_html("<b>\"x\" & 'y'</b>"),
             "&lt;b&gt;&#34;x&#34; &amp; &#39;y&#39;&lt;/b&gt;"
         );
+        // Go vectors: `attrEscaper` (`htmlReplacementTable`).
+        assert_eq!(
+            escape_html_attr("<b>\"x\" & 'y'+</b>"),
+            "&lt;b&gt;&#34;x&#34; &amp; &#39;y&#39;&#43;&lt;/b&gt;"
+        );
+        assert_eq!(escape_html_attr("a\0b"), "a\u{fffd}b");
+        assert_eq!(escape_html_attr("a b=c\t"), "a b=c\t");
+        // Text escaping intentionally keeps `+` (documented deviation).
+        assert_eq!(escape_html("a+b"), "a+b");
         assert_eq!(
             escape_js("<a&b='c'>"),
             "\\u003Ca\\u0026b\\u003D\\'c\\'\\u003E"

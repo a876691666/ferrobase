@@ -577,7 +577,12 @@ fn html_kind_escapes_attribute_and_event_contexts() {
     let rendered = event
         .render(&map(&[("Code", Value::Str("alert(\"x\")".into()))]))
         .unwrap();
-    assert!(rendered.contains("alert(\\\"x\\\")"), "{rendered}");
+    // Go vector: `jsValEscaper` produces a JSON string and the quoted
+    // attribute escaper then encodes its quotes.
+    assert_eq!(
+        rendered,
+        r#"<button onclick="&#34;alert(\&#34;x\&#34;)&#34;">x</button>"#
+    );
 }
 
 #[test]
@@ -680,9 +685,10 @@ fn html_kind_css_style_attribute_url_cannot_break_out() {
         .render(&map(&[("Url", Value::Str("x');}</style><script>".into()))]))
         .unwrap();
     assert!(!rendered.contains("</style><script>"), "{rendered}");
+    // Go vector: the quoted URL part is percent-normalized first.
     assert_eq!(
         rendered,
-        r##"<div style="background:url('x&#39;);}&lt;/style&gt;&lt;script&gt;')">x</div>"##
+        r#"<div style="background:url('x%27%29;%7d%3c/style%3e%3cscript%3e')">x</div>"#
     );
 }
 
@@ -868,13 +874,17 @@ fn html_kind_js_quoted_strings_cannot_break_out() {
         r"<script>var s = '\'; alert(1); //';</script>"
     );
 
-    // Event-handler attributes get the same JavaScript string handling.
+    // Event-handler attributes get the same JavaScript string handling, then
+    // the quoted attribute escaper. Go's `jsStrEscaper` would have spelled the
+    // apostrophe `\u0027`; this crate's JavaScript escaper writes a backslash
+    // escape, whose raw quote the attribute escaper then encodes. Both keep the
+    // value inside the JS string.
     assert_eq!(
         render_html(
             "<button onclick=\"var s = '{{.V}}'; go(s)\">x</button>",
             "';alert(1);//"
         ),
-        r#"<button onclick="var s = '\';alert(1);//'; go(s)">x</button>"#
+        r#"<button onclick="var s = '\&#39;;alert(1);//'; go(s)">x</button>"#
     );
 }
 
@@ -1125,4 +1135,367 @@ fn html_kind_srcset_filters_each_candidate() {
             .unwrap(),
         "<img srcset=x.png&#32;1x,#ZgotmplZ>"
     );
+}
+
+#[test]
+fn html_kind_url_attribute_query_and_fragment_parts_use_url_escaper() {
+    // Go vector: an action after `?` or `#` is in the query/fragment part, so
+    // it uses `urlEscaper` (percent-encode everything but RFC 3986 unreserved
+    // bytes) and not the normalizer. `%XX` is escaped again, and an unsafe
+    // scheme is encoded rather than replaced by the URL failsafe.
+    for (value, expected) in [
+        ("a&b", "a%26b"),
+        ("a b", "a%20b"),
+        ("\"x\"", "%22x%22"),
+        ("%20", "%2520"),
+        ("é", "%c3%a9"),
+        ("a=b", "a%3db"),
+        ("a/b", "a%2fb"),
+        ("a+b", "a%2bb"),
+        ("a?b", "a%3fb"),
+        ("a#b", "a%23b"),
+        ("javascript:alert(1)", "javascript%3aalert%281%29"),
+    ] {
+        assert_eq!(
+            render_html(r#"<a href="/p?q={{.V}}">"#, value),
+            format!(r#"<a href="/p?q={expected}">"#),
+            "query value {value:?}"
+        );
+        assert_eq!(
+            render_html(r#"<a href="/p#{{.V}}">"#, value),
+            format!(r#"<a href="/p#{expected}">"#),
+            "fragment value {value:?}"
+        );
+    }
+
+    // Unquoted URL attributes run the URL escaping first, then the no-space
+    // attribute escaper (which has nothing left to escape).
+    for (value, expected) in [
+        ("a&b", "a%26b"),
+        ("a b", "a%20b"),
+        ("a+b", "a%2bb"),
+        ("\"x\"", "%22x%22"),
+        ("é", "%c3%a9"),
+        ("%20", "%2520"),
+        ("a/b", "a%2fb"),
+    ] {
+        assert_eq!(
+            render_html("<a href=/p?{{.V}}>x</a>", value),
+            format!("<a href=/p?{expected}>x</a>"),
+            "unquoted query value {value:?}"
+        );
+    }
+}
+
+#[test]
+fn html_kind_url_attribute_path_part_normalizes_without_url_filter() {
+    // Go vector: in the scheme/authority/path part there is no `urlFilter`, so
+    // an unsafe-looking scheme is normalized instead of failing safe.
+    for (value, expected) in [
+        ("a/b", "a/b"),
+        ("a=b", "a=b"),
+        ("a b", "a%20b"),
+        ("%20", "%20"),
+        ("é", "%c3%a9"),
+        ("\"x\"", "%22x%22"),
+        ("a&b", "a&amp;b"),
+        ("a+b", "a&#43;b"),
+        ("javascript:alert(1)", "javascript:alert%281%29"),
+        ("data:text/html,x", "data:text/html,x"),
+    ] {
+        assert_eq!(
+            render_html(r#"<a href="/p/{{.V}}">"#, value),
+            format!(r#"<a href="/p/{expected}">"#),
+            "path value {value:?}"
+        );
+    }
+}
+
+#[test]
+fn html_kind_url_attribute_start_part_filters_then_normalizes() {
+    // Go vector: at the very start of the URL attribute the value is filtered
+    // (`#ZgotmplZ` for unsafe schemes) and then normalized.
+    for (value, expected) in [
+        ("a&b", "a&amp;b"),
+        ("a b", "a%20b"),
+        ("\"x\"", "%22x%22"),
+        ("%20", "%20"),
+        ("é", "%c3%a9"),
+        ("a=b", "a=b"),
+        ("a+b", "a&#43;b"),
+        ("javascript:alert(1)", "#ZgotmplZ"),
+        ("data:text/html,x", "#ZgotmplZ"),
+    ] {
+        assert_eq!(
+            render_html(r#"<a href="{{.V}}?x=1">"#, value),
+            format!(r#"<a href="{expected}?x=1">"#),
+            "start value {value:?}"
+        );
+    }
+}
+
+#[test]
+fn html_kind_url_part_ignores_action_output() {
+    // Go decides the URL part from the literal text between actions; a value
+    // that itself contains `?` or `#` must not switch a later action to the
+    // query/fragment escaper.
+    let renderer = TemplateRegistry::new()
+        .load_string_with_kind(r#"<a href="{{.A}}{{.B}}">x</a>"#, TemplateKind::Html);
+    assert_eq!(
+        renderer
+            .render(&map(&[
+                ("A", Value::Str("/p?q".into())),
+                ("B", Value::Str("a&b c".into())),
+            ]))
+            .unwrap(),
+        r#"<a href="/p?qa&amp;b%20c">x</a>"#
+    );
+
+    // A literal `?` between the actions does switch the part.
+    let renderer = TemplateRegistry::new()
+        .load_string_with_kind(r#"<a href="/p?{{.A}}&b={{.B}}">x</a>"#, TemplateKind::Html);
+    assert_eq!(
+        renderer
+            .render(&map(&[
+                ("A", Value::Str("a&b".into())),
+                ("B", Value::Str("c=d&e".into())),
+            ]))
+            .unwrap(),
+        r#"<a href="/p?a%26b&b=c%3dd%26e">x</a>"#
+    );
+}
+
+#[test]
+fn html_kind_css_url_matches_go_normalization() {
+    // Go vector: inside `url(...)` (quoted or not) at the start of the URL the
+    // value is URL-filtered and then normalized (not HTML-escaped) when the
+    // template is a `<style>` body. Quotes, spaces, parens and non-ASCII bytes
+    // are percent-encoded while `&`, `+`, `=`, `?` and `/` survive.
+    for (value, encoded) in [
+        ("a b", "a%20b"),
+        ("\"x\"", "%22x%22"),
+        ("'x'", "%27x%27"),
+        ("é", "%c3%a9"),
+        ("%20", "%20"),
+        ("a&b", "a&b"),
+        ("a+b", "a+b"),
+        ("a?b=c", "a?b=c"),
+        ("a)b", "a%29b"),
+        ("a/b", "a/b"),
+    ] {
+        assert_eq!(
+            render_html(r#"<style>.x{background:url("{{.V}}")}</style>"#, value),
+            format!(r#"<style>.x{{background:url("{encoded}")}}</style>"#),
+            "double-quoted url value {value:?}"
+        );
+        assert_eq!(
+            render_html(r#"<style>.x{background:url('{{.V}}')}</style>"#, value),
+            format!(r#"<style>.x{{background:url('{encoded}')}}</style>"#),
+            "single-quoted url value {value:?}"
+        );
+        assert_eq!(
+            render_html("<style>.x{background:url({{.V}})}</style>", value),
+            format!("<style>.x{{background:url({encoded})}}</style>"),
+            "unquoted url value {value:?}"
+        );
+    }
+
+    // Unsafe schemes are still replaced by the URL failsafe at the start of a
+    // CSS URL, in every quoting form.
+    for source in [
+        r#"<style>.x{background:url("{{.V}}")}</style>"#,
+        r#"<style>.x{background:url('{{.V}}')}</style>"#,
+        "<style>.x{background:url({{.V}})}</style>",
+    ] {
+        for value in ["javascript:alert(1)", "data:text/html,x", "vbscript:x"] {
+            let rendered = render_html(source, value);
+            assert!(
+                rendered.contains("#ZgotmplZ"),
+                "{source} / {value}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("javascript") && !rendered.contains("vbscript"),
+                "{source} / {value}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn html_kind_css_url_in_style_attribute_gets_attribute_escaper() {
+    // Go vector: a `style` attribute runs the URL normalization first and then
+    // the attribute escaper (`&` -> `&amp;`, `+` -> `&#43;`).
+    for (value, encoded) in [
+        ("a b", "a%20b"),
+        ("a&b", "a&amp;b"),
+        ("a+b", "a&#43;b"),
+        ("\"x\"", "%22x%22"),
+        ("é", "%c3%a9"),
+    ] {
+        assert_eq!(
+            render_html(r#"<div style="background:url('{{.V}}')">x</div>"#, value),
+            format!(r#"<div style="background:url('{encoded}')">x</div>"#),
+            "quoted style attribute value {value:?}"
+        );
+    }
+
+    // Unquoted style attributes also get Go's no-space escaper.
+    for (value, encoded) in [
+        ("a b", "a%20b"),
+        ("a+b", "a&#43;b"),
+        ("a=b", "a&#61;b"),
+        ("a&b", "a&amp;b"),
+    ] {
+        assert_eq!(
+            render_html("<div style=background:url({{.V}})>x</div>", value),
+            format!("<div style=background:url({encoded})>x</div>"),
+            "unquoted style attribute value {value:?}"
+        );
+    }
+}
+
+#[test]
+fn html_kind_css_url_parts_select_escaper() {
+    // Query and fragment parts use Go's `urlEscaper`.
+    for (value, expected) in [
+        ("a&b", "a%26b"),
+        ("%20", "%2520"),
+        ("é", "%c3%a9"),
+        ("a?b", "a%3fb"),
+        ("a b", "a%20b"),
+    ] {
+        assert_eq!(
+            render_html(r#"<style>.x{background:url("/p?q={{.V}}")}</style>"#, value),
+            format!(r#"<style>.x{{background:url("/p?q={expected}")}}</style>"#),
+            "css query value {value:?}"
+        );
+        assert_eq!(
+            render_html(r#"<style>.x{background:url("/p#{{.V}}")}</style>"#, value),
+            format!(r#"<style>.x{{background:url("/p#{expected}")}}</style>"#),
+            "css fragment value {value:?}"
+        );
+    }
+
+    // The scheme/authority/path part only normalizes, and is not URL-filtered.
+    for (value, expected) in [
+        ("a&b", "a&b"),
+        ("a?b", "a?b"),
+        ("%20", "%20"),
+        ("é", "%c3%a9"),
+        ("a b", "a%20b"),
+        ("javascript:alert(1)", "javascript:alert%281%29"),
+    ] {
+        assert_eq!(
+            render_html(r#"<style>.x{background:url("/p/{{.V}}")}</style>"#, value),
+            format!(r#"<style>.x{{background:url("/p/{expected}")}}</style>"#),
+            "css path value {value:?}"
+        );
+    }
+
+    // A `style` attribute adds the attribute escaper after the URL escaper.
+    assert_eq!(
+        render_html(
+            r#"<div style="background:url('/p?q={{.V}}')">x</div>"#,
+            "a&b"
+        ),
+        r#"<div style="background:url('/p?q=a%26b')">x</div>"#
+    );
+}
+
+#[test]
+fn html_kind_css_url_parts_persist_like_go_analyzer() {
+    // Go quirk replicated for parity: the URL part committed by an action in a
+    // `url(...)` survives the closing quote/paren, so a later action in the
+    // same `<style>` body (another `url(...)` or a CSS string) still sees it.
+    // Go's analyzer is context-insensitive here, so the second URL starts at
+    // `PreQuery` and is normalized instead of URL-filtered.
+    let registry = TemplateRegistry::new();
+    let leaked = registry.load_string_with_kind(
+        r#"<style>.a{background:url("/p{{.A}}")}.b{background:url({{.B}})}</style>"#,
+        TemplateKind::Html,
+    );
+    assert_eq!(
+        leaked
+            .render(&map(&[
+                ("A", Value::Str("x".into())),
+                ("B", Value::Str("javascript:alert(1)".into())),
+            ]))
+            .unwrap(),
+        r#"<style>.a{background:url("/px")}.b{background:url(javascript:alert%281%29)}</style>"#
+    );
+
+    // The same committed part switches a following CSS string to the URL
+    // escaper (Go treats CSS strings as conservatively URL-like).
+    let css_string = registry.load_string_with_kind(
+        r#"<style>.a{background:url("/p?q{{.A}}")} .b{content:"{{.B}}"}</style>"#,
+        TemplateKind::Html,
+    );
+    assert_eq!(
+        css_string
+            .render(&map(&[
+                ("A", Value::Str("x".into())),
+                ("B", Value::Str("a&b c:d".into())),
+            ]))
+            .unwrap(),
+        r#"<style>.a{background:url("/p?qx")} .b{content:"a%26b%20c%3ad"}</style>"#
+    );
+
+    // Without a committed part the CSS string is URL-filtered, so a colon
+    // still triggers the failsafe word.
+    let filtered = registry.load_string_with_kind(
+        r#"<style>.a{background:url("/p")} .b{content:"{{.B}}"}</style>"#,
+        TemplateKind::Html,
+    );
+    assert_eq!(
+        filtered
+            .render(&map(&[("B", Value::Str("a&b c:d".into()))]))
+            .unwrap(),
+        r##"<style>.a{background:url("/p")} .b{content:"#ZgotmplZ"}</style>"##
+    );
+}
+
+#[test]
+fn html_kind_quoted_attributes_escape_plus_like_go() {
+    // Go vector: `attrEscaper` uses `htmlReplacementTable`, which encodes `+`
+    // as `&#43;` in quoted attribute values.
+    assert_eq!(
+        render_html(r#"<div class="{{.V}}">x</div>"#, "a+b"),
+        r#"<div class="a&#43;b">x</div>"#
+    );
+    assert_eq!(
+        render_html(r#"<div title='{{.V}}'>x</div>"#, "+"),
+        r#"<div title='&#43;'>x</div>"#
+    );
+    assert_eq!(
+        render_html(r#"<a href="{{.V}}">x</a>"#, "a+b"),
+        r#"<a href="a&#43;b">x</a>"#
+    );
+    assert_eq!(
+        render_html(r#"<img srcset="{{.V}}">"#, "a+b.png 1x"),
+        r#"<img srcset="a&#43;b.png 1x">"#
+    );
+    assert_eq!(
+        render_html(r#"<div style="color:{{.V}}">x</div>"#, "a+b"),
+        r#"<div style="color:a&#43;b">x</div>"#
+    );
+    // Unquoted attributes already encoded it.
+    assert_eq!(
+        render_html("<div class={{.V}}>x</div>", "a+b"),
+        "<div class=a&#43;b>x</div>"
+    );
+    // A quoted event handler: `jsValEscaper` leaves `+` alone and the
+    // attribute escaper then encodes it, matching Go.
+    assert_eq!(
+        render_html(r#"<button onclick="x({{.V}})">x</button>"#, "a+b"),
+        r#"<button onclick="x(&#34;a&#43;b&#34;)">x</button>"#
+    );
+    // NUL in a quoted attribute becomes U+FFFD (also Go's table).
+    assert_eq!(
+        render_html(r#"<div class="{{.V}}">x</div>"#, "a\0b"),
+        "<div class=\"a\u{fffd}b\">x</div>"
+    );
+
+    // Plain text escaping is deliberately unchanged; Go would emit `&#43;`.
+    assert_eq!(render_html("<p>{{.V}}</p>", "a+b"), "<p>a+b</p>");
+    assert_eq!(render_html("<p>{{.V}}</p>", "+"), "<p>+</p>");
 }
