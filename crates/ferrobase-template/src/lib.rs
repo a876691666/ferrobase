@@ -65,12 +65,14 @@ pub mod func;
 pub mod value;
 
 mod builtins;
+mod context;
 mod glob;
 mod lexer;
 mod parser;
 mod printf;
 mod registry;
 mod render;
+mod transition;
 
 pub use ast::{Command, Decl, Expr, Node, Pipeline};
 pub use error::TemplateError;
