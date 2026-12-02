@@ -645,5 +645,9 @@ async fn transaction_rolls_back_all_record_writes_on_error() {
         .await
         .expect_err("second save must fail validation");
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(count_rows(&app, "svc_tx").await, 0, "first insert rolled back");
+    assert_eq!(
+        count_rows(&app, "svc_tx").await,
+        0,
+        "first insert rolled back"
+    );
 }

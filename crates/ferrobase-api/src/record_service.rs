@@ -173,9 +173,9 @@ impl<'a> RecordService<'a> {
         let result = scope.run(future).await;
         match result {
             Ok(value) => {
-                scope
-                    .commit()
-                    .map_err(|error| ApiError::internal(format!("failed to commit transaction: {error}")))?;
+                scope.commit().map_err(|error| {
+                    ApiError::internal(format!("failed to commit transaction: {error}"))
+                })?;
                 Ok(value)
             }
             Err(error) => {
