@@ -199,13 +199,12 @@ PocketBase DSL, so <code>data</code> is reachable with a dot path, e.g.
 <code>level &gt;= 8 &amp;&amp; data.type = &quot;request&quot;</code>. See
 <a href="/ferrobase/docs/api-logs/">API Logs</a> for the envelopes and the
 exact pagination contract.</p>
-<h2 id="limits">Unsupported PocketBase logging surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>No <code>app.Logger()</code>:</strong> there is no <code>slog</code> logger on <code>App</code>, no <code>With</code>/<code>WithGroup</code> derivative logger, and no DB-backed logger. Use the <code>tracing</code> macros for diagnostics and <code>LogStore</code> for rows.</li>
+  <li><strong>No logger object on <code>App</code>:</strong> there is no derivative logger and no DB-backed logger. Use the <code>tracing</code> macros for diagnostics and <code>LogStore</code> for rows.</li>
   <li><strong>No automatic bridge:</strong> nothing copies tracing events, spans or fields into <code>_logs</code>, and <code>settings.logs</code> does not affect console output.</li>
-  <li><strong>No <code>app.LogQuery()</code>:</strong> the <code>dbx</code> query builder does not exist. Query <code>_logs</code> with <code>LogStore</code>, SQL, or the HTTP logs API.</li>
-  <li><strong>Log model hooks are observe-only:</strong> the request logger calls <code>App::trigger_other_model_create("_logs", value)</code> for every queued row before its batch INSERT, then <code>trigger_other_model_create_success</code>/<code>_error</code> afterwards, so <code>on_model_create</code> (with <code>_logs</code> as the tag) and the other model-create slots do observe <code>OnModelCreate(core.LogsTableName)</code>-style writes. The payload is a <code>serde_json::Value</code> built from the entry; mutating it in a handler does not change the persisted row. A pre-hook error drops the batch with a warning (like a failed save), after-hook errors are logged, and there is no built-in forwarding to an external system. This is one consumer of the generic pipeline: <code>App::write_other_model</code> covers arbitrary other tables.</li>
-  <li><strong>No custom handler/sink registration:</strong> the request logger's batching, skip rules, queue size and field set are fixed. An embedding binary may install its own <code>tracing</code> subscriber for console output, which is a separate channel.</li>
-  <li><strong>No built-in JSON console format:</strong> the CLI uses the human-readable <code>fmt</code> layer; structured fields are carried on the event, but JSON rendering is the embedder's subscriber choice.</li>
-  <li><strong>No JavaScript logger:</strong> <code>$app.logger()</code> and the <code>pb_hooks</code> logging surface do not exist because there is no scripting runtime.</li>
+  <li><strong>No query builder for logs:</strong> query <code>_logs</code> with <code>LogStore</code>, SQL, or the HTTP logs API.</li>
+  <li><strong>Log model hooks are observe-only:</strong> the request logger triggers the model-create slots (tag <code>_logs</code>) for every queued row before its batch INSERT, with success/error slots afterwards. The payload is a <code>serde_json::Value</code> built from the entry; mutating it does not change the persisted row. A pre-hook error drops the batch with a warning, after-hook errors are logged, and there is no built-in forwarding to an external system. <code>App::write_other_model</code> covers arbitrary other tables the same way.</li>
+  <li><strong>Fixed request-logger policy:</strong> its batching, skip rules, queue size and field set are fixed. An embedding binary may install its own <code>tracing</code> subscriber for console output.</li>
+  <li><strong>No built-in JSON console format:</strong> the CLI uses the human-readable <code>fmt</code> layer; structured fields are carried on the event, and JSON rendering is the embedder's subscriber choice.</li>
 </ul>

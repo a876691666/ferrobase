@@ -37,7 +37,7 @@ import body35 from './rust-templates.html?raw';
 import body36 from './rust-console.html?raw';
 
 export const pages = [
-  { slug: "", title: "Introduction", description: "Ferrobase documentation: a PocketBase-compatible backend in Rust. Install, start the server, and read the compatibility summary.", breadcrumb: "Introduction", body: body0 },
+  { slug: "", title: "Introduction", description: "Ferrobase documentation: a Rust backend-as-a-service with SQLite, auth, files and a dashboard. Install it, start the server and read the API overview.", breadcrumb: "Introduction", body: body0 },
   { slug: "how-to-use", title: "How to use Ferrobase", description: "Start Ferrobase, create the first superuser, open the dashboard, create a collection and connect an official PocketBase SDK.", breadcrumb: "How to use Ferrobase", body: body1 },
   { slug: "collections", title: "Collections", description: "Collection types, the 14 field types, schema synchronization, rules and the collections API in Ferrobase.", breadcrumb: "Collections", body: body2 },
   { slug: "api-rules-and-filters", title: "API rules and filters", description: "PocketBase filter expressions, API rule semantics and query parameters in Ferrobase.", breadcrumb: "API rules and filters", body: body3 },
@@ -46,7 +46,7 @@ export const pages = [
   { slug: "working-with-relations", title: "Working with relations", description: "Relation fields, expand, relation filters, cascade delete and back relations in Ferrobase.", breadcrumb: "Working with relations", body: body6 },
   { slug: "use-as-framework", title: "Extending Ferrobase", description: "Ferrobase replaces the JavaScript hook runtime with compile-time Rust plugins: the Plugin trait, typed hooks and the App API.", breadcrumb: "Extending Ferrobase", body: body7 },
   { slug: "going-to-production", title: "Going to production", description: "TLS, reverse proxies, systemd, Docker, data persistence, SMTP, S3 and operations for a Ferrobase deployment.", breadcrumb: "Going to production", body: body8 },
-  { slug: "faq", title: "FAQ", description: "Ferrobase FAQ: PocketBase compatibility, SDKs, data directory, JavaScript hooks, production, scaling, auth, files and backups.", breadcrumb: "FAQ", body: body9 },
+  { slug: "faq", title: "FAQ", description: "Ferrobase FAQ: SDKs, an existing data directory, extensions, production, scaling, auth, files and backups.", breadcrumb: "FAQ", body: body9 },
   { slug: "api-records", title: "API Records", description: "Record CRUD, pagination, filters, expand, batch, multipart uploads and auth-record endpoints in Ferrobase.", breadcrumb: "Web APIs reference - API Records", body: body10 },
   { slug: "api-realtime", title: "API Realtime", description: "SSE realtime endpoint, PB_CONNECT handshake, subscriptions and topics in Ferrobase.", breadcrumb: "Web APIs reference - API Realtime", body: body11 },
   { slug: "api-files", title: "API Files", description: "File token and file download endpoints, thumbnails and protected files in Ferrobase.", breadcrumb: "Web APIs reference - API Files", body: body12 },
@@ -73,7 +73,7 @@ export const pages = [
   { slug: "rust-record-proxy", title: "Rust Record proxy", description: "PocketBase RecordProxy semantics, typed field access and expand helpers in Rust.", breadcrumb: "Extend with Rust - Record proxy", body: body33 },
   { slug: "rust-routing", title: "Rust Routing", description: "Ferrobase's ServerBuilder host lifecycle (OnServe), RouteTable/RouteContext/Response APIs and the remaining plugin RouteSpec work.", breadcrumb: "Extend with Rust - Routing", body: body34 },
   { slug: "rust-templates", title: "Rust Templates", description: "Ferrobase's Rust text/template subset, the byte-identical mail-layout integration and rendering limits.", breadcrumb: "Extend with Rust - Templates", body: body35 },
-  { slug: "rust-console", title: "Rust Console commands", description: "Custom CLI commands in PocketBase versus the fixed Ferrobase command set and maintenance alternatives.", breadcrumb: "Extend with Rust - Console commands", body: body36 }
+  { slug: "rust-console", title: "Rust Console commands", description: "The fixed Ferrobase CLI: available commands, flags and how to run them.", breadcrumb: "Extend with Rust - Console commands", body: body36 }
 ];
 
 export const bySlug = Object.fromEntries(pages.map((p) => [p.slug, p]));

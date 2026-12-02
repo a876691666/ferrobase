@@ -1,11 +1,9 @@
 <h1>Rust Routing</h1>
-<p class="lede">PocketBase lets a Go extension add HTTP routes through
-<code>OnServe</code>. Ferrobase now implements the API-level equivalent:
-<code>ServerBuilder</code> owns bind → <code>OnServe</code> → freeze → accept →
-terminate on plain HTTP and HTTPS, and an embedder can register routes directly,
-through declarative <code>RouteSpec</code> values, from an
-<code>OnServe</code> hook, or through the <code>RoutePlugin</code> extension
-trait. This is compile-time Rust, not Go's dynamic plugin ABI.</p>
+<p class="lede"><code>ServerBuilder</code> owns bind → <code>OnServe</code> →
+freeze → accept → terminate on plain HTTP and HTTPS, and an embedder can
+register routes directly, through declarative <code>RouteSpec</code> values,
+from an <code>OnServe</code> hook, or through the <code>RoutePlugin</code>
+extension trait.</p>
 
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented on plain HTTP and HTTPS, including the declarative host <code>RouteSpec</code> and the API-level <code>RoutePlugin</code> extension trait (RFC 0002).</strong>
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteSpec</code>,
@@ -26,17 +24,7 @@ runs after bind and before freeze. Core <code>ferrobase_core::Plugin</code>
 stays registration-only; a plugin may implement both. A caller-supplied TLS
 configuration (mTLS, custom certificate sources) is still not adoptable.</p></div></div>
 
-<h2 id="pocketbase">What PocketBase provides</h2>
-<p>In a Go extension, <code>OnServe</code> receives a
-<code>*core.ServeEvent</code> whose <code>Router</code> is a
-<code>router.Router</code>. The extension can call <code>e.Router.GET</code>,
-<code>POST</code>, <code>Use</code>, create groups, read path parameters with
-<code>e.Request.PathValue</code>, decode a body with <code>e.Bind</code>, and
-return JSON with <code>e.JSON</code>. Middleware runs in registration order and
-can short-circuit by not calling <code>e.Next()</code>. Routes share the
-server's TLS, CORS, body-limit, rate-limit and request-log stack.</p>
-
-<h2 id="ferrobase">What Ferrobase implements today</h2>
+<h2 id="api">The server and route API</h2>
 <p><code>crates/ferrobase-api/src/server/</code> exposes
 <code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteGroup</code>,
 <code>MethodSet</code>, <code>RouteAuth</code> (none/optional/guest/record/superuser),
@@ -55,9 +43,9 @@ values.</p>
   <li><code>on_serve(|event: &amp;mut ServeEvent| …)</code> runs synchronously
   after bind and before freeze, in ascending priority with a stable tie order.
   <code>on_serve_with_priority(priority, hook)</code> and
-  <code>RoutePlugin::on_serve_priority()</code> match PocketBase's
-  <code>hook.Priority</code> bands (<code>-99</code> file cleanup,
-  <code>999</code> cron start); plain <code>on_serve</code> is priority
+  <code>RoutePlugin::on_serve_priority()</code> use the numbered bands
+  <code>-99</code> (file cleanup) and <code>999</code> (cron start); plain
+  <code>on_serve</code> is priority
   <code>0</code>. Hook errors abort startup
   with <code>ServeError::OnServe</code>, release the port and still run the
   terminate sequence.</li>

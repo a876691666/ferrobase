@@ -96,12 +96,12 @@ first, then the <code>__pb*</code> jobs in registration order.
 <code>204</code>; an unknown id is a <code>404</code> with
 <code>Missing or invalid cron job.</code> Because the run is detached, the
 response says nothing about whether the body succeeded.</p>
-<h2 id="limits">Unsupported PocketBase job surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>Seconds and richer syntax:</strong> no six-field expressions, no <code>@every</code>, no timezone suffix in the expression; set the scheduler timezone instead.</li>
+  <li><strong>Cron syntax:</strong> no six-field expressions, no <code>@every</code>, no timezone suffix in the expression; set the scheduler timezone instead.</li>
   <li><strong>Panic-free API only:</strong> no <code>MustAdd</code>; every registration is a <code>Result</code>.</li>
   <li><strong>Run control:</strong> no per-job timeout, cancellation, retry or concurrency limit, and no way to await the run started by <code>POST /api/crons/{id}</code>.</li>
   <li><strong>Introspection:</strong> <code>/api/crons</code> exposes only id and expression — no last-run, duration, error or history.</li>
-  <li><strong>Persistence:</strong> jobs live in memory and are registered at boot, so there is no job table, no job hook, and a plugin must re-register its jobs on every start.</li>
-  <li><strong>Independent instances:</strong> <code>Scheduler::new()</code> works, but it is a plain value you must own, start and stop yourself; it is not wired to <code>/api/crons</code>.</li>
+  <li><strong>Persistence:</strong> jobs live in memory and are registered at boot, so there is no job table and no job hook; a plugin must re-register its jobs on every start.</li>
+  <li><strong>Standalone schedulers:</strong> <code>Scheduler::new()</code> works, but it is a plain value you must own, start and stop yourself; it is not wired to <code>/api/crons</code>.</li>
 </ul>

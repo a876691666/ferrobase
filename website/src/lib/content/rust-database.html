@@ -153,12 +153,12 @@ traffic.</p>
 <code>Error::is_missing_table()</code> exist because the HTTP layer maps those
 two states to PocketBase's generic 400 (list) and 404 (single record) responses;
 a plugin should usually map them to an internal error instead.</p>
-<h2 id="limits">Unsupported PocketBase database surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>Query builder / DAO:</strong> no production dbx integration yet. The <code>ferrobase-dbx</code> scaffold provides expressions/params/placeholders, but no <code>Dao</code>, no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
-  <li><strong>Custom drivers:</strong> no <code>DBConnect</code>, no driver registry and no connection-string PRAGMA tuning; SQLite is bundled and fixed.</li>
+  <li><strong>Query builder:</strong> the <code>ferrobase-dbx</code> scaffold provides expressions, params and placeholders, but there is no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
+  <li><strong>Custom drivers:</strong> SQLite is bundled and fixed; there is no driver registry and no connection-string PRAGMA tuning.</li>
   <li><strong>Other engines:</strong> no Postgres or MySQL support, and no second database handle.</li>
-  <li><strong>Hooks:</strong> no database/save-pipeline hook at the SQL layer, but the model hooks exist: <code>OnModel*</code> fires for records, collection writes, <code>_logs</code> request-activity rows and arbitrary tables through <code>App::write_other_model</code> (ABI v3). The helper covers tables you write through it; raw SQL that bypasses it does not fire hooks.</li>
+  <li><strong>Hooks:</strong> model hooks fire for records, collection writes, <code>_logs</code> request-activity rows and arbitrary tables written through <code>App::write_other_model</code> (ABI v3); raw SQL that bypasses the helper does not fire them.</li>
   <li><strong>Cancellation:</strong> the query deadline covers reads only; writes and transactions cannot be cancelled per statement.</li>
 </ul>
 <h2 id="dbx">Typed dbx API for plugins</h2>
@@ -172,4 +172,4 @@ bound as <code>?N</code> parameters; <code>RawExpr</code> is the explicit
 escape hatch for a pre-rendered <code>SqlExpr</code> from
 <code>ferrobase-filter</code>. See the
 <a href="/ferrobase/docs/rust-overview/">Rust overview</a> for the stable
-subset and the Go dbx name mapping.</p>
+subset.</p>

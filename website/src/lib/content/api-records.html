@@ -1,15 +1,11 @@
 <h1>API Records</h1>
 <p class="lede">Records are the rows of a collection, and the record endpoints are
-the part of the API most clients touch first. Ferrobase reproduces the
-PocketBase v0.42.3 wire contract: the same paths, the same pagination envelope,
-the same <code>filter</code>/<code>sort</code>/<code>expand</code>/<code>fields</code>
-parameters, the same validation envelope and the same auth-record flows. An
-official PocketBase SDK pointed at a Ferrobase server behaves as it does
-against PocketBase, so this page describes behaviour rather than a dialect.
-Everything below is checked against the Rust handlers in
-<code>crates/ferrobase-api</code> and the compatibility corpus in
-<code>tests/compat</code>, whose golden bodies are captured from the
-PocketBase v0.42.3 oracle.</p>
+the part of the API most clients touch first. Every action takes the collection
+id or name in the path, the same
+<code>filter</code>/<code>sort</code>/<code>expand</code>/<code>fields</code>
+parameters on the query string, and answers with the record object or the
+paginated envelope. The examples below use the official
+<code>pocketbase</code> SDK where one exists and plain HTTP otherwise.</p>
 
 <h2 id="endpoints">Endpoints</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections/{collection}/records</code></td><td>List and search records</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/records</code></td><td>Create one record</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>View one record</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Partially update one record</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Delete one record</td></tr><tr><td>POST</td><td><code>/api/batch</code></td><td>Several record operations in one transaction</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/impersonate/{id}</code></td><td>Mint a static token for another auth record (superusers only)</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/auth-methods</code></td><td>Which login methods an auth collection offers</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-password</code></td><td>Password login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-oauth2</code></td><td>OAuth2 login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-otp</code></td><td>Send a one-time code</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-otp</code></td><td>OTP login (also the MFA second factor)</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-refresh</code></td><td>Extend the current auth token</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-verification</code> / <code>confirm-verification</code></td><td>Verify an auth record email</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-password-reset</code> / <code>confirm-password-reset</code></td><td>Reset a forgotten password</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-email-change</code> / <code>confirm-email-change</code></td><td>Change the email of a signed-in record</td></tr></tbody></table></div>
@@ -18,9 +14,9 @@ PocketBase v0.42.3 oracle.</p>
 collections answer <code>404</code>, with a message that depends on the method:
 <code>POST</code> and <code>PATCH</code> report
 <code>Missing or invalid collection context.</code> while <code>GET</code> and
-<code>DELETE</code> report <code>Missing collection context.</code>. That
-asymmetry comes from PocketBase binding its dynamic body-limit middleware only
-on the write routes, and it is reproduced deliberately.</p>
+<code>DELETE</code> report <code>Missing collection context.</code>. The
+asymmetry comes from the body-limit middleware, which is bound only on the
+write routes, and is reproduced deliberately.</p>
 
 <h2 id="authentication">Authentication and rules</h2>
 <h3 id="auth-header">The Authorization header</h3>
@@ -55,7 +51,7 @@ source of confusion when reading the API responses:</p>
 <code>{&quot;status&quot;:403,&quot;message&quot;:&quot;Only superusers can perform this action.&quot;,&quot;data&quot;:{}}</code>.
 A <code>null</code> rule is not the same as an empty string: <code>&quot;&quot;</code>
 opens the action to everyone, including guests.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>View, update and delete answer <code>404</code> rather than <code>403</code> when the rule excludes a record. That is intentional in PocketBase: an attacker probing record ids cannot distinguish &quot;no such row&quot; from &quot;not yours&quot;. Only a <code>null</code> rule, which is visible in the schema anyway, returns <code>403</code>.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>View, update and delete answer <code>404</code> rather than <code>403</code> when the rule excludes a record. That is intentional: an attacker probing record ids cannot distinguish &quot;no such row&quot; from &quot;not yours&quot;. Only a <code>null</code> rule, which is visible in the schema anyway, returns <code>403</code>.</p></div></div>
 <p>Create is the odd one out. The submitted body is validated as a form for
 every caller, so a create rule that evaluates to false surfaces as a form
 failure: <code>400 Failed to create record.</code> with an empty <code>data</code>
@@ -131,8 +127,7 @@ they appear when the collection declares them: the built-in <code>users</code>
 and <code>_superusers</code> collections do, and so does anything created with
 the dashboard's default field set. A collection created through the API with an
 explicit <code>fields</code> list that omits them returns records without them.
-Timestamps use PocketBase's format, <code>YYYY-MM-DD HH:MM:SS.sssZ</code>,
-always UTC.</p>
+Timestamps use the <code>YYYY-MM-DD HH:MM:SS.sssZ</code> format, always UTC.</p>
 <p><code>totalPages</code> is <code>ceil(totalItems / perPage)</code> and is
 <code>0</code> for an empty result, not <code>1</code>. A <code>page</code>
 past the end returns <code>200</code> with an empty <code>items</code> array and
@@ -141,13 +136,13 @@ without special-casing.</p>
 
 <h3 id="list-pagination">page and perPage</h3>
 <div class="table-wrap"><table><thead><tr><th>Input</th><th>Result</th></tr></thead><tbody><tr><td>absent</td><td><code>page=1</code>, <code>perPage=30</code></td></tr><tr><td><code>page=0</code>, <code>page=-3</code></td><td>normalized to <code>1</code></td></tr><tr><td><code>perPage=0</code>, <code>perPage=-5</code></td><td>normalized to <code>30</code></td></tr><tr><td><code>page=+2</code></td><td>accepted as <code>2</code> (Go's <code>strconv.Atoi</code> allows a leading <code>+</code>)</td></tr><tr><td><code>perPage=5000</code></td><td>clamped to <code>1000</code>, the real maximum</td></tr><tr><td><code>page=abc</code>, <code>perPage=1.5</code></td><td><code>400</code> generic envelope; no silent fallback</td></tr></tbody></table></div>
-<p>The clamp is <code>1000</code>, not the <code>500</code> that older
-PocketBase documentation and a few third-party clients still assume. The
-normalized values are echoed back in the envelope, so <code>?perPage=0</code>
-returns <code>&quot;perPage&quot;:30</code>.</p>
+<p>The clamp is <code>1000</code>; a larger value silently returns
+<code>1000</code> instead of failing the request. The normalized values are
+echoed back in the envelope, so <code>?perPage=0</code> returns
+<code>&quot;perPage&quot;:30</code>.</p>
 
 <h3 id="list-filter">filter</h3>
-<p><code>filter</code> is a PocketBase filter expression. It is combined with
+<p><code>filter</code> is a filter expression. It is combined with
 <code>listRule</code> as <code>(rule) AND (filter)</code>, so a filter can only
 narrow what the rule already allows; it can never widen access. The expression
 language — operators, parentheses, <code>&amp;&amp;</code>/<code>||</code>
@@ -207,11 +202,10 @@ and a record whose relation is empty simply contributes nothing. Very wide
 pages with several nested paths are therefore the expensive shape, not the
 depth alone.</p>
 <p>An invalid expand path never produces an error status. The path is logged
-and skipped. One nuance survives from PocketBase: <code>expand</code> is
-present as an empty object only when the expansion actually initialized the
-record's expand store. A completely unknown first segment
-(<code>?expand=nope</code>) therefore adds no <code>expand</code> key at all,
-while a valid first segment with an empty relation serializes as
+and skipped. <code>expand</code> is present as an empty object only when the
+expansion actually initialized the record's expand store. A completely unknown
+first segment (<code>?expand=nope</code>) therefore adds no <code>expand</code>
+key at all, while a valid first segment with an empty relation serializes as
 <code>&quot;expand&quot;:{}</code>.</p>
 
 <h3 id="list-fields">fields</h3>
@@ -232,7 +226,7 @@ foreign record's <code>email</code>, or an auth record's
 response by naming it in <code>fields</code>. Three visibility rules apply to
 every record response:</p>
 <div class="table-wrap"><table><thead><tr><th>Value</th><th>Visible to</th></tr></thead><tbody><tr><td>Fields with <code>&quot;hidden&quot;: true</code></td><td>Superusers only</td></tr><tr><td>Auth <code>email</code></td><td>Everyone when <code>emailVisibility</code> is on; otherwise the record owner, a caller the <code>manageRule</code> admits, and superusers</td></tr><tr><td><code>password</code>, <code>tokenKey</code></td><td>Never exported by any endpoint</td></tr></tbody></table></div>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>On Ferrobase, <code>fields</code> is honored on list and view only. Create and update responses accept <code>?expand=</code> but ignore <code>?fields=</code> and return the full record. This matches the v0.42.3 handlers; if you rely on a trimmed create response, project client-side or re-read the record with <code>fields</code>.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><code>fields</code> is honored on list and view only. Create and update responses accept <code>?expand=</code> but ignore <code>?fields=</code> and return the full record. If you rely on a trimmed create response, project client-side or re-read the record with <code>fields</code>.</p></div></div>
 
 <h3 id="list-skiptotal">skipTotal</h3>
 <p>The total count is a second query. <code>skipTotal</code> drops it and
@@ -240,7 +234,7 @@ reports <code>-1</code> for both counters:</p>
 <pre><code>GET /api/collections/posts/records?perPage=100&amp;skipTotal=true
 
 { &quot;page&quot;: 1, &quot;perPage&quot;: 100, &quot;totalItems&quot;: -1, &quot;totalPages&quot;: -1, &quot;items&quot;: [ ... ] }</code></pre>
-<p><code>skipTotal</code> is parsed as a Go boolean, so <code>true</code>,
+<p><code>skipTotal</code> is parsed as a boolean, so <code>true</code>,
 <code>TRUE</code>, <code>t</code>, <code>1</code> and <code>T</code> all mean
 true and <code>false</code>, <code>0</code>, <code>f</code> mean false.
 Anything else (<code>?skipTotal=maybe</code>, <code>?skipTotal=2</code>) fails
@@ -265,13 +259,12 @@ common ways to break that:</p>
 </ul>
 <p>The third case needs a tie-break as well. Sorting by <code>tags.kind</code>
 on a multi-value relation orders each post by its first tag and, without a
-second key, leaves posts that share a kind in an arbitrary order. Ferrobase
-reproduces PocketBase's deduplicating query
+second key, leaves posts that share a kind in an arbitrary order. The page query
+is deduplicating
 (<code>SELECT DISTINCT post.* ... ORDER BY tag.kind</code>) so that a page never
-repeats a post and no post vanishes between pages, and the record handler test
-suite walks 1000 tagged records across ten pages of 100 to prove the union is
-exactly the full set. That only fixes duplicates, not ordering:
-<code>?sort=tags.kind,id</code> is the form that is stable across pages.</p>
+repeats a post and no post vanishes between pages. That only fixes duplicates,
+not ordering: <code>?sort=tags.kind,id</code> is the form that is stable across
+pages.</p>
 <div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>A record deleted or updated between two page requests can still shift rows, because offset pagination describes positions, not boundaries. If that matters, snapshot with a filter on <code>created &lt;= &lt;last seen&gt;</code> and sort by <code>created,id</code>, or fetch the whole set with <code>skipTotal</code> and a high <code>perPage</code>.</p></div></div>
 
 <h3 id="list-examples">Worked examples</h3>
@@ -436,9 +429,8 @@ current value; there is no way to clear a field by omitting it.</p>
 <p>Details that matter in practice:</p>
 <ul>
   <li>An explicit <code>null</code> is <em>not</em> &quot;leave it alone&quot;: it
-      is coerced to the field's zero value before validation, exactly like
-      PocketBase's <code>PrepareValue</code>. Use the field's empty
-      representation (<code>&quot;&quot;</code>, <code>0</code>, <code>[]</code>)
+      is coerced to the field's zero value before validation. Use the field's
+      empty representation (<code>&quot;&quot;</code>, <code>0</code>, <code>[]</code>)
       if that is what you mean.</li>
   <li>Changing <code>id</code> is rejected with
       <code>400</code> and
@@ -465,7 +457,7 @@ current value; there is no way to clear a field by omitting it.</p>
       <code>400 Failed to update record.</code> and field-level detail.</li>
   <li>Only <code>expand</code> is read from the query string on update.</li>
 </ul>
-<p>Updates also understand PocketBase's form modifiers, which apply to a single
+<p>Updates also understand form modifiers, which apply to a single
 field without a read-modify-write round trip. They work in JSON, urlencoded and
 multipart bodies:</p>
 <pre><code>{ &quot;tags+&quot;: &quot;news&quot; }      // append to a multi-value field
@@ -548,9 +540,9 @@ correspondingly larger multipart bodies; anything beyond that is
 <div class="table-wrap"><table><thead><tr><th>Goal</th><th>Request</th></tr></thead><tbody><tr><td>Replace the single file</td><td>Send one new part for the field; the old file is deleted after the write</td></tr><tr><td>Append to a multi-value field</td><td>Name the part <code>gallery+</code> (or <code>+gallery</code>)</td></tr><tr><td>Remove one stored file</td><td>Send the field's removal modifier with the stored name: <code>gallery-=&lt;stored name&gt;</code></td></tr><tr><td>Clear a multi-value field</td><td>Send an empty string for the field</td></tr></tbody></table></div>
 <p>A JSON body may contain only the stored names, never new bytes: naming a
 file that was not actually uploaded in this request is rejected with
-<code>validation_invalid_file</code>. The compat corpus covers the dangling-name
-case on both create and update, because it is the most common way a hand-rolled
-uploader breaks.</p>
+<code>validation_invalid_file</code>. The dangling-name case is rejected on both
+create and update, because it is the most common way a hand-rolled uploader
+breaks.</p>
 
 <h3 id="files-errors">Upload validation errors</h3>
 <div class="table-wrap"><table><thead><tr><th>Code</th><th>Message shape</th><th>Cause</th></tr></thead><tbody><tr><td><code>validation_invalid_file</code></td><td><code>Invalid new files: [ghost.png].</code> with <code>params.invalidFiles</code></td><td>A stored name that was never uploaded</td></tr><tr><td><code>validation_invalid_mime_type</code></td><td><code>&quot;&lt;name&gt;&quot; mime type must be one of: image/png, image/jpeg.</code></td><td>Content type outside <code>mimeTypes</code></td></tr><tr><td><code>validation_file_size_limit</code></td><td><code>Failed to upload big.png - the maximum allowed file size is 16 bytes.</code> with <code>params.file</code>/<code>params.maxSize</code></td><td>Part larger than the field's <code>maxSize</code></td></tr><tr><td><code>validation_too_many_files</code></td><td><code>The maximum allowed files is 3.</code> with <code>params.maxSelect</code></td><td>More parts than <code>maxSelect</code></td></tr></tbody></table></div>
@@ -644,7 +636,7 @@ instead of failing.</p>
 
 <h3 id="auth-methods">auth-methods</h3>
 <p><code>GET</code> on the collection describes what a login form should offer.
-This is the exact shape the compat suite compares byte for byte:</p>
+The response shape:</p>
 <pre><code>{
   &quot;password&quot;: { &quot;identityFields&quot;: [&quot;email&quot;], &quot;enabled&quot;: true },
   &quot;oauth2&quot;: { &quot;providers&quot;: [], &quot;enabled&quot;: false },
@@ -759,8 +751,8 @@ recent codes per record are kept; beyond that the newest row is reused and no
 mail is sent. <code>403 The collection is not configured to allow OTP
 authentication.</code> when OTP is off.</p>
 <p><code>auth-with-otp</code> takes the id plus the code in the
-<code>password</code> field (the field name is a PocketBase quirk) and returns
-the standard <code>{token, record}</code> envelope. A wrong, expired or
+<code>password</code> field (the code is carried there, not in a <code>code</code>
+field) and returns the standard <code>{token, record}</code> envelope. A wrong, expired or
 unknown id/code pair is <code>400 Invalid or expired OTP.</code> Attempts are
 limited to five per 180 seconds per record and client IP, after which the sixth
 attempt answers <code>429 Too many attempts, please try again later with a new
@@ -966,61 +958,23 @@ lowercase form only appears in the request log.</p>
 <p>Rate limiting is off in the default settings. When enabled it applies named
 windows (a login window, a create window, a batch window, a general
 <code>/api/</code> window) and a limited request gets <code>429</code> with no
-<code>Retry-After</code> header, matching PocketBase v0.42.3. The OTP attempt
+<code>Retry-After</code> header. The OTP attempt
 limiter described above is separate and always active.</p>
 
-<h2 id="differences">Ferrobase notes and differences</h2>
-<p>The page above is the reference; this list collects the places where
-behaviour is easy to misread, plus the handful of known deviations from the
-PocketBase v0.42.3 oracle.</p>
+<h2 id="scope">Scope and related pages</h2>
+<p>This page covers record CRUD, batch and the auth-record endpoints. The MFA
+handshake beyond the <code>401 {&quot;mfaId&quot;}</code> answer is not described
+here: there are no separate MFA endpoints, and the second factor is a second
+call to a <em>different</em> enabled method carrying the same
+<code>mfaId</code>. The dashboard's own <code>/_/</code> routes are not part of
+the API reference.</p>
 <ul>
-  <li><strong><code>perPage</code> caps at 1000.</strong> Ferrobase follows the
-      v0.42.3 provider, which clamps at 1000. Some older guides say 500; asking
-      for more than 1000 silently returns 1000, it is not an error.</li>
-  <li><strong><code>fields</code> is list/view only.</strong> Create and update
-      accept <code>expand</code> and ignore <code>fields</code>; the full record
-      is returned. Do not depend on a projected create response.</li>
-  <li><strong>Two missing-collection messages.</strong> <code>POST</code> and
-      <code>PATCH</code> say <code>Missing or invalid collection
-      context.</code>, other methods say <code>Missing collection
-      context.</code> A strict client should match on the status, not the
-      string.</li>
-  <li><strong>Batch bodies are JSON or multipart.</strong> A urlencoded batch is
-      reported as <code>Failed to read the submitted batch data.</code> rather
-      than being decoded into a form; use <code>@jsonPayload</code> for nested
-      data.</li>
-  <li><strong>Oversized streamed bodies always answer 413.</strong> A request
-      with a declared over-limit <code>Content-Length</code> is identical to
-      PocketBase; when a body is streamed without a length, Ferrobase returns
-      <code>413</code> uniformly, where Go distinguishes 413 from a handler's
-      generic 400.</li>
-  <li><strong>Relation sorts need a tie-break.</strong> Ferrobase reproduces
-      PocketBase's deduplicating page query, so a join never duplicates or
-      drops a record inside a page, but ordering across pages is only
-      deterministic when the sort ends in a unique key.</li>
-  <li><strong>Invalid expand paths are silent.</strong> There is no 400 for a
-      bad <code>expand</code>; the path is skipped and only the config shape
-      (<code>&quot;expand&quot;:{}</code> versus no key) hints at it.</li>
-  <li><strong>Create-rule failures are 400, not 403.</strong> Only a
-      <code>null</code> rule is a 403; a rule that evaluates to false is a form
-      failure.</li>
-  <li><strong>Ids are 15 characters</strong> of lowercase alphanumerics when
-      generated, and a client-supplied id must fit the same system field
-      (exactly 15 characters from <code>[a-z0-9]</code>). Existing PocketBase
-      data keeps its ids.</li>
-  <li><strong>Tokens die on password or email changes.</strong> Rotation is per
-      record; a client should treat a sudden <code>401</code> after a profile
-      update as expected and re-authenticate.</li>
-  <li><strong>Rules and filters are shared code.</strong> The expression
-      language, macros and date helpers used here are documented once in
-      <a href="/ferrobase/docs/api-rules-and-filters/">API rules and
-      filters</a>; the semantic fuzz suites cover 10,900 query cases and 19,947
-      schema cases for them.</li>
+  <li><a href="/ferrobase/docs/api-realtime/">API Realtime</a> &mdash; the SSE
+      transport, <code>PB_CONNECT</code> handshake and subscription
+      messages.</li>
+  <li><a href="/ferrobase/docs/api-rules-and-filters/">API rules and
+      filters</a> &mdash; the expression language, macros and date helpers
+      shared with the collection rules.</li>
+  <li><a href="/ferrobase/docs/api-collections/">API Collections</a> &mdash; the
+      schema that record requests write into.</li>
 </ul>
-<p>What this page does not cover: the MFA handshake beyond the
-<code>401 {&quot;mfaId&quot;}</code> answer (there are no separate MFA endpoints —
-the second factor is a second call to a <em>different</em> enabled method
-carrying the same <code>mfaId</code>), and the dashboard's own <code>/_/</code>
-routes. The request/response shapes above are pinned by the compatibility
-corpus in <code>tests/compat/cases</code>, whose golden bodies come from
-PocketBase v0.42.3, and by the per-handler test suites in the crates.</p>

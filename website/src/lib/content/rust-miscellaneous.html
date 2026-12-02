@@ -1,7 +1,7 @@
 <h1>Rust Miscellaneous</h1>
 <p class="lede">The remaining App surfaces a plugin usually reaches for:
 settings, the expiring key store, backups, the restart hook, version constants
-and the small crypto helpers that mirror PocketBase's security package.</p>
+and the small crypto helpers the extension surface relies on.</p>
 <h2 id="settings">Settings</h2>
 <pre><code>let settings = app.settings();          // Arc&lt;Settings&gt; snapshot
 println!(&quot;{}&quot;, settings.meta.app_name);
@@ -32,9 +32,9 @@ values, so a plugin must not log the whole struct. When
 with AES-GCM using that value as the key; the key is resolved again on every
 load and save, so rotation does not need a restart.</p>
 <h2 id="validation">Validation and failure modes</h2>
-<p><code>Settings::validate()</code> mirrors PocketBase's
-<code>PostValidate</code>: it collects at most one error per field, returns all
-of them, and uses the same codes and messages. The rules that most often bite:</p>
+<p><code>Settings::validate()</code> collects at most one error per field,
+returns all of them, and leaves the settings untouched. The rules that most often
+bite:</p>
 <div class="table-wrap"><table><thead><tr><th>Group</th><th>Rule</th></tr></thead><tbody><tr><td><code>superuserIPs</code></td><td>Every entry must be an IP or CIDR subnet</td></tr><tr><td><code>meta</code></td><td><code>appName</code>/<code>senderName</code> required (1&ndash;255 bytes); <code>accentColor</code> exactly 7 bytes and a hex color; <code>appURL</code> required URL; <code>senderAddress</code> required email</td></tr><tr><td><code>logs</code></td><td><code>maxDataSize</code>/<code>maxDays</code> must be non-negative; <code>minLevel</code> must fit a safe JSON integer</td></tr><tr><td><code>smtp</code></td><td>When enabled, <code>host</code> and <code>port</code> are required; <code>authMethod</code> is <code>LOGIN</code> or <code>PLAIN</code></td></tr><tr><td><code>s3</code> / <code>backups.s3</code></td><td>A non-empty endpoint must be a URL; when enabled, <code>endpoint</code>, <code>bucket</code>, <code>region</code>, <code>accessKey</code> and <code>secret</code> are all required</td></tr><tr><td><code>backups.cron</code></td><td>Empty disables automatic backups; otherwise a valid five-segment cron (or macro), with <code>cronMaxKeep</code> at least 1 when the cron is set</td></tr><tr><td><code>rateLimits</code></td><td>When enabled, at least one rule; labels unique/non-conflicting; duration and maxRequests at least 1</td></tr></tbody></table></div>
 <p><code>app.save_settings</code> maps a validation failure to
 <code>Error::Settings</code> with the messages joined into one string; it does
@@ -71,8 +71,7 @@ that must be shared in memory.</p>
 <h2 id="backups">Backups</h2>
 <p><code>app.backups()</code> is the process-wide <code>BackupManager</code>. Its
 main purpose in a plugin is the shared activity slot: the API, the automatic
-backup cron and your code must not create or restore two archives at once
-(PocketBase's <code>@activeBackup</code> guard).
+backup cron and your code must not create or restore two archives at once.
 <code>app.backups().activity()</code> is the handle to share;
 <code>active_operation()</code> names the current one and
 <code>begin_operation(name)</code> reserves it, returning a guard and a
@@ -170,9 +169,9 @@ anything is touched; the non-Unix default restart exits instead of re-execing.</
 <pre><code>ferrobase_core::VERSION                    // CARGO_PKG_VERSION, e.g. &quot;0.1.0&quot;
 ferrobase_core::COMPAT_POCKETBASE_VERSION  // &quot;0.42.3&quot;
 ferrobase_plugin_api::ABI_VERSION          // 3</code></pre>
-<p><code>VERSION</code> is the Ferrobase release; <code>COMPAT_POCKETBASE_VERSION</code>
-is the PocketBase contract Ferrobase targets, which is not a claim to run
-PocketBase itself. Both appear in the bootstrap log line, and
+<p><code>VERSION</code> is the Ferrobase release and
+<code>COMPAT_POCKETBASE_VERSION</code> is the contract version it targets. Both
+appear in the bootstrap log line, and
 <code>ferrobase --version</code> prints
 <code>ferrobase version &lt;VERSION&gt;</code>. Use them for User-Agent strings and
 support bundles instead of hard-coded strings.
@@ -187,11 +186,10 @@ and the CLI deletes it once a real superuser exists. Note that
 <code>GET /api/health</code> does <strong>not</strong> expose the version in its
 envelope; the constants are for code and logs.</p>
 <h2 id="security">Security helpers</h2>
-<p>The small PocketBase <code>security</code> helpers are split across two
-crates. AES-GCM lives in core because settings encryption uses it; random
-strings, hashing and comparison live in <code>ferrobase-auth</code>, which a
-plugin must depend on explicitly.</p>
-<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td><code>security.RandomString(n)</code></td><td><code>ferrobase_auth::random::random_string(n)</code></td></tr><tr><td><code>security.RandomStringWithAlphabet</code></td><td><code>random_string_with_alphabet(n, alphabet)</code></td></tr><tr><td><code>security.Equal</code></td><td><code>ferrobase_auth::crypto::constant_time_eq_str</code></td></tr><tr><td><code>security.SHA256</code></td><td><code>ferrobase_auth::crypto::sha256_hex</code></td></tr><tr><td><code>security.HS256</code></td><td><code>ferrobase_auth::crypto::hs256_hex</code></td></tr><tr><td><code>security.Encrypt</code>/<code>Decrypt</code></td><td><code>ferrobase_core::crypto::{encrypt, decrypt}</code></td></tr><tr><td>Password hashing</td><td><code>ferrobase_auth::password::{hash_password, verify_password}</code></td></tr></tbody></table></div>
+<p>The small crypto helpers are split across two crates. AES-GCM lives in core
+because settings encryption uses it; random strings, hashing and comparison live
+in <code>ferrobase-auth</code>, which a plugin must depend on explicitly.</p>
+<div class="table-wrap"><table><thead><tr><th>Helper</th><th>Purpose</th></tr></thead><tbody><tr><td><code>ferrobase_auth::random::random_string(n)</code></td><td>Random string from the alphanumeric alphabet</td></tr><tr><td><code>random_string_with_alphabet(n, alphabet)</code></td><td>Random string from a caller-supplied alphabet</td></tr><tr><td><code>ferrobase_auth::crypto::constant_time_eq_str</code></td><td>Constant-time string comparison, for tokens and secrets</td></tr><tr><td><code>ferrobase_auth::crypto::sha256_hex</code></td><td>SHA-256 digest as lowercase hex</td></tr><tr><td><code>ferrobase_auth::crypto::hs256_hex</code></td><td>HS256 signature as lowercase hex</td></tr><tr><td><code>ferrobase_core::crypto::{encrypt, decrypt}</code></td><td>AES-GCM settings encryption</td></tr><tr><td><code>ferrobase_auth::password::{hash_password, verify_password}</code></td><td>bcrypt password hashing and verification</td></tr></tbody></table></div>
 <pre><code>use ferrobase_auth::crypto::constant_time_eq_str;
 use ferrobase_auth::random::random_string;
 use ferrobase_core::crypto::{decrypt, encrypt};
@@ -202,9 +200,8 @@ let sealed = encrypt(b&quot;payload&quot;, key)?;
 assert_eq!(decrypt(&amp;sealed, key)?, b&quot;payload&quot;);
 assert!(constant_time_eq_str(&quot;abc&quot;, &quot;abc&quot;));</code></pre>
 <p>The AES-GCM format is <code>base64(nonce || ciphertext || tag)</code> with a
-12-byte nonce and a 16-byte tag, byte-compatible with Go's
-<code>security.Encrypt</code>, so settings or values written by one
-implementation decrypt in the other. Keys may be 16, 24 or 32 bytes; any other
+12-byte nonce and a 16-byte tag, so a value encrypted by an earlier release
+still decrypts after an upgrade. Keys may be 16, 24 or 32 bytes; any other
 length is an error. <code>random_string</code> uses the alphanumeric alphabet
 (<code>A-Za-z0-9</code>), and <code>random_string_with_alphabet</code> rejects an
 empty alphabet. For JWTs, use <code>ferrobase_auth::jwt</code>
@@ -226,17 +223,17 @@ it is a process-lifetime measure rather than a readiness timestamp.
 <code>parse_http_addr</code> accepts the CLI's shorthand (<code>:8090</code>
 becomes <code>0.0.0.0:8090</code>) and returns
 <code>ConfigError::InvalidHttpAddr</code> for garbage.
-<code>App::unsupported(feature)</code> is the honest error for a code path that
-would need a PocketBase feature Ferrobase does not implement: it returns
-<code>Error::NotImplemented</code> instead of pretending to succeed.</p>
-<h2 id="limits">Unsupported PocketBase miscellaneous surface</h2>
+<code>App::unsupported(feature)</code> is the error for a code path that is not
+implemented: it returns <code>Error::NotImplemented</code> instead of pretending
+to succeed.</p>
+<h2 id="limits">What is not provided</h2>
 <ul>
-  <li><strong>No generic value store:</strong> <code>app.Store()</code>'s <code>Get</code>, <code>Set</code>, <code>GetOrSet</code>, <code>RemoveAll</code> and <code>Reset</code> do not exist, nor does <code>store.New[K, T]</code>. <code>ExpiringStore</code> holds keys and TTLs only; it cannot store values and there is no atomic get-or-insert.</li>
-  <li><strong>No App logger / log query:</strong> <code>app.Logger()</code>, its <code>slog</code> methods, <code>With</code>/<code>WithGroup</code> and <code>app.LogQuery()</code> are absent; use <code>tracing</code>, <code>LogStore</code> and <code>/api/logs</code>.</li>
-  <li><strong>Settings-reload hook:</strong> <code>on_settings_reload</code> exists (ABI v3) and fires on bootstrap, <code>App::reload_settings</code> and <code>App::save_settings</code>; a handler sees both <code>Arc&lt;Settings&gt;</code> snapshots and the <code>Bootstrap</code>/<code>Reload</code>/<code>Save</code> source. There is no per-field callback.</li>
-  <li><strong>Log-write hooks are observe-only:</strong> <code>OnModelCreate(core.LogsTableName)</code> maps to the request logger calling <code>App::trigger_other_model_create("_logs", value)</code> before its batch INSERT (tag <code>_logs</code>), with success/error slots after. Persisted logs can therefore be observed from Rust, but the hook receives a JSON snapshot, so it cannot mutate the stored row or forward it to an external system on its own.</li>
+  <li><strong>No generic value store:</strong> <code>ExpiringStore</code> holds keys and TTLs only; it cannot store values and there is no atomic get-or-insert. Use an owned <code>Arc&lt;Mutex&lt;...&gt;&gt;</code> or <code>ArcSwap</code> for shared values, and the database for state that must survive a restart.</li>
+  <li><strong>No logger object:</strong> logging goes through <code>tracing</code>, the logs database (<code>LogStore</code>) and <code>/api/logs</code>; there is no per-app logger with its own fields or groups.</li>
+  <li><strong>Settings-reload hook:</strong> <code>on_settings_reload</code> fires on bootstrap, <code>App::reload_settings</code> and <code>App::save_settings</code>; a handler sees both <code>Arc&lt;Settings&gt;</code> snapshots and the <code>Bootstrap</code>/<code>Reload</code>/<code>Save</code> source. There is no per-field callback.</li>
+  <li><strong>Log writes are observe-only:</strong> the request logger calls <code>App::trigger_other_model_create("_logs", value)</code> before its batch INSERT (tag <code>_logs</code>), with success/error slots after, so persisted logs can be observed from Rust. The hook receives a JSON snapshot, so it cannot mutate the stored row or forward it to an external system on its own.</li>
   <li><strong>No public <code>App::restart()</code>:</strong> the restart step exists only as <code>restart_after_restore</code> plus the pluggable handler. There is no API or CLI command that restarts a running server on demand.</li>
-  <li><strong>No cross-process store or watch:</strong> <code>ExpiringStore</code> is per process; the <code>.notify</code> directory exists for PocketBase compatibility but Ferrobase does not watch it, so a change made by another process is not pushed to this one.</li>
+  <li><strong>No cross-process store or watch:</strong> <code>ExpiringStore</code> is per process, and the <code>.notify</code> directory is not watched, so a change made by another process is not pushed to this one.</li>
   <li><strong>No self-update:</strong> the CLI's <code>update</code> command fails with an explicit message; a new release is installed by replacing the binary, with <code>--dir</code> data preserved. <code>--automigrate</code> is accepted but has no effect because collection changes never generate migrations.</li>
-  <li><strong>No live restore on Windows:</strong> the endpoint refuses before touching <code>pb_data</code>, matching PocketBase's platform guard.</li>
+  <li><strong>No live restore on Windows:</strong> the endpoint refuses before touching <code>pb_data</code>.</li>
 </ul>

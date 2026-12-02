@@ -1,42 +1,33 @@
 <h1>Rust Console commands</h1>
-<p class="lede">PocketBase extensions can add commands to the CLI before it
-executes, but v0.42.3 exposes no <code>OnConsole</code> or CLI-command extension
-contract. Ferrobase's command set is fixed at compile time and complete for the
-supported commands; no dynamic registry exists and none is required for
-parity.</p>
+<p class="lede">The <code>ferrobase</code> binary exposes a fixed CLI: the
+command tree is built with <code>clap</code> at compile time and dispatched to
+handlers in <code>crates/ferrobase-cli/src/main.rs</code>. A plugin cannot add a
+subcommand.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: N/A — not a PocketBase contract.</strong>
-There is no <code>App::root_cmd</code>, no command registry and no
-<code>OnConsole</code> hook. The <code>ferrobase</code> binary parses a fixed
-clap tree: <code>serve</code>, <code>superuser</code>, <code>migrate</code> and
-an <code>update</code> stub that intentionally refuses to run. A plugin cannot
-add a subcommand, and the ABI v3 hook set has no console hook. Because
-PocketBase v0.42.3 has no such extension point either, this is a platform
-difference rather than a missing Ferrobase capability.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>No command registry.</strong> There is no <code>App::root_cmd</code> and no console hook in ABI v3. The command set below is the whole interface: a plugin can expose a Rust function, but the shipped binary has no subcommand that calls it. Extend the CLI by forking it, not by registering a command at runtime.</p></div></div>
 
-<h2 id="pocketbase">What PocketBase provides</h2>
-<p>PocketBase v0.42.3 does not have a separate <code>OnConsole</code> hook in
-the current API: extensions mutate <code>app.RootCmd</code> (a cobra command)
-before <code>Execute</code>, adding commands, flags and subcommands. Those
-commands run before or after <code>serve</code>, reuse the app's configuration
-and database, and print through the same logger. This is how maintenance tools,
-importers and one-off admin commands are usually shipped with a PocketBase
-binary.</p>
+<h2 id="commands">Commands</h2>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>ferrobase serve</code></td><td>Opens the data directory, bootstraps the app, applies the compiled migrations, registers plugins and starts the HTTP listener. Flags include <code>--http</code>, <code>--https</code>, <code>--dir</code>, <code>--publicDir</code>, <code>--migrationsDir</code>, <code>--encryptionEnv</code>, <code>--automigrate</code> and <code>--dev</code>.</td></tr>
+<tr><td><code>ferrobase superuser upsert|create|update|delete</code></td><td>Manage superuser accounts without the dashboard. Passwords follow the 8&ndash;71 character rule, and the last superuser cannot be deleted.</td></tr>
+<tr><td><code>ferrobase migrate up|down|create|history</code></td><td>Apply, revert, scaffold or list the compiled migrations recorded in <code>_migrations</code>. <code>create</code> writes a stub that stays inert until it is registered in the CLI and the binary is rebuilt.</td></tr>
+<tr><td><code>ferrobase update</code></td><td>An explicit stub: it refuses and explains that a new release is installed by replacing the binary.</td></tr>
+</tbody></table></div>
+<p>Run <code>ferrobase --help</code> or
+<code>ferrobase &lt;command&gt; --help</code> for the exact flags of your
+build.</p>
 
-<h2 id="ferrobase">What Ferrobase does today</h2>
-<p>The CLI lives in <code>crates/ferrobase-cli/src/main.rs</code>. It builds the
-command tree with <code>clap</code> and dispatches to fixed handlers. The
-<code>Plugin</code> trait is registered by <code>serve</code>; it has no access
-to the clap tree and cannot add a command. A plugin can expose a Rust function,
-but the shipped binary will not have a subcommand that calls it.</p>
+<h2 id="startup">What <code>serve</code> does</h2>
+<ol>
+  <li>Parses the flags and resolves the data, public and migrations directories (relative defaults are anchored to the executable).</li>
+  <li>Creates the data directory, opens SQLite in WAL mode and bootstraps the system collections, settings and <code>_migrations</code> history.</li>
+  <li>Registers the compiled migrations in order, then the plugins from the build, and fires <code>on_bootstrap</code>.</li>
+  <li>Starts the cron ticker and the HTTP/TLS listeners, and fires <code>on_serve</code> after bind and before accepting connections.</li>
+</ol>
+<p>The command dispatches to fixed handlers, so a plugin that needs custom
+startup work binds hooks rather than wrapping the CLI.</p>
 
-<p>This is separate from the <code>migrate</code> limitation: migration files are
-compiled Rust, JS/TS migrations are rejected, and <code>serve</code> applies the
-compiled registry after bootstrap and before listening (one transaction per
-migration). None of that adds a plugin command: there is no “console” fallback
-that evaluates arbitrary commands.</p>
-
-<h2 id="alternatives">Alternatives today</h2>
+<h2 id="alternatives">Adding maintenance commands</h2>
 <ul>
   <li><strong>Separate binary:</strong> build a small Rust binary that depends
   on the Ferrobase crates, opens the same data directory, and performs the
@@ -52,13 +43,12 @@ that evaluates arbitrary commands.</p>
   not a plugin API.</li>
 </ul>
 
-<h2 id="planned">Optional registry design (not parity work)</h2>
+<h2 id="planned">Design note: an optional registry</h2>
 <p>RFC 0004 records a design-only, two-phase registry: plugins would collect
 command descriptors, then the CLI would build, validate and dispatch the tree
 once. It would have to settle a stable descriptor, access to
 configuration/bootstrap, consistent exit codes and logging, duplicate/flag
 validation, and which commands may run while <code>serve</code> is active. It
-deliberately keeps the compile-time boundary: no dynamic plugin ABI and no
-command added after dispatch. This is not implemented and is not required to
-match PocketBase, which exposes no such contract. See
+keeps the compile-time boundary: no dynamic plugin ABI and no command added
+after dispatch. This is not implemented. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>.</p>

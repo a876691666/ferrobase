@@ -469,31 +469,28 @@ catch panics: a panicking handler unwinds through <code>bootstrap</code> or
 <code>shutdown</code>. Keep handlers total and convert fallible work into
 explicit <code>Err</code> values.</p>
 
-<h2 id="limits">Unsupported PocketBase hook surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>Request-level record hooks are limited to records:</strong> the
-  five <code>OnRecord*Request</code> kinds fired by the record REST handlers
-  have landed. There is no generic per-request handler or middleware hook for
-  arbitrary routes; embedders can add routes at construction time or from
-  <code>ServerBuilder::on_serve</code>, but that is a host startup hook, not a
-  per-event hook surface
+  <li><strong>Request-level hooks are record-specific:</strong> the five
+  <code>OnRecord*Request</code> kinds fire from the record REST handlers. There
+  is no generic per-request handler for arbitrary routes; embedders can add
+  routes at construction time or from <code>ServerBuilder::on_serve</code>, but
+  that is a startup hook, not a per-event hook surface
   (<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>).</li>
-  <li><strong>Model hooks cover records, collections, <code>_logs</code> and
-  arbitrary tables:</strong> the
-  <code>OnModel*</code> slots fire from the shared record pipeline, from
-  collection save/delete, from the request logger's <code>_logs</code> batch
-  write and from <code>App::write_other_model</code> for any other table;
-  collection writes additionally keep their dedicated <code>on_collection_*</code> slots.</li>
-  <li><strong>Plugin payloads use the API facade:</strong> <code>HookKind</code>
-  and <code>AppHooks</code> exist, and the record types/service are reachable
+  <li><strong>Model hooks:</strong> the <code>OnModel*</code> slots fire from the
+  shared record pipeline, from collection save/delete, from the request logger's
+  <code>_logs</code> batch write and from <code>App::write_other_model</code> for
+  any other table; collection writes additionally have their dedicated
+  <code>on_collection_*</code> slots.</li>
+  <li><strong>Payload construction:</strong> <code>HookKind</code> and
+  <code>AppHooks</code> are public, and the record types/service are reachable
   through <code>ferrobase_api::plugin_api</code> (<code>Record</code>,
-  <code>RecordService</code>, <code>RecordAppExt</code>). The frozen
-  <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
-  cycle, so a plugin depending only on that crate can enumerate the kinds but
-  cannot construct the payloads; this is not a new ABI version.</li>
-  <li><strong>Other PocketBase kinds:</strong> no cron hook kind and no generic
-  request/response-query hook kinds are declared. <code>HookKind</code> lists
-  only kinds core actually triggers.</li>
+  <code>RecordService</code>, <code>RecordAppExt</code>). A plugin that depends
+  only on the frozen <code>ferrobase-plugin-api</code> crate can enumerate the
+  kinds but cannot construct the payloads.</li>
+  <li><strong>Declared kinds:</strong> <code>HookKind</code> lists only the kinds
+  the core actually triggers; there is no cron hook kind and no generic
+  request/response-query kind.</li>
   <li><strong>Registry operations:</strong> no unbind, no once-only binding, no
   named priority constants, no tag registry.</li>
 </ul>

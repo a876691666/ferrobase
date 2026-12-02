@@ -1,80 +1,79 @@
 <h1>Frequently asked questions</h1>
 <p class="lede">Short answers to the questions that come up most often when
-evaluating Ferrobase as a PocketBase-compatible backend.</p>
+running a Ferrobase instance.</p>
 
-<h2 id="relationship">Is Ferrobase a fork of PocketBase?</h2>
-<p>No. Ferrobase is an independent Rust implementation of the PocketBase
-v0.42.3 observable contract: the same data directory layout, SQLite schema,
-REST/SSE API, JWT formats, file storage layout and dashboard routes. It is not
-affiliated with or endorsed by PocketBase. The public API is compatible; the
-implementation, extension model and branding are different.</p>
+<h2 id="what">What is Ferrobase?</h2>
+<p>A self-contained backend in one Rust binary: embedded SQLite with realtime
+subscriptions, managed authentication, file storage, an admin dashboard at
+<code>/_/</code> and a REST-ish API. It runs either as a standalone server or as
+a library inside a Rust application. See
+<a href="/ferrobase/docs/">Introduction</a>.</p>
 
-<h2 id="sdk">Can I keep using the official PocketBase SDKs?</h2>
-<p>Yes. The JavaScript and Dart SDKs published by PocketBase speak the same
-HTTP and realtime protocol, so existing applications can point at a Ferrobase
-server without changing their client code. Ferrobase does not publish its own
-SDK, and the documentation examples deliberately use the upstream
-<code>pocketbase</code> package. The dashboard is the PocketBase dashboard
-build, rebranded and embedded in the binary.</p>
+<h2 id="sdk">Which client SDKs can I use?</h2>
+<p>The official <code>pocketbase</code> JavaScript and Dart SDKs work unchanged:
+Ferrobase speaks the same HTTP and realtime protocol, so existing applications
+can point at a Ferrobase server without changing their client code. Ferrobase
+does not publish its own SDK, and the documentation examples use the upstream
+packages. The dashboard is the PocketBase dashboard build, rebranded and
+embedded in the binary.</p>
 
 <h2 id="pb-data">Can Ferrobase open an existing <code>pb_data</code> directory?</h2>
 <p>Yes. Ferrobase creates and migrates the same <code>data.db</code>,
-<code>auxiliary.db</code>, <code>storage/</code> and backup layout. Opening a
-PocketBase-created directory is a supported migration path, and the reverse
-direction is tested as well: Go PocketBase can boot and serve a data directory
-created by Ferrobase, including the <code>_migrations</code> history. Always
-take a backup first and stop the old server before switching binaries.</p>
+<code>auxiliary.db</code>, <code>storage/</code> and backup layout, so pointing
+it at a directory created by PocketBase is a supported migration path; the
+reverse direction is tested as well &mdash; a Go PocketBase binary can boot and
+serve a data directory created by Ferrobase, including the
+<code>_migrations</code> history. Always take a backup first and stop the old
+server before switching binaries.</p>
 
-<h2 id="hooks">Are JavaScript hooks and JS migrations supported?</h2>
-<p>No, by design. Ferrobase has no embedded JavaScript runtime, does not load
-<code>pb_hooks/*.js</code> and does not execute <code>pb_migrations/*.js</code>.
-Extensions are ordinary Rust code compiled into the binary through the
-<code>Plugin</code> trait and typed hooks. A data directory containing
-JavaScript migrations is rejected with a clear error rather than silently
-skipping schema changes; port them to compiled Rust migrations. See
+<h2 id="hooks">How do I extend Ferrobase?</h2>
+<p>With Rust code compiled into the binary: typed hooks, HTTP routes,
+migrations and jobs, installed through the <code>Plugin</code> and
+<code>RoutePlugin</code> traits. There is no embedded scripting runtime, so
+<code>pb_hooks/*.js</code> is not loaded and schema changes are shipped as
+compiled migrations rather than <code>pb_migrations/*.js</code> files. A data
+directory that contains JavaScript migrations is rejected with a clear error
+instead of silently skipping schema changes. See
 <a href="/ferrobase/docs/use-as-framework/">Extending Ferrobase</a> and
 <a href="/ferrobase/docs/rust-migrations/">Rust Migrations</a>.</p>
 
 <h2 id="version">Which PocketBase version is the compatibility target?</h2>
-<p><strong>PocketBase v0.42.3</strong> (<code>022d53e</code>). The differential
-suite compares Ferrobase against that Go release over HTTP; the current
-coverage is 537/537 cases, plus semantic query and schema fuzzing and a Go/Rust
-data-directory boot test. Features added in later PocketBase releases are not
-claimed until they are implemented and tested. The known differences are listed
-in <a href="/ferrobase/docs/#differences">Known non-JS differences</a>.</p>
+<p><strong>PocketBase v0.42.3</strong> (<code>022d53e</code>). The wire contract
+is verified against that release by a differential suite plus query and schema
+fuzzing, and the evidence is recorded in
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.
+Features from later releases are not claimed until they are implemented and
+tested.</p>
 
 <h2 id="production">Is Ferrobase production-ready?</h2>
-<p>Ferrobase is at v0.1.0. As of 2026-12-01 it is a <strong>release candidate</strong>:
-GA is blocked by real-vendor certification (ACME, OAuth2, SMTP, S3) and the
-72-hour soak. The compatibility surface, backup/restore path, TLS, migrations
-and dashboard have automated coverage, but the project is young and does not
-promise PocketBase's maturity or support. Treat a deployment like
-any other new backend: pin a version, test your workload, take backups and read
-the release notes. For a production checklist see
-<a href="/ferrobase/docs/going-to-production/">Going to production</a>.</p>
+<p>Ferrobase is at v0.1.0. As of 2026-12-01 it is a <strong>release
+candidate</strong>: GA is blocked by real-vendor certification (ACME, OAuth2,
+SMTP, S3) and the 72-hour soak. The compatibility surface, backup/restore path,
+TLS, migrations and dashboard have automated coverage, but the project is young.
+Treat a deployment like any other new backend: pin a version, test your
+workload, take backups and read the release notes. For a production checklist
+see <a href="/ferrobase/docs/going-to-production/">Going to production</a>.</p>
 
 <h2 id="database">Which database does Ferrobase use?</h2>
-<p>Embedded SQLite in WAL mode, exactly like PocketBase. There is no external
-database server and no PostgreSQL/MySQL driver. The single-writer SQLite model
-is a deliberate trade-off: it keeps deployment to one binary and one data
-directory, and it is usually sufficient for small and midsize applications.
-Reads use a pool; writes are serialized through one connection.</p>
+<p>Embedded SQLite in WAL mode. There is no external database server and no
+PostgreSQL/MySQL driver. The single-writer model keeps deployment to one binary
+and one data directory; reads use a pool and writes are serialized through one
+connection.</p>
 
 <h2 id="scale">Can I run multiple Ferrobase instances?</h2>
 <p>Not as a shared cluster. Ferrobase is designed for a single node with
-vertical scaling, matching the PocketBase deployment model. SQLite, local file
-storage and the in-process realtime broker are not a distributed consensus
-system. If you need horizontal scaling, put independent instances behind your
-own routing, or use a different architecture.</p>
+vertical scaling: SQLite, local file storage and the in-process realtime broker
+are not a distributed consensus system. If you need horizontal scaling, put
+independent instances behind your own routing, or use a different
+architecture.</p>
 
 <h2 id="auth">Which authentication methods are available?</h2>
 <p>Auth collections support email/password, one-time passwords (OTP), OAuth2
 with 32 providers, multi-factor authentication (password plus OTP), email
 verification, password reset, email change and superuser impersonation.
 Superusers are stored in the system <code>_superusers</code> collection and
-bypass collection rules. Auth responses use PocketBase-compatible HS256 JWTs
-with refreshable auth tokens. See
-<a href="/ferrobase/docs/authentication/">Authentication</a>.</p>
+bypass collection rules. Auth responses use HS256 JWTs with refreshable auth
+tokens. See <a href="/ferrobase/docs/authentication/">Authentication</a>.</p>
 
 <h2 id="files">Where are uploaded files stored?</h2>
 <p>Locally under <code>pb_data/storage/</code> by default, or in an
@@ -101,19 +100,19 @@ reverse proxy. systemd and Docker examples, data-directory permissions, SMTP
 and S3 settings are in
 <a href="/ferrobase/docs/going-to-production/">Going to production</a>.</p>
 
-<h2 id="realtime">Does realtime work with existing PocketBase clients?</h2>
-<p>Yes. Ferrobase implements the same Server-Sent Events endpoint
-(<code>GET /api/realtime</code>), <code>PB_CONNECT</code> event, subscription
-messages and event envelope. Realtime respects collection view/list rules,
-filters, fields and expand options. See
+<h2 id="realtime">How does realtime work?</h2>
+<p>Clients subscribe over Server-Sent Events (<code>GET /api/realtime</code>),
+send a <code>PB_CONNECT</code> event and then subscription messages; changes
+arrive in the same event envelope used by the official clients. Realtime
+respects collection view/list rules, filters, fields and expand options. See
 <a href="/ferrobase/docs/api-realtime/">API Realtime</a>.</p>
 
-<h2 id="why-rust">Why rewrite PocketBase in Rust?</h2>
+<h2 id="why-rust">Why is Ferrobase written in Rust?</h2>
 <p>The goal is a small, self-contained backend with compile-time extension
-safety: no JavaScript VM, no dynamic plugin loading and no separate runtime to
+safety: no scripting VM, no dynamic plugin loading and no separate runtime to
 deploy. Rust plugins are type-checked with the server, and the binary remains a
-single executable. The trade-off is that JavaScript hooks, JavaScript
-migrations and the Go plugin ABI are intentionally not available.</p>
+single executable. The trade-off is that extensions are part of the build rather
+than files dropped into a directory.</p>
 
 <h2 id="license">What license applies?</h2>
 <p>Ferrobase's own code is MIT licensed. The embedded dashboard is the
@@ -124,5 +123,5 @@ branding and documented modifications. Font and third-party notices are in
 <h2 id="help">Where can I get help?</h2>
 <p>Open an issue or discussion in the
 <a href="https://github.com/a876691666/ferrobase">GitHub repository</a>. For
-compatibility questions, include the Ferrobase version, the PocketBase version
-you are comparing against, the request and the full response envelope.</p>
+protocol questions, include the Ferrobase version, the request and the full
+response envelope.</p>

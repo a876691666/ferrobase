@@ -31,11 +31,18 @@ authentication, files and relations pages are now comparable to their
 PocketBase counterparts in section coverage and wire-level detail, while every
 claim remains tied to the Rust handlers and the compatibility cases.
 
+Editorial rule: the site pages describe Ferrobase behaviour in place — section
+structure, endpoints, parameters, examples and errors. A page carries at most a
+short compatibility note that names the target contract and links to the
+evidence; side-by-side comparison tables, per-page difference lists and
+per-suite coverage counters live in this repository's parity documents, not on
+the documentation pages.
+
 ## Page map
 
 | PocketBase page | Ferrobase page | Status |
 |---|---|---|
-| Introduction | [`intro.html`](../website/src/lib/content/intro.html) | Aligned, Ferrobase-specific compatibility notes |
+| Introduction | [`intro.html`](../website/src/lib/content/intro.html) | Aligned, with a short compatibility section |
 | How to use PocketBase | [`how-to-use.html`](../website/src/lib/content/how-to-use.html) | Aligned |
 | Collections | [`collections.html`](../website/src/lib/content/collections.html) | Aligned |
 | API rules and filters | [`api-rules-and-filters.html`](../website/src/lib/content/api-rules-and-filters.html) | Aligned |
@@ -85,8 +92,8 @@ compile-time Rust stack, so the page names are not identical.
 
 ## Documented deviations
 
-These are intentional, code-verified differences and are called out on the
-relevant page rather than hidden:
+These are intentional, code-verified differences. Most are described in place
+on the relevant page as ordinary behaviour; the list below is the audit trail:
 
 - `api-collections`: collection `?fields=` projection is not applied; a
   bad/expired token on write methods is rejected with

@@ -123,7 +123,7 @@ system fields and a system collection's rules cannot change. <code>App</code>
 does not run these checks for you, and the HTTP API serializes
 <code>Error::Validation</code> as PocketBase's nested <code>data</code> object
 when a table or index sync fails.</p>
-<h2 id="limits">Unsupported PocketBase collection surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
   <li><strong>Collection hooks:</strong> no before/after create, update or delete hook, and no schema-change event.</li>
   <li><strong>Auto migrations:</strong> <code>--automigrate</code> is accepted but has no effect; Ferrobase never generates migration files from schema changes.</li>

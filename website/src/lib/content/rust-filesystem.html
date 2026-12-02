@@ -250,13 +250,13 @@ behaviour.</p>
 <p><code>StorageError::is_not_found()</code> keeps callers from matching on the
 string form; the API uses it to collapse a missing object, a missing bucket and
 a missing local file into the same <code>404</code>.</p>
-<h2 id="limits">Unsupported PocketBase filesystem surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>No <code>Close()</code>:</strong> there is no filesystem instance to close and no reader handle to close explicitly; both are released on drop. A <code>Storage</code> is cheap to clone because it wraps an <code>Arc</code> to the backend.</li>
-  <li><strong>No Go file constructors:</strong> <code>filesystem.NewFileFromPath</code>, <code>NewFileFromBytes</code>, <code>NewFileFromURL</code>, <code>NewFileFromMultipart</code>, <code>System.UploadFile</code> and <code>System.UploadMultipart</code> do not exist. Build an <code>Upload</code> from bytes and a name.</li>
-  <li><strong>No <code>filesystem.System</code> trait or custom Go drivers:</strong> the Rust boundary is <code>ObjectStore</code>; the equivalent operations are <code>read</code>/<code>open</code>, <code>list</code> and <code>delete</code>, not the Go method set.</li>
-  <li><strong>No route or file-field wiring:</strong> the crate mounts no HTTP route and a plugin cannot register one. <code>/api/files/...</code> and the transparent persistence of file fields belong to <code>ferrobase-api</code>, and there is no <code>Record</code> model to call <code>Set</code> on; write records through the HTTP API or SQL. The API layer exposes <code>on_file_download</code> and <code>on_file_token</code> (ABI v3) for download/token interception.</li>
-  <li><strong>No automatic app backend swap:</strong> only <code>settings.s3</code> selects the API's backend; there is no <code>app.NewFilesystem</code> per call and no per-collection backend.</li>
+  <li><strong>No explicit close:</strong> storage and reader handles are released on drop; there is no close call. A <code>Storage</code> is cheap to clone because it wraps an <code>Arc</code> to the backend.</li>
+  <li><strong>Building uploads:</strong> an <code>Upload</code> is built from bytes and a name; there are no path, URL or multipart constructors.</li>
+  <li><strong>Backend boundary:</strong> the Rust boundary is the <code>ObjectStore</code> trait with <code>read</code>/<code>open</code>, <code>list</code> and <code>delete</code>.</li>
+  <li><strong>No route or file-field wiring:</strong> the crate mounts no HTTP route and a plugin cannot register one. <code>/api/files/...</code> and the persistence of file fields belong to <code>ferrobase-api</code>, and records are written through the HTTP API or SQL. The API layer exposes <code>on_file_download</code> and <code>on_file_token</code> (ABI v3) for download/token interception.</li>
+  <li><strong>Backend selection:</strong> only <code>settings.s3</code> selects the API's backend; there is no per-call backend and no per-collection backend.</li>
   <li><strong>No orphan GC or live migration:</strong> switching from local to S3 (or back) leaves existing bytes where they are, and unreferenced objects are never scanned.</li>
   <li><strong>No thumbnail HTTP policy:</strong> <code>is_servable_thumb_size</code> answers which sizes a file field may serve; the fallback to the original, conditional requests and the response headers are API behaviour.</li>
 </ul>

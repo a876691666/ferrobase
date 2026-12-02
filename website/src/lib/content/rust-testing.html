@@ -318,14 +318,14 @@ so add <code>--locked</code> locally when validating dependency changes:
 though release uses <code>panic = &quot;abort&quot;</code>, so a failing
 <code>assert!</code> still produces a test failure rather than aborting the
 harness.</p>
-<h2 id="limits">Unsupported PocketBase testing surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>No <code>tests.TestApp</code>:</strong> no <code>NewTestApp(dataDir)</code>, no <code>app.Cleanup()</code>, no fixture app and no automatic reapplication of hooks. Build <code>App</code>, register plugins and bootstrap yourself.</li>
-  <li><strong>No <code>tests.ApiScenario</code>:</strong> no scenario runner, no <code>TestAppFactory</code>, no expected-status/content table. Send requests with <code>tower::ServiceExt::oneshot</code> or a real server.</li>
-  <li><strong>No <code>MockMultipartData</code>:</strong> construct multipart bodies by hand or with a client library; no server-side test helper builds them.</li>
-  <li><strong>No <code>record.NewAuthToken()</code>:</strong> there is no record model. Insert the row and sign a token with <code>ferrobase_auth::jwt</code>, or log in through HTTP.</li>
-  <li><strong>No in-memory database:</strong> <code>Config</code> always opens files under a real data directory, and the request logger writes to <code>&lt;dataDir&gt;/auxiliary.db</code>; there is no <code>:memory:</code> shortcut, so every test needs a temporary directory.</li>
-  <li><strong>No injectable clock:</strong> token expiry is checked against the system clock; <code>sign_for</code>/<code>verify_at</code> and the <code>now</code> arguments exist for deterministic unit tests, but the running app is not time-controllable.</li>
-  <li><strong>No automatic rollback or cleanup:</strong> each test owns its directory; there is no per-test transaction that undoes writes and no global state reset. Avoid process-wide environment mutation in parallel tests, or run those tests with <code>--test-threads=1</code>.</li>
-  <li><strong>No JavaScript test surface:</strong> there is no <code>jsvm</code> runtime, no JS hooks and no JS mock host; only Rust tests exist. The Playwright suite under <code>tests/playwright</code> is a separate, optional admin-UI check.</li>
+  <li><strong>No test app fixture:</strong> no <code>NewTestApp(dataDir)</code>, no cleanup helper, no fixture app and no automatic reapplication of hooks. Build <code>App</code>, register plugins and bootstrap yourself.</li>
+  <li><strong>No scenario runner:</strong> there is no request-scenario helper with an expected-status/content table. Send requests with <code>tower::ServiceExt::oneshot</code> or a real server.</li>
+  <li><strong>No multipart helper:</strong> construct multipart bodies by hand or with a client library.</li>
+  <li><strong>Auth tokens in tests:</strong> insert the row and sign a token with <code>ferrobase_auth::jwt</code>, or log in through HTTP.</li>
+  <li><strong>No in-memory database:</strong> <code>Config</code> always opens files under a real data directory, and the request logger writes to <code>&lt;dataDir&gt;/auxiliary.db</code>; every test needs a temporary directory.</li>
+  <li><strong>No injectable clock:</strong> token expiry is checked against the system clock; <code>sign_for</code>/<code>verify_at</code> and the <code>now</code> arguments allow deterministic unit tests, but the running app is not time-controllable.</li>
+  <li><strong>No automatic rollback or cleanup:</strong> each test owns its directory; there is no per-test transaction and no global state reset. Avoid process-wide environment mutation in parallel tests, or run those tests with <code>--test-threads=1</code>.</li>
+  <li><strong>Rust tests only:</strong> there is no scripting-runtime test surface. The Playwright suite under <code>tests/playwright</code> is a separate, optional admin-UI check.</li>
 </ul>

@@ -111,11 +111,11 @@ byte-for-byte untouched, so opening a Go directory with Ferrobase stays
 read-only. Files under <code>pb_migrations/</code> are never inspected, and a
 user migration file on disk is never marked applied.
 <code>migrate history</code> also formats older second/millisecond rows.</p>
-<h2 id="limits">Unsupported PocketBase migration surface</h2>
+<h2 id="limits">Limits</h2>
 <ul>
-  <li><strong>Other commands:</strong> <code>migrate collections</code> and <code>migrate history-sync</code> are not implemented; any unknown action prints <code>unsupported command: &quot;&lt;cmd&gt;&quot;</code> and exits 1.</li>
+  <li><strong>Command set:</strong> <code>migrate collections</code> and <code>migrate history-sync</code> are not implemented; an unknown action prints <code>unsupported command: &quot;&lt;cmd&gt;&quot;</code> and exits 1.</li>
   <li><strong>Automigrate:</strong> <code>--automigrate</code> is accepted but ignored; no migration file is ever generated from a collection change.</li>
-  <li><strong>App-level callbacks:</strong> no <code>core.App</code>, collection API or settings save inside a migration — only <code>&amp;Connection</code>. Seeding settings or a superuser needs the API/CLI or explicit SQL.</li>
-  <li><strong>Go migrations history:</strong> the eight built-in names cannot be reverted. <code>migrate down</code> shows the rows, asks for confirmation, and fails with an explanation when confirmed; an empty answer or EOF cancels with exit code 0.</li>
-  <li><strong>Runtime registry:</strong> no <code>m.Register</code> equivalent and no plugin hook; the compiled registry is the only source of truth.</li>
+  <li><strong>Migration scope:</strong> a migration receives only <code>&amp;Connection</code>; there is no collection API or settings save inside it. Seeding settings or a superuser needs the API/CLI or explicit SQL.</li>
+  <li><strong>Built-in history:</strong> the eight built-in migrations cannot be reverted. <code>migrate down</code> shows the rows, asks for confirmation, and fails with an explanation when confirmed; an empty answer or EOF cancels with exit code 0.</li>
+  <li><strong>Compiled registry only:</strong> the registry is the only source of truth; there is no runtime registration and no plugin hook.</li>
 </ul>

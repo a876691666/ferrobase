@@ -1,51 +1,13 @@
 <h1>Rust Record operations</h1>
-<p class="lede">PocketBase's Go API exposes record models and
-<code>app.Save</code>/<code>FindRecordById</code>. Ferrobase now has an
-authoritative <code>ferrobase_record::Record</code> and a public
-<code>RecordService</code> for find/save/delete and atomic transactions, backed
-by the same pipeline as the REST endpoints. Compiled extensions can use the
+<p class="lede">The <code>ferrobase_record::Record</code> type is the
+authoritative record model and the public <code>RecordService</code> provides
+find/save/delete plus atomic transactions, backed by the same pipeline as the
+REST endpoints. Compiled extensions use the
 <code>ferrobase_api::plugin_api</code> facade.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service, hooks, staged file uploads, plugin facade and transaction implemented (W22 closed; RFC 0003).</strong>
-<code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code>
-is public in <code>ferrobase-api</code> and tested, and the
-<code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from
-the shared pipeline for both HTTP and this service. The five request-level
-<code>OnRecord*Request</code> hooks also fire at the start of
-the HTTP REST handlers. <code>save</code> stores staged file bytes through the
-same select/validate/store pipeline as multipart HTTP; metadata-only staged
-files return <code>400</code>. <code>ferrobase_api::plugin_api</code> re-exports
-<code>Record</code>, <code>RecordService</code> and <code>RecordAppExt</code>
-(the frozen <code>ferrobase-plugin-api</code> crate cannot depend on
-core/api without a dependency cycle, so <code>ferrobase_api</code> is the
-stable facade; this is not a new plugin ABI version).</p>
-<p>The W23 HTTP read path now hydrates through <code>Record</code>
-(<code>row_to_record</code> → <code>Record::from_data</code>, converted with
-<code>Record::to_api_map()</code> at the HTTP boundary, <code>1d8bf0f</code>;
-oracle 537/537, wire risk LOW). W23-T1..T6 then made the create/update path
-Record-aware: one <code>Record</code> is hydrated for validation and hook
-payloads (<code>42b3800</code>, <code>fea1dfd</code>), the auth
-password/tokenKey merge is a single <code>merge_auth_record</code> helper shared
-by the internal and HTTP paths (<code>0b5853f</code>, <code>ba7213a</code>,
-<code>7e57c0f</code>), and record/model before+validate hook payloads carry the
-bcrypt hash and final tokenKey like PocketBase's <code>forms.RecordUpsert</code>
-(<code>18034a4</code>/<code>2e5b9d8</code>). The remaining W23 residual is the
-<strong>storage/validation/SQL boundary</strong> and post-hydration read
-processing: those still assemble/merge <code>Map&lt;String, Value&gt;</code>
-(expand/visibility/fields run on maps), which is an architectural boundary, not
-a behavioral divergence — no byte-level <code>Record</code> purity is
-claimed.</p></div></div>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: implemented.</strong> <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code> is public in <code>ferrobase-api</code> and tested, and the <code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from the shared pipeline for both HTTP and the service. The five request-level <code>OnRecord*Request</code> hooks fire at the start of the HTTP REST handlers. <code>save</code> stores staged file bytes through the same select/validate/store pipeline as multipart HTTP; metadata-only staged files return <code>400</code>. See <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p></div></div>
 
-<h2 id="pocketbase">What PocketBase provides</h2>
-<p>A Go extension works with <code>*core.Record</code> and the app methods
-<code>app.Save(record)</code>, <code>app.Delete(record)</code>,
-<code>app.FindRecordById</code>, <code>app.FindFirstRecordByFilter</code> and
-the record query builders. Saving runs the model's validation, the collection
-rules and the record hooks, and updates the record's id/timestamps. This is the
-supported way to write a record from a hook without reimplementing the write
-pipeline.</p>
-
-<h2 id="ferrobase">What Ferrobase provides</h2>
+<h2 id="service">The record service</h2>
 <p><code>crates/ferrobase-record/</code> owns the authoritative record model:
 collection-backed schema fields, custom data, expand, the original snapshot,
 staged files with optional upload bytes and deterministic JSON. <code>crates/ferrobase-api/src/record_service.rs</code>
@@ -55,7 +17,7 @@ instead of reimplementing it:</p>
   <li><strong>Create</strong> through <code>create_record_internal</code>, the same path internal/OAuth2 creates use.</li>
   <li><strong>Update</strong> through the factored HTTP update core, so the collection rule, field preparation, validation, token-key rotation and realtime broadcast are identical.</li>
   <li><strong>Delete</strong> through the factored HTTP delete core, including the relation cascade, lock retry and realtime effects.</li>
-  <li><strong>Read</strong> with <code>find_by_id</code> (raw point read, Go <code>FindRecordById</code> semantics) or <code>find_by_id_with_expand</code> for an explicit expand specification.</li>
+  <li><strong>Read</strong> with <code>find_by_id</code> (raw point read) or <code>find_by_id_with_expand</code> for an explicit expand specification.</li>
 </ul>
 
 <pre><code>use ferrobase_api::record_service::RecordAppExt;
@@ -137,8 +99,8 @@ like the HTTP handlers: a <code>nil</code> rule means superusers only and
 <code>""</code> is public. Pass the request's <code>AuthContext</code> as the
 actor to evaluate <code>{:auth.*}</code>; there is no HTTP request, so
 <code>@request.*</code> resolves to its default context. Errors use
-<code>ApiError</code>, which reproduces PocketBase's
-<code>status</code>/<code>message</code>/<code>data</code> envelope.
+<code>ApiError</code>, which carries the same
+<code>status</code>/<code>message</code>/<code>data</code> envelope as the HTTP API.
 <code>find_by_id</code> bypasses <code>viewRule</code>; use HTTP when a read
 must be rule-scoped.</p>
 
@@ -166,8 +128,7 @@ must be rule-scoped.</p>
   triggers them for HTTP create/update/delete and <code>RecordService</code>.
   The five request-level <code>OnRecord*Request</code> hooks fire at the start
   of the HTTP REST handlers, before body/query/row work; they
-  do not fire for <code>RecordService</code> calls. Do not port
-  <code>pb_hooks</code> request interception onto this API.</li>
+  do not fire for <code>RecordService</code> calls.</li>
   <li><strong>Transactions, not a batch handle.</strong> Use
   <code>RecordService::transaction</code> for multi-record atomicity. It owns
   <code>BEGIN IMMEDIATE</code> and commit/rollback; there is no separate public

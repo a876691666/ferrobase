@@ -1,7 +1,7 @@
 <h1>Extending Ferrobase</h1>
-<p class="lede">Ferrobase is also a Rust framework. Extensions are compiled into
-the binary through a typed plugin boundary &mdash; there is no goja, no
-<code>pb_hooks</code> and no dynamic loading.</p>
+<p class="lede">Ferrobase is also a Rust framework. Extensions are compiled
+into the binary through a typed plugin boundary, so a plugin is ordinary Rust
+code with the same build and type checking as the server.</p>
 <h2 id="plugin">The plugin boundary</h2>
 <p>Implement <code>ferrobase_core::Plugin</code> and register it with
 <code>App::use_plugin</code> before bootstrap:</p>
@@ -69,9 +69,9 @@ path as host routes (same validation, global middleware and manifest), and
 before freeze, run by ascending <code>on_serve_priority()</code> with stable
 ties (host hooks use <code>on_serve_with_priority</code>; the plain
 <code>on_serve</code> priority is <code>0</code>). The plugin is moved into the
-hook. This is
-compile-time, API-level Rust — not Go's dynamic plugin ABI and not JavaScript.
-A plugin may implement both <code>Plugin</code> (state/hooks) and
+hook. Both traits are
+compile-time Rust APIs. A plugin may implement both <code>Plugin</code>
+(state/hooks) and
 <code>RoutePlugin</code> (HTTP). See
 <a href="/ferrobase/docs/rust-routing/">Routing</a> for the lifecycle details and
 test evidence.</p>
@@ -92,10 +92,9 @@ hook.bind_tagged(&quot;tenant-a&quot;, -10, |event| { event.value += 1; Ok(()) }
 let mut event = MyEvent { value: 0 };
 hook.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
 <p>Lower priorities run first; equal ones keep registration order. A tag
-limits a handler to matching triggers (plus untagged handlers), which is the
-typed equivalent of PocketBase's collection-scoped hooks. The first error stops
-the chain, matching the ordering semantics of PocketBase's <code>e.Next()</code>
-while making the chain explicit. Lifecycle hooks are synchronous
+limits a handler to matching triggers (plus untagged handlers), which scopes a
+handler to one part of the schema. The first error stops the chain. Lifecycle
+hooks are synchronous
 <code>Hook&lt;E&gt;</code>; settings, backup, collection and record hooks are
 <code>AsyncHook&lt;E&gt;</code>, whose handlers return a boxed future and share
 the same priority/tag/error rules.</p>
@@ -126,18 +125,26 @@ including <code>RecordService::transaction</code>); the frozen
 cycle, so it keeps only the hook kinds and dbx. That facade is not a new ABI
 version. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
-<h2 id="mapping">PocketBase concepts mapped to Rust</h2>
-<div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods, 88 hooks)</td><td>Grouped <code>App</code> accessors and a small typed hook set</td></tr><tr><td><code>e.Next()</code> handler chain</td><td>Ordered handlers, priority ascending, first error stops</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> (state/hooks) + API-level <code>RoutePlugin</code> (HTTP)</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
+<h2 id="pieces">The extension pieces</h2>
+<p>Four pieces cover most extensions. They compose: a plugin can bind hooks,
+register migrations and contribute HTTP routes.</p>
+<div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>Plugin</code></td><td>Registers state and hooks during bootstrap through a typed <code>register</code> step.</td></tr>
+<tr><td><code>Hook&lt;Event&gt;</code> / <code>AsyncHook&lt;Event&gt;</code></td><td>Typed handler lists on <code>AppHooks</code>; ordered by priority, scoped by tag, first error stops the chain.</td></tr>
+<tr><td><code>RoutePlugin</code></td><td>Contributes <code>RouteSpec</code> routes and an <code>on_serve</code> step to the server's route table.</td></tr>
+<tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>, so schema changes ship with the binary.</td></tr>
+</tbody></table></div>
 <h2 id="app-api">App API at a glance</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td><code>&amp;BackupManager</code></td><td>Create, list and restore archives</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Bind and trigger typed hooks</td></tr></tbody></table></div>
-<p>The API is capability-grouped, not a transcription of Go's 199-method
-interface. Collections and settings are replaced atomically on reload, so a
-handler can hold an <code>Arc</code> without locking the request path.
+<p>The API is capability-grouped: one accessor per subsystem rather than a
+flat method list. Collections and settings are replaced atomically on reload, so
+a handler can hold an <code>Arc</code> without locking the request path.
 <code>db()</code> panics before bootstrap; use <code>try_db()</code> earlier.</p>
 <h2 id="limits">Extension limits</h2>
 <ul>
-  <li>No JavaScript evaluation anywhere in the server; <code>pb_hooks</code> and
-      <code>pb_migrations/*.js</code> are rejected, not interpreted.</li>
+  <li>Extensions are compiled Rust only: the server has no scripting runtime,
+      and a data directory that contains script migrations is rejected rather
+      than interpreted.</li>
   <li>No dynamic, native or WASM plugin loading. The boundary is prepared for a
       future out-of-process host, not enabled.</li>
   <li><code>ferrobase_core::Plugin</code> stays registration-only; it has no
@@ -147,8 +154,8 @@ handler can hold an <code>Arc</code> without locking the request path.
       <code>on_serve_priority</code>; installed with
       <code>ServerBuilder::route_plugin</code>) or directly from
       <code>ServerBuilder</code>/<code>RouteTable</code>/<code>RouteSpec</code>
-      and the host <code>on_serve</code> hook. <code>RoutePlugin</code> is
-      compile-time Rust, not a dynamic ABI; see
+      and the host <code>on_serve</code> hook. <code>RoutePlugin</code> is a
+      compile-time Rust trait; see
       <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
   <li>The ABI-v3 hook kinds are lifecycle, settings-reload, backup,
       collection, model, record, request-level record, mailer, file and realtime.

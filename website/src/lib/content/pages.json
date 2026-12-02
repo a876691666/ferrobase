@@ -2,7 +2,7 @@
   {
     "slug": "",
     "title": "Introduction",
-    "description": "Ferrobase documentation: a PocketBase-compatible backend in Rust. Install, start the server, and read the compatibility summary.",
+    "description": "Ferrobase documentation: a Rust backend-as-a-service with SQLite, auth, files and a dashboard. Install it, start the server and read the API overview.",
     "breadcrumb": "Introduction",
     "name": "intro"
   },
@@ -65,7 +65,7 @@
   {
     "slug": "faq",
     "title": "FAQ",
-    "description": "Ferrobase FAQ: PocketBase compatibility, SDKs, data directory, JavaScript hooks, production, scaling, auth, files and backups.",
+    "description": "Ferrobase FAQ: SDKs, an existing data directory, extensions, production, scaling, auth, files and backups.",
     "breadcrumb": "FAQ",
     "name": "faq"
   },
@@ -254,7 +254,7 @@
   {
     "slug": "rust-console",
     "title": "Rust Console commands",
-    "description": "PocketBase command registration versus Ferrobase's fixed CLI and the planned two-phase command registry.",
+    "description": "The fixed Ferrobase CLI: available commands, flags and how to run them.",
     "breadcrumb": "Extend with Rust - Console commands",
     "name": "rust-console"
   }
