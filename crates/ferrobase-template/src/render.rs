@@ -550,8 +550,101 @@ impl CssUrlState {
     }
 }
 
+/// Minimal CSS lexical context outside `url(...)`.
+///
+/// It distinguishes a bare CSS value from a `"`/`'` string and a `/* ... */`
+/// comment, because Go's `html/template` uses `cssValueFilter` for bare values
+/// and `cssEscaper` (plus the URL filter) inside strings. This is still not a
+/// CSS parser: it only tracks the delimiters needed to choose an escaper, and
+/// `url(...)` itself is delegated to [`CssUrlState`].
+#[derive(Debug, Default)]
+struct CssState {
+    url: CssUrlState,
+    /// Quote character of the CSS string the cursor is in, if any.
+    string_quote: Option<char>,
+    /// True inside a `/* ... */` comment.
+    comment: bool,
+    /// Previous character, used to recognize the `/*` comment opener.
+    previous: Option<char>,
+    /// Previous character was a backslash escape outside a string.
+    escaped: bool,
+}
+
+impl CssState {
+    fn push(&mut self, ch: char) {
+        if self.url.active() {
+            // Inside `url(...)`: its own quote tracking covers `url("...")`,
+            // so quotes there are not CSS strings.
+            self.url.push(ch);
+            self.previous = Some(ch);
+            return;
+        }
+        if self.comment {
+            if self.previous == Some('*') && ch == '/' {
+                self.comment = false;
+                // Do not let the closing `/` start a new `/*` with the next
+                // character (for example `/*c*/*`).
+                self.previous = None;
+            } else {
+                self.previous = Some(ch);
+            }
+            return;
+        }
+        if let Some(quote) = self.string_quote {
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\\' {
+                self.escaped = true;
+            } else if ch == quote {
+                self.string_quote = None;
+            }
+            self.previous = Some(ch);
+            return;
+        }
+        if self.escaped {
+            self.escaped = false;
+            self.url = CssUrlState::default();
+            self.previous = Some(ch);
+            return;
+        }
+        if ch == '\\' {
+            self.escaped = true;
+            self.url = CssUrlState::default();
+            self.previous = Some(ch);
+            return;
+        }
+        if self.previous == Some('/') && ch == '*' {
+            self.comment = true;
+            self.url = CssUrlState::default();
+            self.previous = Some(ch);
+            return;
+        }
+        if ch == '"' || ch == '\'' {
+            self.string_quote = Some(ch);
+            self.url = CssUrlState::default();
+            self.previous = Some(ch);
+            return;
+        }
+        self.url.push(ch);
+        self.previous = Some(ch);
+    }
+
+    fn in_url(&self) -> bool {
+        self.url.active()
+    }
+
+    fn in_string(&self) -> bool {
+        self.string_quote.is_some()
+    }
+}
+
 fn is_css_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')
+}
+
+/// CSS whitespace per CSS Syntax `wc` (`\t`, `\n`, `\f`, `\r`, space).
+fn is_css_space(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ')
 }
 
 /// JavaScript lexical context at an action position.
@@ -923,10 +1016,11 @@ fn encode_json_string(text: &str, out: &mut String) {
 /// [`JsState`]) and picks the matching escaper. It is deliberately not Go's
 /// full contextual analyzer (no HTML/CSS/JS parser); it selects the appropriate
 /// escaper for the current syntactic position, rejects non-navigational URL
-/// schemes, CSS-escapes values in `<style>`/`style` (except inside `url(...)`,
-/// which uses the URL filter), URL-filters each `srcset` candidate, and uses
-/// no-space escaping in unquoted attribute values. See [`JsState`] for the
-/// JavaScript limits.
+/// schemes, normalizes and HTML-escapes URL attribute values, uses Go's
+/// `cssValueFilter` for bare CSS values and `cssEscaper` inside CSS strings
+/// (except inside `url(...)`, which uses the URL filter), URL-filters each
+/// `srcset` candidate, and uses no-space escaping in unquoted attribute values.
+/// See [`JsState`] for the JavaScript limits.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -936,7 +1030,7 @@ struct HtmlState {
     in_tag_name: bool,
     comment_dashes: u8,
     closing: String,
-    css_url: CssUrlState,
+    css: CssState,
     js: JsState,
 }
 
@@ -956,7 +1050,7 @@ impl HtmlState {
                     self.attr.clear();
                     self.in_tag_name = true;
                     self.quote = None;
-                    self.css_url = CssUrlState::default();
+                    self.css = CssState::default();
                 }
             }
             HtmlMode::Tag => self.advance_tag(ch),
@@ -969,10 +1063,10 @@ impl HtmlState {
                 }
             }
             HtmlMode::Style => {
-                self.css_url.push(ch);
+                self.css.push(ch);
                 self.advance_raw(ch, HtmlMode::Style, "style");
                 if self.mode != HtmlMode::Style {
-                    self.css_url = CssUrlState::default();
+                    self.css = CssState::default();
                 }
             }
             HtmlMode::Comment => {
@@ -1028,27 +1122,26 @@ impl HtmlState {
                 self.mode = HtmlMode::Tag;
                 self.quote = None;
                 self.attr.clear();
-                self.css_url = CssUrlState::default();
+                self.css = CssState::default();
                 self.js = JsState::default();
             } else if self.attr == "style" {
-                self.css_url.push(ch);
+                self.css.push(ch);
             } else if self.is_event_attribute() {
                 self.js.advance(ch);
             }
         } else if ch == '"' || ch == '\'' {
-            if self.attr == "style" {
-                self.css_url.push(ch);
-            }
+            // This quote delimits the HTML attribute, not a CSS string, so it
+            // must not enter the CSS lexical state.
             self.quote = Some(ch);
         } else if ch == '>' {
             self.finish_tag();
         } else if ch.is_whitespace() {
             self.mode = HtmlMode::Tag;
             self.attr.clear();
-            self.css_url = CssUrlState::default();
+            self.css = CssState::default();
             self.js = JsState::default();
         } else if self.attr == "style" {
-            self.css_url.push(ch);
+            self.css.push(ch);
         } else if self.is_event_attribute() {
             self.js.advance(ch);
         }
@@ -1085,13 +1178,20 @@ impl HtmlState {
         self.quote = None;
         self.in_tag_name = false;
         self.closing.clear();
-        self.css_url = CssUrlState::default();
+        self.css = CssState::default();
         self.js = JsState::default();
     }
 
     /// True when an action value lands in a CSS `url(...)` argument.
     fn in_css_url(&self) -> bool {
-        self.css_url.active()
+        self.css.in_url()
+            && (self.mode == HtmlMode::Style
+                || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
+    }
+
+    /// True when an action value lands inside a CSS `"..."`/`'...'` string.
+    fn in_css_string(&self) -> bool {
+        self.css.in_string()
             && (self.mode == HtmlMode::Style
                 || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
     }
@@ -1132,6 +1232,18 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
             escape_html(&filtered)
         };
     }
+    if state.in_css_string() {
+        // Go applies the URL filter and then `cssEscaper` inside CSS strings.
+        // `cssEscaper` already encodes the HTML specials as CSS hex escapes,
+        // so quoted attributes need no further escaping; unquoted ones still
+        // get Go's no-space escaping.
+        let escaped = css_escape_string(&filter_url(text));
+        return if unquoted {
+            escape_html_nospace(&escaped)
+        } else {
+            escaped
+        };
+    }
     if state.in_javascript() {
         let escaped = if state.js.mode == JsMode::Value {
             js_value_escaper(value)
@@ -1145,7 +1257,10 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
         };
     }
     match state.mode {
-        HtmlMode::Style => escape_css(text),
+        // A bare CSS value, not a string or `url(...)`: Go uses
+        // `cssValueFilter`, which rejects anything that can change CSS token
+        // boundaries and substitutes the failsafe word.
+        HtmlMode::Style => css_value_filter(text),
         HtmlMode::AttrValue if state.is_srcset_attribute() => {
             let candidates = filter_srcset(text);
             if unquoted {
@@ -1155,19 +1270,22 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
             }
         }
         HtmlMode::AttrValue if state.is_url_attribute() => {
-            let filtered = filter_url(text);
+            // Go's URL attribute pipeline is `urlFilter` then `urlNormalizer`;
+            // the normalized value is then attribute-escaped (`&` becomes
+            // `&amp;`, and the value no longer contains HTML specials).
+            let normalized = normalize_url(&filter_url(text));
+            if unquoted {
+                escape_html_nospace(&normalized)
+            } else {
+                escape_html(&normalized)
+            }
+        }
+        HtmlMode::AttrValue if state.attr == "style" => {
+            let filtered = css_value_filter(text);
             if unquoted {
                 escape_html_nospace(&filtered)
             } else {
                 escape_html(&filtered)
-            }
-        }
-        HtmlMode::AttrValue if state.attr == "style" => {
-            let escaped = escape_css(text);
-            if unquoted {
-                escape_html_nospace(&escaped)
-            } else {
-                escaped
             }
         }
         HtmlMode::AttrValue if unquoted => escape_html_nospace(text),
@@ -1177,8 +1295,9 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
 
 /// Filters a URL, rejecting the schemes Go's `urlFilter` rejects (everything
 /// but `http`, `https` and `mailto`, plus this crate's `tel`/`ftp`) with the
-/// `#ZgotmplZ` placeholder. Relative URLs pass. The caller still HTML-escapes
-/// the result for its attribute context.
+/// `#ZgotmplZ` placeholder. Relative URLs pass. URL attributes then normalize
+/// and HTML-escape the result; CSS `url(...)` and CSS strings HTML-escape or
+/// CSS-escape it according to their context.
 fn filter_url(text: &str) -> String {
     let compact: String = text
         .chars()
@@ -1248,6 +1367,20 @@ fn filter_srcset_candidate(text: &str, left: usize, right: usize, out: &mut Stri
     } else {
         out.push_str("#ZgotmplZ");
     }
+}
+
+/// Normalizes a URL like Go's `urlNormalizer` (the `norm` mode of
+/// `processURLOnto`).
+///
+/// Unreserved bytes and URL punctuation pass through, including `&` (the
+/// caller still HTML-escapes the result for its attribute context). Existing
+/// `%XX` escapes are preserved, while every other byte — spaces, quotes,
+/// angle brackets, backticks, controls, and each UTF-8 byte of non-ASCII text
+/// — is percent-encoded as lowercase hex.
+fn normalize_url(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    push_normalized_url(text, &mut out);
+    out
 }
 
 /// Percent-encodes a URL like the `norm` mode of Go's `processURLOnto`.
@@ -1334,22 +1467,152 @@ fn escape_html_nospace(value: &str) -> String {
     escaped
 }
 
-/// Minimal CSS value escaping for `<style>` bodies and `style` attributes.
+/// Escapes a value inside a CSS string, following Go's `cssEscaper`.
 ///
-/// Alphanumerics, spaces, tabs, `-`, `_`, `.`, `#` and `%` pass through; every
-/// other character is emitted as a CSS hex escape (`\XX `). This is not a CSS
-/// parser, but it prevents breaking out of the declaration into markup.
-/// Values inside a `url(...)` argument use [`filter_url`] instead; see
-/// [`CssUrlState`].
-fn escape_css(text: &str) -> String {
+/// Only the characters that can close the string, terminate the declaration or
+/// start markup are replaced, with Go's `\<hex>` spelling plus a trailing space
+/// when the next character is a hex digit or CSS whitespace. Other characters,
+/// including non-ASCII text, pass through. This is not a CSS parser; the
+/// surrounding [`CssState`] decides when this escaper applies.
+fn css_escape_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.' | '#' | '%') {
-            out.push(ch);
+    let mut written = 0;
+    for (index, ch) in text.char_indices() {
+        let repl = match ch {
+            '\0' => "\\0",
+            '\t' => "\\9",
+            '\n' => "\\a",
+            '\u{c}' => "\\c",
+            '\r' => "\\d",
+            '"' => "\\22",
+            '&' => "\\26",
+            '\'' => "\\27",
+            '(' => "\\28",
+            ')' => "\\29",
+            '+' => "\\2b",
+            '/' => "\\2f",
+            ':' => "\\3a",
+            ';' => "\\3b",
+            '<' => "\\3c",
+            '>' => "\\3e",
+            '\\' => "\\\\",
+            '{' => "\\7b",
+            '}' => "\\7d",
+            _ => continue,
+        };
+        out.push_str(&text[written..index]);
+        out.push_str(repl);
+        let after = index + ch.len_utf8();
+        written = after;
+        if repl != "\\\\"
+            && text[after..]
+                .chars()
+                .next()
+                .is_none_or(|next| next.is_ascii_hexdigit() || is_css_space(next))
+        {
+            out.push(' ');
+        }
+    }
+    out.push_str(&text[written..]);
+    out
+}
+
+/// Filters a bare CSS value like Go's `cssValueFilter`.
+///
+/// The value is first decoded from CSS escapes, then any character that can
+/// change token boundaries or start markup (`"`, `'`, parens, `/`, `;`, `@`,
+/// brackets, backslash, backtick, braces, angle brackets, NUL, a doubled `-`)
+/// makes the whole value the failsafe word. Otherwise `expression` and
+/// `mozbinding` are rejected case-insensitively across the decoded identifier
+/// characters. Safe values are returned decoded.
+fn css_value_filter(text: &str) -> String {
+    let decoded = decode_css(text);
+    let bytes = decoded.as_bytes();
+    let mut identifier = String::with_capacity(decoded.len());
+    for (index, ch) in decoded.char_indices() {
+        match ch {
+            '\0' | '"' | '\'' | '(' | ')' | '/' | ';' | '@' | '[' | '\\' | ']' | '`' | '{'
+            | '}' | '<' | '>' => return "ZgotmplZ".to_owned(),
+            '-' => {
+                if index != 0 && bytes[index - 1] == b'-' {
+                    return "ZgotmplZ".to_owned();
+                }
+            }
+            _ => {
+                if ch.is_ascii() && is_css_ident_char(ch) {
+                    identifier.push(ch.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if identifier.contains("expression") || identifier.contains("mozbinding") {
+        return "ZgotmplZ".to_owned();
+    }
+    decoded
+}
+
+/// Decodes CSS3 `\` escapes like Go's `decodeCSS`.
+fn decode_css(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            let end = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\\')
+                .map_or(bytes.len(), |offset| index + offset);
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if index + 1 >= bytes.len() {
+            break;
+        }
+        if bytes[index + 1].is_ascii_hexdigit() {
+            let mut end = index + 2;
+            while end < bytes.len() && end < index + 7 && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let mut code = hex_decode(&bytes[index + 1..end]);
+            if code > 0x10ffff {
+                code /= 16;
+                end -= 1;
+            }
+            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            if end < bytes.len() {
+                match bytes[end] {
+                    b'\t' | b'\n' | 0x0c | b' ' => end += 1,
+                    b'\r' => {
+                        end += 1;
+                        if end < bytes.len() && bytes[end] == b'\n' {
+                            end += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            index = end;
         } else {
-            out.push('\\');
-            out.push_str(&format!("{:x} ", ch as u32));
+            let next = text[index + 1..].chars().next().expect("non-empty suffix");
+            out.push(next);
+            index += 1 + next.len_utf8();
         }
     }
     out
+}
+
+fn hex_decode(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(byte - b'A') + 10,
+            _ => 0,
+        };
+        (value << 4) | digit
+    })
 }

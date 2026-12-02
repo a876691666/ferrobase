@@ -608,7 +608,9 @@ fn html_kind_escapes_css_contexts_and_url_schemes() {
         )]))
         .unwrap();
     assert!(!rendered.contains("</style><script>"), "{rendered}");
-    assert!(rendered.contains(r"\3b "), "{rendered}");
+    // A bare CSS value goes through Go's `cssValueFilter`, which rejects token
+    // separators outright instead of escaping them.
+    assert_eq!(rendered, r#"<div style="color: ZgotmplZ">x</div>"#);
 
     let href = registry.load_string_with_kind("<a href=\"{{.Url}}\">x</a>", TemplateKind::Html);
     assert_eq!(
@@ -685,15 +687,153 @@ fn html_kind_css_style_attribute_url_cannot_break_out() {
 }
 
 #[test]
-fn html_kind_css_action_outside_url_still_uses_css_escaping() {
-    let registry = TemplateRegistry::new();
-    let renderer =
-        registry.load_string_with_kind("<style>.x{color:{{.Color}}}</style>", TemplateKind::Html);
+fn html_kind_css_value_filter_matches_go() {
+    // Bare `<style>` values use Go's `cssValueFilter`: a value that can change
+    // CSS token boundaries becomes the failsafe word instead of being escaped.
     assert_eq!(
-        renderer
-            .render(&map(&[("Color", Value::Str("red;}".into()))]))
-            .unwrap(),
-        r"<style>.x{color:red\3b \7d }</style>"
+        render_html("<style>.x{color:{{.V}}}</style>", "red;}"),
+        "<style>.x{color:ZgotmplZ}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", "10px"),
+        "<style>.x{color:10px}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", "#888"),
+        "<style>.x{color:#888}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", "expression(alert(1))"),
+        "<style>.x{color:ZgotmplZ}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", "a b"),
+        "<style>.x{color:a b}</style>"
+    );
+
+    // CSS escapes are decoded before filtering, as in Go's `decodeCSS`.
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", r"#\38 88"),
+        "<style>.x{color:#888}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", r"\65 xpression(1)"),
+        "<style>.x{color:ZgotmplZ}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", r"\2d\2d"),
+        "<style>.x{color:ZgotmplZ}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", r"x\2f y"),
+        "<style>.x{color:ZgotmplZ}</style>"
+    );
+    assert_eq!(
+        render_html("<style>.x{color:{{.V}}}</style>", r"a\ b"),
+        "<style>.x{color:a b}</style>"
+    );
+
+    // A quoted `style` attribute is filtered too, then HTML-attribute escaped.
+    assert_eq!(
+        render_html(r#"<div style="color:{{.V}}">x</div>"#, "red;}"),
+        r#"<div style="color:ZgotmplZ">x</div>"#
+    );
+    assert_eq!(
+        render_html(r#"<div style="color:{{.V}}">x</div>"#, "10px"),
+        r#"<div style="color:10px">x</div>"#
+    );
+    assert_eq!(
+        render_html(r#"<div style="color:{{.V}}">x</div>"#, "a&b"),
+        r#"<div style="color:a&amp;b">x</div>"#
+    );
+}
+
+#[test]
+fn html_kind_url_attribute_normalization_matches_go() {
+    // A literal leading space stays; the action value itself is normalized.
+    assert_eq!(
+        render_html(r#"<a href=" {{.V}}">"#, "a b"),
+        r#"<a href=" a%20b">"#
+    );
+    for (value, expected) in [
+        ("a b", "a%20b"),
+        ("x\"y", "x%22y"),
+        ("x<y", "x%3cy"),
+        ("a?b=c d", "a?b=c%20d"),
+        ("../a b", "../a%20b"),
+        ("é", "%c3%a9"),
+        ("café/ü", "caf%c3%a9/%c3%bc"),
+        ("a%20b", "a%20b"),
+        ("a&b", "a&amp;b"),
+        ("x`y", "x%60y"),
+        ("x\\y", "x%5cy"),
+        ("a\tb", "a%09b"),
+        ("a\nb", "a%0ab"),
+    ] {
+        assert_eq!(
+            render_html(r#"<a href="{{.V}}">"#, value),
+            format!(r#"<a href="{expected}">"#),
+            "value {value:?}"
+        );
+    }
+
+    // Unsafe schemes still become the URL failsafe.
+    assert_eq!(
+        render_html(r#"<a href="{{.V}}">"#, "javascript:alert(1)"),
+        r##"<a href="#ZgotmplZ">"##
+    );
+
+    // Unquoted URL attributes are normalized before no-space escaping, so the
+    // space becomes `%20` (not `&#32;`) and `=` is escaped exactly once.
+    assert_eq!(render_html("<a href={{.V}}>", "a b"), "<a href=a%20b>");
+    assert_eq!(
+        render_html("<a href={{.V}}>", "a?b=c d"),
+        "<a href=a?b&#61;c%20d>"
+    );
+}
+
+#[test]
+fn html_kind_css_string_escaping_matches_go() {
+    let style = |value: &str| render_html(r#"<style>.x{content:"{{.V}}"}</style>"#, value);
+    assert_eq!(style("a\"b"), r#"<style>.x{content:"a\22 b"}</style>"#);
+    assert_eq!(style("a'b"), r#"<style>.x{content:"a\27 b"}</style>"#);
+    assert_eq!(
+        style("</style><script>"),
+        r#"<style>.x{content:"\3c\2fstyle\3e\3cscript\3e "}</style>"#
+    );
+    assert_eq!(style("a\nb"), r#"<style>.x{content:"a\a b"}</style>"#);
+    assert_eq!(style("a\tb"), r#"<style>.x{content:"a\9 b"}</style>"#);
+    assert_eq!(style("a\rb"), r#"<style>.x{content:"a\d b"}</style>"#);
+    assert_eq!(style("a\0b"), r#"<style>.x{content:"a\0 b"}</style>"#);
+    assert_eq!(style("a\\b"), r#"<style>.x{content:"a\\b"}</style>"#);
+    assert_eq!(style("a&b"), r#"<style>.x{content:"a\26 b"}</style>"#);
+    assert_eq!(
+        style("a<b>c"),
+        r#"<style>.x{content:"a\3c b\3e c"}</style>"#
+    );
+    assert_eq!(style("a(b)"), r#"<style>.x{content:"a\28 b\29 "}</style>"#);
+    assert_eq!(style("a+b"), r#"<style>.x{content:"a\2b b"}</style>"#);
+    assert_eq!(style("a;b"), r#"<style>.x{content:"a\3b b"}</style>"#);
+    assert_eq!(style("a\u{c}b"), r#"<style>.x{content:"a\c b"}</style>"#);
+    // The URL filter still runs before `cssEscaper` inside CSS strings.
+    assert_eq!(style("a:b"), r##"<style>.x{content:"#ZgotmplZ"}</style>"##);
+    assert_eq!(style("é"), r#"<style>.x{content:"é"}</style>"#);
+
+    // Single-quoted CSS strings use the same escaper.
+    assert_eq!(
+        render_html(r#"<style>.x{content:'{{.V}}'}</style>"#, "a'b"),
+        r#"<style>.x{content:'a\27 b'}</style>"#
+    );
+
+    // A `style` attribute string cannot close the surrounding markup.
+    let attr = render_html(
+        r#"<div style='content:"{{.V}}"'>x</div>"#,
+        "</style><script>",
+    );
+    assert!(!attr.contains("</style><script>"), "{attr}");
+    assert_eq!(
+        attr,
+        r#"<div style='content:"\3c\2fstyle\3e\3cscript\3e "'>x</div>"#
     );
 }
 
