@@ -1,5 +1,6 @@
 //! Template execution.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
@@ -84,12 +85,13 @@ impl Execution<'_> {
         for node in nodes {
             self.tick()?;
             match node {
-                Node::Text { text, .. } => {
-                    if let Some(state) = &mut self.html {
-                        state.observe(text);
+                Node::Text { text, .. } => match &mut self.html {
+                    Some(state) => {
+                        let emitted = state.observe_literal(text);
+                        self.write(&emitted)?;
                     }
-                    self.write(text)?;
-                }
+                    None => self.write(text)?,
+                },
                 Node::Action { pipe, line } => {
                     // The preceding text node ends here, so this is the action
                     // boundary Go's `tURL` and `tMetaContent` see.
@@ -118,6 +120,9 @@ impl Execution<'_> {
                     else_body,
                     line,
                 } => {
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     env.push_scope();
                     let value = self.eval_pipeline(cond, dot, env)?;
                     if let Some(decl) = &cond.decl {
@@ -129,6 +134,9 @@ impl Execution<'_> {
                         self.exec_nodes(else_body, dot, env)
                     };
                     env.pop_scope();
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     result?;
                 }
                 Node::Range {
@@ -140,6 +148,9 @@ impl Execution<'_> {
                     else_body,
                     line,
                 } => {
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     env.push_scope();
                     let value = self.eval_pipeline(pipe, dot, env)?;
                     if let Some(decl) = &pipe.decl {
@@ -211,6 +222,9 @@ impl Execution<'_> {
                         return Err(error);
                     }
                     env.pop_scope();
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     result?;
                 }
                 Node::With {
@@ -219,6 +233,9 @@ impl Execution<'_> {
                     else_body,
                     line,
                 } => {
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     env.push_scope();
                     let value = self.eval_pipeline(pipe, dot, env)?;
                     if let Some(decl) = &pipe.decl {
@@ -230,9 +247,15 @@ impl Execution<'_> {
                         self.exec_nodes(else_body, dot, env)
                     };
                     env.pop_scope();
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     result?;
                 }
                 Node::Template { name, arg, line: _ } => {
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     let value = match arg {
                         Some(pipe) => self.eval_pipeline(pipe, dot, env)?,
                         None => Value::Null,
@@ -250,6 +273,9 @@ impl Execution<'_> {
                     let mut template_env = Env::new(value.clone());
                     let result = self.exec_nodes(nodes, &value, &mut template_env);
                     self.template_depth -= 1;
+                    if let Some(state) = &mut self.html {
+                        state.note_text_boundary();
+                    }
                     result?;
                 }
             }
@@ -457,6 +483,9 @@ enum HtmlMode {
     Script,
     Style,
     Comment,
+    /// Body of an RCDATA element (`<title>` or `<textarea>`): literal text is
+    /// text, not markup, except for the matching end tag.
+    RcData,
 }
 
 /// Position inside a `<meta content>` attribute value, mirroring Go's
@@ -1021,6 +1050,48 @@ fn is_js_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
 }
 
+/// The bytes Go's `indexTagEnd` accepts after a special element's end-tag
+/// name (`tagEndSeparators` in `html/template/transition.go`).
+fn is_tag_end_separator(ch: char) -> bool {
+    matches!(ch, '>' | ' ' | '\t' | '\n' | '\u{c}' | '/')
+}
+
+/// Reports whether a `<script type>` value keeps the body in a JavaScript
+/// context, following Go 1.26.4's `isJSType` in `html/template/js.go`.
+///
+/// Parameters after `;` are discarded, the type is lowercased and trimmed,
+/// and only the listed MIME types (plus the empty type, i.e. `<script>` or
+/// `type=""`) count as JavaScript. Anything else clears the element, so the
+/// body is ordinary HTML text.
+fn is_js_mime_type(mime_type: &str) -> bool {
+    let mime_type = mime_type
+        .split_once(';')
+        .map_or(mime_type, |(head, _)| head);
+    let mime_type = mime_type.trim().to_ascii_lowercase();
+    matches!(
+        mime_type.as_str(),
+        "" | "application/ecmascript"
+            | "application/javascript"
+            | "application/json"
+            | "application/ld+json"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "module"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
 /// Escapes a value for the JavaScript context [`JsMode`] describes.
 ///
 /// All contexts start from [`escape_js`], which already escapes quotes,
@@ -1179,26 +1250,210 @@ struct HtmlState {
     /// between `=` and the value, and only whitespace after the value starts
     /// ends an unquoted value.
     value_started: bool,
+    /// RCDATA element whose body is being scanned: `title` or `textarea`.
+    rc_tag: String,
+    /// Literal prefix of a possible RCDATA end tag. It is held back because a
+    /// match is emitted verbatim while every other `<` is escaped.
+    rc_pending: String,
+    /// The current tag began with `</`, so it does not open an element: Go
+    /// discards the element on an end tag (`elementNone`).
+    closing_tag: bool,
+    /// A literal `type` value on `<script>` was not a JavaScript MIME type, so
+    /// Go treats that script body as ordinary text instead of JS.
+    script_non_js: bool,
+    /// True while reading the value of `type` on a `<script>` start tag.
+    script_type_active: bool,
+    /// Literal text of that value since the last non-text node. Go's
+    /// `isJSType` check on leaving the attribute only sees this suffix, which
+    /// is why a fully dynamic type stays a JS context.
+    script_type_literal: String,
 }
 
 impl HtmlState {
-    fn observe(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.advance(ch, true);
+    /// Observes a literal text node and returns the bytes to emit.
+    ///
+    /// Only an RCDATA body rewrites its literal text: Go's `escapeText` turns
+    /// every `<` there into `&lt;` (except before `<!DOCTYPE`), while all
+    /// other tracked contexts emit literal text unchanged. A node that cannot
+    /// contain RCDATA text (no `<`, and not already in an RCDATA body) is
+    /// returned borrowed, so ordinary templates do not copy their text.
+    fn observe_literal<'text>(&mut self, text: &'text str) -> Cow<'text, str> {
+        if self.mode != HtmlMode::RcData && !text.contains('<') {
+            for ch in text.chars() {
+                self.advance(ch, true);
+            }
+            return Cow::Borrowed(text);
         }
+        let mut emitted = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if self.mode == HtmlMode::RcData {
+                self.advance_rcdata(ch, &mut emitted);
+            } else {
+                emitted.push(ch);
+                self.advance(ch, true);
+            }
+        }
+        self.flush_rcdata(&mut emitted);
+        Cow::Owned(emitted)
+    }
+
+    /// Marks a non-text node boundary (`if`/`range`/`with`/`template`).
+    ///
+    /// Go checks `isJSType` against the literal text after the last non-text
+    /// node, so a `type` value assembled across control nodes is dynamic and
+    /// conservatively stays a JS context.
+    fn note_text_boundary(&mut self) {
+        self.script_type_literal.clear();
     }
 
     /// Observes action output. Escapers already neutralize structure, so the
     /// HTML/CSS/JS context is kept in sync without letting the output change
-    /// the URL part or the `<meta content>` `url=` scan (Go's analyzer never
-    /// scans action output for either).
+    /// the URL part, the `<meta content>` `url=` scan or the script-type
+    /// suffix (Go's analyzer never scans action output for any of them).
     fn observe_action_output(&mut self, text: &str) {
+        self.script_type_literal.clear();
         let previous = self.track_url_part;
         self.track_url_part = false;
         for ch in text.chars() {
             self.advance(ch, false);
         }
         self.track_url_part = previous;
+    }
+
+    /// Feeds one character of a literal RCDATA body, escaping what Go's
+    /// `escapeText` escapes.
+    ///
+    /// RCDATA recognises only its own case-insensitive end tag (`</title` or
+    /// `</textarea`) followed by an HTML tag-end separator. A candidate end
+    /// tag is buffered in [`Self::rc_pending`] because a match is emitted raw
+    /// while every other `<` becomes `&lt;`; the rest of a mismatched
+    /// candidate is ordinary text.
+    fn advance_rcdata(&mut self, ch: char, out: &mut String) {
+        if self.rc_pending.is_empty() {
+            if ch == '<' {
+                self.rc_pending.push(ch);
+            } else {
+                out.push(ch);
+            }
+            return;
+        }
+        if self.rc_pending == "<" {
+            if matches!(ch, '/' | '!') {
+                self.rc_pending.push(ch);
+            } else {
+                self.rcdata_mismatch(ch, out);
+            }
+            return;
+        }
+        if self.rc_pending.starts_with("<!") {
+            // Go's `escapeText` leaves the `<` of `<!DOCTYPE` unescaped.
+            const DOCTYPE: &str = "DOCTYPE";
+            let matched = self.rc_pending.len() - 2;
+            let expected = DOCTYPE
+                .as_bytes()
+                .get(matched)
+                .map(|byte| char::from(*byte));
+            if expected.is_some_and(|expected| ch.eq_ignore_ascii_case(&expected)) {
+                self.rc_pending.push(ch);
+                if self.rc_pending.len() == 2 + DOCTYPE.len() {
+                    out.push_str(&self.rc_pending);
+                    self.rc_pending.clear();
+                }
+            } else {
+                self.rcdata_mismatch(ch, out);
+            }
+            return;
+        }
+        // The pending text is `</` plus a prefix of the element name.
+        let matched = self.rc_pending.len() - 2;
+        let expected = self
+            .rc_tag
+            .as_bytes()
+            .get(matched)
+            .map(|byte| char::from(*byte));
+        if let Some(expected) = expected {
+            if ch.eq_ignore_ascii_case(&expected) {
+                self.rc_pending.push(ch);
+            } else {
+                self.rcdata_mismatch(ch, out);
+            }
+            return;
+        }
+        if is_tag_end_separator(ch) {
+            // A complete end tag: its text is emitted verbatim and the tag is
+            // parsed normally from here, so `>` leaves the RCDATA element.
+            out.push_str(&self.rc_pending);
+            self.rc_pending.clear();
+            self.begin_closing_tag();
+            out.push(ch);
+            self.advance(ch, true);
+        } else {
+            self.rcdata_mismatch(ch, out);
+        }
+    }
+
+    /// Handles a failed RCDATA end-tag candidate: Go escapes only its leading
+    /// `<`, and the rest stays literal text.
+    fn rcdata_mismatch(&mut self, ch: char, out: &mut String) {
+        out.push_str("&lt;");
+        out.push_str(&self.rc_pending[1..]);
+        self.rc_pending.clear();
+        if ch == '<' {
+            self.rc_pending.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    /// Flushes an end-of-text-node RCDATA candidate. Go cannot match an end
+    /// tag split by an action or the end of a text node.
+    fn flush_rcdata(&mut self, out: &mut String) {
+        if self.rc_pending.is_empty() {
+            return;
+        }
+        out.push_str("&lt;");
+        out.push_str(&self.rc_pending[1..]);
+        self.rc_pending.clear();
+    }
+
+    /// Enters the tag state from a complete RCDATA end tag. The tag-name
+    /// characters were already emitted as literal text.
+    fn begin_closing_tag(&mut self) {
+        self.mode = HtmlMode::Tag;
+        self.tag = std::mem::take(&mut self.rc_tag);
+        self.in_tag_name = false;
+        self.closing_tag = true;
+        self.attr.clear();
+        self.attr_after_name = false;
+        self.value_started = false;
+        self.quote = None;
+        self.css = CssState::default();
+        self.js = JsState::default();
+        self.reset_url_context();
+        self.reset_meta_context();
+    }
+
+    /// Evaluates the literal `type` value when its attribute value ends. A
+    /// non-JS MIME type makes Go clear the script element, so the body is
+    /// ordinary text.
+    fn finish_script_type(&mut self) {
+        if !self.script_type_active {
+            return;
+        }
+        self.script_type_active = false;
+        if !is_js_mime_type(&self.script_type_literal) {
+            self.script_non_js = true;
+        }
+        self.script_type_literal.clear();
+    }
+
+    /// Resets the per-tag RCDATA/script-type tracking at a new tag.
+    fn reset_tag_tracking(&mut self) {
+        self.rc_pending.clear();
+        self.closing_tag = false;
+        self.script_non_js = false;
+        self.script_type_active = false;
+        self.script_type_literal.clear();
     }
 
     /// Commits the URL-part evidence gathered since the last action, matching
@@ -1279,6 +1534,7 @@ impl HtmlState {
                     self.css = CssState::default();
                     self.reset_url_context();
                     self.reset_meta_context();
+                    self.reset_tag_tracking();
                 }
             }
             HtmlMode::Tag => self.advance_tag(ch),
@@ -1309,6 +1565,10 @@ impl HtmlState {
                     self.comment_dashes = 0;
                 }
             }
+            // Literal RCDATA text is handled by [`Self::observe_literal`].
+            // Action output is already escaped, so it cannot end the element
+            // and does not change the RCDATA state (Go does not rescan it).
+            HtmlMode::RcData => {}
         }
     }
 
@@ -1317,6 +1577,14 @@ impl HtmlState {
             if ch == '!' && self.tag.is_empty() {
                 self.mode = HtmlMode::Comment;
                 self.comment_dashes = 0;
+                self.in_tag_name = false;
+            } else if ch == '/' && self.tag.is_empty() {
+                // `</...` closes an element: Go returns to `elementNone`.
+                self.closing_tag = true;
+            } else if ch == '/' {
+                // Go's `eatTagName` stops at `/`, which then marks the tag as
+                // self-closing; for `title`/`textarea`/`script`/`style` the
+                // element context still starts after `>`.
                 self.in_tag_name = false;
             } else if ch.is_whitespace() {
                 self.in_tag_name = false;
@@ -1348,6 +1616,11 @@ impl HtmlState {
                 self.meta_chunk.clear();
                 self.attr_after_name = false;
                 self.value_started = false;
+                // Go records `attrScriptType` for the `type` attribute of a
+                // `<script>` element; only a literal value can clear the
+                // element's JS context.
+                self.script_type_active = self.tag == "script" && self.attr == "type";
+                self.script_type_literal.clear();
             }
             '"' | '\'' => {
                 self.mode = HtmlMode::AttrValue;
@@ -1378,6 +1651,8 @@ impl HtmlState {
     fn advance_attr(&mut self, ch: char, literal: bool) {
         if let Some(quote) = self.quote {
             if ch == quote {
+                // Go decides the script body context when the value ends.
+                self.finish_script_type();
                 self.mode = HtmlMode::Tag;
                 self.quote = None;
                 self.attr.clear();
@@ -1395,6 +1670,8 @@ impl HtmlState {
                 self.js.advance(ch);
             } else if self.is_url_attribute() {
                 self.push_url_char(ch);
+            } else if literal && self.script_type_active {
+                self.script_type_literal.push(ch);
             } else if literal && self.meta_phase != MetaPhase::NotContent {
                 self.meta_chunk.push(ch);
             }
@@ -1407,9 +1684,11 @@ impl HtmlState {
             self.value_started = true;
             self.quote = Some(ch);
         } else if ch == '>' {
+            self.finish_script_type();
             self.finish_tag();
         } else if ch.is_whitespace() {
             // Whitespace only ends an unquoted value once it has started.
+            self.finish_script_type();
             self.mode = HtmlMode::Tag;
             self.attr.clear();
             self.attr_after_name = false;
@@ -1426,6 +1705,8 @@ impl HtmlState {
                 self.js.advance(ch);
             } else if self.is_url_attribute() {
                 self.push_url_char(ch);
+            } else if literal && self.script_type_active {
+                self.script_type_literal.push(ch);
             } else if literal && self.meta_phase != MetaPhase::NotContent {
                 self.meta_chunk.push(ch);
             }
@@ -1463,12 +1744,25 @@ impl HtmlState {
     }
 
     fn finish_tag(&mut self) {
-        self.mode = match self.tag.as_str() {
-            "script" => HtmlMode::Script,
-            "style" => HtmlMode::Style,
-            _ => HtmlMode::Text,
+        // A closing tag does not open an element: Go sets `elementNone`, so
+        // the content after `</script>`/`</style>`/`</title>` is plain text.
+        let closing = self.closing_tag;
+        let script_non_js = self.script_non_js;
+        let tag = std::mem::take(&mut self.tag);
+        self.mode = if closing {
+            HtmlMode::Text
+        } else {
+            match tag.as_str() {
+                "script" if script_non_js => HtmlMode::Text,
+                "script" => HtmlMode::Script,
+                "style" => HtmlMode::Style,
+                "title" | "textarea" => {
+                    self.rc_tag = tag.clone();
+                    HtmlMode::RcData
+                }
+                _ => HtmlMode::Text,
+            }
         };
-        self.tag.clear();
         self.attr.clear();
         self.quote = None;
         self.in_tag_name = false;
@@ -1479,6 +1773,7 @@ impl HtmlState {
         self.js = JsState::default();
         self.reset_url_context();
         self.reset_meta_context();
+        self.reset_tag_tracking();
     }
 
     /// True when an action value lands in a CSS `url(...)` argument.
@@ -1603,6 +1898,10 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
         }
         HtmlMode::AttrValue if unquoted => escape_html_nospace(text),
         HtmlMode::AttrValue => escape_html_attr(text),
+        // Go's `rcdataEscaper` uses `htmlReplacementTable` for strings: the
+        // same table as the quoted attribute escaper. Unlike this crate's
+        // plain-text escaper it also encodes `+` and NUL.
+        HtmlMode::RcData => escape_html_attr(text),
         // Text and the remaining contexts keep this crate's existing text
         // escaping, which intentionally does not encode `+`.
         _ => escape_html(text),

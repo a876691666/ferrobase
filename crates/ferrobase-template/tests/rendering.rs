@@ -763,6 +763,222 @@ fn html_kind_meta_content_url_uses_go_url_filter() {
 }
 
 #[test]
+fn html_kind_rcdata_literals_escape_only_lt() {
+    // Go 1.26.4 vectors. Inside `<title>`/`<textarea>` the body is RCDATA:
+    // every literal `<` becomes `&lt;` (Go's `escapeText`), while `&` and `>`
+    // stay verbatim, and no tag is parsed until the matching
+    // case-insensitive end tag (`</title`/`</textarea`) followed by an HTML
+    // tag-end separator.
+    assert_eq!(
+        render_html_with("<title>a < b</title>", Value::Null),
+        "<title>a &lt; b</title>"
+    );
+    assert_eq!(
+        render_html_with("<textarea>a < b</textarea>", Value::Null),
+        "<textarea>a &lt; b</textarea>"
+    );
+    assert_eq!(
+        render_html_with("<title>a <b> c & d</title>", Value::Null),
+        "<title>a &lt;b> c & d</title>"
+    );
+    assert_eq!(
+        render_html_with("<textarea><b>x</b> & y</textarea>", Value::Null),
+        "<textarea>&lt;b>x&lt;/b> & y</textarea>"
+    );
+    // `<!DOCTYPE` is Go's one literal-`<` exception inside text and RCDATA.
+    assert_eq!(
+        render_html_with("<title><!DOCTYPE html></title>", Value::Null),
+        "<title><!DOCTYPE html></title>"
+    );
+    // The end tag is matched case-insensitively and emitted verbatim.
+    assert_eq!(
+        render_html_with("<title>a</TITLE>b", Value::Null),
+        "<title>a</TITLE>b"
+    );
+    // A non-matching end tag is RCDATA text: only its `<` is escaped.
+    assert_eq!(
+        render_html_with("<title>a</titlex>b</title>", Value::Null),
+        "<title>a&lt;/titlex>b</title>"
+    );
+    // Go ignores a self-closing marker on these elements, so the RCDATA
+    // context still starts after `>`.
+    assert_eq!(
+        render_html_with("<textarea/>x < y</textarea>", Value::Null),
+        "<textarea/>x &lt; y</textarea>"
+    );
+    assert_eq!(
+        render_html_with("<title/>x < y</title>", Value::Null),
+        "<title/>x &lt; y</title>"
+    );
+}
+
+#[test]
+fn html_kind_rcdata_actions_match_rcdata_escaper() {
+    // Go's `rcdataEscaper` uses `htmlReplacementTable` for strings, the same
+    // table as its quoted attribute escaper: `<`, `>`, `&`, quotes, `+` and
+    // NUL are rewritten.
+    assert_eq!(
+        render_html("<title>{{.V}}</title>", "<b>"),
+        "<title>&lt;b&gt;</title>"
+    );
+    assert_eq!(
+        render_html("<title>{{.V}}</title>", "a&b"),
+        "<title>a&amp;b</title>"
+    );
+    assert_eq!(
+        render_html("<title>{{.V}}</title>", "a+b"),
+        "<title>a&#43;b</title>"
+    );
+    assert_eq!(
+        render_html("<title>{{.V}}</title>", "a\0b"),
+        "<title>a\u{fffd}b</title>"
+    );
+    assert_eq!(
+        render_html("<textarea>{{.V}}</textarea>", "\"x'<y>&"),
+        "<textarea>&#34;x&#39;&lt;y&gt;&amp;</textarea>"
+    );
+    // A closing-tag breakout in the value is escaped.
+    assert_eq!(
+        render_html(
+            "<textarea>{{.V}}</textarea>",
+            "</textarea><script>alert(1)</script>"
+        ),
+        "<textarea>&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;</textarea>"
+    );
+    // No tag parsing inside: the literal `<b>`/`</b>` stay RCDATA text, so the
+    // following action is still escaped for RCDATA, not for a tag context.
+    assert_eq!(
+        render_html_with(
+            "<title><b>bold</b>{{.V}}</title>",
+            map(&[("V", Value::Str("<i>".into()))]),
+        ),
+        "<title>&lt;b>bold&lt;/b>&lt;i&gt;</title>"
+    );
+}
+
+#[test]
+fn html_kind_script_type_selects_js_or_text_context() {
+    // Go 1.26.4 `isJSType`: a literal `type` that is not a JavaScript MIME
+    // type clears the script element, so the body is ordinary HTML text.
+    // Actions then use the text escaper, and tags in the body are parsed.
+    assert_eq!(
+        render_html(r#"<script type="text/plain">{{.V}}</script>"#, "<b>"),
+        r#"<script type="text/plain">&lt;b&gt;</script>"#
+    );
+    assert_eq!(
+        render_html(r#"<script type="text/plain">{{.V}}</script>"#, "a&b"),
+        r#"<script type="text/plain">a&amp;b</script>"#
+    );
+    assert_eq!(
+        render_html(r#"<script type="text/plain"><b>{{.V}}</b></script>"#, "<i>"),
+        r#"<script type="text/plain"><b>&lt;i&gt;</b></script>"#
+    );
+    assert_eq!(
+        render_html(r#"<script type="text/template">{{.V}}</script>"#, "<b>"),
+        r#"<script type="text/template">&lt;b&gt;</script>"#
+    );
+    // An unquoted type value is still a literal type.
+    assert_eq!(
+        render_html("<script type=text/plain>{{.V}}</script>", "<b>"),
+        "<script type=text/plain>&lt;b&gt;</script>"
+    );
+    // The end tag returns to ordinary text; a later action is not JS-escaped.
+    assert_eq!(
+        render_html(r#"<script type="text/plain">x</script>{{.V}}"#, "<b>"),
+        r#"<script type="text/plain">x</script>&lt;b&gt;"#
+    );
+    // JavaScript MIME types (and the empty/missing type) keep JS value
+    // escaping, checked with a JSON string so text escaping would differ.
+    for source in [
+        r#"<script type="text/javascript">{{.V}}</script>"#,
+        r#"<script type="module">{{.V}}</script>"#,
+        r#"<script type="application/json">{{.V}}</script>"#,
+        r#"<script type="">{{.V}}</script>"#,
+        r#"<script>{{.V}}</script>"#,
+    ] {
+        assert_eq!(
+            render_html(source, "a\"b"),
+            source.replace("{{.V}}", "\"a\\\"b\""),
+            "template {source:?}"
+        );
+    }
+    // Go's `isJSType` discards parameters and trims, case-insensitively.
+    assert_eq!(
+        render_html(
+            r#"<script type="  TEXT/JavaScript ; charset=utf-8 ">{{.V}}</script>"#,
+            "a\"b"
+        ),
+        r#"<script type="  TEXT/JavaScript ; charset=utf-8 ">"a\"b"</script>"#
+    );
+    // A dynamic type is conservative: Go cannot prove the MIME type, so the
+    // body stays a JS context even if the value says `text/plain`.
+    assert_eq!(
+        render_html_with(
+            r#"<script type="{{.T}}">{{.V}}</script>"#,
+            map(&[
+                ("T", Value::Str("text/plain".into())),
+                ("V", Value::Str("a\"b".into())),
+            ]),
+        ),
+        r#"<script type="text/plain">"a\"b"</script>"#
+    );
+    // Go's check sees only the literal text after the last action: a static
+    // non-JS suffix is enough to leave JS, only an empty suffix stays JS.
+    assert_eq!(
+        render_html_with(
+            r#"<script type="{{.T}}/plain">{{.V}}</script>"#,
+            map(&[
+                ("T", Value::Str("text".into())),
+                ("V", Value::Str("a\"b".into())),
+            ]),
+        ),
+        r#"<script type="text/plain">a&#34;b</script>"#
+    );
+    // A self-closing marker does not stop the script element context.
+    assert_eq!(
+        render_html("<script/>{{.V}}</script>", "a\"b"),
+        r#"<script/>"a\"b"</script>"#
+    );
+}
+
+#[test]
+fn html_kind_style_type_stays_css() {
+    // Go keys CSS content off the element, not its `type` attribute: even a
+    // non-CSS type keeps `stateCSS` and `cssValueFilter`.
+    assert_eq!(
+        render_html(
+            r#"<style type="text/plain">.x{color:{{.V}}}</style>"#,
+            "red;"
+        ),
+        r#"<style type="text/plain">.x{color:ZgotmplZ}</style>"#
+    );
+    assert_eq!(
+        render_html(r#"<style type="text/plain">a < b {{.V}}</style>"#, "<b>"),
+        r#"<style type="text/plain">a < b ZgotmplZ</style>"#
+    );
+    assert_eq!(
+        render_html(
+            r#"<style type="text/javascript">.x{color:{{.V}}}</style>"#,
+            "red"
+        ),
+        r#"<style type="text/javascript">.x{color:red}</style>"#
+    );
+    // CSS `url(...)` still gets the URL filter inside a non-CSS type.
+    assert_eq!(
+        render_html(
+            r#"<style type="text/plain">.x{background:url({{.V}})}</style>"#,
+            "javascript:alert(1)"
+        ),
+        r#"<style type="text/plain">.x{background:url(#ZgotmplZ)}</style>"#
+    );
+    // A self-closing marker does not stop the CSS element context either.
+    assert_eq!(
+        render_html("<style/>.x{color:{{.V}}}</style>", "red;"),
+        "<style/>.x{color:ZgotmplZ}</style>"
+    );
+}
+
+#[test]
 fn html_kind_script_body_uses_javascript_escaping() {
     let registry = TemplateRegistry::new();
     let renderer = registry.load_string_with_kind(
