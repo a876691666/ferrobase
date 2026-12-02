@@ -1461,18 +1461,6 @@ pub(crate) async fn update_record_with_rules(
     }
 }
 
-/// Hydrates the prepared create input into the [`Record`] delivered to every
-/// create-pipeline hook.
-///
-/// The create write path keeps `Map<String, Value>` as its storage
-/// representation: SQL parameters, file bookkeeping and the response are still
-/// built from the map. The `on_record_create*`/`on_model_*` hooks consume the
-/// authoritative record model instead, and this is the single hydration point
-/// for one create operation (re-hydrating per hook stage is not needed).
-fn create_hook_record(collection: &Collection, data: &Map<String, Value>) -> Option<Record> {
-    record_hooks::submitted_record(collection, data)
-}
-
 /// Mirrors one value the create pipeline fills into the storage map after the
 /// `on_record_create` slot into the already-hydrated hook [`Record`].
 ///
@@ -1516,7 +1504,6 @@ pub(crate) async fn create_record_internal(
     sanitize_input(&mut data);
     prepare_record_values(collection, &mut data);
     let auth_form = take_auth_password_form(collection, &mut data);
-    prepare_auth_values(collection, &mut data, true);
     let submitted_id = data
         .get("id")
         .and_then(Value::as_str)
@@ -1525,11 +1512,23 @@ pub(crate) async fn create_record_internal(
     if submitted_id.is_none() {
         data.insert("id".to_owned(), json!(generate_id(collection)));
     }
-    let record_id = data
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    // The shared Record-aware auth merge initializes the auth token key and
+    // hands back the current record plus the submitted password fields; the
+    // storage map below is derived from that same record.
+    let AuthMergeOutcome {
+        record,
+        data: merged_data,
+        submitted_passwords,
+        ..
+    } = merge_auth_record(
+        collection,
+        Record::new(Arc::new(collection.clone())),
+        data,
+        None,
+        true,
+    );
+    let mut data = merged_data;
+    let record_id = record.id().to_owned();
 
     let request_info = request
         .cloned()
@@ -1543,7 +1542,7 @@ pub(crate) async fn create_record_internal(
     // yet. A hook error aborts before anything is written.
     let hook_actor = record_hooks::actor_from_auth(auth);
     let hook_context = record_hooks::request_context(auth, Some(&request_info));
-    let mut hook_record = create_hook_record(collection, &data);
+    let mut hook_record = Some(record);
     // The error slot reports the record as submitted at the before stage
     // (before the pipeline fills autodates or hashes passwords), while the
     // working record below stays in sync for the later model hook stages.
@@ -1621,7 +1620,6 @@ pub(crate) async fn create_record_internal(
         if !errors.is_empty() {
             return Err(validation_errors(errors, "Failed to create record."));
         }
-        let submitted_passwords = submitted_password_fields(collection, &data);
         hash_password_fields_before_write(
             collection,
             &mut data,
@@ -1853,61 +1851,151 @@ fn refresh_token_key_on_auth_change(
         .get("tokenKey")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if current_key != raw.token_key {
-        // The caller already changed the token key explicitly.
-        return;
-    }
-
-    let password_changed = data
+    let password = data
         .get("password")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        != raw.password;
-    let email_changed = data
+        .unwrap_or_default();
+    let email = data
         .get("email")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        != raw.email;
+        .unwrap_or_default();
 
-    if password_changed || email_changed {
+    if token_key_needs_refresh(collection, raw, current_key, password, email) {
         data.insert("tokenKey".to_owned(), json!(random_auth_token()));
     }
 }
 
-/// Builds the storage merge base for an internal update from the hydrated
-/// existing/current [`Record`].
+/// The shared `onRecordSaveExecute` decision: the token key is refreshed only
+/// when it was not changed explicitly and the stored password/email differs
+/// from the current values.
+fn token_key_needs_refresh(
+    collection: &Collection,
+    raw: &RawAuthColumns,
+    current_key: &str,
+    password: &str,
+    email: &str,
+) -> bool {
+    collection.collection_type == ferrobase_schema::CollectionType::Auth
+        && current_key == raw.token_key
+        && (password != raw.password || email != raw.email)
+}
+
+/// [`refresh_token_key_on_auth_change`] for the Record-aware internal paths.
+fn refresh_token_key_on_record(collection: &Collection, raw: &RawAuthColumns, record: &mut Record) {
+    let current_key = record.get_str("tokenKey");
+    let password = record.get_str("password");
+    let email = record.get_str("email");
+
+    if token_key_needs_refresh(collection, raw, &current_key, &password, &email) {
+        record.set("tokenKey", random_auth_token());
+    }
+}
+
+/// The special auth password/tokenKey merge shared by the internal create and
+/// update paths.
+///
+/// The merge is Record-aware: the existing/hydrated [`Record`] is the base (the
+/// persisted row for an update, an empty record for a create), the submitted
+/// values are loaded on top of it, and the storage map consumed by the SQL,
+/// params and response is derived from the resulting record. The returned raw
+/// auth needs let the caller finish Go's save-hook work (the post-validation
+/// token-key refresh and password hashing) without re-reading the record.
+struct AuthMergeOutcome {
+    /// Existing/hydrated record with the submitted values and the restored
+    /// hidden auth columns.
+    record: Record,
+    /// Storage map derived from `record`; it is exactly the map the pipeline
+    /// merged the submitted values into before.
+    data: Map<String, Value>,
+    /// Stored hidden auth columns, used for the save-hook rotation (update).
+    raw_auth: Option<RawAuthColumns>,
+    /// Password-type fields submitted by the client; hashed before the write.
+    submitted_passwords: std::collections::BTreeSet<String>,
+    /// Email before the merge (`onRecordSaveExecute` compares the new value).
+    previous_email: Option<String>,
+}
+
+/// Merges the existing/hydrated record, the submitted values and the stored
+/// hidden auth columns, mirroring `forms.RecordUpsert` + Go's
+/// `onRecordSaveExecute` token-key refresh.
+///
+/// The caller has already run `prepare_record_values`, extracted the virtual
+/// auth form fields and (on update) loaded `raw_auth`; the password value still
+/// stays plain text here so the field validator sees it. Hashing and the
+/// post-validation save-hook rotation happen after validation, in the caller.
+fn merge_auth_record(
+    collection: &Collection,
+    mut record: Record,
+    mut submitted: Map<String, Value>,
+    raw_auth: Option<RawAuthColumns>,
+    creating: bool,
+) -> AuthMergeOutcome {
+    let previous_email = record.get("email").as_str().map(str::to_owned);
+    let persisted_id = record.id().to_owned();
+
+    // `query_one` hides the auth `password`/`tokenKey` columns. Restore them so
+    // the partial-update validation sees the stored record (Go loads the full
+    // model); a submitted value still wins because the submitted map is loaded
+    // after the restore.
+    if let Some(raw) = &raw_auth {
+        record.set("password", raw.password.clone());
+        record.set("tokenKey", raw.token_key.clone());
+    }
+
+    // The virtual auth form keys were already peeled off by
+    // `take_auth_password_form`; the storage merge still drops the API-only
+    // keys and the autodate columns exactly like the old map merge.
+    sanitize_input(&mut submitted);
+    let submitted_passwords = submitted_password_fields(collection, &submitted);
+    for (field, value) in submitted {
+        record.set(field, value);
+    }
+
+    if creating {
+        // `prepare_auth_values(..., true)`: an auth record always starts with a
+        // token key.
+        if collection.collection_type == ferrobase_schema::CollectionType::Auth
+            && record.get_str("tokenKey").is_empty()
+        {
+            record.set("tokenKey", random_auth_token());
+        }
+    } else if let Some(raw) = &raw_auth {
+        refresh_token_key_on_record(collection, raw, &mut record);
+    }
+
+    if !creating && !persisted_id.is_empty() {
+        // A submitted `id` must not retarget the update: the persisted id is
+        // written and the PK-change validation compares the submitted value.
+        record.set_id(persisted_id);
+    }
+
+    let mut data = update_merge_base(&record);
+    // `update_statement` only writes the fields present in the map; `created`
+    // and `updated` are owned by the autodate interceptor, exactly like the map
+    // merge sanitized them before.
+    sanitize_input(&mut data);
+
+    AuthMergeOutcome {
+        record,
+        data,
+        raw_auth,
+        submitted_passwords,
+        previous_email,
+    }
+}
+
+/// Builds the storage map from the hydrated current [`Record`].
 ///
 /// `query_one` decodes the stored row through [`Record::from_data`], which is
 /// the single row hydration of the internal update pipeline: the record keeps
 /// the loaded row as both its current values and its original snapshot.
-/// [`update_hook_record`] then applies the submitted patch on top of it, so the
-/// record hooks and the model validate/execute stages all share one model.
-/// This helper is the only storage-map derivation from the row; the returned
-/// object is exactly the API map the pipeline merged the patch into before, so
-/// the auth password/tokenKey merge, the SQL parameters and the response bytes
-/// are unchanged.
+/// [`merge_auth_record`] applies the submitted values and the auth merge on
+/// top of it, and this helper derives the map the SQL/params/response consume
+/// from the resulting record. The returned object is exactly the API map the
+/// pipeline merged the patch into before, so the SQL parameters and the
+/// response bytes are unchanged.
 fn update_merge_base(existing: &Record) -> Map<String, Value> {
     existing.to_api_map()
-}
-
-/// Hydrates the current (existing row + submitted patch) state of an internal
-/// update into the [`Record`] delivered to every update-pipeline hook.
-///
-/// PocketBase's OAuth2 flow updates an existing record with `app.Save(record)`:
-/// the model is the record loaded from the database (which keeps its original
-/// snapshot) with the submitted patch loaded on top. Reusing the already
-/// hydrated existing record here mirrors that and keeps one hydration per
-/// update; the storage write path below still merges and writes
-/// `Map<String, Value>`.
-fn update_hook_record(existing: Record, merged: &Map<String, Value>) -> Option<Record> {
-    let mut record = existing;
-    match record.load(merged.clone()) {
-        Ok(()) => Some(record),
-        Err(error) => {
-            tracing::warn!(%error, "internal record update hook hydration failed");
-            None
-        }
-    }
 }
 
 /// Mirrors one value the internal update pipeline fills into the storage map
@@ -1931,8 +2019,9 @@ fn sync_update_hook_record(record: &mut Option<Record>, data: &Map<String, Value
 /// record update hooks fire here: `on_record_update` → `on_model_update` →
 /// `on_model_validate` → `on_model_update_execute` → `on_model_after_update_success`
 /// (or the matching after-error slots). The event record is the existing row
-/// with the submitted patch applied, hydrated once; the SQL parameters, the
-/// auth password/tokenKey merge and the returned map stay `Map<String, Value>`.
+/// with the submitted patch applied, hydrated once and merged through the
+/// shared Record-aware auth helper; the SQL parameters and the returned map
+/// stay `Map<String, Value>`.
 pub(crate) async fn update_record_internal(
     app: &App,
     collection: &Collection,
@@ -1966,17 +2055,10 @@ pub(crate) async fn update_record_internal(
     let Some(existing_record) = existing else {
         return Err(ApiError::not_found());
     };
-    let mut existing = update_merge_base(&existing_record);
-
-    let existing_email = existing
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
 
     // `query_one` hides the `password` and `tokenKey` columns of auth
-    // collections. Restore them for the validation pass so that a partial
-    // update does not fail the required-password check (the existing values are
-    // kept as-is unless the patch replaces them).
+    // collections. Load them before the merge so a partial update does not fail
+    // the required-password check (the submitted values still win).
     let raw_auth = if collection.collection_type == ferrobase_schema::CollectionType::Auth {
         load_raw_auth_columns(app, collection, id)
             .await
@@ -1985,31 +2067,29 @@ pub(crate) async fn update_record_internal(
     } else {
         None
     };
-    if let Some(raw) = &raw_auth {
-        existing
-            .entry("password".to_owned())
-            .or_insert_with(|| json!(raw.password));
-        existing
-            .entry("tokenKey".to_owned())
-            .or_insert_with(|| json!(raw.token_key));
-    }
 
     let mut patch = patch;
     let submitted_id = patch.get("id").map(cast_string);
     prepare_record_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
-    let submitted_passwords = submitted_password_fields(collection, &patch);
-    let mut merged = existing;
-    for (key, value) in patch {
-        merged.insert(key, value);
-    }
-    sanitize_input(&mut merged);
-    prepare_auth_values(collection, &mut merged, false);
-    if let Some(raw) = &raw_auth {
-        refresh_token_key_on_auth_change(collection, raw, &mut merged);
-    }
-    merged.insert("id".to_owned(), json!(id));
+    // The shared Record-aware auth merge owns the hidden-column restore, the
+    // submitted-value merge and the pre-hook token-key refresh.
+    let AuthMergeOutcome {
+        record,
+        data,
+        raw_auth,
+        submitted_passwords,
+        previous_email,
+    } = merge_auth_record(collection, existing_record, patch, raw_auth, false);
+    let mut hook_record = Some(record);
+    let mut merged = data;
     populate_autodate_values(collection, &mut merged, false);
+    for field in &collection.fields {
+        if field.field_type == FieldType::Autodate {
+            sync_update_hook_record(&mut hook_record, &merged, &field.name);
+        }
+    }
+    let existing_email = previous_email;
 
     // PocketBase's `app.Save` lifecycle for an internal update (the OAuth2 flow
     // writes the existing record model): the current record carries the
@@ -2020,7 +2100,6 @@ pub(crate) async fn update_record_internal(
     // `app.Save` runs with the default context), hence no actor.
     let hook_actor = record_hooks::actor_from_auth(None);
     let hook_context = record_hooks::request_context(None, None);
-    let mut hook_record = update_hook_record(existing_record, &merged);
     // The error slot reports the current record as it entered the hook
     // envelope (before the pipeline rotates the token key or hashes passwords),
     // while the working record stays in sync for the execute stage.
@@ -16499,8 +16578,18 @@ mod create_hook_record_tests {
         data.insert("title".to_owned(), json!("submitted"));
         data.insert("score".to_owned(), json!(42));
 
-        // One hydration for the whole hook/validation phase.
-        let mut record = create_hook_record(&collection, &data);
+        // One Record-aware merge for the whole hook/validation phase: the
+        // submitted values are loaded into the record and the storage map is
+        // derived from it.
+        let outcome = merge_auth_record(
+            &collection,
+            Record::new(Arc::new(collection.clone())),
+            data,
+            None,
+            true,
+        );
+        let mut record = Some(outcome.record);
+        let mut data = outcome.data;
         {
             let record = record.as_ref().expect("hydrated hook record");
             assert_eq!(record.id(), "hookrecord01");
@@ -16967,5 +17056,275 @@ mod internal_update_hooks_tests {
         );
         assert_ne!(token_key, "storedtokenkey");
         assert_eq!(token_key, stored.token_key, "rotated key matches the write");
+    }
+}
+
+/// The shared Record-aware auth password/tokenKey merge on the two internal
+/// write paths (`create_record_internal` / `update_record_internal`).
+///
+/// These pin the Go `forms.RecordUpsert` + `onRecordSaveExecute` matrix: a
+/// missing password keeps the stored hash, a password or email change rotates
+/// `tokenKey`, the new password is stored as bcrypt, and an auth create still
+/// requires both password fields.
+#[cfg(test)]
+mod internal_auth_merge_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-auth-merge-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    async fn auth_collection(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_auth(name);
+        // The internal create runs the real create handler, so an auth
+        // collection needs a public create rule for the test to reach the
+        // password-form validation.
+        collection.create_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save auth collection");
+        collection
+    }
+
+    async fn seed_auth_row(
+        app: &App,
+        collection: &Collection,
+        id: &str,
+        email: &str,
+        password_hash: &str,
+        token_key: &str,
+    ) {
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!(id));
+        data.insert("email".to_owned(), json!(email));
+        data.insert("password".to_owned(), json!(password_hash));
+        data.insert("tokenKey".to_owned(), json!(token_key));
+        data.insert("verified".to_owned(), json!(false));
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed auth row");
+    }
+
+    async fn stored_auth(app: &App, collection: &Collection, id: &str) -> RawAuthColumns {
+        load_raw_auth_columns(app, collection, id)
+            .await
+            .expect("load raw auth columns")
+            .expect("auth row")
+    }
+
+    #[tokio::test]
+    async fn update_without_password_keeps_hash_and_passes_required_validation() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_keep_password").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "authkeep0000001",
+            "keep@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+
+        let mut patch = Map::new();
+        patch.insert("verified".to_owned(), json!(true));
+        let updated = update_record_internal(&app, &collection, "authkeep0000001", patch)
+            .await
+            .expect("an update without a password still validates the stored hash");
+
+        let stored = stored_auth(&app, &collection, "authkeep0000001").await;
+        assert_eq!(
+            stored.password, old_hash,
+            "a missing password must keep the stored bcrypt hash"
+        );
+        assert_eq!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "no password/email change must keep the token key"
+        );
+        assert_eq!(updated["verified"], json!(true));
+        assert!(
+            updated.get("password").is_none() && updated.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {updated:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_stores_new_bcrypt_and_rotates_token_key() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_password_change").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "authpwd00000001",
+            "pwd@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+
+        let mut patch = Map::new();
+        patch.insert("password".to_owned(), json!("newpassword2"));
+        patch.insert("passwordConfirm".to_owned(), json!("newpassword2"));
+        update_record_internal(&app, &collection, "authpwd00000001", patch)
+            .await
+            .expect("internal password update");
+
+        let stored = stored_auth(&app, &collection, "authpwd00000001").await;
+        assert_ne!(stored.password, old_hash);
+        assert_ne!(stored.password, "newpassword2");
+        assert!(
+            stored.password.starts_with("$2"),
+            "the new password is bcrypt-hashed"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "newpassword2",
+            &stored.password
+        ));
+        assert!(
+            !ferrobase_auth::password::verify_password("oldpassword1", &stored.password),
+            "the old password no longer verifies"
+        );
+        assert_ne!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "a password change rotates tokenKey"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_change_rotates_token_key_and_keeps_the_password_hash() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_email_change").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "authemail000001",
+            "before@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+
+        let mut patch = Map::new();
+        patch.insert("email".to_owned(), json!("after@example.com"));
+        let updated = update_record_internal(&app, &collection, "authemail000001", patch)
+            .await
+            .expect("internal email update");
+
+        let stored = stored_auth(&app, &collection, "authemail000001").await;
+        assert_eq!(stored.email, "after@example.com");
+        assert_eq!(
+            stored.password, old_hash,
+            "an email change must not touch the password hash"
+        );
+        assert_ne!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "an email change rotates tokenKey"
+        );
+        assert_eq!(updated["email"], json!("after@example.com"));
+    }
+
+    #[tokio::test]
+    async fn create_auth_requires_password_and_password_confirm() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_create_required").await;
+
+        // A create requires both special auth password fields.
+        let mut missing_both = Map::new();
+        missing_both.insert("email".to_owned(), json!("new@example.com"));
+        let error = create_record_internal(&app, &collection, missing_both, None, None)
+            .await
+            .expect_err("an auth create without a password must fail");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "Failed to create record.");
+        assert_eq!(
+            error.data["password"]["code"], "validation_required",
+            "unexpected envelope: {:?}",
+            error.data
+        );
+        assert_eq!(
+            error.data["passwordConfirm"]["code"], "validation_required",
+            "unexpected envelope: {:?}",
+            error.data
+        );
+
+        // `passwordConfirm` is still required when only the password is sent.
+        let mut missing_confirm = Map::new();
+        missing_confirm.insert("email".to_owned(), json!("new@example.com"));
+        missing_confirm.insert("password".to_owned(), json!("newpassword1"));
+        let error = create_record_internal(&app, &collection, missing_confirm, None, None)
+            .await
+            .expect_err("an auth create without passwordConfirm must fail");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "Failed to create record.");
+        assert!(
+            error.data.get("password").is_none(),
+            "password itself was submitted: {:?}",
+            error.data
+        );
+        assert_eq!(
+            error.data["passwordConfirm"]["code"], "validation_required",
+            "unexpected envelope: {:?}",
+            error.data
+        );
+    }
+
+    #[tokio::test]
+    async fn create_auth_hashes_password_and_initializes_token_key() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_create_ok").await;
+
+        let mut data = Map::new();
+        data.insert("email".to_owned(), json!("created@example.com"));
+        data.insert("password".to_owned(), json!("newpassword1"));
+        data.insert("passwordConfirm".to_owned(), json!("newpassword1"));
+        let created = create_record_internal(&app, &collection, data, None, None)
+            .await
+            .expect("internal auth create");
+        let id = created["id"].as_str().expect("created id").to_owned();
+
+        let stored = stored_auth(&app, &collection, &id).await;
+        assert_ne!(stored.password, "newpassword1");
+        assert!(
+            stored.password.starts_with("$2"),
+            "the submitted password is bcrypt-hashed"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "newpassword1",
+            &stored.password
+        ));
+        assert!(
+            !stored.token_key.is_empty(),
+            "a new auth record gets an initial token key"
+        );
+        assert_eq!(stored.email, "created@example.com");
+        assert!(
+            created.get("password").is_none() && created.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {created:?}"
+        );
     }
 }
