@@ -426,7 +426,7 @@
     },
     {
       "name": "import.unknown_field_type",
-      "description": "A field with an unknown type fails the Go fieldWithType bind with the exact encoding/json wording (single-key object so the message is order-stable).",
+      "description": "A field with an unknown type fails the Go fieldWithType bind. Go 1.27's encoding/json/v2 randomizes the JSON error modal verb once per process ('cannot' vs 'unable to', see errorModalVerb in its errors.go), so mask only that verb; the fieldWithType type, /fields/0 pointer and 'missing or unknown field type in {\"type\":\"nope\"}' text are asserted exactly on both sides (assert_body_contains). Content-Length is skipped because the two equivalent verbs differ by three bytes.",
       "method": "PUT",
       "path": "/api/collections/import",
       "headers": {
@@ -446,6 +446,13 @@
           }
         ]
       },
+      "normalizers": ["mask_ids", "mask_timestamps", "mask_jwt", "mask_go_json_modal_verb"],
+      "assert_body_contains": [
+        "core.fieldWithType",
+        "within \"/fields/0\"",
+        "missing or unknown field type in {\"type\":\"nope\"}."
+      ],
+      "compare_content_length": false,
       "expected_status": 400
     },
     {

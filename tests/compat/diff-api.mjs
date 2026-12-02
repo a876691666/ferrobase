@@ -901,6 +901,11 @@ function caseFromDict(entry, source, index, defaults, fixtures, fixtureGroup) {
     throw new CaseError(`${where}: 'compare_content_length' must be a boolean`);
   }
 
+  let assertBodyContains = [];
+  if (Object.prototype.hasOwnProperty.call(merged, 'assert_body_contains')) {
+    assertBodyContains = asStrTuple(merged.assert_body_contains, 'assert_body_contains', where);
+  }
+
   const xfail = parseXfail(merged.xfail, where);
 
   const golden = merged.golden ?? null;
@@ -926,6 +931,7 @@ function caseFromDict(entry, source, index, defaults, fixtures, fixtureGroup) {
     normalizeKeys,
     normalizers,
     compareContentLength,
+    assertBodyContains,
     xfail,
     golden,
     description,
@@ -1258,6 +1264,21 @@ function maskUploadSuffix(value) {
   return value.replace(UPLOAD_SUFFIX_RE, '_<random>');
 }
 
+/**
+ * Collapses the modal verb in Go 1.27's `encoding/json/v2` error prefix.
+ *
+ * Go deliberately randomizes the wording once per process: `SemanticError.Error`
+ * prefixes its message with `errorModalVerb()`, a `sync.OnceValue` that returns
+ * whichever of `"cannot"` / `"unable to"` the runtime's two-entry map iteration
+ * reaches first (`$GOROOT/src/encoding/json/v2/errors.go`, "Hyrum-proof" the
+ * message). Both renderings are the same error for the same payload, so only
+ * that prefix verb is masked; the type, JSON pointer and underlying message
+ * stay exact and are still compared.
+ */
+function maskGoJSONModalVerb(value) {
+  return value.replace(/\bjson: (?:cannot|unable to) (?=unmarshal|marshal)/g, 'json: <modal> ');
+}
+
 function applyNormalizer(value, spec) {
   const separator = spec.indexOf(':');
   const name = separator === -1 ? spec : spec.slice(0, separator);
@@ -1284,6 +1305,7 @@ function applyNormalizer(value, spec) {
   if (name === 'mask_embedded_file_names') return transformStrings(value, maskEmbeddedFileNames);
   if (name === 'mask_backup_paths') return transformStrings(value, maskBackupPaths);
   if (name === 'mask_upload_suffix') return transformStrings(value, maskUploadSuffix);
+  if (name === 'mask_go_json_modal_verb') return transformStrings(value, maskGoJSONModalVerb);
   throw new CaseError(`unknown normalizer ${pyRepr(spec)}`);
 }
 
@@ -1637,6 +1659,28 @@ function bodyUnifiedDiff(oracleKind, oracle, rustKind, rust) {
   );
 }
 
+/**
+ * Whether a response body contains `needle`.
+ *
+ * The raw bytes are checked first (covers text bodies and unescaped JSON), then
+ * every string value of the parsed JSON (covers message text whose JSON
+ * encoding escapes quotes).
+ */
+function bodyContains(response, needle) {
+  if (response.body.length === 0) return false;
+  const [text] = decodeBody(response.body);
+  if (text.includes(needle)) return true;
+  const [kind, parsed] = parseBody(response, 'auto');
+  return kind === 'json' && jsonStringContains(parsed, needle);
+}
+
+function jsonStringContains(value, needle) {
+  if (typeof value === 'string') return value.includes(needle);
+  if (Array.isArray(value)) return value.some((item) => jsonStringContains(item, needle));
+  if (isPlainObject(value)) return Object.values(value).some((item) => jsonStringContains(item, needle));
+  return false;
+}
+
 /** Compares oracle/reference and Ferrobase responses for one case. */
 function compareResponses(testCase, reference, candidate) {
   const diffs = [];
@@ -1688,6 +1732,21 @@ function compareResponses(testCase, reference, candidate) {
           'header:content-length',
           `oracle=${formatHeaderValue(expected)} ferrobase=${formatHeaderValue(actual)}`,
         ),
+      );
+    }
+  }
+
+  // Case-level semantic assertions that stay exact even when a normalizer
+  // masks a documented nondeterministic fragment elsewhere in the message.
+  for (const needle of testCase.assertBodyContains) {
+    if (!bodyContains(reference, needle)) {
+      diffs.push(
+        new Difference('body', `oracle body is missing required substring ${pyRepr(needle)}`),
+      );
+    }
+    if (!bodyContains(candidate, needle)) {
+      diffs.push(
+        new Difference('body', `ferrobase body is missing required substring ${pyRepr(needle)}`),
       );
     }
   }

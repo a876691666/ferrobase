@@ -258,6 +258,7 @@ Minimal case:
 | `compare_headers` | default set above | Full override of the compared header list (lowercased). |
 | `compare_body` | `"auto"` | `auto`, `json`, `text` or `none`. |
 | `compare_content_length` | `true` | Set to `false` when the body is legitimately normalized by masking (e.g. a different data-dir length) or when Go streams the response chunked (the logs endpoints). |
+| `assert_body_contains` | `[]` | Substrings that must appear in **both** response bodies (raw text or any parsed-JSON string value). Use it to pin the semantic part of a message when a normalizer masks a documented nondeterministic fragment. |
 | `normalize_keys` | `id`, `created`, `updated`, `token`, `adminToken`, `refreshToken`, `accessToken` | JSON keys replaced with `<volatile>` recursively. Set to `[]` to disable. |
 | `normalizers` | `mask_ids`, `mask_timestamps`, `mask_jwt` | Named string normalizers, applied in order (see below). |
 | `xfail` | `null` | `true` or `{ "reason": "...", "expected_diff_kinds": [...] }`. |
@@ -284,6 +285,14 @@ Minimal case:
     backup-upload validation messages → `_<random>`.
   - `mask_backup_paths` — absolute `.../backups/` prefixes in local blob errors
     → `<data>/backups/`.
+  - `mask_go_json_modal_verb` — the `json: cannot|unable to unmarshal`
+    modal verb → `json: <modal> unmarshal`. Go 1.27's `encoding/json/v2`
+    deliberately randomizes this verb once per process (`errorModalVerb` in
+    `$GOROOT/src/encoding/json/v2/errors.go`); both renderings are the same
+    error for the same payload. Only the verb is masked — pair it with
+    `assert_body_contains` so the type, pointer and underlying message stay
+    asserted, and set `compare_content_length: false` because the two verbs
+    differ by three bytes.
   - `drop_keys:a,b` — removes the listed keys at any depth.
 - Case-level normalizers replace the default list; include the masks
   explicitly if you still want them:
