@@ -10,7 +10,7 @@ same screens and API contract, **without the JavaScript hook runtime**.
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
   Differential oracle: 537/537 ×2; records 311/311 semantic; query fuzz
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. Current
-  merged tree (`392fddd`) final combined gate: workspace **2,186 passed / 0
+  merged tree (`c5be33f`) final combined gate: workspace **2,186 passed / 0
   failed / 10 ignored**, differential oracle **537/537 on both runs** (run1 and
   run2 identical; 0 failed, 0 xfail, 0 skipped), clippy and `fmt --check`
   clean, static site **40 pages PASS**. One test-level TLS flake is tracked in
@@ -29,8 +29,8 @@ same screens and API contract, **without the JavaScript hook runtime**.
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
   release verdict and GA blockers: [`docs/release-readiness.md`](docs/release-readiness.md).
-  The `r5j` release archives are stale (built at `3bdcfaa`). The `r5k` rebuild
-  is partial (2/4): both macOS targets were rebuilt from `1d8bf0f` and verified,
+  The `r5j` release archives are stale (built at `20370af`). The `r5k` rebuild
+  is partial (2/4): both macOS targets were rebuilt from `3c92f9b` and verified,
   while the Linux targets are not built because the Docker daemon is
   unavailable.
 

@@ -1,16 +1,16 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** merged **`392fddd`** (the `feat/p3w` worktree was reset
+**HEAD at this pass:** merged **`c5be33f`** (the `feat/p3w` worktree was reset
 to it; documentation changes only)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: the `r5j` archive set verified 4/4 at `3bdcfaa`, but it is
-**stale** — it predates the plugin facade (`b13673e`), CSS `url()` (`4507629`),
-record-service transaction (`3ed9843`), `OnServe` priority (`f506cd6`),
-JS/HTML hardening (`0aa9329`), URL/CSS escaping (`c594595`), W23 read-path
-hydration (`1d8bf0f`), the W23-T1..T6 Record-aware create/update work and the
+work is mostly done: the `r5j` archive set verified 4/4 at `20370af`, but it is
+**stale** — it predates the plugin facade (`8096261`), CSS `url()` (`c8fb860`),
+record-service transaction (`caa4437`), `OnServe` priority (`e7b1a06`),
+JS/HTML hardening (`5707442`), URL/CSS escaping (`187dbef`), W23 read-path
+hydration (`3c92f9b`), the W23-T1..T6 Record-aware create/update work and the
 PARSER-P3E/P3W template engine. The `r5k` rebuild is **partial (2/4)**: both
-macOS targets were rebuilt from `1d8bf0f` and verified in
+macOS targets were rebuilt from `3c92f9b` and verified in
 `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`),
 while the two Linux targets are **not built** because the Docker daemon is
 unavailable. Neither set is a complete current release, and P0.2 upload
@@ -43,7 +43,7 @@ It is **not finished**: the W23 **storage/validation/SQL boundary** is still
 (expand/visibility/fields) still runs on maps — an **architectural boundary
 residual, not a behavioral parity gap**; the create/update hook/validation
 payloads and auth password/tokenKey merge are Record-aware (W23-T1..T6), and
-the read path hydrates through `Record` (`1d8bf0f`), with no byte-level
+the read path hydrates through `Record` (`3c92f9b`), with no byte-level
 `Record` purity claimed. The template engine is now Go's load-time rewrite
 (P3E/P3W), with only **P4 named-template specialization** (3 strict-corpus
 rows), the documented entity/HTML approximations and Go error text/columns
@@ -69,7 +69,7 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (**2026-12-02, merged `392fddd`**, the final combined
+Current verified headline (**2026-12-02, merged `c5be33f`**, the final combined
 gate; historical merged-tree gates are kept as the baseline of record and
 labeled):
 
@@ -93,16 +93,16 @@ passed, and after killing the hung process the standalone test passed 3/3.
 This is a **test-level flake, not a gate failure**.
 
 Historical workspace counts (baseline of record): 1,790; integration report
-2,016 / 0 / 8; docs5 re-run 2,026 / 0 / 8; staged uploads `6e6c39c`
-2,047 / 0 / 9; TLS `OnServe` `ace4964` 2,048 / 0 / 9; HTML autoescaping
-`a121979` 2,051 / 0 / 9; model hooks for `_logs` `122f1f8` 2,052 / 0 / 9; host
-`RouteSpec` `dd2b313` 2,053 / 0 / 9; HTML attribute/script contexts `efa77ed`
-2,055 / 0 / 9; API `RoutePlugin` `2221f4d` 2,056 / 0 / 9; CSS contexts/URL
-schemes `0df86e2` 2,057 / 0 / 9; generic other-model pipeline `3bdcfaa`
-2,059 / 0 / 9; previous docs baselines `23db619` 2,075 / 0 / 10,
-`1d8bf0f` 2,083 / 0 / 10, the `18034a4` docs pass 2,186 / 0 / 10 (historical),
-and the last pre-P3W count `f52032e`/`3bda5b4` 2,092 / 0 / 10. Current merged
-tree `392fddd` at the final combined gate: **2,186 / 0 / 10**; template package
+2,016 / 0 / 8; docs5 re-run 2,026 / 0 / 8; staged uploads `10f64bc`
+2,047 / 0 / 9; TLS `OnServe` `be6fcc9` 2,048 / 0 / 9; HTML autoescaping
+`7ed76f4` 2,051 / 0 / 9; model hooks for `_logs` `98b14c4` 2,052 / 0 / 9; host
+`RouteSpec` `75e102e` 2,053 / 0 / 9; HTML attribute/script contexts `b014b00`
+2,055 / 0 / 9; API `RoutePlugin` `61430e4` 2,056 / 0 / 9; CSS contexts/URL
+schemes `45b7aad` 2,057 / 0 / 9; generic other-model pipeline `20370af`
+2,059 / 0 / 9; previous docs baselines `034215a` 2,075 / 0 / 10,
+`3c92f9b` 2,083 / 0 / 10, the `2a16bfe` docs pass 2,186 / 0 / 10 (historical),
+and the last pre-P3W count `1dc43e5`/`3bda5b4` 2,092 / 0 / 10. Current merged
+tree `c5be33f` at the final combined gate: **2,186 / 0 / 10**; template package
 154 tests and strict corpus 196 = 193 + 3 P4.
 
 ---
@@ -131,11 +131,11 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** the `r5j` set verified **4/4 PASS at `3bdcfaa`** (four targets
+**Status:** the `r5j` set verified **4/4 PASS at `20370af`** (four targets
 packaged, checksummed and verified after the generic other-model pipeline), but
-it is now **stale**: it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/
-`0aa9329` plus `c594595`/`1d8bf0f`. The `r5k` rebuild is **2/4**: both macOS
-targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with
+it is now **stale**: it predates `8096261`/`c8fb860`/`caa4437`/`e7b1a06`/
+`5707442` plus `187dbef`/`3c92f9b`. The `r5k` rebuild is **2/4**: both macOS
+targets were rebuilt from `3c92f9b` and verified in `/tmp/fb-release-r5k` with
 clean-dir smoke, while the two Linux targets are **not built** (Docker daemon
 unavailable). GitHub release upload remains manual
 
@@ -148,7 +148,7 @@ unavailable). GitHub release upload remains manual
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (stale `r5j` set, built at `3bdcfaa`):
+      (stale `r5j` set, built at `20370af`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
@@ -166,24 +166,24 @@ unavailable). GitHub release upload remains manual
       into an empty data/migrations directory and served, with `/api/health` and
       `/_/` both returning `200`; the other two targets pass extracted
       `--version`.
-- [x] Built the four-target set at `3bdcfaa` (`r5j`).
+- [x] Built the four-target set at `20370af` (`r5j`).
 - [ ] Rebuild the four targets as `r5k` at the current tree. **Current 2/4:**
 
 | Target | Bytes | SHA-256 | Status |
 |---|---:|---|---|
-| `aarch64-apple-darwin` | 10,057,468 | `53eeb8f16beb6e57aabf293153b0e59fa78c081392609350edadd7030e9d865f` | rebuilt from `1d8bf0f`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
-| `x86_64-apple-darwin` | 10,737,476 | `2b7430e1920e17d5a28b11ae72037693fdfc784ec4ec9fa4b6b321d8e70fd3c5` | rebuilt from `1d8bf0f`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `aarch64-apple-darwin` | 10,057,468 | `53eeb8f16beb6e57aabf293153b0e59fa78c081392609350edadd7030e9d865f` | rebuilt from `3c92f9b`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `x86_64-apple-darwin` | 10,737,476 | `2b7430e1920e17d5a28b11ae72037693fdfc784ec4ec9fa4b6b321d8e70fd3c5` | rebuilt from `3c92f9b`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
 | `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 | `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 
-The two macOS rows are the final `1d8bf0f` rebuild; the `r5j` hashes above remain historical. Record the two Linux checksums
+The two macOS rows are the final `3c92f9b` rebuild; the `r5j` hashes above remain historical. Record the two Linux checksums
 here and in [release-archives.md](release-archives.md) once their build
 host has a working Docker daemon.
 
 - [ ] Attach the complete four-target `r5k` archives to a GitHub release
       (manual; requires a `v0.1.0` tag). The partial `r5k` (2/4) is not
       publishable, and the `r5j` set in `/tmp/fb-release-r5j` was built at
-      `3bdcfaa` and must not be published as current. Archives live outside the
+      `20370af` and must not be published as current. Archives live outside the
       repository and are **not** committed.
 
 **Done when:** all four current-tree archives exist, checksums match, and each
@@ -313,9 +313,9 @@ is tracked work, not a product boundary:
   staged file uploads in `save` (bytes through the shared multipart
   select/validate/store pipeline on create and update; metadata-only files
   `400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
-  The HTTP read path hydrates through `Record` (`1d8bf0f`: `row_to_record`
+  The HTTP read path hydrates through `Record` (`3c92f9b`: `row_to_record`
   → `Record::from_data`, `to_api_map` at the HTTP boundary), and W23-T1..T6
-  (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`)
+  (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`, `2a16bfe`/`2a16bfe`)
   made the create/update hook/validation payloads and the auth password/
   tokenKey merge Record-aware, with hook payloads carrying the bcrypt hash like
   PB. Remaining: the **storage/validation/SQL boundary** still assembles/merges
@@ -330,8 +330,8 @@ is tracked work, not a product boundary:
   through `App::write_other_model`; `_logs` is one consumer), and the
   mailer/file/realtime/
   auto-backup hooks. `ferrobase_api::plugin_api` re-exports
-  `Record`/`RecordService`/`RecordAppExt` (`b13673e`) and
-  `RecordService::transaction` (`3ed9843`, `BEGIN IMMEDIATE` + task-local
+  `Record`/`RecordService`/`RecordAppExt` (`8096261`) and
+  `RecordService::transaction` (`caa4437`, `BEGIN IMMEDIATE` + task-local
   scope) closes the transaction handle; a batch handle is not needed because
   one transaction is the unit. The frozen `ferrobase-plugin-api` crate cannot
   depend on core/api without a cycle, so `ferrobase_api` is the facade; no new
@@ -385,40 +385,40 @@ is tracked work, not a product boundary:
   password/tokenKey merge) and post-hydration read processing
   (expand/visibility/fields on maps) — an **architectural boundary residual,
   not a behavioral gap**, no byte-level purity claimed; the read-path hydration
-  and create/update hook/auth-merge Record-awareness are closed (`1d8bf0f` plus
+  and create/update hook/auth-merge Record-awareness are closed (`3c92f9b` plus
   W23-T1..T6). Caller-supplied TLS configuration, P0.3, P0.4
   and the manual P0.2 `r5k` completeness/upload also remain (`r5j` at
-  `3bdcfaa` is stale; the macOS `r5k` pair is rebuilt, Linux still blocked).
-  The generic other-model write pipeline landed at `3bdcfaa`:
+  `20370af` is stale; the macOS `r5k` pair is rebuilt, Linux still blocked).
+  The generic other-model write pipeline landed at `20370af`:
   `App::write_other_model(table, value, action, write)` wraps a caller-owned
   SQL write with the model-hook phase order, and
   `trigger_other_model_create`/`_update`/`_delete` remain for custom write
   boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record. **Current merged tree `392fddd` (final combined gate):** `cargo test
+of record. **Current merged tree `c5be33f` (final combined gate):** `cargo test
 --workspace` **2,186 / 0 / 10 ignored**; `cargo test -p ferrobase-template`
 **154 passed**; strict Go context corpus **196 = 193 + 3 P4**; curated oracle
 **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0
 skipped); clippy **exit 0, 0 warnings**; `cargo fmt --all -- --check` **exit 0,
 no diff**; `npm run site:build` **40 HTML pages OK**. The TLS flake caveat in
 the headline table applies (test-level only, not a gate failure). The earlier
-figures are historical: the `18034a4` docs pass also reported **2,186 / 0 /
-10**, the last pre-P3W count was **2,092 / 0 / 10** at `f52032e`/`3bda5b4`, the
-previous docs baseline was **2,083 / 0 / 10** at `1d8bf0f` and **2,075 / 0 / 10**
-at `23db619`; the integration branch
+figures are historical: the `2a16bfe` docs pass also reported **2,186 / 0 /
+10**, the last pre-P3W count was **2,092 / 0 / 10** at `1dc43e5`/`3bda5b4`, the
+previous docs baseline was **2,083 / 0 / 10** at `3c92f9b` and **2,075 / 0 / 10**
+at `034215a`; the integration branch
 reported 2,016 / 0 / 8, the request-hooks commit adds 9 tests, and the docs5
 re-run passed **2,026 / 0 / 8**. The
-staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
-`OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
-text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
-the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
-the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
-ignored**; the HTML attribute/script context commit `efa77ed` passed **2,055 /
-0 / 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
-/ 9 ignored**; the CSS-context/URL-scheme commit `0df86e2` passed **2,057 /
-0 / 9 ignored**; and the generic other-model write pipeline commit `3bdcfaa`
-passed **2,059 / 0 / 9 ignored**. The curated oracle's first run at `3bdcfaa`
+staged-upload commit `10f64bc` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
+`OnServe` commit `be6fcc9` passed **2,048 / 0 / 9 ignored**; the HTML
+text-context autoescaping commit `7ed76f4` passed **2,051 / 0 / 9 ignored**;
+the model-hooks-for-`_logs` commit `98b14c4` passed **2,052 / 0 / 9 ignored**;
+the declarative host `RouteSpec` commit `75e102e` passed **2,053 / 0 / 9
+ignored**; the HTML attribute/script context commit `b014b00` passed **2,055 /
+0 / 9 ignored**; the API-level `RoutePlugin` commit `61430e4` passed **2,056 / 0
+/ 9 ignored**; the CSS-context/URL-scheme commit `45b7aad` passed **2,057 /
+0 / 9 ignored**; and the generic other-model write pipeline commit `20370af`
+passed **2,059 / 0 / 9 ignored**. The curated oracle's first run at `20370af`
 reported 536/537 (only `import.unknown_field_type` body length 341 vs 338, the
 known nondeterministic map-error text); the immediate rerun reported
 **537/537 exact**.
@@ -465,9 +465,9 @@ archives byte-identical to Go.
 3. **P0.1** clean-CI Docker build and image-digest record — closes the local/CI
    verification gap.
 4. **P0.2** finish the `r5k` rebuild — the two macOS archives are rebuilt from
-   `1d8bf0f` and verified (2/4), the two Linux targets are blocked by the
+   `3c92f9b` and verified (2/4), the two Linux targets are blocked by the
    unavailable Docker daemon — then attach all four once a `v0.1.0` tag exists
-   (manual; the `r5j` set at `3bdcfaa` is stale).
+   (manual; the `r5j` set at `20370af` is stale).
 5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
    and P1.2/P1.5 are fixed. **P2 is in scope** (it overrides the earlier
    exclusion); finish the remaining W23 storage/validation/SQL map boundary and

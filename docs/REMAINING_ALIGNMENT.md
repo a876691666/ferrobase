@@ -16,22 +16,22 @@
 > passed / 0 failed / 8 ignored**; the request-hooks commit adds **9** more
 > tests, and the curated oracle was reported at **537/537 exact** at that
 > commit (historical). A `cargo test --workspace` re-run in the docs5 worktree passed
-> **2,026 / 0 failed / 8 ignored**, the staged-upload commit `6e6c39c` passed
+> **2,026 / 0 failed / 8 ignored**, the staged-upload commit `10f64bc` passed
 > **2,047 / 0 failed / 9 ignored**, the TLS/HTTPS `OnServe` commit
-> `ace4964` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
-> autoescaping commit `a121979` passed **2,051 / 0 failed / 9 ignored**, the
-> model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 failed / 9
-> ignored**, the declarative host `RouteSpec` commit `dd2b313` passed
+> `be6fcc9` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
+> autoescaping commit `7ed76f4` passed **2,051 / 0 failed / 9 ignored**, the
+> model-hooks-for-`_logs` commit `98b14c4` passed **2,052 / 0 failed / 9
+> ignored**, the declarative host `RouteSpec` commit `75e102e` passed
 > **2,053 / 0 failed / 9 ignored**, the HTML attribute/script context commit
-> `efa77ed` passed **2,055 / 0 failed / 9 ignored**, the API-level
-> `RoutePlugin` commit `2221f4d` passed **2,056 / 0 failed / 9 ignored**, the
-> CSS-context/URL-scheme commit `0df86e2` passed **2,057 / 0 failed / 9
-> ignored**, and the generic other-model write pipeline commit `3bdcfaa`
-> passes **2,059 / 0 failed / 9 ignored**. At `3bdcfaa` the curated oracle's
+> `b014b00` passed **2,055 / 0 failed / 9 ignored**, the API-level
+> `RoutePlugin` commit `61430e4` passed **2,056 / 0 failed / 9 ignored**, the
+> CSS-context/URL-scheme commit `45b7aad` passed **2,057 / 0 failed / 9
+> ignored**, and the generic other-model write pipeline commit `20370af`
+> passes **2,059 / 0 failed / 9 ignored**. At `20370af` the curated oracle's
 > first run reported **536/537** — only `import.unknown_field_type` body length
 > 341 vs 338, the known nondeterministic map-error text — and an immediate
 > rerun reported **537/537 exact** (historical). Those are reported/re-run
-> evidence, not a new certification. **Current merged tree (`392fddd`,
+> evidence, not a new certification. **Current merged tree (`c5be33f`,
 > 2026-12-02), final combined gate — all gates pass:** `cargo test --workspace`
 > **2,186 passed / 0 failed / 10 ignored**; `cargo test -p ferrobase-template`
 > **154 passed / 0 failed**; strict Go context corpus **196 cases = 193 pass +
@@ -41,10 +41,10 @@
 > standalone TLS test flake
 > (`tls_listener_matches_plain_abort_and_keep_alive_rules`, 1 of 7 standalone
 > executions, future never woken) is tracked as a test-level flake, not a gate
-> failure. The `18034a4` docs pass **2,186 / 0 / 10**, the last pre-P3W full
-> count **2,092 / 0 / 10** at `f52032e`/`3bda5b4`, the previous docs baselines
-> **2,083 / 0 / 10** at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`, and the
-> `3bdcfaa` figures below are **historical**.
+> failure. The `2a16bfe` docs pass **2,186 / 0 / 10**, the last pre-P3W full
+> count **2,092 / 0 / 10** at `1dc43e5`/`3bda5b4`, the previous docs baselines
+> **2,083 / 0 / 10** at `3c92f9b` and **2,075 / 0 / 10** at `034215a`, and the
+> `20370af` figures below are **historical**.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -55,7 +55,7 @@
 > [RFC 0004](rfc/0004-extension-surfaces.md).
 >
 > **What has actually landed (2026-12-02, `integration/pb-core-alignment`
-> `2a4b3ac`).**
+> `8596d68`).**
 > Record model/proxy, public `RecordService` (find/save/delete), record hooks
 > wired from the shared pipeline for **both HTTP create/update/delete and
 > `RecordService`** (`crates/ferrobase-api/src/record_hooks.rs`, 8 tests), the
@@ -73,24 +73,24 @@
 > truncate-via-cascade, the record-pipeline model hooks (records, collection
 > writes and `_logs` request-activity rows), the W23
 > `RecordProxy` derive and staged file uploads in `RecordService`.
-> A later commit (`ace4964`) added the HTTPS CLI adoption: the CLI builds
+> A later commit (`be6fcc9`) added the HTTPS CLI adoption: the CLI builds
 > `ServeTls::Local`/`Acme`, binds the HTTPS listener, calls
 > `ServerBuilder::prepare_with_listener` (which runs `OnServe` with the real
 > listener and TLS metadata, then freezes the router) and hands the prepared
 > router plus listener to `serve_tls`; TLS/ACME termination stays in the CLI.
-> A later commit (`a121979`) added `TemplateKind::Html` text-context
+> A later commit (`7ed76f4`) added `TemplateKind::Html` text-context
 > autoescaping: every action result is escaped with the Go-compatible
 > `& < > " '` set unless it is `Value::Html`; `raw` and `html` produce
 > `Value::Html`, with `html` returning already-escaped output so it is not
 > escaped twice.
-> A later commit (`dd2b313`) added the declarative **host** `RouteSpec`:
+> A later commit (`75e102e`) added the declarative **host** `RouteSpec`:
 > `ferrobase_api::server::RouteSpec` with `get`/`post`/`put`/`patch`/`delete`
 > and `route(MethodSet, …)` constructors plus `with_auth`/`named`/`body_limit`
 > builders, installed through `ServerBuilder::route_spec`/`route_specs` into
 > the same custom route table, validation, global layers and manifest. The
 > spec type-erases the axum handler in an installer closure, so compiled
 > plugins/embedders can build `Vec<RouteSpec>` without borrowing the builder.
-> A later commit (`efa77ed`) extended `TemplateKind::Html` to a minimal HTML
+> A later commit (`b014b00`) extended `TemplateKind::Html` to a minimal HTML
 > state (text, tag, quoted/unquoted attribute value, comment, `<script>`/
 > `<style>` raw body) and selects the escaper by context: text/attribute values
 > use `html.EscapeString`; `on*` event attributes and `<script>` bodies use the
@@ -100,7 +100,7 @@
 > removing ASCII whitespace/control chars) with exactly `#ZgotmplZ`, otherwise
 > HTML-escape. `Value::Html` stays verbatim and the `html` builtin stays
 > escaped-once.
-> A later commit (`0df86e2`) replaced the style/URL handling: `<style>` bodies
+> A later commit (`45b7aad`) replaced the style/URL handling: `<style>` bodies
 > and `style` attributes then used a minimal `escape_css` — ASCII alphanumerics,
 > space/tab, `-`, `_`, `.`, `#` and `%` pass through; every other character is
 > emitted as a CSS hex escape (`\XX `), so `red;}</style><script>` cannot break
@@ -109,16 +109,16 @@
 > are HTML-escaped, while any other scheme (including `javascript:`,
 > `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`. At that commit this was
 > **not** Go's full analyzer (no CSS/JS parser, conservative normalization, no
-> contextual URL-in-CSS handling); `4507629` and `c594595` later added the CSS
+> contextual URL-in-CSS handling); `c8fb860` and `187dbef` later added the CSS
 > `url(...)` context, URL normalization and CSS string/value escaping.
-> A later commit (`2221f4d`) added the **API-level** `RoutePlugin` extension
+> A later commit (`61430e4`) added the **API-level** `RoutePlugin` extension
 > trait: `ferrobase_api::server::RoutePlugin` (`Send + Sync + 'static`) declares
 > `name()`, `routes() -> Vec<RouteSpec>` (default empty) and
 > `on_serve(&self, &mut ServeEvent<'_>) -> Result<(), ApiError>` (default
 > `Ok`). `ServerBuilder::route_plugin(plugin)` installs `routes()` immediately
 > through the existing `route_specs` path and appends `on_serve` to the same
 > startup pipeline (after bind, before freeze; registration order at
-> `2221f4d`, since superseded by `f506cd6` priority ordering), moving the
+> `61430e4`, since superseded by `e7b1a06` priority ordering), moving the
 > plugin into the hook; routes and `on_serve` go through the same validation,
 > global middleware and manifest. Coverage:
 > `route_plugin_installs_routes_and_runs_on_serve` in
@@ -127,7 +127,7 @@
 > `/plugin/on-serve`; both `200`). This is **compile-time API-level** Rust, not
 > Go's dynamic plugin ABI and not JS; `ferrobase_core::Plugin` remains
 > registration-only (`name`/`register`), and a plugin may implement both.
-> A later commit (`3bdcfaa`) added the **generic other-model write pipeline**:
+> A later commit (`20370af`) added the **generic other-model write pipeline**:
 > `App::write_other_model(table, value, action, write)` takes a caller-owned
 > `FnOnce() -> Future<Output = Result<()>>` SQL write, fires the action's
 > PocketBase-ordered before hooks (create/update/delete →
@@ -141,13 +141,13 @@
 > `crates/ferrobase-core/tests/other_model_pipeline.rs` (exact update phase
 > order on `widgets`; update-error text `hook error: boom`; a rejecting delete
 > before hook skips the write entirely).
-> A later commit (`b13673e`) added the `ferrobase_api::plugin_api` facade:
+> A later commit (`8096261`) added the `ferrobase_api::plugin_api` facade:
 > it re-exports `Record`, `RecordService` and `RecordAppExt` so a compiled
 > extension does not import internal module paths. The frozen
 > `ferrobase-plugin-api` crate cannot depend on core/api without a dependency
 > cycle, so `ferrobase_api` is the stable facade; no new plugin ABI version is
 > claimed (hook kinds stay ABI v3).
-> A later commit (`3ed9843`) added the public `RecordService::transaction`:
+> A later commit (`caa4437`) added the public `RecordService::transaction`:
 > `BEGIN IMMEDIATE` plus the database layer's task-local scope, so every record
 > operation awaited inside the future uses the same connection. Multiple saves
 > commit together or roll back together, nested record calls reuse the
@@ -155,17 +155,17 @@
 > `transaction_rolls_back_all_record_writes_on_error` asserts that a failed
 > second save rolls back the first insert. **The transaction handle is closed;
 > a separate batch handle is not needed because one transaction is the unit.**
-> A later commit (`f506cd6`) added `OnServe` priority ordering:
+> A later commit (`e7b1a06`) added `OnServe` priority ordering:
 > `ServerBuilder::on_serve_with_priority(priority, hook)` and
 > `RoutePlugin::on_serve_priority()` sort hooks by ascending priority with a
 > stable tie order, matching PocketBase's `hook.Priority` (`-99` file cleanup,
 > `999` cron start); plain `on_serve` is priority `0`. The lifecycle test
 > `on_serve_hooks_run_by_priority_then_registration_order` covers the order.
-> A later commit (`4507629`) added the CSS `url(...)` context: an action inside
+> A later commit (`c8fb860`) added the CSS `url(...)` context: an action inside
 > a CSS `url()` value uses the URL filter (scheme allowlist) instead of CSS
-> escaping. The normalizer landed later in `c594595`; CSS `url(...)` still does
+> escaping. The normalizer landed later in `187dbef`; CSS `url(...)` still does
 > not use it (a documented limit).
-> A later commit (`0aa9329`) hardened JavaScript and HTML contexts: value
+> A later commit (`5707442`) hardened JavaScript and HTML contexts: value
 > position is JSON-encoded, quoted strings, template literals and
 > `//`/`/* */` comments are tracked, a one-token heuristic classifies `/` as
 > regexp-open vs division, unquoted attribute values use no-space escaping, and
@@ -178,9 +178,9 @@
 > `html_kind_js_value_context_json_encodes`,
 > `html_kind_js_state_resets_after_script_and_stays_outside_strings`,
 > `html_kind_unquoted_attribute_values_use_no_space_escaping`,
-> `html_kind_srcset_filters_each_candidate`); at `0aa9329` the template package
+> `html_kind_srcset_filters_each_candidate`); at `5707442` the template package
 > had 71 tests.
-> A later commit (`c594595`) normalized URL attributes and escaped CSS strings
+> A later commit (`187dbef`) normalized URL attributes and escaped CSS strings
 > and values like Go. URL attributes now run `urlFilter` then Go's
 > `urlNormalizer`: spaces, quotes and each non-ASCII/non-URL byte are
 > percent-encoded as lowercase hex, existing `%XX` escapes are preserved, `&`
@@ -194,7 +194,7 @@
 > `url(...)` is filter+HTML-escaped but not URL-normalized, there is no
 > URL-part tracking after `?`/`#`, `+` is not emitted as `&#43;`, and there is
 > no full CSS parser or comment removal.
-> A later commit (`1d8bf0f`) closed the **W23 read-path hydration**: HTTP
+> A later commit (`3c92f9b`) closed the **W23 read-path hydration**: HTTP
 > record reads now decode a SQL row in `row_to_record`, hydrate through
 > `Record::from_data`, and convert with the new `Record::to_api_map()` only at
 > the HTTP boundary (list/view/update/delete/expand). `query_one_map`/the
@@ -225,20 +225,20 @@
 > the part) and renders ambiguous cross-branch parts instead of returning
 > `ErrAmbigContext`; the committed part persists across URLs in a `<style>`
 > body exactly like Go's analyzer artifact.
-> A later batch (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
-> `18034a4`/`2e5b9d8`) closed **W23-T1..T6**: internal create and update hydrate
-> one `Record` for the validation/hook payload (`42b3800`, `fea1dfd`), one
+> A later batch (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`,
+> `2a16bfe`/`2a16bfe`) closed **W23-T1..T6**: internal create and update hydrate
+> one `Record` for the validation/hook payload (`177bd26`, `f702d9c`), one
 > `merge_auth_record` helper owns PocketBase's auth password/tokenKey merge for
-> the internal and HTTP create/update paths (`0b5853f`, `ba7213a`, `7e57c0f`),
+> the internal and HTTP create/update paths (`01e0955`, `c353a41`, `03b2124`),
 > and record/model before+validate hook payloads now carry the bcrypt password
 > hash and final tokenKey, matching PB's `forms.RecordUpsert` submit-time
-> hashing (`18034a4`). The **storage/validation/SQL params and response
+> hashing (`2a16bfe`). The **storage/validation/SQL params and response
 > boundary remain `Map<String, Value>`**, and post-hydration read processing
 > (expand/visibility/fields) still runs on maps: that is an **architectural
 > boundary residual, not a behavioral parity gap** — wire/HTTP behavior is
 > unchanged and no byte-level `Record` purity is claimed.
-> A later batch (`e42bdf1`, `dec2e9f`, `abc5ff1`, `2cd3e61`, `04b523c`, with
-> B1–B4 `cb3398b`/`e50c295`/`aca69dc`/`70932a3` and the P0 corpus `52d35e2`)
+> A later batch (`f28dd4e`, `6ae43ca`, `2a2aa91`, `7e1ff02`, `72ccc39`, with
+> B1–B4 `6905e1b`/`dddaccb`/`0d9697a`/`b3cff34` and the P0 corpus `e048057`)
 > landed **PARSER-P3E/P3W**: the Go `html/template` escape pass now runs at
 > load time for `TemplateKind::Html` (`context.rs`, `transition.rs`,
 > `escapers.rs`, `escape.rs`), the runtime `HtmlState`/`JsState`/`CssState`
@@ -277,7 +277,7 @@ non-intentional architecture gap, plus the approved core-alignment work:
   landed plus the request-level hooks on the HTTP path, the typed
   `RecordProxy` derive, staged file uploads in `save`, the
   `ferrobase_api::plugin_api` re-export, `RecordService::transaction`, the
-  HTTP read-path hydration through `Record` (`1d8bf0f`) and the W23-T1..T6
+  HTTP read-path hydration through `Record` (`3c92f9b`) and the W23-T1..T6
   create/update Record-awareness (hooks + auth merge). The remaining W23 work
   is the **storage/validation/SQL map boundary** and post-hydration read
   processing (expand/visibility/fields): an internal architectural boundary,
@@ -436,8 +436,8 @@ unaffected.
 
 | ID | Gap / current evidence | Acceptance | Blocked by |
 |---|---|---|---|
-| **W22** ✅ closed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`, `transaction`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) fire from the shared pipeline for **both HTTP create/update/delete and the service** (`record_hooks.rs`, 8 tests) and are in ABI v3; the five request-level `OnRecord*Request` hooks fire at the start of the HTTP REST handlers (`request_hooks.rs`, 9 tests). `save` accepts staged files with bytes and runs the same selection/validation/storage as multipart HTTP (13 service tests), rejecting metadata-only staged files with `400`. `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/`RecordAppExt` (`b13673e`) and `RecordService::transaction` (`3ed9843`, `BEGIN IMMEDIATE` + task-local scope, atomic multi-save commit/rollback) closes the transaction handle. A batch handle is not needed: one record-service transaction is the unit. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
-| **W23** ✅ behavior landed; storage boundary residual (RFC 0003) | `ferrobase-record` owns the authoritative `Record` (`RecordData`, typed accessors, original snapshot, expand, staged-file metadata plus optional bytes via `StagedFile::with_bytes`) plus the Rust-native `RecordProxy` trait and `ProxyRecord` wrapper. There is no Go reflection and no `interface{}` dispatch. `RecordService` saves hydrate through the same pipeline; `find_by_id` bypasses `viewRule` like Go; `save` stores staged file bytes through the shared upload pipeline on create/update (metadata-only files return `400`) and does not persist custom data. **Read path closed (`1d8bf0f`).** **W23-T1..T6 closed the create/update Record-awareness** (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`): internal create/update hydrate one `Record` for the validation/hook payload, one `merge_auth_record` helper owns the auth password/tokenKey merge for all four paths, and record/model before+validate hook payloads see the bcrypt hash + final tokenKey like PB's `forms.RecordUpsert`. What remains is **architectural, not behavioral**: the storage/validation/SQL params and response boundary still assemble/merge `Map<String, Value>`, and post-hydration read processing (expand/visibility/fields) still runs on maps. **No byte-level `Record` purity is claimed**, and this is not a wire/HTTP parity gap. **W23 is in scope** and overrides the prior non-goal. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and the workspace suite; no reflection; HTTP byte-identical. | — |
+| **W22** ✅ closed (RFC 0003) | The public `RecordService` (`find_by_id`, `find_by_id_with_expand`, `save`, `delete`, `transaction`) is implemented in `ferrobase-api` over the shared HTTP pipeline, so validation/rules/realtime match HTTP. Record hooks (`on_record_*` before/success/error) fire from the shared pipeline for **both HTTP create/update/delete and the service** (`record_hooks.rs`, 8 tests) and are in ABI v3; the five request-level `OnRecord*Request` hooks fire at the start of the HTTP REST handlers (`request_hooks.rs`, 9 tests). `save` accepts staged files with bytes and runs the same selection/validation/storage as multipart HTTP (13 service tests), rejecting metadata-only staged files with `400`. `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/`RecordAppExt` (`8096261`) and `RecordService::transaction` (`caa4437`, `BEGIN IMMEDIATE` + task-local scope, atomic multi-save commit/rollback) closes the transaction handle. A batch handle is not needed: one record-service transaction is the unit. No JS-style save interception and no dynamic plugin host. | A plugin can create/update/delete through `RecordService` with PocketBase validation, rules, files and realtime effects; hooks fire in PB order; HTTP stays byte-identical. | W23 |
+| **W23** ✅ behavior landed; storage boundary residual (RFC 0003) | `ferrobase-record` owns the authoritative `Record` (`RecordData`, typed accessors, original snapshot, expand, staged-file metadata plus optional bytes via `StagedFile::with_bytes`) plus the Rust-native `RecordProxy` trait and `ProxyRecord` wrapper. There is no Go reflection and no `interface{}` dispatch. `RecordService` saves hydrate through the same pipeline; `find_by_id` bypasses `viewRule` like Go; `save` stores staged file bytes through the shared upload pipeline on create/update (metadata-only files return `400`) and does not persist custom data. **Read path closed (`3c92f9b`).** **W23-T1..T6 closed the create/update Record-awareness** (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`, `2a16bfe`/`2a16bfe`): internal create/update hydrate one `Record` for the validation/hook payload, one `merge_auth_record` helper owns the auth password/tokenKey merge for all four paths, and record/model before+validate hook payloads see the bcrypt hash + final tokenKey like PB's `forms.RecordUpsert`. What remains is **architectural, not behavioral**: the storage/validation/SQL params and response boundary still assemble/merge `Map<String, Value>`, and post-hydration read processing (expand/visibility/fields) still runs on maps. **No byte-level `Record` purity is claimed**, and this is not a wire/HTTP parity gap. **W23 is in scope** and overrides the prior non-goal. | Staged extraction (model → read path → write path → RecordService → public proxy / ABI v3), each stage gated by 537/537 and the workspace suite; no reflection; HTTP byte-identical. | — |
 | **W24** ✅ closed | **Closed 2026-12-01 (`w24-sql-work`, `w20b-mime-work`).** Record/cascade skeletons render through dbx `ListQuery`/`Join`, `Query::exists`/`count_row`/`record_no_op_update`, `SelectQuery::to_count_sql` and `json_each_exists`; the installer INSERT+DELETE stays one documented two-statement transaction. `view_query.rs` now renders the view sample through `Query::sample_subquery`, the single file-field probe through `SelectQuery`, and the multi-value `INNER JOIN json_each` probe through `ListQuery`/`Join::inner` with `json_each_source`; trusted identifiers stay quoted and filenames/limits are bound. **Residual:** intentional `RawExpr` wrappers for filter/resolver fragments and test/seed helpers, by design. | Every site represented by a dbx expression/helper; no value interpolation; focused tests pin rendered SQL/params and SQLite error text is unchanged. | — |
 
 
@@ -480,8 +480,8 @@ atomic `BEGIN IMMEDIATE` scope; `ferrobase_api::plugin_api` re-exports
 `Record`/`RecordService`/`RecordAppExt`; record hooks are triggered from that
 pipeline for both HTTP and the service and are in `ABI_VERSION = 3`; W23-T1..T6
 made the create/update hook/validation payloads and the auth password/tokenKey
-merge `Record`-aware (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
-`18034a4`/`2e5b9d8`); the
+merge `Record`-aware (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`,
+`2a16bfe`/`2a16bfe`); the
 mailer/file/realtime hooks and the automatic-backup `on_backup_create` bridge
 are wired; `App::write_other_model` wraps an arbitrary table's SQL write with
 the full model-hook phase order (`_logs` is one consumer); the host
@@ -500,7 +500,7 @@ Still open — do not overclaim: the W23 **storage/validation/SQL boundary** is
 still `Map<String, Value>` and post-hydration read processing
 (expand/visibility/fields) still runs on maps. The read path and the
 create/update hook/auth-merge pipeline now use `Record` (`row_to_record` →
-`Record::from_data`, `to_api_map` at the boundary, `1d8bf0f` plus W23-T1..T6),
+`Record::from_data`, `to_api_map` at the boundary, `3c92f9b` plus W23-T1..T6),
 and the oracle stayed 537/537; this is an **architectural boundary residual,
 not a behavioral parity gap**, and **no byte-level purity** is claimed. Also
 open: **P4 named-template specialization** (the 3 strict-corpus rows:
@@ -527,7 +527,7 @@ plugin ABI) have landed. `OnServe` callbacks are no longer registration-order
 only.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. **Current merged tree `392fddd` (2026-12-02), final combined
+merged-tree gates. **Current merged tree `c5be33f` (2026-12-02), final combined
 gate — all gates pass:** `cargo test --workspace` **2,186 passed / 0 failed / 10
 ignored**; `cargo test -p ferrobase-template` **154 passed**; strict Go
 context corpus **196 = 193 + 3 P4**; curated oracle **537/537 on both runs**
@@ -536,27 +536,27 @@ warnings**; `fmt --check` **exit 0 / no diff**; site build **40 HTML pages
 OK**. One standalone TLS test flake
 (`tls_listener_matches_plain_abort_and_keep_alive_rules`, 1 of 7 standalone
 executions) is tracked as a test-level flake, not a gate failure. The previous
-docs baseline **2,083 / 0 / 10** at `1d8bf0f`, **2,075 / 0 / 10** at `23db619`,
-the `18034a4` docs pass **2,186 / 0 / 10**, and the last pre-P3W count
+docs baseline **2,083 / 0 / 10** at `3c92f9b`, **2,075 / 0 / 10** at `034215a`,
+the `2a16bfe` docs pass **2,186 / 0 / 10**, and the last pre-P3W count
 **2,092 / 0 / 10**
-at `f52032e`/`3bda5b4`, are historical. Earlier figures stay historical: the
+at `1dc43e5`/`3bda5b4`, are historical. Earlier figures stay historical: the
 integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
 worktree re-run passed **2,026 / 0 / 8 ignored**, the master run before the
 staged-upload commit reported **2,045 / 0 / 9**, the staged-upload commit
-`6e6c39c` reported **2,047 / 0 / 9**, TLS `OnServe` at `ace4964` reported
-**2,048 / 0 / 9**, HTML autoescaping at `a121979` reported **2,051 / 0 / 9**,
-model hooks for `_logs` at `122f1f8` reported **2,052 / 0 / 9**, the host
-`RouteSpec` at `dd2b313` reported **2,053 / 0 / 9**, HTML attribute/script
-context at `efa77ed` reported **2,055 / 0 / 9**, the API-level `RoutePlugin`
-at `2221f4d` reported **2,056 / 0 / 9**, the CSS-context/URL-scheme commit
-`0df86e2` reported **2,057 / 0 / 9**, and the generic other-model write
-pipeline at `3bdcfaa` reported **2,059 / 0 / 9**. These are evidence, not a new
+`10f64bc` reported **2,047 / 0 / 9**, TLS `OnServe` at `be6fcc9` reported
+**2,048 / 0 / 9**, HTML autoescaping at `7ed76f4` reported **2,051 / 0 / 9**,
+model hooks for `_logs` at `98b14c4` reported **2,052 / 0 / 9**, the host
+`RouteSpec` at `75e102e` reported **2,053 / 0 / 9**, HTML attribute/script
+context at `b014b00` reported **2,055 / 0 / 9**, the API-level `RoutePlugin`
+at `61430e4` reported **2,056 / 0 / 9**, the CSS-context/URL-scheme commit
+`45b7aad` reported **2,057 / 0 / 9**, and the generic other-model write
+pipeline at `20370af` reported **2,059 / 0 / 9**. These are evidence, not a new
 release certification. Clippy/fmt and the site build are separate gates; see
 [`release-readiness.md`](release-readiness.md). The `r5j` release archives are
-**stale**: they were built at `3bdcfaa` and predate the
-`b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` batch plus
-`c594595`/`1d8bf0f`; the `r5k` macOS pair was rebuilt from `1d8bf0f` and
+**stale**: they were built at `20370af` and predate the
+`8096261`/`c8fb860`/`caa4437`/`e7b1a06`/`5707442` batch plus
+`187dbef`/`3c92f9b`; the `r5k` macOS pair was rebuilt from `3c92f9b` and
 verified (10,057,468 bytes / 10,737,476 bytes), while the two Linux targets are
 not built because the Docker daemon is unavailable, so P0.2 remains open. The Docker image is locally verified but its clean-CI build is
 not (P0.1). GA is still blocked by P0.3/P0.4 — see [`todo.md`](todo.md) and
@@ -586,9 +586,9 @@ remaining stages are not complete):
 5. **P0.4** — 72-hour soak on a dedicated host (GA blocker).
 6. **P0.1** — clean-CI Docker build and image-digest record.
 7. **P0.2** — finish the `r5k` rebuild (the macOS pair was rebuilt from
-   `1d8bf0f` and verified; Linux targets remain blocked by the unavailable
+   `3c92f9b` and verified; Linux targets remain blocked by the unavailable
    Docker daemon) and publish all four once a tag exists (manual); the `r5j`
-   set at `3bdcfaa` is stale.
+   set at `20370af` is stale.
 
 Reopen a closed W item only if the product scope or the Go target changes.
 

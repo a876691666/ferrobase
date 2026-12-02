@@ -2,9 +2,9 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
-## 2026-12-02 — Final combined gate on merged tree `392fddd`
+## 2026-12-02 — Final combined gate on merged tree `c5be33f`
 
-- **Final combined gate (merged tree `392fddd`, 2026-12-02) — all gates pass:**
+- **Final combined gate (merged tree `c5be33f`, 2026-12-02) — all gates pass:**
   - `cargo test --workspace`: **2,186 passed / 0 failed / 10 ignored**.
   - Curated differential oracle, **run1 and run2 identical**: **537/537 passed,
     0 failed, 0 xfail, 0 skipped**.
@@ -22,15 +22,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `cargo test --workspace` runs passed, and after killing the hung process the
   standalone test passed **3/3**. This is a **test-level flake, not a gate
   failure**, and no product behavior is implicated.
-- **Docs updated in this pass (truth sync to `392fddd`):** `PARITY_STATUS`,
+- **Docs updated in this pass (truth sync to `c5be33f`):** `PARITY_STATUS`,
   `release-readiness`, `todo`, this log, `rfc/0003-record-service-and-proxy`
   and `rfc/0004-extension-surfaces` now state the final verified figures
   instead of "final combined gate pending" / "reported by the P3W run".
   Historical notes stay labeled with their commits.
 
-## 2026-12-02 — PARSER-P3W + W23-T1..T6 docs truth pass at `18034a4`
+## 2026-12-02 — PARSER-P3W + W23-T1..T6 docs truth pass at `2a16bfe`
 
-- **Verification (then-current tree `18034a4`, historical):**
+- **Verification (then-current tree `2a16bfe`, historical):**
   `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**;
   `cargo test -p ferrobase-template` **154 passed / 0 failed / 0 ignored**
   (84 lib + 66 integration + 2 context vectors + 2 doctests);
@@ -38,12 +38,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   context_vectors` **196 cases, 193 pass, 3 expected P4 gaps, 0 fail**. Curated
   oracle **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped).
   The final combined gate was still pending at the time of that pass; it has
-  since run on the merged tree `392fddd` — see the entry above. Do not
+  since run on the merged tree `c5be33f` — see the entry above. Do not
   invent a newer workspace count: 2,092 at
-  `f52032e`/`3bda5b4` was the last pre-P3W count and is now historical.
-- **Landed — PARSER-P3E/P3W (`e42bdf1`, `dec2e9f`, `abc5ff1`, `2cd3e61`,
-  `04b523c`; B1–B4 `cb3398b`/`e50c295`/`aca69dc`/`70932a3`; P0 corpus
-  `52d35e2`):** `TemplateKind::Html` is now Go's **load-time whole-tree
+  `1dc43e5`/`3bda5b4` was the last pre-P3W count and is now historical.
+- **Landed — PARSER-P3E/P3W (`f28dd4e`, `6ae43ca`, `2a2aa91`, `7e1ff02`,
+  `72ccc39`; B1–B4 `6905e1b`/`dddaccb`/`0d9697a`/`b3cff34`; P0 corpus
+  `e048057`):** `TemplateKind::Html` is now Go's **load-time whole-tree
   rewrite**, not a runtime tracker. `context.rs`/`transition.rs`/`escapers.rs`/
   `escape.rs` rewrite literal text (comment deletion, `<` escaping, JS/CSS
   comment handling, JS-literal `<!--`/`<script`/`</script` defanging) and
@@ -63,10 +63,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   limits: entity/HTML approximations (`unescape_html` numeric + XML named set
   only; `srcset` comma split; no HTML5 tree construction; `on*` node-rest
   entity decoding; regexp heuristic) and Go error text/columns.
-- **Landed — W23-T1..T6** (`42b3800` internal create hooks hydrate one Record,
-  `fea1dfd` internal update hooks, `0b5853f` one `merge_auth_record` helper,
-  `ba7213a` HTTP create auth through it, `7e57c0f` HTTP update auth through it,
-  `18034a4`/`2e5b9d8` bcrypt hash before hook payloads): the create/update
+- **Landed — W23-T1..T6** (`177bd26` internal create hooks hydrate one Record,
+  `f702d9c` internal update hooks, `01e0955` one `merge_auth_record` helper,
+  `c353a41` HTTP create auth through it, `03b2124` HTTP update auth through it,
+  `2a16bfe`/`2a16bfe` bcrypt hash before hook payloads): the create/update
   hook/validation payloads and the auth password/tokenKey merge are
   Record-aware, and before/validate record+model hooks see the bcrypt hash and
   final tokenKey like PB's `forms.RecordUpsert`. The **storage/validation/SQL
@@ -87,7 +87,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — Template URL parts, CSS `url()` and attribute `+` at `3bda5b4`
 
-- **Verification (then-current tree `f52032e`/`3bda5b4`, historical):**
+- **Verification (then-current tree `1dc43e5`/`3bda5b4`, historical):**
   `cargo test -p ferrobase-template` **82
   passed / 0 failed / 0 ignored** (25 lib + 55 integration + 2 doctests);
   `cargo test --workspace` **2,092 passed / 0 failed / 10 ignored** (96 suites,
@@ -144,9 +144,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   processing, caller-supplied TLS configuration, P0.3/P0.4 and the P0.2
   upload/rebuild still stand.
 
-## 2026-12-02 — Documentation truth pass at `master` `1d8bf0f`
+## 2026-12-02 — Documentation truth pass at `master` `3c92f9b`
 
-- **Verification (then-current tree `1d8bf0f`, historical):** `cargo test --workspace` **2,083 passed / 0
+- **Verification (then-current tree `3c92f9b`, historical):** `cargo test --workspace` **2,083 passed / 0
   failed / 10 ignored**; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail** (run on the W23 branch;
@@ -156,8 +156,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (`--all-targets -- -D warnings`, exit 0) and `cargo fmt --all -- --check`
   (exit 0) clean on the combined run; `npm run site:build` 40 HTML pages, PASS
   (re-run after the docs edits).
-- **Landed since the previous docs pass (`8e17b4e`):**
-  - `c594595` — template URL normalization and CSS string/value escaping. URL
+- **Landed since the previous docs pass (`97040ee`):**
+  - `187dbef` — template URL normalization and CSS string/value escaping. URL
     attributes run `urlFilter` then Go's `urlNormalizer` (spaces/quotes/
     non-ASCII percent-encoded as lowercase hex, existing `%XX` preserved, `&`
     preserved and then HTML-escaped; unquoted values are escaped once, no
@@ -169,7 +169,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
     but not URL-normalized, there is no URL-part tracking after `?`/`#`, `+`
     is not emitted as `&#43;`, and there is no full CSS parser/comments
     removal.
-  - `1d8bf0f` — W23 HTTP read-path hydration: `Record::to_api_map()` and
+  - `3c92f9b` — W23 HTTP read-path hydration: `Record::to_api_map()` and
     `row_to_record` hydrating via `Record::from_data`; list/view/update/
     delete/expand convert maps only at the HTTP boundary; `query_one_by_id`
     and `RecordService` are unchanged (still maps, including the auth
@@ -183,12 +183,12 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Soak (P0.4, do not overstate):** the 300 s trend-gate run and bounded
   backup probes remain pre-flight evidence; the **72-hour soak has NOT run**.
   [audit/soak.md](audit/soak.md) is final and was not edited in this pass.
-- **Archives (P0.2):** the `r5k` macOS pair was rebuilt from `1d8bf0f` and
+- **Archives (P0.2):** the `r5k` macOS pair was rebuilt from `3c92f9b` and
   passes clean-dir smoke (`aarch64-apple-darwin` 10,057,468 bytes
   `53eeb8f16beb…`, `x86_64-apple-darwin` 10,737,476 bytes
   `2b7430e1920e…`; `/api/health` and `/_/` `200`). The two Linux targets remain
   **not built** because the Docker daemon is unavailable, so `r5k` is **2/4**;
-  `r5j` stays **stale** (built at `3bdcfaa`). No upload/tag ran.
+  `r5j` stays **stale** (built at `20370af`). No upload/tag ran.
 - **Docs corrected in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
   `DOCS_PARITY`, `todo`, `release-readiness`, RFC 0003/0004, `README` and the
   website `rust-templates`, `rust-record-operations`, `rust-record-proxy`,
@@ -205,46 +205,46 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   caller-supplied TLS configuration; external not-run: 72 h soak (P0.4), real
   vendor certification (P0.3), P0.2 upload/final `r5k` rebuild, P0.1 clean CI.
 
-## 2026-12-02 — Documentation truth pass at `master` `23db619`
+## 2026-12-02 — Documentation truth pass at `master` `034215a`
 
-- **Verification (then-current tree `23db619`, superseded by the entry above):**
+- **Verification (then-current tree `034215a`, superseded by the entry above):**
   `cargo test --workspace` **2,075 passed / 0
   failed / 10 ignored**, 96 suites; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped**; clippy
   (`--all-targets -- -D warnings`) and `cargo fmt --all -- --check` clean;
   `npm run site:build` 40 HTML pages, PASS (re-run after the docs edits).
-- **Landed since the docs' `3bdcfaa` freeze:**
-  - `b13673e` — `ferrobase_api::plugin_api` re-exports `Record`,
+- **Landed since the docs' `20370af` freeze:**
+  - `8096261` — `ferrobase_api::plugin_api` re-exports `Record`,
     `RecordService` and `RecordAppExt`; the frozen `ferrobase-plugin-api` crate
     cannot depend on core/api without a cycle, so `ferrobase_api` is the stable
     facade. No new plugin ABI version is claimed (hook kinds stay ABI v3).
-  - `4507629` — a CSS `url(...)` value uses the URL filter.
-  - `3ed9843` — public `RecordService::transaction`: `BEGIN IMMEDIATE` +
+  - `c8fb860` — a CSS `url(...)` value uses the URL filter.
+  - `caa4437` — public `RecordService::transaction`: `BEGIN IMMEDIATE` +
     task-local scope; multiple saves commit/roll back atomically; test
     `transaction_rolls_back_all_record_writes_on_error`. The transaction handle
     is closed, and a separate batch handle is not needed (one transaction is
     the unit).
-  - `f506cd6` — `OnServe` priority ordering: `on_serve_with_priority`,
+  - `e7b1a06` — `OnServe` priority ordering: `on_serve_with_priority`,
     `RoutePlugin::on_serve_priority`, stable ties, matching PocketBase
     `hook.Priority` (`-99`/`999`).
-  - `0aa9329` — JS/HTML contextual hardening: value-position JSON encoding,
+  - `5707442` — JS/HTML contextual hardening: value-position JSON encoding,
     quoted strings, template literals, line/block comments, regexp heuristic,
     no-space escaping for unquoted attributes, per-candidate `srcset`. Nine new
     rendering tests; the template package had 71 tests at that point (73 after
-    `c594595`).
+    `187dbef`).
 - **Soak (P0.4, do not overstate):** the 300 s trend-gate run **PASSED**
   (`/tmp/fb-soak-p04e`) and the 20-backup and 4-reader probes are bounded, but
   the **72-hour soak has NOT run — P0.4 is incomplete**. Evidence stays in
   [audit/soak.md](audit/soak.md), which is final and was not edited here.
-- **Archives (P0.2, then-current build):** `r5j` verified 4/4 at `3bdcfaa` but
-  is **stale**; it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`.
-  The `r5k` rebuild at `23db619` was **2/4**: both macOS targets were built and
+- **Archives (P0.2, then-current build):** `r5j` verified 4/4 at `20370af` but
+  is **stale**; it predates `8096261`/`c8fb860`/`caa4437`/`e7b1a06`/`5707442`.
+  The `r5k` rebuild at `034215a` was **2/4**: both macOS targets were built and
   verified in `/tmp/fb-release-r5k` (`aarch64-apple-darwin`
   `7de068597e83…`, `x86_64-apple-darwin` `4824f775a13c…`) and passed clean-dir
   smoke (`/api/health` and `/_/` `200`); the two Linux targets were **not
   built** because the Docker daemon is unavailable. That pair is superseded by
-  the `1d8bf0f` rebuild in the entry above. No upload/tag ran, and the partial
+  the `3c92f9b` rebuild in the entry above. No upload/tag ran, and the partial
   set is not publishable.
 - **Docs corrected in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
   `DOCS_PARITY`, `todo`, `release-readiness`, `release-archives`, RFC 0002/0003/
@@ -254,7 +254,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   pages now separate **closed**, **accepted residual** and **external not-run**
   items instead of carrying the old transaction/batch and "no CSS URL context"
   claims.
-- **Remaining (list at `23db619`, superseded by the entry above):** the W23
+- **Remaining (list at `034215a`, superseded by the entry above):** the W23
   HTTP read path was still not fully migrated to `Record` (internal residual;
   no byte-level purity claimed); full
   Go `html/template` contextual analysis remains (no full JS/CSS parser; regexp
@@ -265,7 +265,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — Generic other-model write pipeline (`App::write_other_model`)
 
-- **Landed on master `3bdcfaa`:** public
+- **Landed on master `20370af`:** public
   `App::write_other_model(table, value, action, write)` where
   `write: FnOnce() -> Future<Output = Result<()>>` owns the SQL statement. It
   builds a `ModelValue::Other { table, value }` and fires the action's before
@@ -292,13 +292,13 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   Targeted re-run in this worktree:
   `cargo test -p ferrobase-core --test other_model_pipeline` → **2 passed, 0
   failed, 0 ignored**.
-- **Evidence:** workspace **2,059 passed / 0 failed / 9 ignored** at `3bdcfaa`
-  (the two tests above over `0df86e2`'s 2,057); clippy/fmt clean. The curated
+- **Evidence:** workspace **2,059 passed / 0 failed / 9 ignored** at `20370af`
+  (the two tests above over `45b7aad`'s 2,057); clippy/fmt clean. The curated
   oracle's first run reported **536/537** — only
   `import.unknown_field_type` body length 341 vs 338, the known nondeterministic
   map-error text — and an immediate rerun reported **537/537 exact**. Do not
   cite 537/537 as the first-run result.
-- **P0.2 archives:** the `r5j` four-target set is **4/4 PASS at `3bdcfaa`**;
+- **P0.2 archives:** the `r5j` four-target set is **4/4 PASS at `20370af`**;
   current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
   `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
   and `/_/` `200`).
@@ -308,7 +308,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   website `rust-event-hooks`, `rust-database`, `rust-overview`,
   `use-as-framework` and `rust-logging` pages now describe the pipeline and
   remove "generic write pipeline beyond `_logs`" from the remaining list.
-- **Remaining (list at `3bdcfaa`, superseded by the entry above):** full Go `html/template` contextual analyzer (no
+- **Remaining (list at `20370af`, superseded by the entry above):** full Go `html/template` contextual analyzer (no
   CSS/JS parser; conservative URL normalization; no CSS URL context), plugin-ABI
   `Record`/`RecordService` re-export plus a transaction/batch handle,
   caller-supplied TLS configuration, P0.3 real vendor certification, P0.4
@@ -316,14 +316,14 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — CSS context escaping and URL scheme allowlist
 
-- **Landed on master `0df86e2`:** `<style>` bodies and `style` attributes now
+- **Landed on master `45b7aad`:** `<style>` bodies and `style` attributes now
   use a minimal `escape_css`: ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`
   and `%` pass through; every other character is emitted as a CSS hex escape
   (`\XX `). This prevents breaking out into markup but is **not** a CSS parser.
 - **URL attributes now use a scheme allowlist:** relative values (`""`, `/`,
   `./`, `../`, `#`, `?`) and `http`, `https`, `mailto`, `tel`, `ftp` are
   HTML-escaped; any other scheme (including `javascript:`, `vbscript:`,
-  `data:`) becomes exactly `#ZgotmplZ`. JS/event/script behavior from `efa77ed`
+  `data:`) becomes exactly `#ZgotmplZ`. JS/event/script behavior from `b014b00`
   is unchanged.
 - **Test:** `html_kind_escapes_css_contexts_and_url_schemes` in
   `crates/ferrobase-template/tests/rendering.rs` — a `red;}</style><script>`
@@ -333,10 +333,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Still not Go's full `html/template`:** no CSS/JS parser, conservative URL
   normalization and no CSS URL context. Do not claim full
   contextual parity.
-- **Evidence:** workspace **2,057 passed / 0 failed / 9 ignored** at `0df86e2`;
+- **Evidence:** workspace **2,057 passed / 0 failed / 9 ignored** at `45b7aad`;
   curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
-  `2221f4d`'s 2,056 is the one above.
-- **P0.2 archives:** the `r5i` four-target set is **4/4 PASS at `0df86e2`**;
+  `61430e4`'s 2,056 is the one above.
+- **P0.2 archives:** the `r5i` four-target set is **4/4 PASS at `45b7aad`**;
   current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
   `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
   and `/_/` `200`).
@@ -346,7 +346,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `rust-overview` pages now describe
   the precise CSS escaping, URL scheme allowlist, limits and current remaining
   list.
-- **Remaining (list at `0df86e2`, superseded by the entry above):** full Go
+- **Remaining (list at `45b7aad`, superseded by the entry above):** full Go
   `html/template` contextual analyzer (no CSS/JS parser; conservative URL
   normalization; no CSS URL context), a
   generic write pipeline beyond `_logs`, plugin-ABI `Record`/`RecordService`
@@ -355,7 +355,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — API-level `RoutePlugin` route/OnServe extension trait
 
-- **Landed on master `2221f4d`:** `ferrobase_api::server::RoutePlugin`
+- **Landed on master `61430e4`:** `ferrobase_api::server::RoutePlugin`
   (`Send + Sync + 'static`) with `name() -> &str`,
   `routes() -> Vec<RouteSpec>` (default empty) and
   `on_serve(&self, &mut ServeEvent<'_>) -> Result<(), ApiError>` (default
@@ -377,10 +377,10 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   HTTP surface with `RoutePlugin`). Do not claim dynamic plugin loading or core
   `Plugin::routes`. The axum-free `ferrobase-plugin-api` `RouteSpec` design was
   not adopted; the trait uses the host `RouteSpec` in `ferrobase-api`.
-- **Evidence:** workspace **2,056 passed / 0 failed / 9 ignored** at `2221f4d`;
+- **Evidence:** workspace **2,056 passed / 0 failed / 9 ignored** at `61430e4`;
   curated oracle **537/537 exact**; clippy/fmt clean. The extra test over
-  `efa77ed`'s 2,055 is the one above.
-- **P0.2 archives:** the `r5h` four-target set is **4/4 PASS at `2221f4d`**;
+  `b014b00`'s 2,055 is the one above.
+- **P0.2 archives:** the `r5h` four-target set is **4/4 PASS at `61430e4`**;
   current-set clean-dir smoke is **2/4** (`aarch64-apple-darwin` native and
   `x86_64-unknown-linux-gnu` in a `linux/amd64` container, both `/api/health`
   and `/_/` `200`).
@@ -389,7 +389,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   RFC 0003's evidence line), `release-archives` and the website `rust-routing`,
   `use-as-framework` and `rust-overview` pages now describe the API-level trait,
   its boundary and the current remaining list.
-- **Remaining (list at `2221f4d`, superseded by the entry above):** **full**
+- **Remaining (list at `61430e4`, superseded by the entry above):** **full**
   `html/template` contextual analysis
   (CSS contexts, nuanced URL normalization), a generic write pipeline beyond
   `_logs`, plugin-ABI `Record`/`RecordService` re-export plus a
@@ -398,7 +398,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — HTML attribute and script context escaping landed
 
-- **Landed on master `efa77ed`:** `TemplateKind::Html` now tracks a minimal HTML
+- **Landed on master `b014b00`:** `TemplateKind::Html` now tracks a minimal HTML
   state (text, tag, quoted/unquoted attribute value, comment, `<script>`/
   `<style>` raw body) and selects the action escaper by context:
   - text and attribute values → the existing `html.EscapeString` set
@@ -425,11 +425,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `html_kind_html_builtin_is_not_double_escaped`,
   `text_kind_keeps_verbatim_interpolation`). The crate is now lib **25** +
   rendering **30** + doctests.
-- **Evidence:** workspace **2,055 passed / 0 failed / 9 ignored** at `efa77ed`;
+- **Evidence:** workspace **2,055 passed / 0 failed / 9 ignored** at `b014b00`;
   curated oracle **537/537 exact**; clippy/fmt clean. These are reported at
-  `efa77ed`.
+  `b014b00`.
 - **P0.2 archives:** the four-target set in `/tmp/fb-release-r5g` is
-  **4/4 PASS at `efa77ed`** (checksum, members, payload, extracted
+  **4/4 PASS at `b014b00`** (checksum, members, payload, extracted
   `--version`). Current-set clean-dir smoke also passed for
   `aarch64-apple-darwin` (native) and `x86_64-unknown-linux-gnu` (container):
   fresh data/migrations dirs, `/api/health` and `/_/` both `200`.
@@ -448,7 +448,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — declarative host `RouteSpec` for embedders
 
-- **Landed on master `dd2b313`:** `ferrobase_api::server::RouteSpec` with
+- **Landed on master `75e102e`:** `ferrobase_api::server::RouteSpec` with
   constructors `get`, `post`, `put`, `patch`, `delete` and
   `route(MethodSet, path, handler)`, plus the consuming builders
   `with_auth(RouteAuth)`, `named(name)` and `body_limit(n)`.
@@ -472,9 +472,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `cargo test -p ferrobase-api --test server_router_api route_spec_installs_handler_auth_and_manifest_name`
   → **1 passed, 0 failed** (12 filtered out).
 - **Evidence:** workspace **2,053 passed / 0 failed / 9 ignored**; curated
-  oracle **537/537 exact**; clippy/fmt clean. These are reported at `dd2b313`
+  oracle **537/537 exact**; clippy/fmt clean. These are reported at `75e102e`
   (the full workspace suite was not re-run in this docs worktree).
-- **P0.2 archives (historical):** the four-target set at `dd2b313` was
+- **P0.2 archives (historical):** the four-target set at `75e102e` was
   verified 4/4; the current post-HTML-context set is recorded above.
 - **Docs corrected:** README core-alignment row, `PARITY_STATUS` (RFC 0002
   records and gates), `DOCS_PARITY` (Routing row and rust-overview deviation),
@@ -494,7 +494,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — model hooks now fire for `_logs` request-activity rows
 
-- **Landed on master `122f1f8`:** `App::trigger_other_model_create(table,
+- **Landed on master `98b14c4`:** `App::trigger_other_model_create(table,
   value)`, `trigger_other_model_create_success(...)` and
   `trigger_other_model_create_error(...)` fire PocketBase's `OnModelCreate` →
   `OnModelValidate` → `OnModelCreateExecute` order for a
@@ -518,9 +518,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   from its record-only assertion because untagged model hooks legitimately
   observe the logger's rows; the record pipeline itself is unchanged.
 - **Evidence:** workspace **2,052 passed / 0 failed / 9 ignored**; curated
-  oracle **537/537 exact**; clippy/fmt clean. These are reported at `122f1f8`.
+  oracle **537/537 exact**; clippy/fmt clean. These are reported at `98b14c4`.
 - **P0.2 archives (historical):** this entry's four-target set was verified at
-  `122f1f8`; the current post-`RouteSpec` set is recorded above.
+  `98b14c4`; the current post-`RouteSpec` set is recorded above.
 - **Docs corrected:** README, `PARITY_STATUS`, `DOCS_PARITY`,
   `REMAINING_ALIGNMENT`, `release-readiness`, `todo`, `architecture`, RFC 0003,
   `release-archives` and the website `rust-event-hooks`, `rust-overview`,
@@ -536,7 +536,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — HTML text-context autoescaping landed
 
-- **Landed on master `a121979`:**
+- **Landed on master `7ed76f4`:**
   `TemplateKind::Html` now applies **text-context autoescaping**: every action
   result is escaped with the existing Go-compatible `html.EscapeString` set
   (`& < > " '`) unless the value is `Value::Html`. `Value::Html` (from `raw` or
@@ -548,7 +548,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   explicit `js`/`urlquery`; `raw` is an explicit opt-out and must only wrap
   trusted markup.
 - **Tests:** `ferrobase-template` lib **25** + rendering **28** + doctests;
-  workspace **2,051 passed / 0 failed / 9 ignored** at `a121979`; curated
+  workspace **2,051 passed / 0 failed / 9 ignored** at `7ed76f4`; curated
   oracle **537/537 exact**; clippy/fmt clean.
 - **Residuals closed:** event-hook `Hook`/`AsyncHook` priority ordering is
   implemented and tested (`runs_in_priority_then_registration_order` in
@@ -574,7 +574,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — TLS/HTTPS `OnServe` landed
 
-- **Landed on master `ace4964`:**
+- **Landed on master `be6fcc9`:**
   `ferrobase-api::server::ServerBuilder::prepare_with_listener(listener) ->
   Result<(Router, RequestLogState, std::net::TcpListener), ServeError>` is the
   TLS/embedder counterpart of `serve`. It reserves built-in routes, validates,
@@ -600,7 +600,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `prepare_with_listener` is described as preparation, not TLS termination, and
   plugin ABI/CLI registry claims are unchanged.
 - **P0.2 archives at that point (historical):** the TLS-era set was built at
-  `58ff5f6` in `/tmp/fb-release-r5c` and verified **4/4 PASS**:
+  `d7dd17b` in `/tmp/fb-release-r5c` and verified **4/4 PASS**:
   `x86_64-unknown-linux-gnu` `89abf7c2…`, `aarch64-unknown-linux-gnu`
   `187d6742…`, `aarch64-apple-darwin` `5326908d…`, `x86_64-apple-darwin`
   `06dbc8e1…`; the current post-log-hooks set is recorded above.
@@ -613,7 +613,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — P0.2 re-verified after HTML autoescaping (historical)
 
-- At `a121979`, rebuilt all four targets and verified them with
+- At `7ed76f4`, rebuilt all four targets and verified them with
   `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5d`:
   **4/4 PASS** (checksum, exact members, payload, extracted `--version`).
 - SHA-256: `x86_64-unknown-linux-gnu` `43eb9b744f96…`, `aarch64-unknown-linux-gnu`
@@ -623,7 +623,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — staged file uploads landed in `RecordService`
 
-- **Landed on master `6e6c39c` (`feat/record-staged-files`):**
+- **Landed on master `10f64bc` (`feat/record-staged-files`):**
   `ferrobase_record::StagedFile` now carries optional raw bytes in a
   `#[serde(skip)] pub bytes: Vec<u8>` plus `with_bytes(...)` (which keeps
   `size` in sync); `new`, `with_size` and `with_content_type` are unchanged.
@@ -651,11 +651,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   Remaining list at that commit (TLS `OnServe` has since landed; see the entry
   above): plugin ABI, TLS `OnServe`, CLI registry, hook priority ordering,
   `html/template` autoescaping, generic arbitrary-table model hooks, and the GA
-  blockers P0.3/P0.4 (P0.2's four archives are 4/4 PASS at `c0feb5f`).
+  blockers P0.3/P0.4 (P0.2's four archives are 4/4 PASS at `31f9d7b`).
 
 ## 2026-12-02 — P0.2 archives rebuilt from the current tree
 
-- Rebuilt all four release targets from `c0feb5f`: native
+- Rebuilt all four release targets from `31f9d7b`: native
   `aarch64-apple-darwin`/`x86_64-apple-darwin`, Docker
   `aarch64-unknown-linux-gnu` (`rust:1.97-bookworm`, local cached image) and
   `x86_64-unknown-linux-gnu` (`rust:1-slim-bookworm` amd64, local cached image).
@@ -665,7 +665,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — model lifecycle hooks landed for the record pipeline
 
-- **Landed on `feat/model-hooks` (from master `d4c46d6`):** core `ModelEvent`,
+- **Landed on `feat/model-hooks` (from master `25b62be`):** core `ModelEvent`,
   `ModelErrorEvent`, `ModelValue` (`Record`/`Collection`/`Other` with
   `table_name()`/`model_id()` helpers) and the 13 PocketBase-named
   `AppHooks` model slots (`on_model_validate`, `on_model_create`,
@@ -706,7 +706,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — docs5: request-level record hooks landed
 
-- **Landed after docs4** (`cca4a1f`; rebased into this worktree as `fad2245`):
+- **Landed after docs4** (`cca4a1f`; rebased into this worktree as `549fcca`):
   core `RecordRequestEvent` and `AppHooks::on_record_create_request`,
   `on_record_update_request`, `on_record_delete_request`,
   `on_records_list_request`, `on_record_view_request`. The HTTP REST handlers
@@ -742,21 +742,21 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 ## 2026-12-02 — docs4: hook landing reflected in RFCs, status docs and site
 
 - **Landed on `integration/pb-core-alignment` after the docs3 pass** (baseline
-  `2a4b3ac`):
-  - `bb771cc` wires the record hooks from the **shared pipeline**
+  `8596d68`):
+  - `aeac624` wires the record hooks from the **shared pipeline**
     (`crates/ferrobase-api/src/record_hooks.rs`): HTTP create/update/delete and
     `RecordService` now both fire the before/success/error slots exactly once.
     Eight tests in `crates/ferrobase-api/tests/record_hooks.rs` cover ordering,
     validation/rule failures, service parity, collection tags and hook-error
     semantics.
-  - `c0b89ad` adds `on_mailer_send`, `on_file_download` and `on_file_token`.
+  - `d895904` adds `on_mailer_send`, `on_file_download` and `on_file_token`.
     `App::send_mail` is the single production send path (all auth/record mails
     go through it) and a mailer-hook error aborts before transport I/O;
     downloads/tokens fire after authorization/signing.
-  - `07cc173` adds `on_realtime_connect`, `on_realtime_subscribe` and
+  - `e3645b3` adds `on_realtime_connect`, `on_realtime_subscribe` and
     `on_realtime_message`; the SSE stream applies message rewrites and closes
     the connection on a message-hook error.
-  - `2a4b3ac` makes `__pbAutoBackup__` fire `on_backup_create` through a
+  - `8596d68` makes `__pbAutoBackup__` fire `on_backup_create` through a
     `Weak<App>` bridge before retention; the manual `POST /api/backups` path
     still fires it once.
   - `HookKind` had exactly 18 variants at this point (now 23 after the
@@ -810,7 +810,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   `ServeTls`, `ServeError`, `on_serve`, a listener factory and `bind_addr`; the
   plain HTTP CLI path uses `ServerBuilder::serve()`, while the HTTPS path kept
   its own TLS listener and **did not run `OnServe`** (`serve_lifecycle.rs`).
-  That HTTPS limitation was since closed by `ace4964` (see the TLS/HTTPS
+  That HTTPS limitation was since closed by `be6fcc9` (see the TLS/HTTPS
   `OnServe` entry above).
   `feat/router-api`: `RouteContext` json/form/query/multipart/path/auth helpers,
   `Response` json/text/bytes/redirect/sse/no_content, `RouteTable`
@@ -865,11 +865,11 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 - Implementation landed on `integration/pb-core-alignment`:
   `ferrobase-record` with the authoritative `Record`, `RecordProxy` and
-  `ProxyRecord` (`5bb2dbd`); a standalone Rust `text/template` subset
-  (`c54d254`); embedder `ServerBuilder`/`RouteTable` custom routes
-  (`a25b7bb`); collection-delete reference pre-scan and truncate via the
-  record delete/cascade path (`687916b`); and the public `RecordService`
-  find/save/delete facade over the shared record pipeline (`8d84702`).
+  `ProxyRecord` (`ba8fdeb`); a standalone Rust `text/template` subset
+  (`cb33aab`); embedder `ServerBuilder`/`RouteTable` custom routes
+  (`335ec72`); collection-delete reference pre-scan and truncate via the
+  record delete/cascade path (`0a6e22b`); and the public `RecordService`
+  find/save/delete facade over the shared record pipeline (`ca9337a`).
 - **W23 remains Rust-native, not Go reflection.** `ProxyRecord`/`RecordProxy`
   use explicit Rust traits and schema-checked field access. The stable
   plugin ABI is still v2 (lifecycle hooks only: `Bootstrap`, `BootstrapClear`,

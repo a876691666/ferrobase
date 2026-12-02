@@ -7,7 +7,7 @@
   `template/call-text-context`). The H1/H2 decision is taken: **H2** is
   implemented (`Value::Html` follows Go's content types) and **H1 was rejected
   because it leaves G19 open** (§3.6).
-- **Baseline:** Ferrobase merged tree `392fddd`, worktree `/tmp/fb-p3w` (branch
+- **Baseline:** Ferrobase merged tree `c5be33f`, worktree `/tmp/fb-p3w` (branch
   `feat/p3w`). Go reference: `go1.26.4`
   (`/opt/homebrew/Cellar/go/1.26.4/libexec/src/html/template`), the same
   standard-library version the parity notes and the 196-case corpus were
@@ -62,14 +62,14 @@ Decision (taken on this evidence):
    constructs `TemplateKind::Html` (the mail layout is `Text`), the oracle
    compares HTTP/JSON and never rendered HTML (Appendix B), and the gated
    `Text`-kind fixtures are byte-identical. The P3W run reported 537/537; the
-   final combined gate on the merged tree `392fddd` confirmed **537/537 on both
+   final combined gate on the merged tree `c5be33f` confirmed **537/537 on both
    runs** with clean clippy/fmt (see `PARITY_STATUS.md`).
 5. **Option B** (incremental runtime fixes) is now moot: it was the stopgap
    while A was deferred, and A is implemented.
 6. **Option C** (embed a real JS/CSS tokenizer) remains **rejected**: Go itself
    has no full JS/CSS parser, so parity means reproducing Go's approximations.
 
-### Landing status (2026-12-02, `18034a4`)
+### Landing status (2026-12-02, `2a16bfe`)
 
 | Phase | Status | Where |
 |---|---|---|
@@ -621,7 +621,7 @@ status below is the delivered result, not the plan.
   idempotence test. Do not describe P5 as complete.
 - The one-shot `SKIP_BUILD=1 npm run compat:oracle` gate reported 537/537 in
   the P3W run (historical); the final combined gate on the merged tree
-  `392fddd` re-confirmed **537/537 on both runs** with clean clippy/fmt and a
+  `c5be33f` re-confirmed **537/537 on both runs** with clean clippy/fmt and a
   40-page site build (see `PARITY_STATUS.md`).
 
 ### Parallelization
@@ -651,7 +651,7 @@ independently shippable behind a follow-up PR; P3W already returns
 5. `cargo test -p ferrobase-api mail_templates` — golden layout fixtures
    byte-identical (proves `Text` kind untouched).
 6. `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`
-   — **PASS at the final combined gate on `392fddd`** (clippy exit 0 / 0
+   — **PASS at the final combined gate on `c5be33f`** (clippy exit 0 / 0
    warnings; fmt exit 0 / no diff).
 7. Final `compat:oracle` — **537/537 on both runs** at the final gate (run1 and
    run2 identical); the earlier P3W-run 537/537 is historical.
@@ -814,7 +814,7 @@ showed the runtime tracker silently picking the taken branch (now an
   `transition_test.go` (16), `js_test.go` (129), `css_test.go` (111),
   `url_test.go` (17), `html_test.go`, `content_test.go`, plus
   `testdata/*.tmpl`.
-## Appendix D — P3W landing report (2026-12-02, `18034a4`)
+## Appendix D — P3W landing report (2026-12-02, `2a16bfe`)
 
 **Engine.** `TemplateKind::Html` is now a one-time load-time rewrite, like Go:
 `registry.rs` runs `escape_with_name` after parsing (and after multi-file

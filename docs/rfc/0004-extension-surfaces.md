@@ -9,8 +9,8 @@
   not a PocketBase contract; the separate API-level `RoutePlugin` HTTP
   extension point is recorded in [RFC 0002](0002-core-server-lifecycle.md)
   (updated 2026-12-02).
-- **Baseline:** Ferrobase merged tree `392fddd` (the design was accepted at
-  `3bdcfaa`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase merged tree `c5be33f` (the design was accepted at
+  `20370af`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -50,14 +50,14 @@
   no general `App::render`; `TemplateKind::Html` now uses the load-time engine
   above (the pre-P3W notes in this section describe the superseded runtime
   tracker).
-- **Landed — HTML text-context autoescaping (`a121979`):**
+- **Landed — HTML text-context autoescaping (`7ed76f4`):**
   `TemplateKind::Html` escapes every action result with the existing
   Go-compatible `html.EscapeString` set (`& < > " '`) unless the value is
   `Value::Html`. `Value::Html` (from `raw` or the `html` builtin) is emitted
   verbatim; `html` returns `Value::Html(escaped)`, so it is escaped exactly
   once. `TemplateKind::Text` keeps verbatim interpolation. `raw` is an explicit
   opt-out and must only wrap trusted markup.
-- **Landed — HTML attribute/script context escaping (`efa77ed`):**
+- **Landed — HTML attribute/script context escaping (`b014b00`):**
   `TemplateKind::Html` now tracks a minimal HTML state (text, tag,
   quoted/unquoted attribute value, comment, `<script>`/`<style>` raw body) and
   selects the escaper by context:
@@ -65,15 +65,15 @@
   - `on*` event attributes and `<script>` bodies → the existing JS escaper
     (`escape_js`, e.g. `</script><b>` becomes `\u003C/script\u003E\u003Cb\u003E`);
   - `<style>` bodies initially used HTML escaping and URL attributes initially
-    rejected only `javascript:`/`vbscript:`; `0df86e2` supersedes both with the
+    rejected only `javascript:`/`vbscript:`; `45b7aad` supersedes both with the
     CSS escaper and scheme allowlist below.
   `Value::Html` remains verbatim; the `html` builtin remains escaped-once.
-- **Landed — CSS contexts and URL scheme allowlist (`0df86e2`; superseded by
-  `c594595`):** `<style>` bodies and `style` attributes used a minimal
+- **Landed — CSS contexts and URL scheme allowlist (`45b7aad`; superseded by
+  `187dbef`):** `<style>` bodies and `style` attributes used a minimal
   `escape_css` at that commit: ASCII alphanumerics, space/tab, `-`, `_`, `.`,
   `#` and `%` passed through; every other character became a CSS hex escape
   (`\XX `), so `red;}</style><script>` could not break out into markup. It was
-  **not** a CSS parser. `c594595` replaced it with Go's `cssEscaper`/
+  **not** a CSS parser. `187dbef` replaced it with Go's `cssEscaper`/
   `cssValueFilter` (below). URL attributes (`href`, `src`, `action`, `formaction`,
   `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist:
   relative values (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`,
@@ -83,14 +83,14 @@
   Test: `html_kind_escapes_css_contexts_and_url_schemes` asserts the style
   injection is escaped (no literal `</style>`), `data:` → `#ZgotmplZ`, and
   `https://example.com/a?b=1` preserved. JS/event/script behavior from
-  `efa77ed` is unchanged.
-- **Landed — CSS `url(...)` context (`4507629`):** a minimal, non-tokenizing
+  `b014b00` is unchanged.
+- **Landed — CSS `url(...)` context (`c8fb860`):** a minimal, non-tokenizing
   tracker recognises the case-insensitive `url(` function (including quotes and
   whitespace between `url` and `(`) and routes an action inside it through the
-  URL filter (`safe_url`) instead of CSS escaping. `c594595` later added URL
+  URL filter (`safe_url`) instead of CSS escaping. `187dbef` later added URL
   normalization for URL attributes, but CSS `url(...)` still uses filter + HTML
   escape only, not the normalizer. There is still no CSS parser.
-- **Landed — JS context tracking and attribute hardening (`0aa9329`):**
+- **Landed — JS context tracking and attribute hardening (`5707442`):**
   `<script>` bodies and `on*` attributes track value position (JSON-encoded,
   like Go's `jsValEscaper`, so lists/maps become JSON values), `'`/`"` quoted
   strings, template literals including `${...}`, `//` line comments,
@@ -101,11 +101,11 @@
   (`htmlNospaceEscaper` equivalent) and `srcset` is filtered candidate by
   candidate (`filter_srcset`, URL-filter + descriptor check). Nine tests in
   `crates/ferrobase-template/tests/rendering.rs`; the template package had 71
-  tests at that commit (73 after `c594595`). Limits: this is not a JS parser (the regexp heuristic can misclassify
+  tests at that commit (73 after `187dbef`). Limits: this is not a JS parser (the regexp heuristic can misclassify
   `if (ok) /re/`), character references in `on*` attributes are not decoded
   before tracking, top-level `Value::Html` stays verbatim, and `srcset` is
   split on commas.
-- **Landed — URL normalization and CSS string/value escaping (`c594595`):**
+- **Landed — URL normalization and CSS string/value escaping (`187dbef`):**
   URL attributes now run `urlFilter` then Go's `urlNormalizer`: spaces, quotes
   and each non-ASCII/non-URL byte are percent-encoded as lowercase hex,
   existing `%XX` escapes are preserved, `&` is preserved and then HTML-escaped,
@@ -121,7 +121,7 @@
   filter+HTML-escaped but not URL-normalized, there is no URL-part tracking
   after `?`/`#`, `+` is not emitted as `&#43;`, and there is no full CSS parser
   or comment removal.
-- **Landed — generic other-model write pipeline (`3bdcfaa`, extension
+- **Landed — generic other-model write pipeline (`20370af`, extension
   surface):** `App::write_other_model(table, value, action, write)` takes a
   caller-owned `FnOnce() -> Future<Output = Result<()>>` SQL write, fires the
   action's model before hooks in PocketBase order (create/update/delete →
@@ -153,7 +153,7 @@
   `srcset` comma split; no HTML5 tree construction; `on*` node-rest entity
   decoding; regexp heuristic) and Go error text/columns; any
   template API for plugins. The four CSS/URL gaps listed by earlier drafts are
-  **closed** by `f52032e`/`3bda5b4`. The
+  **closed** by `1dc43e5`/`3bda5b4`. The
   CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
   no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
   supported commands, and no dynamic registry exists. JavaScript migrations and
@@ -171,7 +171,7 @@
   `\u003C/script\u003E\u003Cb\u003E`),
   `html_kind_escapes_css_contexts_and_url_schemes` (style injection CSS-escaped,
   `data:` → `#ZgotmplZ`, `https://example.com/a?b=1` preserved) and the nine
-  `0aa9329` tests: `html_kind_js_quoted_strings_cannot_break_out`,
+  `5707442` tests: `html_kind_js_quoted_strings_cannot_break_out`,
   `html_kind_js_template_literal_cannot_break_out`,
   `html_kind_js_line_comment_cannot_break_out`,
   `html_kind_js_block_comment_cannot_break_out`,
@@ -184,18 +184,18 @@
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
   `explicit_js_migration_dir_names_the_flag_and_files`).
-  **Current merged tree `392fddd` (final combined gate, 2026-12-02):** workspace
+  **Current merged tree `c5be33f` (final combined gate, 2026-12-02):** workspace
   **2,186 passed / 0 failed / 10 ignored**, `cargo test -p ferrobase-template`
   **154 passed**, strict context corpus **196 = 193 + 3 P4**, curated oracle
   **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0
   skipped), clippy **exit 0, 0 warnings**, `fmt --check` **exit 0, no diff**,
   site build **40 HTML pages OK**. One standalone TLS test flake is tracked in
   `PARITY_STATUS.md` (test-level, not a gate failure). The previous trees
-  `18034a4` (same workspace count) and `1d8bf0f` (2,083 tests, clean combined
+  `2a16bfe` (same workspace count) and `3c92f9b` (2,083 tests, clean combined
   run) are historical. Earlier figures are historical
   (integration
   branch **2,016 / 0 / 8**, request-hooks +9, docs5 **2,026 / 0 / 8**, and
-  per-commit counts through `3bdcfaa`'s **2,059 / 0 / 9**). There is
+  per-commit counts through `20370af`'s **2,059 / 0 / 9**). There is
   **no
   dedicated `serve`-startup migration test yet**, so the startup ordering below
   is implementation evidence, not a pinned test.
@@ -312,7 +312,7 @@ versioned extension surface.
   (`crates/ferrobase-api/src/mail_templates.rs`). There is no
   `unsupported_template_action_is_a_startup_error` test because the layout is
   not parsed from user input.
-- Contextual-escaping evidence (`efa77ed`):
+- Contextual-escaping evidence (`b014b00`):
   `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
   `javascript:` URL → `#ZgotmplZ`, `onclick` JS) and
   `html_kind_script_body_uses_javascript_escaping` (`</script><b>` becomes
@@ -631,7 +631,7 @@ work and must not be re-opened as unexplained failures:
 
 ## 7. Verification gates
 
-- **Current merged tree `392fddd` (final combined gate, 2026-12-02):**
+- **Current merged tree `c5be33f` (final combined gate, 2026-12-02):**
   `cargo test --workspace` **2,186
   passed / 0 failed / 10 ignored**;
   `cargo test -p ferrobase-template` **154 passed**; strict Go context corpus
@@ -641,26 +641,26 @@ work and must not be re-opened as unexplained failures:
   0 xfail, 0 skipped); clippy **exit 0, 0 warnings**; `fmt --check` **exit 0,
   no diff**; site build **40 pages PASS**. One standalone TLS test flake is
   tracked in `PARITY_STATUS.md` (test-level, not a gate failure). The previous
-  trees `18034a4` (same workspace count) and `1d8bf0f` (2,083 tests, clean
+  trees `2a16bfe` (same workspace count) and `3c92f9b` (2,083 tests, clean
   combined run) are historical.
 - `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
   failed** (3 ignored); after the record/mailer/file/realtime/auto-backup hook
   merges, the integration branch reported **2,016 passed / 0 failed / 8
   ignored**, and the request-hooks commit adds **9** tests. The docs5 worktree
   re-ran the suite at **2,026 passed / 0 failed / 8 ignored**; the HTML
-  text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**,
-  `122f1f8` passed **2,052 / 0 / 9 ignored**, `dd2b313` passed **2,053 / 0 / 9
-  ignored**, the HTML attribute/script context commit `efa77ed` passed
-  **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit `2221f4d`
+  text-context autoescaping commit `7ed76f4` passed **2,051 / 0 / 9 ignored**,
+  `98b14c4` passed **2,052 / 0 / 9 ignored**, `75e102e` passed **2,053 / 0 / 9
+  ignored**, the HTML attribute/script context commit `b014b00` passed
+  **2,055 / 0 / 9 ignored**, the API-level `RoutePlugin` commit `61430e4`
   passed **2,056 / 0 / 9 ignored**, the CSS-context/URL-scheme commit
-  `0df86e2` passed **2,057 / 0 / 9 ignored**, and the generic other-model write
-  pipeline commit `3bdcfaa` passed **2,059 / 0 / 9 ignored**. Those are
+  `45b7aad` passed **2,057 / 0 / 9 ignored**, and the generic other-model write
+  pipeline commit `20370af` passed **2,059 / 0 / 9 ignored**. Those are
   historical.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact** on the immediate rerun
-  at `3bdcfaa` (first run 536/537, only `import.unknown_field_type` body length
+  at `20370af` (first run 536/537, only `import.unknown_field_type` body length
   341 vs 338, the known nondeterministic map-error text), 0 tracked xfail; also
-  reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`,
-  `dd2b313` and the request-hooks commit.
+  reported at `45b7aad`, `61430e4`, `b014b00`, `7ed76f4`, `98b14c4`,
+  `75e102e` and the request-hooks commit.
 - `SKIP_BUILD=1 npm run compat:go-boot`: PASS.
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
@@ -678,11 +678,11 @@ work and must not be re-opened as unexplained failures:
   documented entity/HTML approximations and Go error text/columns (RFC 0005
   Appendix D), the W23 **storage/validation/SQL map boundary** and
   post-hydration map processing (the read path and create/update hooks
-  themselves now use `Record`, `1d8bf0f` plus W23-T1..T6; architectural
+  themselves now use `Record`, `3c92f9b` plus W23-T1..T6; architectural
   residual, not behavioral),
   caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2 `r5k`
-  completeness/upload (`r5j` at `3bdcfaa` is stale; the macOS `r5k` pair is
-  rebuilt from `1d8bf0f`, Linux still blocked). The API-level `RoutePlugin` HTTP
+  completeness/upload (`r5j` at `20370af` is stale; the macOS `r5k` pair is
+  rebuilt from `3c92f9b`, Linux still blocked). The API-level `RoutePlugin` HTTP
   extension point is
   recorded in [RFC 0002](0002-core-server-lifecycle.md), and the CLI-command
   registry is **N/A / not a PocketBase contract**, so it is not on the remaining

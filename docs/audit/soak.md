@@ -22,7 +22,7 @@
 
 ## Summary of the 2026-12-02 300 s smokes
 
-All three runs used the same `r5j` release binary (source commit `3bdcfaa`,
+All three runs used the same `r5j` release binary (source commit `20370af`,
 extracted binary sha256 `5283d6ff8b3417cb643a308d4bb28a8496d2b97d604f67ec690d9edbdfa9bfc4`),
 the same workload (8 workers, 2 realtime clients, 100 req/s target, 0.25 MiB
 uploads, `backups.cron="* * * * *"`, `cronMaxKeep=2`) and a dedicated data
@@ -30,8 +30,8 @@ directory. Only the harness gate/warm-up differed.
 
 | Run | Harness | Warm captured | End captured | Legacy `< 20 %` reading | Verdict under the gate it ran |
 |---|---|---:|---:|---:|---|
-| 1 | `6629105` (warm at 60 s) | 33,168 KiB | 66,976 KiB | **+101.93 %** | **FAIL** |
-| 2 | `e2ef538` (warm at 180 s) | 46,512 KiB | 70,336 KiB | **+51.22 %** | **FAIL** |
+| 1 | `cc63529` (warm at 60 s) | 33,168 KiB | 66,976 KiB | **+101.93 %** | **FAIL** |
+| 2 | `ba0fdf0` (warm at 180 s) | 46,512 KiB | 70,336 KiB | **+51.22 %** | **FAIL** |
 | 3 | trend gate (this commit) | 55,776 KiB at 242 s | 63,872 KiB | +14.52 % (not comparable) | **PASS (trend)** |
 
 The failure in runs 1 and 2 is the *same* one: RSS steps when a backup runs
@@ -43,7 +43,7 @@ documented below; fixed in this commit). Run 3 is the first run under the new
 trend gate: its `+14.52 %` is a single ~8 MiB backup step at the last sample,
 not a sustained rise.
 
-## Run 1 — 2026-12-02 300 s smoke (binary `3bdcfaa`, pre-fix harness) — **FAIL** (legacy `rss_growth` 101.93 %)
+## Run 1 — 2026-12-02 300 s smoke (binary `20370af`, pre-fix harness) — **FAIL** (legacy `rss_growth` 101.93 %)
 
 > **P0.4 is NOT complete and this is NOT the 72-hour run.** The 72-hour P0.4
 > soak has **NOT been run** (runbook below). This section makes **no GA and no
@@ -57,8 +57,8 @@ not a sustained rise.
 | Harness run id / label | `soak-20261201T235750Z-485f0` / `p04-smoke-20261202` |
 | Duration | 300 s requested, **302.1 s measured** (`duration_elapsed_s`) |
 | Binary | `ferrobase 0.1.0`, archive `/tmp/fb-release-r5j/ferrobase-0.1.0-aarch64-apple-darwin.tar.gz`, sha256 `19e50af5fa820142e80367080aa03ae471974bf05eac5ccd4b2f691ca8ededab`; extracted binary sha256 `5283d6ff8b3417cb643a308d4bb28a8496d2b97d604f67ec690d9edbdfa9bfc4` |
-| Binary source commit | `3bdcfaa` (the `r5j` archive set, [release-readiness.md](../release-readiness.md)); worktree HEAD `6629105` changes only `README.md`, `docs/` and `website/` after `3bdcfaa` — no code |
-| Worktree | `/tmp/fb-p04-soak`, branch `feat/p04-soak`, base `6629105` |
+| Binary source commit | `20370af` (the `r5j` archive set, [release-readiness.md](../release-readiness.md)); worktree HEAD `cc63529` changes only `README.md`, `docs/` and `website/` after `20370af` — no code |
+| Worktree | `/tmp/fb-p04-soak`, branch `feat/p04-soak`, base `cc63529` |
 | Data dir / migrations | `/tmp/fb-soak-p04/data`; `--migrationsDir /tmp/fb-soak-p04/migrations` (empty). The host has an unrelated `/tmp/pb_migrations`, which this run does not use |
 | Listener | `127.0.0.1:18124` (18120–18123 were already held by unrelated processes) |
 | Host / Node | macOS darwin 25.4.0 arm64 / Node v22.23.0 |
@@ -161,10 +161,10 @@ harness log `/tmp/fb-soak-p04/harness.log`; both server logs are empty
 trend gate below for diagnosis only; this run is **not** retroactively a
 pass and is not a 72-hour result.
 
-## Run 2 — 2026-12-02 300 s smoke (binary `3bdcfaa`, harness `e2ef538` warm-up) — **FAIL** (legacy `rss_growth` 51.22 %)
+## Run 2 — 2026-12-02 300 s smoke (binary `20370af`, harness `ba0fdf0` warm-up) — **FAIL** (legacy `rss_growth` 51.22 %)
 
 > **Not the 72-hour run.** Run 2 re-ran the same 300 s workload after the
-> warm-up change in master `e2ef538`. It **failed again**, now at 51.22 %.
+> warm-up change in master `ba0fdf0`. It **failed again**, now at 51.22 %.
 > P0.4 remains incomplete and the 72-hour soak remains unrun.
 
 | Item | Value |
@@ -173,8 +173,8 @@ pass and is not a 72-hour result.
 | Harness run id / label | `soak-20261202T001158Z-485f0` / `p04-smoke-warmfix-20261202` |
 | Duration | 300 s requested, **301.8 s measured** (`duration_elapsed_s`) |
 | Binary | `/tmp/fb-soak-p04b/bin/ferrobase`, `ferrobase 0.1.0`, extracted binary sha256 `5283d6ff8b3417cb643a308d4bb28a8496d2b97d604f67ec690d9edbdfa9bfc4` — the **same** `r5j` binary used by run 1 (archive sha256 `19e50af5fa820142e80367080aa03ae471974bf05eac5ccd4b2f691ca8ededab`) |
-| Binary source commit | `3bdcfaa` (`r5j` archive set); master `e2ef538` changed only `tools/soak/soak.mjs`, so the server binary is unchanged from run 1 |
-| Harness commit | **`e2ef538`** `fix(soak): warm RSS after backup snapshot steady state` (run from the master checkout) |
+| Binary source commit | `20370af` (`r5j` archive set); master `ba0fdf0` changed only `tools/soak/soak.mjs`, so the server binary is unchanged from run 1 |
+| Harness commit | **`ba0fdf0`** `fix(soak): warm RSS after backup snapshot steady state` (run from the master checkout) |
 | Data dir / migrations | `/tmp/fb-soak-p04b/data`; `--migrationsDir /tmp/fb-soak-p04b/migrations` (empty) |
 | Listener | `127.0.0.1:18125` |
 | Host / Node | macOS darwin 25.4.0 arm64 / Node v22.23.0 |
@@ -244,7 +244,7 @@ node tools/soak/soak.mjs \
 - The legacy gate compares warm **46,512 KiB → end 70,336 KiB = +23,824 KiB
   (+51.22 %)** against **< 20 %**. This is the only failed criterion; exit
   code **3**, overall **FAIL**.
-- **The intended two-backup warm-up did not fire.** `e2ef538` computes
+- **The intended two-backup warm-up did not fire.** `ba0fdf0` computes
   `backupsSeen = ctx.stats.backups?.count ?? 0`, but the `Stats` class exposes
   `backup_count`, `backup_auto_count` and `backup_manual_count` — there is no
   `stats.backups` property. `backupsSeen` is therefore always `0`, and only
@@ -468,7 +468,7 @@ outputs of that gate, but they are not a leak test.
    verdict.
 
 Backup ticks are counted by unique archive key, because `cronMaxKeep` caps the
-archive list; the old `e2ef538` predicate read a non-existent
+archive list; the old `ba0fdf0` predicate read a non-existent
 `ctx.stats.backups` field, so only its 180 s fallback ever fired.
 
 ### Before/after on the exact samples

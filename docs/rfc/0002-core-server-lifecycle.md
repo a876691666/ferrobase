@@ -5,8 +5,8 @@
   `RouteSpec`, the **API-level** `RoutePlugin` extension trait and `OnServe`
   priority ordering implemented; caller-supplied TLS configuration remains
   (updated 2026-12-02).
-- **Baseline:** Ferrobase master `23db619` (the design was accepted on the
-  `feat/docs14` tree at `2221f4d`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase master `034215a` (the design was accepted on the
+  `feat/docs14` tree at `61430e4`); PocketBase v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -23,7 +23,7 @@
   listener, the mutable `RouteTable`, `ServeTls`, installer state and the
   banner; `ServeTls` has `Local` and `Acme` variants. `on_serve` hooks are
   synchronous, run after bind and before freeze in ascending PocketBase priority
-  with stable ties (`f506cd6`; plain `on_serve` is priority `0`), and an
+  with stable ties (`e7b1a06`; plain `on_serve` is priority `0`), and an
   error aborts startup. `listener(factory)` and `bind_addr(...)` let embedders
   supply a pre-bound socket or an explicit address. `ServeError` distinguishes
   `Build`, `Bind`, `ListenerFactory`, `Listener`, `OnServe` and `Server`
@@ -65,7 +65,7 @@
   `crates/ferrobase-api/tests/server_router_api.rs`,
   `server_builder.rs`. The legacy `router()` shims are unchanged.
 - **Landed — declarative host `RouteSpec`:** `ferrobase_api::server::RouteSpec`
-  (commit `dd2b313`) provides `get`, `post`, `put`, `patch`, `delete` and
+  (commit `75e102e`) provides `get`, `post`, `put`, `patch`, `delete` and
   `route(MethodSet, path, handler)` constructors plus the consuming
   `with_auth(RouteAuth)`, `named(name)` and `body_limit(n)` builders.
   `ServerBuilder::route_spec(spec)` and `route_specs(iter)` install specs into
@@ -76,7 +76,7 @@
   `route_spec_installs_handler_auth_and_manifest_name` in
   `crates/ferrobase-api/tests/server_router_api.rs` (route reachable, auth
   applied, manifest name present).
-- **Landed — API-level `RoutePlugin` extension trait (`2221f4d`):**
+- **Landed — API-level `RoutePlugin` extension trait (`61430e4`):**
   `ferrobase_api::server::RoutePlugin` (`Send + Sync + 'static`) declares
   `name() -> &str`, `routes() -> Vec<RouteSpec>` (default empty) and
   `on_serve(&self, &mut ServeEvent<'_>) -> Result<(), ApiError>` (default
@@ -89,7 +89,7 @@
   `crates/ferrobase-api/tests/route_plugin.rs` — the pre-bind `/plugin/ping`
   route returns `pong`; `OnServe` asserts a bound local address, registers
   `/plugin/on-serve` and both return `200`.
-  `OnServe` ordering landed at `f506cd6`: `RoutePlugin::on_serve_priority()`
+  `OnServe` ordering landed at `e7b1a06`: `RoutePlugin::on_serve_priority()`
   supplies the hook priority and `ServerBuilder::on_serve_with_priority`
   exposes the same for host hooks (ascending priority, stable ties, matching
   PocketBase's `hook.Priority` `-99`/`999` bands). Coverage:
@@ -100,7 +100,7 @@
   plugin may implement both traits. The design's axum-free
   `ferrobase-plugin-api` `RouteSpec`/`PluginRouteHandler` in §2 was **not**
   adopted: the landed trait uses the host `RouteSpec` in `ferrobase-api`.
-- **Landed — `OnServe` priority ordering (`f506cd6`), superseding the earlier
+- **Landed — `OnServe` priority ordering (`e7b1a06`), superseding the earlier
   registration-order-only behavior:** `ServerBuilder::on_serve_with_priority`
   and `RoutePlugin::on_serve_priority` sort hooks ascending with a stable tie
   order before they run; `on_serve` is the priority-`0` convenience form.
@@ -126,7 +126,7 @@ current worktree.
 3. The **host** `RouteSpec` is implemented in `ferrobase-api::server`
    (constructors + `with_auth`/`named`/`body_limit`, installed by
    `route_spec`/`route_specs`), and the **API-level** `RoutePlugin` trait
-   (`2221f4d`) installs a plugin's `routes()` through that same path and appends
+   (`61430e4`) installs a plugin's `routes()` through that same path and appends
    its `on_serve()` to the startup pipeline. The design's **axum-free**
    `RouteSpec` in `ferrobase-plugin-api` (method, path, explicit `RouteAuth`,
    plugin handler) was not adopted: a plugin that contributes routes depends on
@@ -225,7 +225,7 @@ routes and remains outside `ferrobase-plugin-api`.
 
 ### 2. Plugin `RouteSpec` (axum-free design; not adopted)
 
-> **Landed instead (2026-12-02, `2221f4d`):** the API-level
+> **Landed instead (2026-12-02, `61430e4`):** the API-level
 > `ferrobase_api::server::RoutePlugin` trait. Its `routes()` returns the *host*
 > `RouteSpec` values in `ferrobase-api::server` (constructors
 > `get`/`post`/`put`/`patch`/`delete`/`route(MethodSet, …)`, builders
@@ -301,7 +301,7 @@ Ferrobase order (new):
 | 2 | `App::bootstrap()` (schema, settings, plugins) | exit 1 |
 | 3 | Apply compiled Rust migrations | exit 1 before listen |
 | 4 | Bind the listener (or use the `listener(factory)` result) | exit 1 |
-| 5 | Trigger `OnServe` (ascending priority, stable ties; `f506cd6`) | abort, close listener |
+| 5 | Trigger `OnServe` (ascending priority, stable ties; `e7b1a06`) | abort, close listener |
 | 6 | Validate/merge the route table and apply layers | abort, close listener |
 | 7 | Log banner using the **actual** bound address, serve | graceful shutdown |
 | 8 | Trigger `OnTerminate`, stop watcher/cron, `App::shutdown()` | best effort |
@@ -498,17 +498,17 @@ Compatibility (unchanged historical gates):
   realtime/auto-backup hook merges, `integration/pb-core-alignment` reported
   **2,016 passed / 0 failed / 8 ignored**, and the request-hooks commit adds
   **9** tests; the docs5 worktree re-ran the suite at **2,026 passed / 0
-  failed / 8 ignored** (oracle not re-run), the staged-upload commit `6e6c39c`
-  passed **2,047 / 0 / 9**, the TLS `OnServe` commit `ace4964` passed
-  **2,048 / 0 / 9 ignored**, HTML text-context autoescaping at `a121979`
-  passed **2,051 / 0 / 9 ignored**, model hooks for `_logs` at `122f1f8`
+  failed / 8 ignored** (oracle not re-run), the staged-upload commit `10f64bc`
+  passed **2,047 / 0 / 9**, the TLS `OnServe` commit `be6fcc9` passed
+  **2,048 / 0 / 9 ignored**, HTML text-context autoescaping at `7ed76f4`
+  passed **2,051 / 0 / 9 ignored**, model hooks for `_logs` at `98b14c4`
   passed **2,052 / 0 / 9 ignored**, the declarative host `RouteSpec`
-  commit `dd2b313` passed **2,053 / 0 / 9 ignored**, the HTML
-  attribute/script context commit `efa77ed` passed **2,055 / 0 / 9 ignored**,
-  and the API-level `RoutePlugin` commit `2221f4d` passes **2,056 / 0 / 9
+  commit `75e102e` passed **2,053 / 0 / 9 ignored**, the HTML
+  attribute/script context commit `b014b00` passed **2,055 / 0 / 9 ignored**,
+  and the API-level `RoutePlugin` commit `61430e4` passes **2,056 / 0 / 9
   ignored** (the `route_plugin` test also passes when rerun directly).
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 exact**, 0 xfailed; reported
-  at `efa77ed`/`dd2b313`/`122f1f8`/`a121979` and at the request-hooks and TLS
+  at `b014b00`/`75e102e`/`98b14c4`/`7ed76f4` and at the request-hooks and TLS
   `OnServe` commits.
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 

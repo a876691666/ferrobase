@@ -1,13 +1,13 @@
 # Release archives (P0.2)
 
 > **2026-12-02 update (latest):** the `r5j` four-target set verified **4/4 PASS
-> at `3bdcfaa`** in `/tmp/fb-release-r5j` (checksum, exact members, payload,
-> extracted `--version`), but it is **stale**: `3bdcfaa` predates the plugin
-> facade (`b13673e`), CSS `url()` (`4507629`), record-service transaction
-> (`3ed9843`), `OnServe` priority (`f506cd6`), JS/HTML hardening (`0aa9329`),
-> URL/CSS escaping (`c594595`) and W23 read-path hydration (`1d8bf0f`).
+> at `20370af`** in `/tmp/fb-release-r5j` (checksum, exact members, payload,
+> extracted `--version`), but it is **stale**: `20370af` predates the plugin
+> facade (`8096261`), CSS `url()` (`c8fb860`), record-service transaction
+> (`caa4437`), `OnServe` priority (`e7b1a06`), JS/HTML hardening (`5707442`),
+> URL/CSS escaping (`187dbef`) and W23 read-path hydration (`3c92f9b`).
 > The **`r5k` rebuild is partial: 2/4** — both macOS targets were rebuilt from
-> `1d8bf0f` and verified in `/tmp/fb-release-r5k`, with clean-dir smoke
+> `3c92f9b` and verified in `/tmp/fb-release-r5k`, with clean-dir smoke
 > (`/api/health` and `/_/` both `200`); the two Linux targets are **not built**
 > because the Docker daemon is unavailable. `r5k` is not a complete set, `r5j`
 > remains stale, and neither is published. The matrix below documents
@@ -18,7 +18,7 @@ Produced and verified on 2026-12-01 from final tree **`44507eb`** (the
 packaging tool was introduced in **`a800c12`**). Built with
 `tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). The historical
 P0.2 "four archives exist, checksums match, each passes the smoke test"
-criterion was met for that tree and later for `r5j` at `3bdcfaa`; both sets are
+criterion was met for that tree and later for `r5j` at `20370af`; both sets are
 now historical. See [`docs/todo.md`](todo.md) for the partial `r5k` rebuild and
 the remaining manual publish step.
 
@@ -54,10 +54,10 @@ Version **0.1.0** for every archive. `--version` was executed from the
 Independent checks (`shasum -a 256` vs the shipped `.sha256`) match for all four
 archives.
 
-### `r5j` smoke (`3bdcfaa`) — **stale**
+### `r5j` smoke (`20370af`) — **stale**
 
 The post-HTML-context set was also exercised beyond `--version`. It is kept as
-historical evidence for `3bdcfaa`; `r5k` must repeat these checks.
+historical evidence for `20370af`; `r5k` must repeat these checks.
 
 | Target | Clean data/migrations dir | `/api/health` | `/_/` |
 | --- | --- | --- | --- |
@@ -70,7 +70,7 @@ extracted `--version`; they were not re-run under loopback smoke in this pass.
 ### `r5k` partial rebuild (current tree) — **2/4**
 
 Built in `/tmp/fb-release-r5k` from the current source tree (`master`
-`1d8bf0f`; the docs-only `feat/docs3` branch does not change the binary).
+`3c92f9b`; the docs-only `feat/docs3` branch does not change the binary).
 The two macOS targets are complete and verified; the Linux targets could not be
 packaged because the Docker daemon is unavailable on this host.
 
@@ -171,7 +171,7 @@ exits `0` only when every archive passes checksum, member, payload and
 
 ## Blockers and environment notes
 
-**The historical `44507eb` and `r5j` (`3bdcfaa`) sets each had all four
+**The historical `44507eb` and `r5j` (`20370af`) sets each had all four
 archives, matching checksums and a binary that ran.** The `r5j` set is stale
 relative to the current tree. The `r5k` rebuild is **partial (2/4)**: both
 macOS targets are built and smoke-tested, while the two Linux targets are

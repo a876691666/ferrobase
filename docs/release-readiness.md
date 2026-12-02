@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** merged **`392fddd`** (the `feat/p3w` worktree was reset to it;
+**Base:** merged **`c5be33f`** (the `feat/p3w` worktree was reset to it;
 documentation changes only)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
@@ -9,22 +9,22 @@ documentation changes only)
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (source tree)** | **YES** | Code gates pass on `392fddd` at the **final combined gate**: `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**, `cargo test -p ferrobase-template` **154 passed**, strict Go context corpus **196 = 193 pass + 3 P4 gaps**, curated oracle **537/537 on both runs** (run1 and run2 identical), clippy **exit 0 / 0 warnings**, `fmt --check` **exit 0 / no diff**, site build **40 HTML pages**. One test-level TLS flake is tracked in the caveat below; it did not fail the gate. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
-| **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `3bdcfaa`, but it is **stale** (it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f`). The `r5k` rebuild is **2/4**: both macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
+| **Release candidate (source tree)** | **YES** | Code gates pass on `c5be33f` at the **final combined gate**: `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**, `cargo test -p ferrobase-template` **154 passed**, strict Go context corpus **196 = 193 pass + 3 P4 gaps**, curated oracle **537/537 on both runs** (run1 and run2 identical), clippy **exit 0 / 0 warnings**, `fmt --check` **exit 0 / no diff**, site build **40 HTML pages**. One test-level TLS flake is tracked in the caveat below; it did not fail the gate. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `20370af`, but it is **stale** (it predates `8096261`/`c8fb860`/`caa4437`/`e7b1a06`/`5707442` plus `187dbef`/`3c92f9b`). The `r5k` rebuild is **2/4**: both macOS targets were rebuilt from `3c92f9b` and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run; the 300 s trend-gate run and backup probes are pre-flight evidence only). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload (**P0.2**) remains manual. |
 
 The source tree can be built, installed and exercised. It must not be advertised
 as production-ready until P0.3 and P0.4 close. Do not describe the archives as
 current, final or “published”: `r5j` lives in `/tmp/fb-release-r5j`, was built at
-`3bdcfaa`, has no upload step, and is superseded by the commits above;
-`r5k` is only **2/4** (the macOS pair was rebuilt from `1d8bf0f`, Linux blocked
+`20370af`, has no upload step, and is superseded by the commits above;
+`r5k` is only **2/4** (the macOS pair was rebuilt from `3c92f9b`, Linux blocked
 by the unavailable Docker daemon) and has no upload step either.
 
 The gate rows below record the **current source tree**. The historical RC
 baseline (1,790 workspace tests, 537/537 differential) and the intermediate
 commit counts stay labeled as historical in
 [PARITY_STATUS.md](PARITY_STATUS.md#verification-gates). Current verification at
-`392fddd` (final combined gate, 2026-12-02):
+`c5be33f` (final combined gate, 2026-12-02):
 
 | Gate | Result |
 |---|---|
@@ -51,13 +51,13 @@ archives.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,186 passed / 0 failed / 10 ignored** at `392fddd` (final combined gate); the previous docs pass reported the same count at `18034a4` (now historical), the last pre-P3W count was 2,092 at `f52032e`/`3bda5b4` and the historical RC baseline was 1,790 passed / 0 failed |
-| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 on both final-gate runs** at `392fddd` (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped). Historical full run at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal") |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,186 passed / 0 failed / 10 ignored** at `c5be33f` (final combined gate); the previous docs pass reported the same count at `2a16bfe` (now historical), the last pre-P3W count was 2,092 at `1dc43e5`/`3bda5b4` and the historical RC baseline was 1,790 passed / 0 failed |
+| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 on both final-gate runs** at `c5be33f` (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped). Historical full run at `3c92f9b` passed 537/537 on the immediate rerun after a 536/537 wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal") |
 | 3 | Template package | `cargo test -p ferrobase-template` | **PASS** — **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 context vectors + 2 doctests) |
 | 4 | Strict Go context corpus | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **PASS with 3 known P4 gaps** — 196 cases, 193 pass, 3 `template/call-*` rows blocked on P4 named-template specialization, 0 fail |
-| 5 | Clippy / formatting | `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check` | **PASS at the final combined gate on `392fddd`** — clippy exit 0 with 0 warnings; fmt exit 0 with no diff (the last clean combined run before this was at `1d8bf0f`, historical) |
+| 5 | Clippy / formatting | `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check` | **PASS at the final combined gate on `c5be33f`** — clippy exit 0 with 0 warnings; fmt exit 0 with no diff (the last clean combined run before this was at `3c92f9b`, historical) |
 | 6 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK at the final gate |
-| 7 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — built from `1d8bf0f`** — the two macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
+| 7 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — built from `3c92f9b`** — the two macOS targets were rebuilt from `3c92f9b` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `20370af` but is **stale**. |
 | 8 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS on both built `r5k` targets (2/4)** — `aarch64-apple-darwin` natively and `x86_64-apple-darwin` returned `200` from `/api/health` and `/_/` in a clean data/migrations dir. The Linux targets must be built and smoke-tested before P0.2 closes; historical four-target smoke remains in [release-archives.md](release-archives.md). |
 | 9 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 10 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL / NOT RUN** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` (P0.1) |
@@ -94,12 +94,12 @@ archives.
   equivalent clean checkout) and record the image digest and exact build
   command in [production.md](production.md).
 - **P0.2 — rebuild and publish.** The four `r5j` archives in
-  `/tmp/fb-release-r5j` verified 4/4 **at `3bdcfaa`** (checksum, exact members,
+  `/tmp/fb-release-r5j` verified 4/4 **at `20370af`** (checksum, exact members,
   payload, extracted `--version`), with clean-dir smoke 2/4 (macOS arm native
   and Linux x64 container, health/dashboard `200`). That set is **stale**: it
-  predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus
-  `c594595`/`1d8bf0f`. The `r5k` rebuild is **2/4**: both macOS targets were
-  rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`
+  predates `8096261`/`c8fb860`/`caa4437`/`e7b1a06`/`5707442` plus
+  `187dbef`/`3c92f9b`. The `r5k` rebuild is **2/4**: both macOS targets were
+  rebuilt from `3c92f9b` and verified in `/tmp/fb-release-r5k`
   (`aarch64-apple-darwin` `53eeb8f16beb…`, 10,057,468 bytes;
   `x86_64-apple-darwin` `2b7430e1920e…`, 10,737,476 bytes) and pass clean-dir
   smoke (`/api/health` and `/_/` `200`), while the two Linux targets are **not
@@ -148,7 +148,7 @@ archives.
     trait (`name`/`routes`/`on_serve`/`on_serve_priority`, installed with
     `ServerBuilder::route_plugin`; routes go through the same validation,
     global middleware and manifest; core `Plugin` stays registration-only)
-    landed at `2221f4d`. `OnServe` priority ordering landed at `f506cd6`
+    landed at `61430e4`. `OnServe` priority ordering landed at `e7b1a06`
     (`on_serve_with_priority`; ascending priority, stable ties, PocketBase
     `-99`/`999` bands). A caller-supplied TLS configuration (mTLS, custom
     certificate sources) remains. Event-hook
@@ -168,16 +168,16 @@ archives.
     mailer/file/realtime
     hooks plus automatic-backup `on_backup_create` (ABI v3) are implemented.
     `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/
-    `RecordAppExt` (`b13673e`, the stable facade because
+    `RecordAppExt` (`8096261`, the stable facade because
     `ferrobase-plugin-api` cannot depend on core/api without a cycle) and
-    `RecordService::transaction` (`3ed9843`: `BEGIN IMMEDIATE` + task-local
+    `RecordService::transaction` (`caa4437`: `BEGIN IMMEDIATE` + task-local
     scope, atomic multi-save commit/rollback) closes the transaction handle. A
     separate batch handle is not needed: one record-service transaction is the
     unit. No new plugin ABI version is claimed. W23 read-path hydration is
-    closed (`1d8bf0f`: `row_to_record` → `Record::from_data`, `to_api_map` at
+    closed (`3c92f9b`: `row_to_record` → `Record::from_data`, `to_api_map` at
     the HTTP boundary), and **W23-T1..T6 closed the create/update
-    Record-awareness** (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
-    `18034a4`/`2e5b9d8`): internal create/update hydrate one `Record` for the
+    Record-awareness** (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`,
+    `2a16bfe`/`2a16bfe`): internal create/update hydrate one `Record` for the
     validation/hook payload, one `merge_auth_record` helper owns the auth
     password/tokenKey merge for all four paths, and hook payloads carry the
     bcrypt hash + final tokenKey like PB. The remaining W23 residual is
@@ -215,12 +215,12 @@ archives.
 2. Complete **P0.4** 72-hour soak and attach its report.
 3. Run the clean-CI Docker build (**P0.1**) and record the digest.
 4. Finish the **`r5k`** rebuild (**P0.2**): the two macOS targets are rebuilt
-   from `1d8bf0f` and verified, but the Linux targets are not (Docker daemon
+   from `3c92f9b` and verified, but the Linux targets are not (Docker daemon
    unavailable). Build and smoke-test them, then publish all four after
    tagging. The older `r5j`
-   set was built at `3bdcfaa` and is stale.
+   set was built at `20370af` and is stale.
 5. ~~Re-run gates 1–5 on the final tree and update this page plus the parity
-   docs.~~ **Done 2026-12-02 on the merged tree `392fddd`:** gates 1–5 pass
+   docs.~~ **Done 2026-12-02 on the merged tree `c5be33f`:** gates 1–5 pass
    (workspace 2,186 / oracle 537/537 twice / template 154 / strict corpus
    196 = 193 + 3 P4 / clippy + fmt clean), and [todo.md](todo.md),
    [PARITY_STATUS.md](PARITY_STATUS.md), [compat-matrix.md](compat-matrix.md)

@@ -7,16 +7,16 @@
   `App::write_other_model`), staged file
   uploads in `save`, the `ferrobase_api::plugin_api` re-export, the public
   `RecordService::transaction` and the HTTP read-path hydration through
-  `Record` (`1d8bf0f`) implemented. W22 is closed. W23 behavior is landed:
+  `Record` (`3c92f9b`) implemented. W22 is closed. W23 behavior is landed:
   read-path hydration and the W23-T1..T6 create/update hook + auth-merge
-  Record-awareness (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
-  `18034a4`/`2e5b9d8`). The only W23 residual is **architectural** — the
+  Record-awareness (`177bd26`, `f702d9c`, `01e0955`, `c353a41`, `03b2124`,
+  `2a16bfe`/`2a16bfe`). The only W23 residual is **architectural** — the
   storage/validation/SQL params and response boundary still assemble/merge
   `Map<String, Value>`, and post-hydration read processing
   (expand/visibility/fields) still runs on maps; no byte-level `Record` purity
   is claimed (updated 2026-12-02).
-- **Baseline:** Ferrobase merged tree `392fddd` (the design was accepted at
-  `3bdcfaa`); PocketBase v0.42.3.
+- **Baseline:** Ferrobase merged tree `c5be33f` (the design was accepted at
+  `20370af`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md) W22/W23,
@@ -80,7 +80,7 @@
   `bool`, `i64`, `f64`, `Vec<String>`, `serde_json::Value`,
   `chrono::DateTime<Utc>` and `Option` of those. There is no reflection and no
   schema inference.
-- **Landed — plugin facade and transaction (`b13673e`, `3ed9843`):**
+- **Landed — plugin facade and transaction (`8096261`, `caa4437`):**
   `ferrobase_api::plugin_api` re-exports `Record`, `RecordService` and
   `RecordAppExt`, so a compiled extension uses a stable facade instead of
   internal module paths. The frozen `ferrobase-plugin-api` crate cannot depend
@@ -94,7 +94,7 @@
   `crates/ferrobase-api/tests/record_service.rs` (a valid first insert and an
   invalid second save leave zero rows). **The transaction handle is closed; a
   separate batch handle is not needed because one transaction is the unit.**
-- **Landed — HTTP read-path hydration (`1d8bf0f`):** `row_to_record` decodes a
+- **Landed — HTTP read-path hydration (`3c92f9b`):** `row_to_record` decodes a
   SQL row and hydrates through `Record::from_data`; list/view/update/delete/
   expand convert with the new `Record::to_api_map()` only at the HTTP boundary;
   `query_one_map`/the unchanged `query_one_by_id` keep non-HTTP consumers (auth
@@ -121,19 +121,19 @@
   create-with-bytes, update/replace-with-bytes and the transaction rollback),
   `crates/ferrobase-api/tests/plugin_api.rs` (the facade imports),
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. **Current
-  evidence at the merged tree `392fddd` (final combined gate, 2026-12-02):**
+  evidence at the merged tree `c5be33f` (final combined gate, 2026-12-02):**
   `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**;
   `cargo test -p ferrobase-template` **154 passed**; strict context corpus
   **196 = 193 + 3 P4**; curated oracle **537/537 on both runs** (run1 and run2
   identical; 0 failed, 0 xfail, 0 skipped); clippy **exit 0, 0 warnings**;
   `fmt --check` **exit 0, no diff**. One standalone TLS test flake is tracked
   in `PARITY_STATUS.md` (test-level, not a gate failure). The previous tree
-  `18034a4` reported the same workspace count (now historical); `1d8bf0f`
-  reported 2,083 tests and a clean combined run (historical). The `3bdcfaa`
+  `2a16bfe` reported the same workspace count (now historical); `3c92f9b`
+  reported 2,083 tests and a clean combined run (historical). The `20370af`
   numbers
   (**2,059 / 0 / 9**, oracle 536/537 then 537/537) are historical, as are the
   integration branch's **2,016 / 0 / 8 ignored**, the docs5 worktree's
-  **2,026 / 0 / 8 ignored**, and the staged-upload commit `6e6c39c`'s
+  **2,026 / 0 / 8 ignored**, and the staged-upload commit `10f64bc`'s
   **2,047 / 0 / 9**.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
@@ -166,8 +166,8 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    (records, collection writes and `_logs` request-activity rows), and
    `App::write_other_model` covers arbitrary other tables. **Closed:** the
    plugin-facing `Record`/`RecordService` re-export via
-   `ferrobase_api::plugin_api` (`b13673e`) and the public transaction
-   `RecordService::transaction` (`3ed9843`); a separate batch handle is not
+   `ferrobase_api::plugin_api` (`8096261`) and the public transaction
+   `RecordService::transaction` (`caa4437`); a separate batch handle is not
    needed because one record transaction is the unit.
 
 ## Context and current state
@@ -176,7 +176,7 @@ PocketBase's record path is a real model plus an event pipeline:
 
 | Concern | PocketBase v0.42.3 | Ferrobase today |
 |---|---|---|
-| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | `ferrobase_record::Record` (collection, id, sorted data, original snapshot, expand, staged-file metadata plus optional upload bytes). HTTP reads hydrate `row_to_record` through `Record::from_data` and convert with `to_api_map` at the boundary (`crates/ferrobase-api/src/records.rs`, `1d8bf0f`) |
+| Record type | `core/record_model.go:41-53` (`collection`, `originalData`, `data` store, `expand`) | `ferrobase_record::Record` (collection, id, sorted data, original snapshot, expand, staged-file metadata plus optional upload bytes). HTTP reads hydrate `row_to_record` through `Record::from_data` and convert with `to_api_map` at the boundary (`crates/ferrobase-api/src/records.rs`, `3c92f9b`) |
 | Dynamic field access | `Record.Get` / `Record.Set` with field normalization (`core/record_model.go:895-948`) | `Record::get`/`set` with collection-field normalization plus typed accessors; HTTP handlers still use `Map` indexing with per-handler coercion |
 | Projection | `RecordQuery` uses `reflect` to fill `*Record` / `RecordProxy` slices (`core/record_query.go:19`, `:95-165`, `:184-190`) | explicit `RecordProxy` trait, generic `ProxyRecord`, and the `#[derive(RecordProxy)]` macro; no reflection; HTTP hydrates through `Record` and still runs expand/visibility/fields on maps |
 | Proxy | `core.RecordProxy` / `BaseRecordProxy` (`core/record_proxy.go:8-31`) | `ferrobase_record::{RecordProxy, ProxyRecord, TableName}` |
@@ -188,8 +188,8 @@ The HTTP implementation is correct but was not reusable: before this work the
 model, validation, rules, file handling and realtime effects only existed inside
 `ferrobase-api`, and a plugin could not create or save a record with the same
 semantics (W22). `RecordService` is the reusable seam. The read path hydrates
-through `Record` (`1d8bf0f`), and W23-T1..T6 (`42b3800`, `fea1dfd`,
-`0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`) made the create/update
+through `Record` (`3c92f9b`), and W23-T1..T6 (`177bd26`, `f702d9c`,
+`01e0955`, `c353a41`, `03b2124`, `2a16bfe`/`2a16bfe`) made the create/update
 hook/validation payloads and the auth password/tokenKey merge Record-aware,
 with hook payloads carrying the bcrypt hash like PB. The remaining extraction
 work is **architectural**: the storage/validation/SQL params and response
@@ -359,12 +359,12 @@ a service operation so truncate and collection delete share it (RFC 0004).
   loading, are tagged by collection name and map a handler error to the generic
   `500`. They are independent from the pipeline slots above and do not fire for
   `RecordService` calls.
-- **Closed (`b13673e`, `3ed9843`):** `ferrobase_api::plugin_api` re-exports
+- **Closed (`8096261`, `caa4437`):** `ferrobase_api::plugin_api` re-exports
   `Record`/`RecordService`/`RecordAppExt` (the frozen `ferrobase-plugin-api`
   crate cannot depend on core/api without a cycle, so the API crate is the
   stable facade) and `RecordService::transaction` provides the atomic
   `BEGIN IMMEDIATE` scope. A separate batch handle is not needed. The HTTP
-  read-path hydration landed in `1d8bf0f`, and **W23-T1..T6 closed the
+  read-path hydration landed in `3c92f9b`, and **W23-T1..T6 closed the
   create/update Record-awareness**: internal create/update hydrate one `Record`
   for the validation/hook payload, one `merge_auth_record` helper owns the auth
   password/tokenKey merge for all four paths, and before/validate hook payloads
@@ -380,10 +380,10 @@ a service operation so truncate and collection delete share it (RFC 0004).
 |---|---|---|---|
 | 0 | This RFC | docs accepted | done |
 | 1 | Create `ferrobase-record`: `Record`, `RecordData`, typed accessors, `public_export`, projection traits; no call-site changes | crate unit/property tests; workspace green | done |
-| 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | done for hydration — `row_to_record` hydrates through `Record::from_data` and HTTP endpoints convert with `to_api_map` (`1d8bf0f`); expand/visibility/fields still process maps |
+| 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | done for hydration — `row_to_record` hydrates through `Record::from_data` and HTTP endpoints convert with `to_api_map` (`3c92f9b`); expand/visibility/fields still process maps |
 | 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial-by-design — hook/validation payloads and auth password/tokenKey merge are Record-aware (W23-T1..T6), but storage/validation/SQL params stay `Map<String, Value>`; `RecordService` reuses the shared internals, including staged uploads through `apply_uploads` (create) and the update pipeline's upload handling |
 | 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — `RecordService`, the shared hook trigger and the Record-aware create/update hooks landed; handlers still call the internals directly instead of the service facade |
-| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | **done** — ABI v3 and the hook kinds landed; `ferrobase_api::plugin_api` re-exports the record types/service (`b13673e`) and `RecordService::transaction` (`3ed9843`) is the transaction unit (no separate batch handle) |
+| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | **done** — ABI v3 and the hook kinds landed; `ferrobase_api::plugin_api` re-exports the record types/service (`8096261`) and `RecordService::transaction` (`caa4437`) is the transaction unit (no separate batch handle) |
 | 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | done (this pass: 40 pages PASS) |
 
 A stage is not merged unless the full differential suite is green. The HTTP
@@ -449,11 +449,11 @@ Pipeline:
 
 Compatibility:
 
-- `cargo test --workspace`: current merged tree `392fddd` **2,186 passed / 0
+- `cargo test --workspace`: current merged tree `c5be33f` **2,186 passed / 0
   failed / 10 ignored** (final combined gate); historical merged-tree gate
   **1,790 passed / 0 failed**,
   integration report **2,016 / 0 / 8 ignored**, docs5 re-run **2,026 / 0 / 8**,
-  previous baselines **2,075 / 0 / 10**, **2,083 / 0 / 10**, the `18034a4`
+  previous baselines **2,075 / 0 / 10**, **2,083 / 0 / 10**, the `2a16bfe`
   docs pass **2,186 / 0 / 10** and the last
   pre-P3W **2,092 / 0 / 10**.
 - `SKIP_BUILD=1 npm run compat:oracle`: **537/537 on both final-gate runs**
@@ -495,7 +495,7 @@ Compatibility:
 2. Should the first public `RecordService` facade expose transactions to
    plugins (`run_in_transaction`) or only single-record operations? Defer to
    W22; single-record first, transaction/batch handle later. **Resolved
-   (`3ed9843`):** `RecordService::transaction(future)` exposes the
+   (`caa4437`):** `RecordService::transaction(future)` exposes the
    `BEGIN IMMEDIATE` scope; no separate batch handle is needed because one
    transaction is the unit.
 3. Does `RecordProxy` derive need a compile-time schema source, or is runtime
