@@ -6,6 +6,8 @@ Node.js 22 ESM, built-in modules only (no `npm install`), designed for a
 
 - `soak.mjs` — workload, metrics, realtime verification, backup/restore checks,
   JSON + Markdown report, `SIGINT` handling and `--resume`.
+- `rss-probe.mjs` — idle-backup RSS probe: N manual backups, optional
+  concurrent readers, per-snapshot RSS, and a hard warm-up assertion.
 - `run-72h.mjs` — launches a dedicated server on `127.0.0.1:18100` and the
   harness with `--duration 259200`, writes pids/logs, prints stop/inspect
   commands, host requirements and the acceptance checklist.
@@ -84,31 +86,56 @@ commands, and returns immediately after the detached harness is running.
   vs SQLite), backup download/extract integrity, RSS/fd growth, no worker
   exceptions, `/api/health`.
 
-## RSS warm-up and the page-cache allowance
+## RSS gate, warm-up and the page-cache allowance
 
-Since `e2ef538` the harness marks the RSS warm sample after **at least two
-scheduled backup ticks**, or after **180 s** when fewer than two backups have
-been observed. Before that it warmed at 60 s. The reason is PocketBase's own
-SQLite configuration: every connection carries
-`PRAGMA cache_size = -32000` (a 32,000 KiB page cache per connection) and
-`PRAGMA temp_store = MEMORY`, and each backup snapshots both databases with
-`VACUUM INTO`. The first large `VACUUM INTO` therefore faults the database into
-the page cache and allocates in-memory temp structures; the allocator keeps
-that high-water mark, so RSS steps and stays high. Warming before that step
-would report a one-time cache fill as a leak.
+PocketBase's own SQLite configuration gives every connection
+`PRAGMA cache_size = -32000` (32,000 KiB) and `PRAGMA temp_store = MEMORY`, and
+a backup snapshots both databases with `VACUUM INTO` (the same pragma as
+PocketBase v0.42.3 `core/db_connect.go:14`). The first large snapshot on a
+connection faults the DB into that cache and allocates temp memory, so RSS
+steps once and stays high; later backups reuse the warm connection and
+plateau. A second such step is possible when a second pooled connection runs a
+snapshot (for example with concurrent readers).
 
-Warm-up excludes the first fill; it does not excuse later growth. The legacy
-`< 20 %` warm→end ratio is not a usable leak gate at smoke-run baselines (a
-single 32 MiB cache fill is 20 % of a 160 MiB baseline), so the runbook uses an
-absolute 32 MiB allowance plus a tail-flatness check instead. See
-[docs/audit/soak.md](../../docs/audit/soak.md#p04-rss-acceptance-gate--revised-and-why)
-for the exact semantics and for the 2026-12-02 evidence.
+The harness now uses a late-run trend gate instead of the old `< 20 %`
+warm→end ratio:
 
-> **Known implementation gap (as of `e2ef538`).** The warm-up predicate reads
-> `ctx.stats.backups?.count`, but `Stats` exposes `backup_count` (there is no
-> `stats.backups` property). `backupsSeen` is therefore always `0` and only
-> the 180 s fallback fires; the 2026-12-02 rerun confirmed this. Fix the
-> predicate before relying on the two-backup behavior for the 72-hour run.
+- **warm** = first sample after `max(600 s, 6 backup ticks)`; a run too short to
+  reach both (e.g. a 300 s smoke) warms at 80 % of its duration (240 s). Warm
+  is a reporting anchor.
+- **`rss_end`** = the last workload sample. The post-drain probe is stored as
+  `rss_teardown_kb` and reported separately.
+- **`rss_trend`** fails only when the last workload sample is **> 5 %** above
+  the sample at **80 % of the run** **and** RSS rose on **>= 5 consecutive
+  samples** in that tail window. A single backup step therefore passes; a
+  continuing rise fails.
+- **`rss-probe.mjs`** provides the absolute bound for the backup path:
+  `RSS(last) - max(RSS(snapshot 1), RSS(snapshot 2)) < 32 MiB`, i.e. no growth
+  after the first/second connection warm-up.
+
+The legacy `< 20 %` number is still printed and archived for continuity, but it
+is not the pass/fail gate. See
+[docs/audit/soak.md](../../docs/audit/soak.md#p04-rss-acceptance-gate--changed-with-beforeafter)
+for the 2026-12-02 before/after numbers and the probe evidence.
+
+### RSS probe usage
+
+```bash
+# 20 sequential backups against a stable data dir, no readers
+node tools/soak/rss-probe.mjs \
+    --base-url http://127.0.0.1:18100 \
+    --server-pid "$(cat /tmp/fb-soak/server.pid)" \
+    --data-dir /tmp/fb-soak/data \
+    --admin-email soak-admin@example.com --admin-password soak-admin-pass-123 \
+    --backups 20 --json /tmp/fb-soak/run/rss-probe.json
+
+# same with 4 concurrent readers (forces a second pooled connection)
+node tools/soak/rss-probe.mjs ... --backups 20 --readers 4
+```
+
+Exit code `0` means the assertion passed, `3` means post-warm-up growth was
+`>= 32 MiB`, `1` is a setup/API failure and `2` bad arguments. The probe is
+pre-flight evidence; it does not replace the 72-hour run.
 
 ## Resumability
 

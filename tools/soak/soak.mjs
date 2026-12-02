@@ -62,9 +62,21 @@ const LAT_BUCKETS_S = [
 // Acceptance thresholds (identical for smoke and the 72h run).
 const MAX_ERROR_RATE_EXCL_NEGATIVE = 0.001; // < 0.1 %
 const MIN_REALTIME_DELIVERY = 0.999;        // >= 99.9 %
-const MAX_RSS_GROWTH = 0.20;                // < 20 %
 const MAX_FD_GROWTH = 8;                    // absolute descriptor slack
 const MAX_5XX = 0;
+
+// RSS leak gate (see docs/audit/soak.md "P0.4 RSS acceptance gate").
+// A first large backup fills PocketBase's per-connection 32 MiB SQLite page
+// cache, so a strict percentage over a small baseline is not a leak signal.
+// The gate instead looks for a *sustained* rise late in the run:
+//   fail only when the last workload sample is > 5 % above the sample at 80 %
+//   of the run AND RSS rose on >= 5 consecutive samples in that tail window.
+const RSS_WARM_MIN_S = 600.0;          // warm no earlier than 10 min
+const RSS_WARM_BACKUPS = 6;            // and after six scheduled backup ticks
+const RSS_WARM_CAP_FRACTION = 0.8;     // short runs warm at 80 % of duration
+const RSS_TAIL_GROWTH_MAX = 0.05;      // 5 % from the 80 %-of-run sample
+const RSS_TAIL_MIN_TICKS = 5;          // consecutive increases
+const RSS_RECENT_MAX = 120;            // recent samples kept for diagnostics
 
 const REALTIME_GRACE_S = 3.0;       // events younger than this are "in flight"
 const REALTIME_PENDING_MAX_S = 300.0; // hard cap for unmatched pending markers
@@ -803,6 +815,15 @@ class Stats {
     this.rss_warm_kb = null;
     this.rss_end_kb = null;
     this.rss_peak_kb = null;
+    this.rss_teardown_kb = null;
+    this.rss_at_80pct_kb = null;
+    this.rss_at_80pct_elapsed_s = null;
+    this.rss_tail_prev_kb = null;
+    this.rss_tail_rise_streak = 0;
+    this.rss_tail_max_rise_streak = 0;
+    this.rss_recent = [];
+    this.backup_ticks_seen = 0;
+    this.backup_key_baseline = null;
     this.fd_start = null;
     this.fd_warm = null;
     this.fd_end = null;
@@ -1037,9 +1058,38 @@ class Stats {
     if (rssKb !== null && rssKb !== undefined) {
       if (this.rss_start_kb === null) this.rss_start_kb = rssKb;
       if (phase === 'warm' && this.rss_warm_kb === null) this.rss_warm_kb = rssKb;
-      this.rss_end_kb = rssKb;
       this.rss_peak_kb = this.rss_peak_kb === null
         ? rssKb : Math.max(this.rss_peak_kb, rssKb);
+      if (phase === 'end') {
+        // Post-workload teardown probe: reported, but not the leak end-point.
+        this.rss_teardown_kb = rssKb;
+      } else if (phase !== 'start') {
+        // `rss_end_kb` is the last workload sample, not the teardown sample.
+        this.rss_end_kb = rssKb;
+        const duration = Number(this.ctx.args.duration) || 0;
+        const elapsed = this.ctx.base_spent + (mono() - this.workload_started_mono);
+        if (
+          this.rss_at_80pct_kb === null
+          && duration > 0
+          && elapsed >= duration * RSS_WARM_CAP_FRACTION
+        ) {
+          this.rss_at_80pct_kb = rssKb;
+          this.rss_at_80pct_elapsed_s = elapsed;
+        }
+        if (this.rss_at_80pct_kb !== null) {
+          if (this.rss_tail_prev_kb !== null && rssKb > this.rss_tail_prev_kb) {
+            this.rss_tail_rise_streak += 1;
+          } else if (this.rss_tail_prev_kb !== null) {
+            this.rss_tail_rise_streak = 0;
+          }
+          this.rss_tail_prev_kb = rssKb;
+          this.rss_tail_max_rise_streak = Math.max(
+            this.rss_tail_max_rise_streak, this.rss_tail_rise_streak,
+          );
+        }
+        this.rss_recent.push({ elapsed_s: round_to(elapsed, 3), rss_kb: rssKb });
+        if (this.rss_recent.length > RSS_RECENT_MAX) this.rss_recent.shift();
+      }
     }
     if (fdCount !== null && fdCount !== undefined) {
       if (this.fd_start === null) this.fd_start = fdCount;
@@ -1048,6 +1098,25 @@ class Stats {
       this.fd_peak = this.fd_peak === null
         ? fdCount : Math.max(this.fd_peak, fdCount);
     }
+  }
+
+  /**
+   * Count backup ticks by unique archive key, not by archive count: with
+   * `cronMaxKeep` the list is capped, so `count` never grows past the cap.
+   * The first poll is a baseline (archives from before the workload do not
+   * count as ticks).
+   */
+  note_backup_keys(keys) {
+    const list = keys.map(String);
+    if (this.backup_key_baseline === null) {
+      this.backup_key_baseline = list;
+      return;
+    }
+    const baseline = new Set(this.backup_key_baseline);
+    for (const key of list) {
+      if (!baseline.has(key)) this.backup_ticks_seen += 1;
+    }
+    this.backup_key_baseline = list;
   }
 
   note_backups(total, auto, manual) {
@@ -1131,6 +1200,12 @@ class Stats {
         rss_warm_kb: this.rss_warm_kb,
         rss_end_kb: this.rss_end_kb,
         rss_peak_kb: this.rss_peak_kb,
+        rss_teardown_kb: this.rss_teardown_kb,
+        rss_at_80pct_kb: this.rss_at_80pct_kb,
+        rss_at_80pct_elapsed_s: this.rss_at_80pct_elapsed_s,
+        rss_tail_rise_streak: this.rss_tail_rise_streak,
+        rss_tail_max_rise_streak: this.rss_tail_max_rise_streak,
+        backup_ticks_seen: this.backup_ticks_seen,
         fd_start: this.fd_start,
         fd_warm: this.fd_warm,
         fd_end: this.fd_end,
@@ -1186,6 +1261,15 @@ class Stats {
       rss_warm_kb: this.rss_warm_kb,
       rss_end_kb: this.rss_end_kb,
       rss_peak_kb: this.rss_peak_kb,
+      rss_teardown_kb: this.rss_teardown_kb,
+      rss_at_80pct_kb: this.rss_at_80pct_kb,
+      rss_at_80pct_elapsed_s: this.rss_at_80pct_elapsed_s,
+      rss_tail_prev_kb: this.rss_tail_prev_kb,
+      rss_tail_rise_streak: this.rss_tail_rise_streak,
+      rss_tail_max_rise_streak: this.rss_tail_max_rise_streak,
+      rss_recent: [...this.rss_recent],
+      backup_ticks_seen: this.backup_ticks_seen,
+      backup_key_baseline: this.backup_key_baseline,
       fd_start: this.fd_start,
       fd_warm: this.fd_warm,
       fd_end: this.fd_end,
@@ -2233,21 +2317,29 @@ class Sampler {
     this.peak_rps = Math.max(this.peak_rps, window.rps);
     if (ctx.probe) {
       const elapsed = mono() - ctx.stats.workload_started_mono;
+      const totalElapsed = ctx.base_spent + elapsed;
+      const duration = Number(ctx.args.duration) || 0;
+      const warmCapS = duration > 0
+        ? duration * RSS_WARM_CAP_FRACTION : RSS_WARM_MIN_S;
+      const warmBaseS = Math.min(RSS_WARM_MIN_S, warmCapS);
+      const backupsConfigured = String(ctx.args.backup_cron || '').trim() !== '';
+      const backupsReady = !backupsConfigured
+        || ctx.stats.backup_ticks_seen >= RSS_WARM_BACKUPS;
       let phase = 'sample';
-      // Warm-up includes at least two scheduled backup ticks (or three
-      // minutes when backups are disabled). A backup runs `VACUUM INTO`, which
-      // fills SQLite's 32 MiB page cache; sampling before that would count the
-      // cache warm-up as a leak. The long-run gate still measures post-warmup
-      // growth, just after the backup/snapshot path has reached steady state.
-      const backupsSeen = ctx.stats.backups?.count ?? 0;
+      // Warm after max(10 min, six backup ticks), capped at 80 % of a short
+      // run. A backup runs `VACUUM INTO`, which fills SQLite's 32 MiB
+      // per-connection page cache; sampling before that would count the
+      // cache warm-up as a leak. Warm-up is a reporting anchor; the pass/fail
+      // decision is the late-run trend gate in `compute_acceptance`.
       if (
         ctx.stats.rss_warm_kb === null
-        && elapsed >= 60.0
-        && (backupsSeen >= 2 || elapsed >= 180.0)
+        && totalElapsed >= warmBaseS
+        && (backupsReady || totalElapsed >= warmCapS)
       ) {
         phase = 'warm';
       }
-      if (final) phase = 'end';
+      // Keep the final sampler sample as the last *workload* sample; the
+      // separate post-drain `probe.sample('end')` records teardown.
       ctx.probe.sample(phase);
     }
 
@@ -2260,9 +2352,11 @@ class Sampler {
       });
       if (res.status === 200) {
         const arr = res.json() || [];
-        const auto = arr.filter((b) => String(b.key || '').startsWith('@auto_')).length;
+        const autoArr = arr.filter((b) => String(b.key || '').startsWith('@auto_'));
+        const auto = autoArr.length;
         const manual = arr.length - auto;
         ctx.stats.note_backups(arr.length, auto, manual);
+        ctx.stats.note_backup_keys(autoArr.map((b) => b.key));
         backups = { count: arr.length, auto, manual };
       }
     } catch {
@@ -2636,14 +2730,29 @@ function compute_acceptance(ctx, snap, checks) {
     'backups.cronMaxKeep');
 
   const mem = checks.memory_fd || {};
-  const warm = mem.rss_warm_kb || mem.rss_start_kb;
   const end = mem.rss_end_kb;
-  const growth = warm && end ? (end - warm) / warm : null;
-  add('rss_growth', '< 20 % (post-warmup)',
-    growth !== null ? `${(growth * 100).toFixed(2)} %` : 'n/a',
-    growth !== null && growth < MAX_RSS_GROWTH,
+  const base80 = mem.rss_at_80pct_kb;
+  const tailGrowth = (base80 && end) ? (end - base80) / base80 : null;
+  const tailStreak = Number(mem.rss_tail_max_rise_streak) || 0;
+  const tailTooHigh = tailGrowth !== null && tailGrowth > RSS_TAIL_GROWTH_MAX;
+  const tailSustained = tailStreak >= RSS_TAIL_MIN_TICKS;
+  const rssPass = tailGrowth !== null && !(tailTooHigh && tailSustained);
+  const legacyWarm = mem.rss_warm_kb || mem.rss_start_kb;
+  const legacyGrowth = (legacyWarm && end) ? (end - legacyWarm) / legacyWarm : null;
+  add('rss_trend',
+    `not (> ${(RSS_TAIL_GROWTH_MAX * 100).toFixed(0)} % from 80%-of-run AND `
+    + `>= ${RSS_TAIL_MIN_TICKS} consecutive rises)`,
+    tailGrowth !== null
+      ? `${(tailGrowth * 100).toFixed(2)} % `
+        + `(${py_str(end)}KB vs 80%=${py_str(base80)}KB), `
+        + `max consecutive rises=${tailStreak}`
+      : 'n/a',
+    rssPass,
     `start=${py_str(mem.rss_start_kb)}KB warm=${py_str(mem.rss_warm_kb)}KB `
-    + `end=${py_str(end)}KB peak=${py_str(mem.rss_peak_kb)}KB`);
+    + `end=${py_str(end)}KB teardown=${py_str(mem.rss_teardown_kb)}KB `
+    + `peak=${py_str(mem.rss_peak_kb)}KB `
+    + `legacy_growth=${legacyGrowth !== null ? (legacyGrowth * 100).toFixed(2) : 'n/a'}% `
+    + `backup_ticks=${py_str(mem.backup_ticks_seen)}`);
 
   const fdWarm = mem.fd_warm || mem.fd_start;
   const fdEnd = mem.fd_end;
@@ -2831,13 +2940,21 @@ function write_markdown(filePath, report) {
   lines.push('');
   lines.push('| Metric | Value |');
   lines.push('|---|---:|');
-  lines.push(`| RSS start / warm / end / peak | ${fmt_int(mem.rss_start_kb)} / `
-    + `${fmt_int(mem.rss_warm_kb)} / ${fmt_int(mem.rss_end_kb)} / `
+  lines.push(`| RSS start / warm / end (workload) / teardown / peak | `
+    + `${fmt_int(mem.rss_start_kb)} / ${fmt_int(mem.rss_warm_kb)} / `
+    + `${fmt_int(mem.rss_end_kb)} / ${fmt_int(mem.rss_teardown_kb)} / `
     + `${fmt_int(mem.rss_peak_kb)} KiB |`);
   const warmRss = mem.rss_warm_kb || mem.rss_start_kb;
   const endRss = mem.rss_end_kb;
   if (warmRss && endRss) {
-    lines.push(`| RSS growth (warm → end) | ${(((endRss - warmRss) / warmRss) * 100) >= 0 ? '+' : ''}${(((endRss - warmRss) / warmRss) * 100).toFixed(2)} % |`);
+    const legacy = ((endRss - warmRss) / warmRss) * 100;
+    lines.push(`| RSS legacy growth (warm → workload end) | ${legacy >= 0 ? '+' : ''}${legacy.toFixed(2)} % |`);
+  }
+  const base80 = mem.rss_at_80pct_kb;
+  if (base80 && endRss) {
+    const tail = ((endRss - base80) / base80) * 100;
+    lines.push(`| RSS trend (80%-of-run → workload end) | ${tail >= 0 ? '+' : ''}${tail.toFixed(2)} %; `
+      + `max consecutive rises=${py_str(mem.rss_tail_max_rise_streak)} |`);
   }
   lines.push(`| FDs start / warm / end / peak | ${py_str(mem.fd_start)} / `
     + `${py_str(mem.fd_warm)} / ${py_str(mem.fd_end)} / ${py_str(mem.fd_peak)} |`);
@@ -3403,8 +3520,13 @@ async function main(argv) {
   process.stdout.write(`realtime delivered=${snap.realtime.delivered} `
     + `expected=${snap.realtime.expected} ratio=${rtRatio} `
     + `reconnects=${snap.realtime.reconnects}\n`);
-  process.stdout.write(`rss start/warm/end KB = ${py_str(snap.memory_fd.rss_start_kb)}/`
-    + `${py_str(snap.memory_fd.rss_warm_kb)}/${py_str(snap.memory_fd.rss_end_kb)}; `
+  process.stdout.write(`rss start/warm/end(workload)/teardown KB = `
+    + `${py_str(snap.memory_fd.rss_start_kb)}/`
+    + `${py_str(snap.memory_fd.rss_warm_kb)}/`
+    + `${py_str(snap.memory_fd.rss_end_kb)}/`
+    + `${py_str(snap.memory_fd.rss_teardown_kb)}; `
+    + `80%=${py_str(snap.memory_fd.rss_at_80pct_kb)} `
+    + `tail_rises=${py_str(snap.memory_fd.rss_tail_max_rise_streak)}; `
     + `fd start/warm/end = ${py_str(snap.memory_fd.fd_start)}/`
     + `${py_str(snap.memory_fd.fd_warm)}/`
     + `${py_str(snap.memory_fd.fd_end)}\n`);
