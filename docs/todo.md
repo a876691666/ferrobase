@@ -155,9 +155,10 @@ remains manual
 | `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 | `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 
-      The `r5j` hashes above remain historical. Record the two Linux checksums
-      here and in [release-archives.md](release-archives.md) once their build
-      host has a working Docker daemon.
+The `r5j` hashes above remain historical. Record the two Linux checksums
+here and in [release-archives.md](release-archives.md) once their build
+host has a working Docker daemon.
+
 - [ ] Attach the complete four-target `r5k` archives to a GitHub release
       (manual; requires a `v0.1.0` tag). The partial `r5k` (2/4) is not
       publishable, and the `r5j` set in `/tmp/fb-release-r5j` was built at
