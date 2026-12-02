@@ -56,7 +56,6 @@ struct Expect {
 const KNOWN_GAPS: &[(&str, &str)] = &[
     ("attr/event-string-breakout", "G12"),
     ("attr/event-string-plus", "G12"),
-    ("attr/plain-nil", "G20"),
     ("branch/if-comment", "G6"),
     ("branch/if-href-ambig", "G6"),
     ("branch/if-href-branch-end", "G6"),
@@ -80,10 +79,7 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("endcontext/unclosed-tag", "G5"),
     ("endcontext/unclosed-textarea", "G5"),
     ("endcontext/unclosed-title", "G5"),
-    ("js/block-comment", "G3"),
     ("js/event-string", "G12"),
-    ("js/html-open-comment", "G4"),
-    ("js/line-comment", "G3"),
     ("js/regexp-charset", "G15"),
     ("js/regexp-partial-escape", "G15"),
     ("js/string-breakout", "G12"),
@@ -110,7 +106,7 @@ fn gap_reason(class: &str) -> &'static str {
     match class {
         "G1" => "literal '<' in text is not rewritten",
         "G2" => "HTML comments are written instead of deleted",
-        "G3" => "JS/CSS comments are written instead of deleted",
+        "G3" => "CSS comments are written instead of deleted",
         "G4" => "JS '<!--', '-->' and '#!' comment states are not tracked",
         "G5" => "no end-of-template context validation (ErrEndContext)",
         "G6" => "no static branch join (ErrBranchEnd/ErrAmbigContext/re-entry)",
@@ -127,7 +123,7 @@ fn gap_reason(class: &str) -> &'static str {
         "G17" => "CSS url()/URL-part tracking is delimiter-only",
         "G18" => "on* attribute character references are not decoded",
         "G19" => "Value::Html bypasses URL/JS filtering",
-        "G20" => "nil/missing prints '<no value>' instead of \"\"",
+        "G20" => "a missing map key is an error instead of \"\" (nil prints \"\" now)",
         "G21" => "URL attribute allowlist is narrower than Go's attrTypeMap",
         other => panic!("unknown gap class {other:?}"),
     }

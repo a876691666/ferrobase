@@ -1308,45 +1308,252 @@ fn html_kind_js_template_literal_cannot_break_out() {
 }
 
 #[test]
-fn html_kind_js_line_comment_cannot_break_out() {
+fn html_kind_nil_actions_print_empty() {
+    // Go 1.26.4 `html/template` vectors: the escaper functions receive nil
+    // and `stringify` skips untyped nil arguments, so their string form is
+    // `""`. The text kind keeps `text/template`'s `<no value>`.
+    let nil = map(&[("V", Value::Null)]);
+    for (source, expected) in [
+        ("{{.V}}", ""),
+        (r#"<div title="{{.V}}">"#, r#"<div title="">"#),
+        ("<div title={{.V}}>", "<div title=ZgotmplZ>"),
+        (
+            "<script>var a={{.V}};</script>",
+            "<script>var a= null ;</script>",
+        ),
+        (
+            r#"<script>var a="{{.V}}";</script>"#,
+            r#"<script>var a="";</script>"#,
+        ),
+        (
+            "<script>var r=/{{.V}}/;</script>",
+            "<script>var r=/(?:)/;</script>",
+        ),
+        (
+            "<script>var s=`{{.V}}`;</script>",
+            "<script>var s=``;</script>",
+        ),
+        ("<style>a{color:{{.V}}}</style>", "<style>a{color:}</style>"),
+        (
+            r#"<style>a{color:"{{.V}}"}</style>"#,
+            r#"<style>a{color:""}</style>"#,
+        ),
+        (
+            "<style>a{background:url({{.V}})}</style>",
+            "<style>a{background:url()}</style>",
+        ),
+        (r#"<a href="{{.V}}">"#, r#"<a href="">"#),
+        (r#"<img srcset="{{.V}}">"#, r#"<img srcset="">"#),
+        ("<title>{{.V}}</title>", "<title></title>"),
+        (r#"<div {{.V}}="x">"#, r#"<div ZgotmplZ="x">"#),
+        (
+            r#"<button onclick="f({{.V}})">x</button>"#,
+            r#"<button onclick="f( null )">x</button>"#,
+        ),
+        (r#"<div style="{{.V}}">x</div>"#, r#"<div style="">x</div>"#),
+    ] {
+        assert_eq!(
+            render_html_with(source, nil.clone()),
+            expected,
+            "template {source:?}"
+        );
+    }
+    assert_eq!(render("{{.V}}", nil), "<no value>");
+}
+
+#[test]
+fn html_kind_js_line_comment_is_removed_like_go() {
+    // Go 1.26.4 `escapeText`: a `//` line comment in a <script> body is
+    // removed, including the `//`, up to (but not including) the line
+    // terminator, and an action inside the comment is dropped by
+    // `commentEscaper`, so its value can never appear in the output.
     let registry = TemplateRegistry::new();
     let renderer = registry.load_string_with_kind(
-        "<script>// note: {{.V}}\nvar t = \"{{.W}}\";</script>",
+        "<script>// note: {{.V}}\nvar t = 1;</script>",
         TemplateKind::Html,
     );
-    let rendered = renderer
-        .render(&map(&[
-            ("V", Value::Str("x\nalert(1)".into())),
-            ("W", Value::Str("\";alert(2);//".into())),
-        ]))
-        .unwrap();
     assert_eq!(
-        rendered,
-        "<script>// note: x\\u000Aalert(1)\nvar t = \"\\\";alert(2);//\";</script>"
+        renderer
+            .render(&map(&[("V", Value::Str("x\nalert(1)".into()))]))
+            .unwrap(),
+        "<script>\nvar t = 1;</script>"
     );
 
-    // A value containing a line terminator must not end the comment, and a
-    // value containing `</script>` must not end the raw text element.
+    // A value containing `</script>` or a line terminator cannot break out:
+    // it is not emitted at all.
     assert_eq!(
         render_html(
             "<script>// {{.V}}\nvar ok = 1;</script>",
             "</script><b>\nalert(1)"
         ),
-        "<script>// \\u003C/script\\u003E\\u003Cb\\u003E\\u000Aalert(1)\nvar ok = 1;</script>"
+        "<script>\nvar ok = 1;</script>"
     );
 }
 
 #[test]
-fn html_kind_js_block_comment_cannot_break_out() {
-    let rendered = render_html(
-        "<script>/* {{.V}} */ var x = 1;</script>",
-        "*/ alert(1); /*",
+fn html_kind_js_block_comment_is_replaced_like_go() {
+    // Go 1.26.4 `escapeText`: a `/* ... */` comment in a <script> body is
+    // replaced by one space, or one newline when the text-node segment
+    // contains a line terminator; the action inside it is dropped.
+    assert_eq!(
+        render_html(
+            "<script>/* {{.V}} */ var x = 1;</script>",
+            "*/ alert(1); /*"
+        ),
+        "<script>   var x = 1;</script>"
     );
     assert_eq!(
-        rendered,
-        r"<script>/* \u002A\u002F alert(1); \u002F\u002A */ var x = 1;</script>"
+        render_html("<script>a/* x\ny */b</script>", "ignored"),
+        "<script>a\nb</script>"
     );
-    assert!(!rendered.contains("*/ alert(1)"), "{rendered}");
+    assert_eq!(
+        render_html("<script>a/**/b</script>", "ignored"),
+        "<script>a b</script>"
+    );
+    // A comment that is open at the end of a text node gets one replacement
+    // per segment, matching Go's per-text-node pass.
+    assert_eq!(
+        render_html_with(
+            "<script>/* {{.V}} */var b=2;</script>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<script>  var b=2;</script>"
+    );
+}
+
+#[test]
+fn html_kind_js_html_like_comments_match_go() {
+    // Go 1.26.4 vectors for ECMAScript's HTML-like comments (Appendix B.1.1)
+    // and `#!` hashbangs. Go's `tJS` treats `<!--` and `-->` as line-comment
+    // openers in expression position, then `tLineCmt` ends them at the next
+    // line terminator and `escapeText` removes the comment text.
+    assert_eq!(
+        render_html_with(
+            "<script>var x=1; <!-- comment\nvar y=2; -->\n</script>",
+            Value::Null
+        ),
+        "<script>var x=1; \nvar y=2; \n</script>"
+    );
+    assert_eq!(
+        render_html_with(
+            "<script>var x=1;\n--> tail\nvar y=2;\n</script>",
+            Value::Null
+        ),
+        "<script>var x=1;\n\nvar y=2;\n</script>"
+    );
+    assert_eq!(
+        render_html_with(
+            "<script>#!/usr/bin/env node\nvar x=1;</script>",
+            Value::Null
+        ),
+        "<script>\nvar x=1;</script>"
+    );
+    // An action inside an HTML-like comment is dropped, like Go's
+    // `commentEscaper`.
+    assert_eq!(
+        render_html_with(
+            "<script><!-- {{.V}}\nvar a=1;</script>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<script>\nvar a=1;</script>"
+    );
+    assert_eq!(
+        render_html_with(
+            "<script>var x=1;\n--> {{.V}}\nvar y=2;\n</script>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<script>var x=1;\n\nvar y=2;\n</script>"
+    );
+    // A `<!--` inside a JS literal is not a comment; Go's `escapeText` instead
+    // defangs it to `\x3C!--` so the HTML parser cannot see a comment opener
+    // inside the script element.
+    for (source, expected) in [
+        (
+            r#"<script>var s="a<!--b";</script>"#,
+            r#"<script>var s="a\x3C!--b";</script>"#,
+        ),
+        (
+            r#"<script>var s='a<!--b';</script>"#,
+            r#"<script>var s='a\x3C!--b';</script>"#,
+        ),
+        (
+            "<script>var s=`a<!--b`;</script>",
+            "<script>var s=`a\\x3C!--b`;</script>",
+        ),
+        (
+            r#"<script>var r=/a<!--b/;</script>"#,
+            r#"<script>var r=/a\x3C!--b/;</script>"#,
+        ),
+        // A `-->` in a literal is not special, and `//`/`/* */` in a string do
+        // not start comments.
+        (
+            r#"<script>var s="a-->b";</script>"#,
+            r#"<script>var s="a-->b";</script>"#,
+        ),
+        (
+            r#"<script>var s="// not comment";</script>"#,
+            r#"<script>var s="// not comment";</script>"#,
+        ),
+        (
+            r#"<script>var s="/* not comment */";</script>"#,
+            r#"<script>var s="/* not comment */";</script>"#,
+        ),
+    ] {
+        assert_eq!(
+            render_html_with(source, Value::Null),
+            expected,
+            "template {source:?}"
+        );
+    }
+    // The defang is a textual replacement, so a backslash in the source stays.
+    assert_eq!(
+        render_html_with(r#"<script>var s="a\<!--b";</script>"#, Value::Null),
+        r#"<script>var s="a\\x3C!--b";</script>"#
+    );
+}
+
+#[test]
+fn html_kind_js_comment_actions_are_dropped_in_event_attributes() {
+    // Go preserves comment *text* in attribute values (only text nodes in a
+    // <script> body are rewritten) but still drops an action inside a JS
+    // comment with `commentEscaper`.
+    assert_eq!(
+        render_html_with(
+            "<div onclick=\"a(); <!-- {{.V}}\nvar c=1;\">x</div>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<div onclick=\"a(); <!-- \nvar c=1;\">x</div>"
+    );
+    assert_eq!(
+        render_html_with(
+            "<div onclick=\"a(); /* {{.V}} */ var c=1;\">x</div>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<div onclick=\"a(); /*  */ var c=1;\">x</div>"
+    );
+    assert_eq!(
+        render_html_with(
+            "<div onclick=\"a(); // {{.V}}\nvar c=1;\">x</div>",
+            map(&[("V", Value::Str("yo".into()))]),
+        ),
+        "<div onclick=\"a(); // \nvar c=1;\">x</div>"
+    );
+}
+
+#[test]
+fn html_kind_js_comment_like_action_output_does_not_swallow_text() {
+    // `Value::Html` stays verbatim in value position (the documented crate
+    // contract), but action output is never re-lexed as template source: an
+    // emitted `<!--` or `//` must not turn the following literal text into a
+    // comment. Go JSON-quotes an HTML value here instead, so the value bytes
+    // are a deliberate divergence; the trailing text is not.
+    assert_eq!(
+        render_html_with(
+            "<script>{{.H}}var x=1;</script>",
+            map(&[("H", Value::Html("<!--".into()))]),
+        ),
+        "<script><!--var x=1;</script>"
+    );
 }
 
 #[test]

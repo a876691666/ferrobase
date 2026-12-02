@@ -103,7 +103,13 @@ impl Execution<'_> {
                     if let Some(decl) = &pipe.decl {
                         env.bind(&decl.name, value, decl.assign, *line)?;
                     } else {
-                        let text = value.to_output_string();
+                        // Go's `stringify` skips untyped nil arguments, so a
+                        // `null`/missing action value prints as `""` in every
+                        // HTML context (text/template keeps `<no value>`).
+                        let text = match &self.html {
+                            Some(_) => crate::escapers::stringify(&value).0,
+                            None => value.to_output_string(),
+                        };
                         let emitted = match &self.html {
                             Some(state) => html_action_text(state, &text, &value),
                             None => text,
@@ -805,7 +811,10 @@ enum JsMode {
     Quoted(char),
     /// Inside a `` `...` `` template literal (but not its `${...}` pieces).
     TemplateLiteral,
-    /// Inside a `// ...` line comment.
+    /// Inside a `// ...` line comment. ECMAScript's HTML-like comments
+    /// (`<!--` and `-->`) and `#!` hashbangs share this state because Go's
+    /// `tLineCmt` treats all of them the same: the comment ends at the next
+    /// line terminator, which is not part of the comment.
     LineComment,
     /// Inside a `/* ... */` block comment.
     BlockComment,
@@ -813,13 +822,28 @@ enum JsMode {
     Regexp,
 }
 
+impl JsMode {
+    /// True inside any JavaScript comment, where Go's `commentEscaper` drops
+    /// an action's output.
+    fn is_comment(self) -> bool {
+        matches!(self, Self::LineComment | Self::BlockComment)
+    }
+
+    /// True inside a JS string, template literal or regexp, where Go's
+    /// `escapeText` defangs `<!--`.
+    fn is_literal(self) -> bool {
+        matches!(self, Self::Quoted(_) | Self::TemplateLiteral | Self::Regexp)
+    }
+}
+
 /// Minimal JavaScript context tracker.
 ///
 /// It follows only the lexical states that change how an interpolated value
 /// must be escaped — expression position, `'`/`"` strings, template literals
-/// (including their `${...}` interpolations), `//` and `/* */` comments, and
-/// `/.../` regexp literals — plus a one-token lookbehind that decides whether
-/// a `/` starts a regexp literal or is a division operator.
+/// (including their `${...}` interpolations), `//`, `/* */`, `<!--`, `-->` and
+/// `#!` comments, and `/.../` regexp literals — plus a one-token lookbehind
+/// that decides whether a `/` starts a regexp literal or is a division
+/// operator.
 ///
 /// Limits, by design:
 /// - This is not a JavaScript parser. Regexp-vs-division is a heuristic: a `/`
@@ -838,9 +862,12 @@ enum JsMode {
 ///   documented "already safe" contract); a nested `Html` inside a list or map
 ///   in value position is JSON-encoded as a string.
 /// - Go's `html/template` rejects some of these contexts; here the action is
-///   neutralized instead. In `//` comments line terminators, `<` and `>` are
-///   escaped; in `/* */` comments `*` and `/` are escaped as well, so the
-///   comment cannot be closed from a value.
+///   neutralized instead. In `//`-style comments the action output is dropped
+///   like Go's `commentEscaper`, an unterminated literal cannot break out
+///   because its quotes are escaped, and `/* */` comments escape `*` and `/`.
+///   Outside an action, [`HtmlState::advance_script`] removes JS comments and
+///   defangs `<!--`; `<script`/`</script` defanging in literals and
+///   end-of-template context validation remain on the load-time P3 pass.
 /// - Character references in event-handler attributes (for example `&#10;`)
 ///   are not decoded before tracking, so the tracked state can differ from what
 ///   the browser runs. Template literals and their `${...}` interpolations are
@@ -868,20 +895,110 @@ struct JsState {
     slash_pending: bool,
     /// Brace depth of every open `${...}` interpolation.
     interpolations: Vec<usize>,
+    /// Progress toward an ECMAScript HTML-like comment opener `<!--`
+    /// (0 none, 1 `<`, 2 `<!`, 3 `<!-`) in expression position.
+    html_open: u8,
+    /// Progress toward the HTML-like comment opener `-->` (0 none, 1 `-`,
+    /// 2 `--`) in expression position.
+    html_close: u8,
+    /// Saw a `#` that may start a `#!` hashbang line comment.
+    hashbang: bool,
+    /// Scanning escaped action output: it may update literal/expression
+    /// state, but it must not open a JS comment. Go never scans action output,
+    /// and treating an emitted `<!--` or `//` as template source would delete
+    /// the text that follows the action.
+    scanning_action: bool,
 }
 
 impl JsState {
+    /// Forgets a partial `<!--`/`-->`/`#!` opener. Go scans each text node
+    /// independently, so an opener cannot span a text-node boundary.
+    fn reset_comment_progress(&mut self) {
+        self.html_open = 0;
+        self.html_close = 0;
+        self.hashbang = false;
+    }
+
+    /// Forgets scan state that Go's `tJS` only keeps within one transition:
+    /// a partial comment opener and a pending slash are decided inside the
+    /// text node they appear in, never across two text nodes.
+    fn reset_text_boundary(&mut self) {
+        self.reset_comment_progress();
+        self.slash_pending = false;
+    }
+
+    /// Consumes one character of a possible ECMAScript HTML-like comment
+    /// opener (`<!--`, `-->`) or `#!` hashbang, switching to
+    /// [`JsMode::LineComment`] when it completes.
+    ///
+    /// Go's `tJS` consumes these tokens in expression position and `tLineCmt`
+    /// then ends them at the next line terminator, so all three behave exactly
+    /// like `//` line comments. Returns whether `ch` belonged to an opener.
+    fn advance_comment_opener(&mut self, ch: char) -> bool {
+        match ch {
+            '<' => {
+                self.html_open = 1;
+                self.html_close = 0;
+                self.hashbang = false;
+            }
+            '!' if self.html_open == 1 => self.html_open = 2,
+            '!' if self.hashbang => {
+                self.reset_comment_progress();
+                self.mode = JsMode::LineComment;
+            }
+            '-' if self.html_open == 2 => {
+                self.html_open = 3;
+                self.html_close = 0;
+            }
+            '-' if self.html_open == 3 => {
+                // `<!--`
+                self.reset_comment_progress();
+                self.mode = JsMode::LineComment;
+            }
+            '-' if self.html_close == 1 => {
+                self.html_open = 0;
+                self.html_close = 2;
+            }
+            '-' if self.html_close == 2 => {
+                // A longer dash run still ends in the last two dashes, which
+                // can open `-->` (Go rescans `--->` from the second dash).
+                self.html_open = 0;
+            }
+            '-' => {
+                self.html_open = 0;
+                self.html_close = 1;
+                self.hashbang = false;
+            }
+            '>' if self.html_close == 2 => {
+                // `-->`
+                self.reset_comment_progress();
+                self.mode = JsMode::LineComment;
+            }
+            '#' => {
+                self.reset_comment_progress();
+                self.hashbang = true;
+            }
+            _ => return false,
+        }
+        self.operand = false;
+        true
+    }
+
     fn advance(&mut self, ch: char) {
         if self.slash_pending {
             self.slash_pending = false;
             if ch == '/' {
-                self.mode = JsMode::LineComment;
+                if !self.scanning_action {
+                    self.mode = JsMode::LineComment;
+                }
                 self.operand = false;
                 return;
             }
             if ch == '*' {
-                self.mode = JsMode::BlockComment;
-                self.block_star = false;
+                if !self.scanning_action {
+                    self.mode = JsMode::BlockComment;
+                    self.block_star = false;
+                }
                 self.operand = false;
                 return;
             }
@@ -942,13 +1059,19 @@ impl JsState {
         }
         if is_js_word_char(ch) {
             self.word.push(ch);
+            self.reset_comment_progress();
             return;
         }
         self.finish_word();
         if ch == '\\' {
             self.escaped = true;
+            self.reset_comment_progress();
             return;
         }
+        if !self.scanning_action && self.advance_comment_opener(ch) {
+            return;
+        }
+        self.reset_comment_progress();
         match ch {
             '\'' | '"' => self.mode = JsMode::Quoted(ch),
             '`' => {
@@ -1050,6 +1173,25 @@ fn is_js_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
 }
 
+/// The line terminators JS comments end at (Go's `tLineCmt`).
+fn is_js_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// The length of the line-comment opener a JS comment state was entered
+/// through: `<!--`, `-->`, `//` or `#!`.
+fn line_comment_opener_len(text: &str) -> Option<usize> {
+    if text.ends_with("<!--") {
+        Some(4)
+    } else if text.ends_with("-->") {
+        Some(3)
+    } else if text.ends_with("//") || text.ends_with("#!") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// The bytes Go's `indexTagEnd` accepts after a special element's end-tag
 /// name (`tagEndSeparators` in `html/template/transition.go`).
 fn is_tag_end_separator(ch: char) -> bool {
@@ -1108,7 +1250,15 @@ fn escape_js_for(mode: JsMode, text: &str) -> String {
         JsMode::Quoted(_) | JsMode::LineComment => escaped,
         JsMode::TemplateLiteral => escaped.replace('`', "\\u0060").replace('$', "\\u0024"),
         JsMode::BlockComment => escaped.replace('*', "\\u002A").replace('/', "\\u002F"),
-        JsMode::Regexp => escaped.replace('/', "\\/"),
+        JsMode::Regexp => {
+            if escaped.is_empty() {
+                // Go's `jsRegexpEscaper` returns `(?:)` so an empty value
+                // cannot turn `/{{.X}}/` into a `//` line comment.
+                "(?:)".to_owned()
+            } else {
+                escaped.replace('/', "\\/")
+            }
+        }
     }
 }
 
@@ -1267,34 +1417,124 @@ struct HtmlState {
     /// `isJSType` check on leaving the attribute only sees this suffix, which
     /// is why a fully dynamic type stays a JS context.
     script_type_literal: String,
+    /// A `<script>` block-comment segment has consumed characters. Go's
+    /// `escapeText` emits one space — or one newline when the segment contains
+    /// a line terminator — per text-node segment, and nothing for a segment
+    /// that only holds the opening `/*`.
+    js_block_seen: bool,
+    /// The current block-comment segment contains a line terminator.
+    js_block_line: bool,
 }
 
 impl HtmlState {
     /// Observes a literal text node and returns the bytes to emit.
     ///
-    /// Only an RCDATA body rewrites its literal text: Go's `escapeText` turns
-    /// every `<` there into `&lt;` (except before `<!DOCTYPE`), while all
-    /// other tracked contexts emit literal text unchanged. A node that cannot
-    /// contain RCDATA text (no `<`, and not already in an RCDATA body) is
-    /// returned borrowed, so ordinary templates do not copy their text.
+    /// RCDATA bodies rewrite their text like Go's `escapeText` (`<` becomes
+    /// `&lt;` except before `<!DOCTYPE`), and a `<script>` body applies the
+    /// same pass's comment rules: JS comments are removed, a block comment
+    /// becomes one space or newline per text-node segment, and a `<!--`
+    /// inside a JS literal is defanged to `\x3C!--`. Every other tracked
+    /// context emits literal text unchanged. A node that cannot contain
+    /// RCDATA or JS text is returned borrowed, so ordinary templates do not
+    /// copy their text.
     fn observe_literal<'text>(&mut self, text: &'text str) -> Cow<'text, str> {
-        if self.mode != HtmlMode::RcData && !text.contains('<') {
+        if self.mode != HtmlMode::RcData && self.mode != HtmlMode::Script && !text.contains('<') {
+            self.js.reset_text_boundary();
             for ch in text.chars() {
                 self.advance(ch, true);
             }
             return Cow::Borrowed(text);
         }
         let mut emitted = String::with_capacity(text.len());
+        // Go scans each text node independently, so a comment opener cannot
+        // span two nodes (an action between them interrupts it).
+        self.js.reset_text_boundary();
+        // Start of the current `<script>` body inside `emitted`; the comment
+        // and `<!--` lookbehind never reaches before it.
+        let mut script_start: Option<usize> = (self.mode == HtmlMode::Script).then_some(0);
         for ch in text.chars() {
             if self.mode == HtmlMode::RcData {
                 self.advance_rcdata(ch, &mut emitted);
+            } else if self.mode == HtmlMode::Script {
+                let start = *script_start.get_or_insert(emitted.len());
+                self.advance_script(ch, &mut emitted, start);
             } else {
+                script_start = None;
                 emitted.push(ch);
                 self.advance(ch, true);
             }
         }
         self.flush_rcdata(&mut emitted);
+        // A block comment left open at the end of the node still gets its
+        // replacement, unless the node ended right after the opening `/*`.
+        if self.mode == HtmlMode::Script
+            && self.js.mode == JsMode::BlockComment
+            && self.js_block_seen
+        {
+            emitted.push(if self.js_block_line { '\n' } else { ' ' });
+        }
+        self.js_block_seen = false;
+        self.js_block_line = false;
         Cow::Owned(emitted)
+    }
+
+    /// Feeds one character of a `<script>` body, reproducing the parts of
+    /// Go's `escapeText` that a runtime tracker can apply exactly.
+    ///
+    /// * `<!--`/`-->`/`//`/`#!` line comments are removed, including the
+    ///   opening token, up to but not including the line terminator.
+    /// * A `/* ... */` block comment is replaced by one space, or one newline
+    ///   when the text-node segment contains a line terminator.
+    /// * A `<!--` inside a JS string, template literal or regexp is rewritten
+    ///   to `\x3C!--`, as Go's `escapeSpecialScriptTags` does.
+    ///
+    /// Everything this pass does not handle (`<script`/`</script` defanging,
+    /// end-of-template context validation) stays on the load-time P3 pass.
+    fn advance_script(&mut self, ch: char, out: &mut String, segment_start: usize) {
+        let before = self.js.mode;
+        self.advance(ch, true);
+        let after = self.js.mode;
+
+        if before == JsMode::LineComment {
+            // `tLineCmt` stops before the line terminator, so the newline is
+            // ordinary JS text and survives the comment removal.
+            if is_js_line_terminator(ch) {
+                out.push(ch);
+            }
+            return;
+        }
+        if before == JsMode::BlockComment {
+            self.js_block_seen = true;
+            self.js_block_line |= is_js_line_terminator(ch);
+            if after != JsMode::BlockComment {
+                out.push(if self.js_block_line { '\n' } else { ' ' });
+                self.js_block_seen = false;
+                self.js_block_line = false;
+            }
+            return;
+        }
+
+        out.push(ch);
+        if after == JsMode::LineComment {
+            if let Some(opener) = line_comment_opener_len(&out[segment_start..]) {
+                out.truncate(out.len() - opener);
+            }
+            return;
+        }
+        if after == JsMode::BlockComment {
+            if out[segment_start..].ends_with("/*") {
+                out.truncate(out.len() - 2);
+            }
+            self.js_block_seen = false;
+            self.js_block_line = false;
+            return;
+        }
+        if after.is_literal() && out[segment_start..].ends_with("<!--") {
+            out.truncate(out.len() - 4);
+            out.push_str("\\x3C!--");
+            // The `<` of `<!--` must not start a `</script` match.
+            self.closing.clear();
+        }
     }
 
     /// Marks a non-text node boundary (`if`/`range`/`with`/`template`).
@@ -1312,12 +1552,17 @@ impl HtmlState {
     /// suffix (Go's analyzer never scans action output for any of them).
     fn observe_action_output(&mut self, text: &str) {
         self.script_type_literal.clear();
+        // Go does not scan action output for comment openers either.
+        self.js.reset_comment_progress();
+        self.js.scanning_action = true;
         let previous = self.track_url_part;
         self.track_url_part = false;
         for ch in text.chars() {
             self.advance(ch, false);
         }
         self.track_url_part = previous;
+        self.js.scanning_action = false;
+        self.js.reset_comment_progress();
     }
 
     /// Feeds one character of a literal RCDATA body, escaping what Go's
@@ -1428,7 +1673,7 @@ impl HtmlState {
         self.value_started = false;
         self.quote = None;
         self.css = CssState::default();
-        self.js = JsState::default();
+        self.reset_js();
         self.reset_url_context();
         self.reset_meta_context();
     }
@@ -1520,6 +1765,14 @@ impl HtmlState {
         self.url_chunk.clear();
     }
 
+    /// Resets the JavaScript tracker, including the block-comment replacement
+    /// bookkeeping used by [`Self::advance_script`].
+    fn reset_js(&mut self) {
+        self.js = JsState::default();
+        self.js_block_seen = false;
+        self.js_block_line = false;
+    }
+
     fn advance(&mut self, ch: char, literal: bool) {
         match self.mode {
             HtmlMode::Text => {
@@ -1541,9 +1794,15 @@ impl HtmlState {
             HtmlMode::AttrValue => self.advance_attr(ch, literal),
             HtmlMode::Script => {
                 self.js.advance(ch);
-                self.advance_raw(ch, HtmlMode::Script, "script");
+                if self.js.mode.is_comment() {
+                    // Go's `tSpecialTagEnd` ignores `</script` inside a JS
+                    // comment; its text (including the tag) is removed anyway.
+                    self.closing.clear();
+                } else {
+                    self.advance_raw(ch, HtmlMode::Script, "script");
+                }
                 if self.mode != HtmlMode::Script {
-                    self.js = JsState::default();
+                    self.reset_js();
                     self.reset_url_context();
                 }
             }
@@ -1601,7 +1860,7 @@ impl HtmlState {
             '=' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = None;
-                self.js = JsState::default();
+                self.reset_js();
                 // A fresh attribute value, like Go's `tBeforeValue`, which
                 // starts from a context whose `urlPart` is `None`.
                 self.reset_url_context();
@@ -1625,7 +1884,7 @@ impl HtmlState {
             '"' | '\'' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = Some(ch);
-                self.js = JsState::default();
+                self.reset_js();
                 self.reset_url_context();
                 self.reset_meta_context();
                 self.attr_after_name = false;
@@ -1659,7 +1918,7 @@ impl HtmlState {
                 self.attr_after_name = false;
                 self.value_started = false;
                 self.css = CssState::default();
-                self.js = JsState::default();
+                self.reset_js();
                 // Exiting an attribute discards all context except state and
                 // element, including `urlPart` (Go's `contextAfterText`).
                 self.reset_url_context();
@@ -1694,7 +1953,7 @@ impl HtmlState {
             self.attr_after_name = false;
             self.value_started = false;
             self.css = CssState::default();
-            self.js = JsState::default();
+            self.reset_js();
             self.reset_url_context();
             self.reset_meta_context();
         } else {
@@ -1770,7 +2029,7 @@ impl HtmlState {
         self.value_started = false;
         self.closing.clear();
         self.css = CssState::default();
-        self.js = JsState::default();
+        self.reset_js();
         self.reset_url_context();
         self.reset_meta_context();
         self.reset_tag_tracking();
@@ -1829,6 +2088,11 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
     if state.meta_phase == MetaPhase::Url {
         let processed = filter_meta_content_url(text);
         return escape_attribute_value(&processed, unquoted);
+    }
+    if state.in_javascript() && state.js.mode.is_comment() {
+        // Go's `commentEscaper`: an action inside a JS comment (including an
+        // HTML-like `<!--`/`-->` comment) is dropped, whatever its value.
+        return String::new();
     }
     if matches!(value, Value::Html(_)) {
         return text.to_owned();
