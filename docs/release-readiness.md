@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** `master` `23db619` (this docs pass is the `feat/docstruth` worktree;
+**Base:** `master` `1d8bf0f` (this docs pass is the `feat/docs3` worktree;
 documentation changes only)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
@@ -9,29 +9,29 @@ documentation changes only)
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (source tree)** | **YES** | All code gates pass on `23db619`: **2,075 passed / 0 failed / 10 ignored** (96 suites), oracle **537/537 passed / 0 failed / 0 xfail / 0 skipped**, clippy/fmt clean. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
-| **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `3bdcfaa`, but it is **stale** (it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`). The `r5k` rebuild is **2/4**: both macOS targets are built and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
+| **Release candidate (source tree)** | **YES** | All code gates pass on `1d8bf0f`: **2,083 passed / 0 failed / 10 ignored**, oracle **537/537 passed / 0 failed / 0 xfail / 0 skipped** (first combined run 536/537 on the known `import.unknown_field_type` wording flake, immediate rerun 537/537), clippy/fmt clean. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `3bdcfaa`, but it is **stale** (it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f`). The `r5k` rebuild is **2/4**: both macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run; the 300 s trend-gate run and backup probes are pre-flight evidence only). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload (**P0.2**) remains manual. |
 
 The source tree can be built, installed and exercised. It must not be advertised
 as production-ready until P0.3 and P0.4 close. Do not describe the archives as
 current, final or “published”: `r5j` lives in `/tmp/fb-release-r5j`, was built at
-`3bdcfaa`, has no upload step, and is superseded by the five commits above;
-`r5k` is only **2/4** (macOS done, Linux blocked by the unavailable Docker
-daemon) and has no upload step either.
+`3bdcfaa`, has no upload step, and is superseded by the commits above;
+`r5k` is only **2/4** (the macOS pair was rebuilt from `1d8bf0f`, Linux blocked
+by the unavailable Docker daemon) and has no upload step either.
 
 The gate rows below record the **current source tree**. The historical RC
 baseline (1,790 workspace tests, 537/537 differential) and the intermediate
 commit counts stay labeled as historical in
 [PARITY_STATUS.md](PARITY_STATUS.md#verification-gates). Current verification at
-`23db619`:
+`1d8bf0f`:
 
 | Gate | Result |
 |---|---|
-| `cargo test --workspace` | **2,075 passed / 0 failed / 10 ignored**, 96 suites |
-| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 passed, 0 failed, 0 xfail, 0 skipped** |
-| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo fmt --all -- --check` | clean |
+| `cargo test --workspace` | **2,083 passed / 0 failed / 10 ignored** |
+| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 passed, 0 failed, 0 xfail, 0 skipped** (first combined run 536/537 on the known wording flake; immediate rerun 537/537) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean (combined run, exit 0) |
+| `cargo fmt --all -- --check` | clean (combined run, exit 0) |
 | `npm run site:build` | 40 HTML pages checked, PASS |
 
 These are source-tree gates, not a re-certification of the older release
@@ -41,12 +41,12 @@ archives.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,075 passed / 0 failed / 10 ignored**, 96 suites at `23db619`; historical RC baseline was 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
-| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 passed, 0 failed, 0 xfail, 0 skipped** at `23db619`; historical `3bdcfaa` first run was 536/537 (`import.unknown_field_type` body length 341 vs 338, known nondeterministic map-error text) with an immediate 537/537 rerun |
-| 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean at `23db619` |
-| 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean at `23db619` |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,083 passed / 0 failed / 10 ignored** at `1d8bf0f`; historical RC baseline was 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
+| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 passed, 0 failed, 0 xfail, 0 skipped** at `1d8bf0f` (run on the W23 branch; same source). The first combined run was 536/537 on the known nondeterministic wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal"), and the immediate rerun was 537/537; the gate PASSES. Historical `3bdcfaa` also first ran 536/537 (body length 341 vs 338) then 537/537 |
+| 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean combined run at `1d8bf0f` (exit 0) |
+| 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean combined run at `1d8bf0f` (exit 0) |
 | 5 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — current tree** — the two macOS targets were built and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,046,518 bytes `7de068597e83…` and `x86_64-apple-darwin` 10,722,130 bytes `4824f775a13c…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
+| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — current tree** — the two macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
 | 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS on both built `r5k` targets (2/4)** — `aarch64-apple-darwin` natively and `x86_64-apple-darwin` returned `200` from `/api/health` and `/_/` in a clean data/migrations dir. The Linux targets must be built and smoke-tested before P0.2 closes; historical four-target smoke remains in [release-archives.md](release-archives.md). |
 | 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
 | 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL / NOT RUN** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` (P0.1) |
@@ -86,12 +86,13 @@ archives.
   `/tmp/fb-release-r5j` verified 4/4 **at `3bdcfaa`** (checksum, exact members,
   payload, extracted `--version`), with clean-dir smoke 2/4 (macOS arm native
   and Linux x64 container, health/dashboard `200`). That set is **stale**: it
-  predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`. The `r5k` rebuild
-  is **2/4**: both macOS targets are built and verified in
-  `/tmp/fb-release-r5k` (`aarch64-apple-darwin` `7de068597e83…`,
-  `x86_64-apple-darwin` `4824f775a13c…`) and pass clean-dir smoke
-  (`/api/health` and `/_/` `200`), while the two Linux targets are **not built**
-  because the Docker daemon is unavailable. Build and smoke-test the Linux
+  predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus
+  `c594595`/`1d8bf0f`. The `r5k` rebuild is **2/4**: both macOS targets were
+  rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`
+  (`aarch64-apple-darwin` `53eeb8f16beb…`, 10,057,468 bytes;
+  `x86_64-apple-darwin` `2b7430e1920e…`, 10,737,476 bytes) and pass clean-dir
+  smoke (`/api/health` and `/_/` `200`), while the two Linux targets are **not
+  built** because the Docker daemon is unavailable. Build and smoke-test the Linux
   targets to complete `r5k`, then re-run `--verify-only` and attach all four
   `r5k` archives plus `.sha256` files to a `v0.1.0` GitHub release once a tag
   exists. Until then they are build artifacts, not a release; neither `r5j`
@@ -161,29 +162,36 @@ archives.
     `RecordService::transaction` (`3ed9843`: `BEGIN IMMEDIATE` + task-local
     scope, atomic multi-save commit/rollback) closes the transaction handle. A
     separate batch handle is not needed: one record-service transaction is the
-    unit. No new plugin ABI version is claimed. The remaining W23 stage is the
-    HTTP read-path migration to `Record` (internal; the read path still builds
-    `Map<String, Value>`; no byte-level purity is claimed).
+    unit. No new plugin ABI version is claimed. W23 read-path hydration is
+    closed (`1d8bf0f`: `row_to_record` → `Record::from_data`, `to_api_map` at
+    the HTTP boundary; oracle 537/537, wire risk LOW). The remaining W23
+    residual is the create/update **write** pipeline (still assembling/merging
+    `Map<String, Value>`, including the auth password/tokenKey merge) and
+    post-hydration read processing (expand/visibility/fields still on maps);
+    no byte-level purity is claimed.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
     (byte-identical fixtures), `TemplateKind::Html` contextual escaping
     (text/attribute values HTML-escaped with the Go-compatible `& < > " '` set
     and no-space escaping when unquoted; `on*` and `<script>` bodies track JS
     value/string/template-literal/comment/regexp contexts and JSON-encode value
-    position; `<style>` bodies and `style`
-    attributes CSS-escaped by a minimal `escape_css` (ASCII alphanumerics,
-    space/tab, `-`, `_`, `.`, `#`, `%` pass through; every other character
-    becomes a CSS hex escape `\XX `), and a CSS `url(...)` value uses the URL
-    filter; URL attributes use a scheme allowlist —
-    relative (`""`, `/`, `./`, `../`, `#`, `?`) and
-    `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other scheme
-    becomes `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html`
-    verbatim and `html` escaped once),
+    position; quoted `<style>`/`style` CSS strings use Go's `cssEscaper`
+    (`\22`, `\27`, `\3c`, ...) and bare values use Go's `cssValueFilter`
+    (`red;}`/`expression(...)`/`-moz-binding` become `ZgotmplZ`); a CSS
+    `url(...)` value uses the URL filter; URL attributes use a scheme allowlist
+    — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
+    `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`
+    (spaces/quotes/non-ASCII percent-encoded; existing `%XX` preserved; `&`
+    preserved then HTML-escaped; unquoted values escaped once) and HTML-escaped,
+    any other scheme becomes `#ZgotmplZ`; `srcset` is filtered per candidate;
+    `Value::Html` verbatim and `html` escaped once),
     startup-applied compiled Rust migrations, collection-delete reference
     pre-scan and truncate-via-cascade are implemented. **Full** Go
-    `html/template` contextual analysis remains a deliberate limit: no full
-    JS/CSS parser, regexp-vs-division heuristic, comments neutralized, `on*`
-    character references not decoded, `Value::Html` trusted, `srcset` comma
-    split, conservative URL normalization. The CLI-command registry is
+    `html/template` contextual analysis remains a deliberate limit: no full JS
+    parser (regexp heuristic, comments neutralized, `on*` character references
+    not decoded), `Value::Html` trusted, `srcset` comma split, plus four
+    CSS/URL gaps — CSS `url(...)` is not URL-normalized, there is no URL-part
+    tracking after `?`/`#`, `+` is not emitted as `&#43;`, and there is no full
+    CSS parser/comment removal. The CLI-command registry is
     **N/A / not a PocketBase contract**.
 
   These do not change the RC verdict for the shipped surface, and no new
@@ -195,9 +203,10 @@ archives.
    integration.
 2. Complete **P0.4** 72-hour soak and attach its report.
 3. Run the clean-CI Docker build (**P0.1**) and record the digest.
-4. Finish the **`r5k`** rebuild (**P0.2**): the two macOS targets are built and
-   verified, but the Linux targets are not (Docker daemon unavailable). Build
-   and smoke-test them, then publish all four after tagging. The older `r5j`
+4. Finish the **`r5k`** rebuild (**P0.2**): the two macOS targets are rebuilt
+   from `1d8bf0f` and verified, but the Linux targets are not (Docker daemon
+   unavailable). Build and smoke-test them, then publish all four after
+   tagging. The older `r5j`
    set was built at `3bdcfaa` and is stale.
 5. Re-run gates 1–5 on the final tree and update this page plus
    [todo.md](todo.md), [PARITY_STATUS.md](PARITY_STATUS.md),

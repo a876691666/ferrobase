@@ -10,12 +10,16 @@ same screens and API contract, **without the JavaScript hook runtime**.
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
   Differential oracle: 537/537; records 311/311 semantic; query fuzz
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. Current
-  `master` (`23db619`) verification: workspace **2,075 passed / 0 failed / 10
-  ignored** (96 suites), differential oracle **537/537 passed / 0 failed / 0
-  xfail / 0 skipped**, clippy and fmt clean, static site 40 pages PASS. The
+  `master` (`1d8bf0f`) verification: workspace **2,083 passed / 0 failed / 10
+  ignored**, differential oracle **537/537 passed / 0 failed / 0 xfail / 0
+  skipped** (first combined run 536/537 on the known `import.unknown_field_type`
+  wording flake, immediate rerun 537/537), clippy and fmt clean (combined run),
+  static site 40 pages PASS. The
   suite covers the record pipeline (including `RecordService::transaction`),
-  the `ferrobase_api::plugin_api` facade, `OnServe` priority ordering and
-  HTML/JS/CSS contextual escaping. Earlier merged-tree gates stay historical
+  the `ferrobase_api::plugin_api` facade, `OnServe` priority ordering, W23
+  HTTP read-path hydration through `Record` and HTML/JS/CSS contextual
+  escaping (URL normalization, CSS string/value escaping). Earlier merged-tree
+  gates stay historical
   (1,790; integration report 2,016 / 0 / 8; later per-commit counts in
   [`docs/progress.md`](docs/progress.md)). See
   `docs/audit/after.md` for the independent scoreboard
@@ -24,8 +28,9 @@ same screens and API contract, **without the JavaScript hook runtime**.
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
   release verdict and GA blockers: [`docs/release-readiness.md`](docs/release-readiness.md).
   The `r5j` release archives are stale (built at `3bdcfaa`). The `r5k` rebuild
-  is partial (2/4): both macOS targets are built and verified, while the Linux
-  targets are not built because the Docker daemon is unavailable.
+  is partial (2/4): both macOS targets were rebuilt from `1d8bf0f` and verified,
+  while the Linux targets are not built because the Docker daemon is
+  unavailable.
 
 ## Why
 
@@ -238,7 +243,7 @@ tools/ + website/
 | M4 | Realtime SSE, logs, cron, backups, mailer, SQL endpoint | ✅ |
 | M5 | S3, thumbnails, long-tail parity, performance | ✅ |
 | M6 | Full differential/UI/benchmark hardening | ✅ (compat 537/537; remaining deviations in audit) |
-| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS with PocketBase priority ordering (`on_serve_with_priority`, stable ties), declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`/`on_serve_priority()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` find/save/delete plus `transaction`, the `ferrobase_api::plugin_api` record facade, record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes, `_logs` request-activity rows and arbitrary tables through `App::write_other_model`, with the `_logs` request logger as one consumer), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with contextual HTML/JS/CSS escaping (including CSS `url(...)`, JSON-encoded JS value position and per-candidate `srcset`; not Go's full analyzer), startup migrations | 🚧 partial — **full** Go `html/template` contextual analyzer (no full JS/CSS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split; conservative URL normalization), the W23 HTTP read-path migration (internal), caller-supplied TLS configuration, and external P0.3 vendor certification, P0.4 72-hour soak, P0.1 clean CI and P0.2 `r5k` Linux archives/publish remain |
+| Core alignment | Host `ServerBuilder`/OnServe on plain HTTP and HTTPS with PocketBase priority ordering (`on_serve_with_priority`, stable ties), declarative host `RouteSpec` (`route_spec`/`route_specs`, same route table/manifest path), the API-level compile-time `RoutePlugin` trait (`routes()` + `on_serve()`/`on_serve_priority()`, installed with `route_plugin`; core `Plugin` stays registration-only), `RecordService` find/save/delete plus `transaction`, the `ferrobase_api::plugin_api` record facade, record/model/request-level/mailer/file/realtime/auto-backup hooks (ABI v3, 36 kinds; model hooks cover records, collection writes, `_logs` request-activity rows and arbitrary tables through `App::write_other_model`, with the `_logs` request logger as one consumer), typed `RecordProxy` derive, staged file uploads in `save`, template mail layout with contextual HTML/JS/CSS escaping (including Go-style URL normalization, CSS string/value escaping, CSS `url(...)`, JSON-encoded JS value position and per-candidate `srcset`; not Go's full analyzer), HTTP read-path hydration through `Record`, startup migrations | 🚧 partial — **full** Go `html/template` contextual analyzer (no full JS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split) plus four CSS/URL gaps (CSS `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not emitted as `&#43;`, no full CSS parser/comment removal), the W23 create/update write pipeline and post-hydration map processing (internal), caller-supplied TLS configuration, and external P0.3 vendor certification, P0.4 72-hour soak, P0.1 clean CI and P0.2 `r5k` Linux archives/publish remain |
 
 ## Compatibility contract
 

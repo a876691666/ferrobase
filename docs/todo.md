@@ -1,16 +1,17 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `master` `23db619` (this docs pass is the `feat/docstruth`
+**HEAD at this pass:** `master` `1d8bf0f` (this docs pass is the `feat/docs3`
 worktree; documentation changes only)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: the `r5j` archive set verified 4/4 at `3bdcfaa`, but it is
 **stale** — it predates the plugin facade (`b13673e`), CSS `url()` (`4507629`),
-record-service transaction (`3ed9843`), `OnServe` priority (`f506cd6`) and
-JS/HTML hardening (`0aa9329`). The `r5k` rebuild is **partial (2/4)**: both macOS
-targets are built and verified in `/tmp/fb-release-r5k` with clean-dir smoke
-(`/api/health` and `/_/` `200`), while the two Linux targets are **not built**
-because the Docker daemon is unavailable. Neither set is a complete current
+record-service transaction (`3ed9843`), `OnServe` priority (`f506cd6`),
+JS/HTML hardening (`0aa9329`), URL/CSS escaping (`c594595`) and W23 read-path
+hydration (`1d8bf0f`). The `r5k` rebuild is **partial (2/4)**: both macOS
+targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with
+clean-dir smoke (`/api/health` and `/_/` `200`), while the two Linux targets
+are **not built** because the Docker daemon is unavailable. Neither set is a complete current
 release, and P0.2 upload
 has not run. The
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
@@ -36,13 +37,19 @@ semantics, the model hooks (`OnModel*`, covering records, collection
 writes, `_logs` request-activity rows and arbitrary tables through
 `App::write_other_model`; `_logs` is one consumer), and the record-service
 closed pieces (`ferrobase_api::plugin_api` re-export, `RecordService::transaction`).
-It is **not finished**: the W23 HTTP read-path migration to `Record` (internal;
-the read path still builds `Map<String, Value>`), **full** Go `html/template`
-contextual analysis (no full JS/CSS parser; regexp heuristic; comments
-neutralized; `on*` character references not decoded; `Value::Html` trusted;
-`srcset` comma split; conservative URL normalization), caller-supplied TLS
-configuration, P0.3, P0.4
-and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload remain. Event-hook
+It is **not finished**: the W23 create/update **write** pipelines (still
+assembling/merging `Map<String, Value>`, including the auth password/tokenKey
+merge) and post-hydration read processing (expand/visibility/fields still on
+maps), **full** Go `html/template` contextual analysis (no full JS parser;
+regexp heuristic; comments neutralized; `on*` character references not
+decoded; `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL
+gaps (CSS `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`,
+`+` not emitted as `&#43;`, no full CSS parser/comment removal),
+caller-supplied TLS configuration, P0.3, P0.4
+and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload remain. The W23 HTTP
+read path now hydrates through `Record` (`1d8bf0f`; oracle 537/537, wire risk
+LOW), and template URL normalization/CSS string-value escaping landed
+(`c594595`). Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -62,14 +69,14 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (**2026-12-02, `master` `23db619`**; historical
+Current verified headline (**2026-12-02, `master` `1d8bf0f`**; historical
 merged-tree gates are kept as the baseline of record and labeled):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | **537 / 537 passed, 0 failed, 0 xfail, 0 skipped** at `23db619` |
-| Workspace tests | **2,075 passed / 0 failed / 10 ignored**, 96 suites at `23db619` |
-| Clippy / fmt | clean (`-D warnings`; `--check`) at `23db619` |
+| Curated differential (exact) | **537 / 537 passed, 0 failed, 0 xfail, 0 skipped** at `1d8bf0f` (run on the W23 branch; same source) |
+| Workspace tests | **2,083 passed / 0 failed / 10 ignored** at `1d8bf0f` |
+| Clippy / fmt | clean (combined run, exit 0) |
 | Query fuzz (semantic) | 10,900 / 10,900 (historical) |
 | Schema fuzz (semantic) | 19,947 / 19,947 (historical) |
 | Playwright | 23 / 23 (historical) |
@@ -82,7 +89,10 @@ Historical workspace counts (baseline of record): 1,790; integration report
 `RouteSpec` `dd2b313` 2,053 / 0 / 9; HTML attribute/script contexts `efa77ed`
 2,055 / 0 / 9; API `RoutePlugin` `2221f4d` 2,056 / 0 / 9; CSS contexts/URL
 schemes `0df86e2` 2,057 / 0 / 9; generic other-model pipeline `3bdcfaa`
-2,059 / 0 / 9.
+2,059 / 0 / 9; previous docs baseline `23db619` 2,075 / 0 / 10. Current
+`1d8bf0f`: **2,083 / 0 / 10** (adds the URL/CSS template tests and the W23
+read-path hydration tests); template package 73 tests (25 lib + 46 integration
++ 2 doctests).
 
 ---
 
@@ -113,10 +123,10 @@ checks pass — the local half is done, the clean-CI half is not.
 **Status:** the `r5j` set verified **4/4 PASS at `3bdcfaa`** (four targets
 packaged, checksummed and verified after the generic other-model pipeline), but
 it is now **stale**: it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/
-`0aa9329`. The `r5k` rebuild is **2/4**: both macOS targets are built and
-verified in `/tmp/fb-release-r5k` with clean-dir smoke, while the two Linux
-targets are **not built** (Docker daemon unavailable). GitHub release upload
-remains manual
+`0aa9329` plus `c594595`/`1d8bf0f`. The `r5k` rebuild is **2/4**: both macOS
+targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with
+clean-dir smoke, while the two Linux targets are **not built** (Docker daemon
+unavailable). GitHub release upload remains manual
 
 **Owner:** release
 
@@ -150,12 +160,12 @@ remains manual
 
 | Target | Bytes | SHA-256 | Status |
 |---|---:|---|---|
-| `aarch64-apple-darwin` | 10,046,518 | `7de068597e830808ca669865230be26697baf55f8a8fabd48825ac17b6d265f3` | built, `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
-| `x86_64-apple-darwin` | 10,722,130 | `4824f775a13c7b9255002c41e3ffa36564c120cd7a305fb1383c298f74cb1af9` | built, `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `aarch64-apple-darwin` | 10,057,468 | `53eeb8f16beb6e57aabf293153b0e59fa78c081392609350edadd7030e9d865f` | rebuilt from `1d8bf0f`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `x86_64-apple-darwin` | 10,737,476 | `2b7430e1920e17d5a28b11ae72037693fdfc784ec4ec9fa4b6b321d8e70fd3c5` | rebuilt from `1d8bf0f`; `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
 | `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 | `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
 
-The `r5j` hashes above remain historical. Record the two Linux checksums
+The two macOS rows are the final `1d8bf0f` rebuild; the `r5j` hashes above remain historical. Record the two Linux checksums
 here and in [release-archives.md](release-archives.md) once their build
 host has a working Docker daemon.
 
@@ -292,7 +302,12 @@ is tracked work, not a product boundary:
   staged file uploads in `save` (bytes through the shared multipart
   select/validate/store pipeline on create and update; metadata-only files
   `400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
-  Remaining: HTTP read-path migration to `Record`.
+  The HTTP read path now hydrates through `Record` (`1d8bf0f`: `row_to_record`
+  → `Record::from_data`, `to_api_map` at the HTTP boundary; oracle 537/537,
+  wire risk LOW). Remaining: the create/update **write** pipelines still
+  assemble/merge `Map<String, Value>` (including the auth password/tokenKey
+  merge), and post-hydration read processing (expand/visibility/fields) still
+  runs on maps.
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — **closed**:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
@@ -334,24 +349,30 @@ is tracked work, not a product boundary:
   `TemplateKind::Html` contextual escaping (text/attribute values use the
   Go-compatible `& < > " '` set with no-space escaping when unquoted;
   `on*` event attributes and `<script>` bodies track JS value/string/template
-  literal/comment/regexp contexts and JSON-encode value position; `<style>`
-  bodies and `style` attributes use a minimal `escape_css`; a CSS `url(...)`
-  value uses the URL filter; URL attributes use a scheme allowlist — relative
-  (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are
-  HTML-escaped, any other scheme including `javascript:`, `vbscript:`, `data:`
-  becomes `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html`
+  literal/comment/regexp contexts and JSON-encode value position; quoted
+  `<style>`/`style` CSS strings use Go's `cssEscaper` and bare values use Go's
+  `cssValueFilter`; a CSS `url(...)` value uses the URL filter; URL attributes
+  use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
+  `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`
+  and HTML-escaped, any other scheme including `javascript:`, `vbscript:`,
+  `data:` becomes `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html`
   verbatim and `html` escaped once), startup-applied compiled Rust
   migrations (per-migration `transaction_immediate`, JS still rejected),
   collection-delete reference pre-scan and truncate-via-cascade. Remaining:
-  **full** Go `html/template` contextual analysis (no full JS/CSS parser;
-  regexp heuristic; comments neutralized; `on*` character references not
-  decoded; `Value::Html` trusted; `srcset` comma split; conservative URL
-  normalization), which stays a deliberate limit. The CLI-command registry is
+  **full** Go `html/template` contextual analysis (no full JS parser; regexp
+  heuristic; comments neutralized; `on*` character references not decoded;
+  `Value::Html` trusted; `srcset` comma split) plus the four CSS/URL gaps (CSS
+  `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
+  emitted as `&#43;`, no full CSS parser/comment removal), which stays a
+  deliberate limit. The CLI-command registry is
   **N/A / not a PocketBase contract**.
-- **Not landed anywhere:** the W23 HTTP read-path migration to `Record` (the
-  read path still builds `Map<String, Value>`; internal residual, no byte-level
-  purity claimed). Caller-supplied TLS configuration, P0.3, P0.4 and the manual
-  P0.2 `r5k` rebuild/upload also remain (`r5j` at `3bdcfaa` is stale).
+- **Not landed anywhere:** the W23 create/update **write** pipelines (still
+  assembling/merging `Map<String, Value>`, including the auth password/tokenKey
+  merge) and post-hydration read processing (expand/visibility/fields on maps)
+  — internal residual, no byte-level purity claimed; the read-path hydration
+  itself is closed (`1d8bf0f`). Caller-supplied TLS configuration, P0.3, P0.4
+  and the manual P0.2 `r5k` completeness/upload also remain (`r5j` at
+  `3bdcfaa` is stale; the macOS `r5k` pair is rebuilt, Linux still blocked).
   The generic other-model write pipeline landed at `3bdcfaa`:
   `App::write_other_model(table, value, action, write)` wraps a caller-owned
   SQL write with the model-hook phase order, and
@@ -359,9 +380,13 @@ is tracked work, not a product boundary:
   boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record. **Current tree `23db619`:** `cargo test --workspace` **2,075 / 0 /
-10 ignored** (96 suites) and curated oracle **537/537 passed, 0 failed, 0
-xfail, 0 skipped**; clippy/fmt clean; site build 40 pages PASS. The earlier
+of record. **Current tree `1d8bf0f`:** `cargo test --workspace` **2,083 / 0 /
+10 ignored** and curated oracle **537/537 passed, 0 failed, 0 xfail, 0
+skipped** (run on the W23 branch; same source; the first combined run was
+536/537 on a known nondeterministic map-error wording flake —
+`import.unknown_field_type` "unable to unmarshal" vs "cannot unmarshal" — and
+the immediate rerun was 537/537, so the gate is PASS); clippy/fmt clean;
+site build 40 pages PASS. The earlier
 figures are historical: the integration branch reported 2,016 / 0 / 8, the
 request-hooks commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 /
 8**. The
@@ -420,12 +445,13 @@ archives byte-identical to Go.
 2. **P0.4** 72-hour soak on a dedicated host — GA blocker.
 3. **P0.1** clean-CI Docker build and image-digest record — closes the local/CI
    verification gap.
-4. **P0.2** finish the `r5k` rebuild — the two macOS archives are done and
-   verified (2/4), the two Linux targets are blocked by the unavailable Docker
-   daemon — then attach all four once a `v0.1.0` tag exists (manual; the `r5j`
-   set at `3bdcfaa` is stale).
+4. **P0.2** finish the `r5k` rebuild — the two macOS archives are rebuilt from
+   `1d8bf0f` and verified (2/4), the two Linux targets are blocked by the
+   unavailable Docker daemon — then attach all four once a `v0.1.0` tag exists
+   (manual; the `r5j` set at `3bdcfaa` is stale).
 5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
    and P1.2/P1.5 are fixed. **P2 is in scope** (it overrides the earlier
-   exclusion); finish the remaining W23 read-path migration, RFC 0002 TLS
-   configuration and RFC 0004 full-parser stages listed above rather than
-   treating them as boundaries. W22 is closed.
+   exclusion); finish the remaining W23 create/update write pipeline and
+   post-hydration map processing, RFC 0002 TLS configuration and RFC 0004
+   full-parser stages listed above rather than treating them as boundaries. W22
+   is closed and the W23 read path is closed.

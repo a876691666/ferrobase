@@ -2,9 +2,71 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Documentation truth pass at `master` `1d8bf0f`
+
+- **Verification (current tree):** `cargo test --workspace` **2,083 passed / 0
+  failed / 10 ignored**; `SKIP_BUILD=1
+  PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
+  compat:oracle` **537/537 passed, 0 failed, 0 xfail** (run on the W23 branch;
+  same source; the first combined oracle run was 536/537 on the known
+  `import.unknown_field_type` wording flake — "unable to unmarshal" vs "cannot
+  unmarshal" — and the immediate rerun was 537/537, so the gate PASSES); clippy
+  (`--all-targets -- -D warnings`, exit 0) and `cargo fmt --all -- --check`
+  (exit 0) clean on the combined run; `npm run site:build` 40 HTML pages, PASS
+  (re-run after the docs edits).
+- **Landed since the previous docs pass (`8e17b4e`):**
+  - `c594595` — template URL normalization and CSS string/value escaping. URL
+    attributes run `urlFilter` then Go's `urlNormalizer` (spaces/quotes/
+    non-ASCII percent-encoded as lowercase hex, existing `%XX` preserved, `&`
+    preserved and then HTML-escaped; unquoted values are escaped once, no
+    double escaping). Quoted CSS strings use Go's `cssEscaper` (`\22`, `\27`,
+    `\3c`, ...); bare CSS values use Go's `cssValueFilter` (`red;}` and
+    `expression(...)`/`-moz-binding` become `ZgotmplZ`; safe values pass
+    decoded). 73 template tests (25 lib + 46 integration + 2 doctests; +2
+    integration tests). Remaining limits: CSS `url(...)` is filter+HTML-escaped
+    but not URL-normalized, there is no URL-part tracking after `?`/`#`, `+`
+    is not emitted as `&#43;`, and there is no full CSS parser/comments
+    removal.
+  - `1d8bf0f` — W23 HTTP read-path hydration: `Record::to_api_map()` and
+    `row_to_record` hydrating via `Record::from_data`; list/view/update/
+    delete/expand convert maps only at the HTTP boundary; `query_one_by_id`
+    and `RecordService` are unchanged (still maps, including the auth
+    password/tokenKey merge on the write side). The oracle stayed **537/537**
+    (wire risk **LOW**).
+- **W23 status (exact):** read-path residual **CLOSED**. W23 is still partial
+  **only** for the create/update **write** pipelines (still assemble/merge
+  `Map<String, Value>`, including the auth password/tokenKey merge) and
+  post-hydration read processing (expand/visibility/fields still operate on
+  maps). Do not claim W23 fully closed or byte-level purity.
+- **Soak (P0.4, do not overstate):** the 300 s trend-gate run and bounded
+  backup probes remain pre-flight evidence; the **72-hour soak has NOT run**.
+  [audit/soak.md](audit/soak.md) is final and was not edited in this pass.
+- **Archives (P0.2):** the `r5k` macOS pair was rebuilt from `1d8bf0f` and
+  passes clean-dir smoke (`aarch64-apple-darwin` 10,057,468 bytes
+  `53eeb8f16beb…`, `x86_64-apple-darwin` 10,737,476 bytes
+  `2b7430e1920e…`; `/api/health` and `/_/` `200`). The two Linux targets remain
+  **not built** because the Docker daemon is unavailable, so `r5k` is **2/4**;
+  `r5j` stays **stale** (built at `3bdcfaa`). No upload/tag ran.
+- **Docs corrected in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
+  `DOCS_PARITY`, `todo`, `release-readiness`, RFC 0003/0004, `README` and the
+  website `rust-templates`, `rust-record-operations`, `rust-record-proxy`,
+  `rust-overview` and `rust-sending-emails` pages. The stale `2,075` count was
+  replaced with `2,083`, the template count `71` with `73`, the "W23 HTTP read
+  path still builds `Map`" residual with the narrower write-path/
+  post-processing residual, and the old "minimal `escape_css`"/"conservative
+  URL normalization" limits with the four documented CSS/URL limits.
+- **Remaining (accurate list):** the W23 create/update write pipelines plus
+  post-hydration read processing (internal; no byte-level purity claim); full
+  Go `html/template` contextual analysis (no full JS parser; regexp heuristic;
+  comments neutralized; `on*` character references not decoded; `Value::Html`
+  trusted; `srcset` comma split) and the four CSS/URL limits above;
+  caller-supplied TLS configuration; external not-run: 72 h soak (P0.4), real
+  vendor certification (P0.3), P0.2 upload/final `r5k` rebuild, P0.1 clean CI.
+
 ## 2026-12-02 — Documentation truth pass at `master` `23db619`
 
-- **Verification (current tree):** `cargo test --workspace` **2,075 passed / 0
+- **Verification (then-current tree `23db619`, superseded by the entry above):**
+  `cargo test --workspace` **2,075 passed / 0
   failed / 10 ignored**, 96 suites; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped**; clippy
@@ -27,7 +89,8 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   - `0aa9329` — JS/HTML contextual hardening: value-position JSON encoding,
     quoted strings, template literals, line/block comments, regexp heuristic,
     no-space escaping for unquoted attributes, per-candidate `srcset`. Nine new
-    rendering tests; the template package has 71 tests.
+    rendering tests; the template package had 71 tests at that point (73 after
+    `c594595`).
 - **Soak (P0.4, do not overstate):** the 300 s trend-gate run **PASSED**
   (`/tmp/fb-soak-p04e`) and the 20-backup and 4-reader probes are bounded, but
   the **72-hour soak has NOT run — P0.4 is incomplete**. Evidence stays in
@@ -47,8 +110,9 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   pages now separate **closed**, **accepted residual** and **external not-run**
   items instead of carrying the old transaction/batch and "no CSS URL context"
   claims.
-- **Remaining (accurate list):** the W23 HTTP read path is still not fully
-  migrated to `Record` (internal residual; no byte-level purity claimed); full
+- **Remaining (list at `23db619`, superseded by the entry above):** the W23
+  HTTP read path was still not fully migrated to `Record` (internal residual;
+  no byte-level purity claimed); full
   Go `html/template` contextual analysis remains (no full JS/CSS parser; regexp
   heuristic; comments neutralized; `on*` character references not decoded;
   `Value::Html` trusted; `srcset` comma split; conservative URL normalization);

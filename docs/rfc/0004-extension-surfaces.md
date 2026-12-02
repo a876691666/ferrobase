@@ -1,17 +1,19 @@
 # RFC 0004 — Extension surfaces: templates, CLI, migrations and data semantics
 
 - **Status:** Accepted design (2026-12-02); template mail layout, HTML/JS/CSS
-  contextual escaping (text/attribute/event/script contexts, minimal CSS
-  escaping, CSS `url(...)` filtering, a URL scheme allowlist and per-candidate
-  `srcset`), startup migrations and data semantics implemented;
-  **full** Go `html/template` contextual analysis (no full JS/CSS parser;
-  regexp heuristic; comments neutralized; `on*` character references not
-  decoded; `Value::Html` trusted; `srcset` comma split; conservative URL
-  normalization) not implemented;
+  contextual escaping (text/attribute/event/script contexts, Go-style CSS
+  string/value escaping, CSS `url(...)` filtering, URL normalization, a URL
+  scheme allowlist and per-candidate `srcset`), startup migrations and data
+  semantics implemented;
+  **full** Go `html/template` contextual analysis (no full JS parser; regexp
+  heuristic; comments neutralized; `on*` character references not decoded;
+  `Value::Html` trusted; `srcset` comma split) and four CSS/URL gaps (CSS
+  `url(...)` not URL-normalized, no URL-part tracking after `?`/`#`, `+` not
+  emitted as `&#43;`, no full CSS parser/comment removal) remain;
   the CLI-command registry is N/A / not a PocketBase contract; the separate
   API-level `RoutePlugin` HTTP extension point is recorded in
   [RFC 0002](0002-core-server-lifecycle.md) (updated 2026-12-02).
-- **Baseline:** Ferrobase `master` `23db619` (the design was accepted at
+- **Baseline:** Ferrobase `master` `1d8bf0f` (the design was accepted at
   `3bdcfaa`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -50,12 +52,13 @@
     rejected only `javascript:`/`vbscript:`; `0df86e2` supersedes both with the
     CSS escaper and scheme allowlist below.
   `Value::Html` remains verbatim; the `html` builtin remains escaped-once.
-- **Landed — CSS contexts and URL scheme allowlist (`0df86e2`):**
-  `<style>` bodies and `style` attributes use a minimal `escape_css`:
-  ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#` and `%` pass through; every
-  other character is emitted as a CSS hex escape (`\XX `). A value such as
-  `red;}</style><script>` therefore cannot break out into markup. This is
-  **not** a CSS parser. URL attributes (`href`, `src`, `action`, `formaction`,
+- **Landed — CSS contexts and URL scheme allowlist (`0df86e2`; superseded by
+  `c594595`):** `<style>` bodies and `style` attributes used a minimal
+  `escape_css` at that commit: ASCII alphanumerics, space/tab, `-`, `_`, `.`,
+  `#` and `%` passed through; every other character became a CSS hex escape
+  (`\XX `), so `red;}</style><script>` could not break out into markup. It was
+  **not** a CSS parser. `c594595` replaced it with Go's `cssEscaper`/
+  `cssValueFilter` (below). URL attributes (`href`, `src`, `action`, `formaction`,
   `poster`, `cite`, `background`, `data`, `srcset`) use a scheme allowlist:
   relative values (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`,
   `mailto`, `tel`, `ftp` are HTML-escaped; any other scheme (including
@@ -68,9 +71,9 @@
 - **Landed — CSS `url(...)` context (`4507629`):** a minimal, non-tokenizing
   tracker recognises the case-insensitive `url(` function (including quotes and
   whitespace between `url` and `(`) and routes an action inside it through the
-  URL filter (`safe_url` and conservative normalization) instead of
-  `escape_css`; outside `url(...)`, CSS values keep the hex escaper. There is
-  still no CSS parser.
+  URL filter (`safe_url`) instead of CSS escaping. `c594595` later added URL
+  normalization for URL attributes, but CSS `url(...)` still uses filter + HTML
+  escape only, not the normalizer. There is still no CSS parser.
 - **Landed — JS context tracking and attribute hardening (`0aa9329`):**
   `<script>` bodies and `on*` attributes track value position (JSON-encoded,
   like Go's `jsValEscaper`, so lists/maps become JSON values), `'`/`"` quoted
@@ -81,11 +84,27 @@
   cannot close them. Unquoted attribute values use no-space escaping
   (`htmlNospaceEscaper` equivalent) and `srcset` is filtered candidate by
   candidate (`filter_srcset`, URL-filter + descriptor check). Nine tests in
-  `crates/ferrobase-template/tests/rendering.rs`; the template package has 71
-  tests. Limits: this is not a JS parser (the regexp heuristic can misclassify
+  `crates/ferrobase-template/tests/rendering.rs`; the template package had 71
+  tests at that commit (73 after `c594595`). Limits: this is not a JS parser (the regexp heuristic can misclassify
   `if (ok) /re/`), character references in `on*` attributes are not decoded
   before tracking, top-level `Value::Html` stays verbatim, and `srcset` is
   split on commas.
+- **Landed — URL normalization and CSS string/value escaping (`c594595`):**
+  URL attributes now run `urlFilter` then Go's `urlNormalizer`: spaces, quotes
+  and each non-ASCII/non-URL byte are percent-encoded as lowercase hex,
+  existing `%XX` escapes are preserved, `&` is preserved and then HTML-escaped,
+  and unquoted values are normalized before no-space escaping (escaped once, no
+  double escaping). Inside `<style>`/`style`, quoted CSS strings use Go's
+  `cssEscaper` (`\22`, `\27`, `\3c`, `\3e`, `\2f`, `\3b`, `\7d`, `\26`,
+  whitespace, etc.), while bare values use Go's `cssValueFilter` after
+  CSS-escape decoding: token separators such as `red;}` and
+  `expression(...)`/`-moz-binding` become `ZgotmplZ`, and safe values pass
+  through decoded. The URL filter runs before `cssEscaper` inside CSS strings.
+  Coverage: 73 template tests (25 lib + 46 integration + 2 doctests; +2
+  integration tests). Remaining CSS/URL limits: CSS `url(...)` is
+  filter+HTML-escaped but not URL-normalized, there is no URL-part tracking
+  after `?`/`#`, `+` is not emitted as `&#43;`, and there is no full CSS parser
+  or comment removal.
 - **Landed — generic other-model write pipeline (`3bdcfaa`, extension
   surface):** `App::write_other_model(table, value, action, write)` takes a
   caller-owned `FnOnce() -> Future<Output = Result<()>>` SQL write, fires the
@@ -111,18 +130,20 @@
   pre-scan names the referencing collections (`Failed to delete collection
   probably due to existing reference in …`) and truncate deletes through the
   record delete/cascade path inside one transaction.
-- **Not landed:** **full** Go `html/template` contextual analysis (no full
-  JS/CSS parser; regexp-vs-division heuristic; comments neutralized rather than
+- **Not landed:** **full** Go `html/template` contextual analysis (no full JS
+  parser; regexp-vs-division heuristic; comments neutralized rather than
   rejected; `on*` character references not decoded; `Value::Html` trusted;
-  `srcset` comma split; conservative URL normalization); any
+  `srcset` comma split) plus the four CSS/URL gaps above (CSS `url(...)` not
+  URL-normalized, no URL-part tracking after `?`/`#`, `+` not emitted as
+  `&#43;`, no full CSS parser/comment removal); any
   template API for plugins. The
   CLI-command registry is **N/A / not a PocketBase contract**: v0.42.3 exposes
   no `OnConsole`/CLI-command extension point, the fixed clap CLI covers the
   supported commands, and no dynamic registry exists. JavaScript migrations and
   the product boundaries below are unchanged.
 - **Evidence:** `crates/ferrobase-api/src/mail_templates.rs` (golden tests),
-  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 44 +
-  2 doctests = 71 tests, including `html_kind_escapes_actions_but_not_safe_html`,
+  `crates/ferrobase-template/tests/rendering.rs` (lib 25 + rendering 46 +
+  2 doctests = 73 tests, including `html_kind_escapes_actions_but_not_safe_html`,
   `html_kind_html_builtin_is_not_double_escaped`,
   `text_kind_keeps_verbatim_interpolation`,
   `html_kind_escapes_attribute_and_event_contexts` (title quote/`&`,
@@ -144,9 +165,11 @@
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
   `explicit_js_migration_dir_names_the_flag_and_files`).
-  **Current tree `23db619`:** workspace **2,075 passed / 0 failed / 10 ignored**
-  (96 suites) and curated oracle **537/537 passed, 0 failed, 0 xfail, 0
-  skipped**; clippy/fmt clean. Earlier figures are historical (integration
+  **Current tree `1d8bf0f`:** workspace **2,083 passed / 0 failed / 10
+  ignored** and curated oracle **537/537 passed, 0 failed, 0 xfail, 0
+  skipped** (first combined run 536/537 on the known `import.unknown_field_type`
+  wording flake, immediate rerun 537/537); clippy/fmt clean (combined run, exit
+  0). Earlier figures are historical (integration
   branch **2,016 / 0 / 8**, request-hooks +9, docs5 **2,026 / 0 / 8**, and
   per-commit counts through `3bdcfaa`'s **2,059 / 0 / 9**). There is
   **no
@@ -231,10 +254,11 @@ Add a Rust-native `text/template` subset used only for the fixed mail layout:
   attribute values are escaped with the Go-compatible `html.EscapeString` set
   (no-space escaping when the attribute is unquoted); `on*` event attributes
   and `<script>` bodies track JS value/string/template-literal/comment/regexp
-  contexts (value position JSON-encoded); `<style>` bodies and `style`
-  attributes use a minimal CSS hex escaper, with `url(...)` values routed
-  through the URL filter; URL attributes replace non-navigational schemes with
-  exactly `#ZgotmplZ`, otherwise HTML-escape, and `srcset` is filtered per
+  contexts (value position JSON-encoded); quoted `<style>`/`style` CSS strings
+  use Go's `cssEscaper`, bare values use Go's `cssValueFilter`, and `url(...)`
+  values are routed through the URL filter; URL attributes replace
+  non-navigational schemes with exactly `#ZgotmplZ`, otherwise normalize like
+  Go's `urlNormalizer` and HTML-escape, and `srcset` is filtered per
   candidate. Already-safe `Value::Html`
   values are emitted verbatim: `raw` and `html` yield `Value::Html`; `html`
   escapes once, so the HTML kind does not escape it again.
@@ -283,13 +307,17 @@ versioned extension surface.
 - No loops, conditionals, pipelines, functions or nested data traversal.
 - Contextual escaping only, not the full Go analyzer: text/attribute values use
   HTML escaping (no-space when unquoted), `on*`/`<script>` use JS-context
-  escaping, `<style>`/`style` use a minimal CSS hex escaper with `url(...)`
-  routed through the URL filter, and URL attributes allow only relative values
-  and `http`/`https`/`mailto`/`tel`/`ftp` (other schemes become `#ZgotmplZ`).
-  There is no full JS/CSS parser, the regexp-vs-division test is a heuristic,
+  escaping, quoted `<style>`/`style` strings use `cssEscaper` and bare values
+  use `cssValueFilter` with `url(...)` routed through the URL filter, and URL
+  attributes allow only relative values and
+  `http`/`https`/`mailto`/`tel`/`ftp` (normalized with `urlNormalizer`; other
+  schemes become `#ZgotmplZ`).
+  There is no full JS parser (the regexp-vs-division test is a heuristic,
   comments are neutralized rather than rejected, character references in `on*`
-  attributes are not decoded before tracking, `Value::Html` is trusted,
-  `srcset` is split on commas, and URL normalization is conservative; use
+  attributes are not decoded before tracking), `Value::Html` is trusted, and
+  `srcset` is split on commas. Four CSS/URL limits remain: CSS `url(...)` is not
+  URL-normalized, there is no URL-part tracking after `?`/`#`, `+` is not
+  emitted as `&#43;`, and there is no full CSS parser/comment removal; use
   `js`/`urlquery` explicitly where nuanced
   handling is needed. `raw` is an explicit opt-out for trusted markup.
 - The layout source is fixed; user input never becomes a template.
@@ -585,11 +613,13 @@ work and must not be re-opened as unexplained failures:
 
 ## 7. Verification gates
 
-- **Current tree `23db619` (2026-12-02):** `cargo test --workspace` **2,075
-  passed / 0 failed / 10 ignored** (96 suites); `SKIP_BUILD=1
+- **Current tree `1d8bf0f` (2026-12-02):** `cargo test --workspace` **2,083
+  passed / 0 failed / 10 ignored**; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
-  compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped**; clippy and
-  fmt clean; `npm run site:build` 40 pages, PASS.
+  compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped** (first
+  combined run 536/537 on the known `import.unknown_field_type` wording flake,
+  immediate rerun 537/537); clippy and fmt clean (combined run, exit 0);
+  `npm run site:build` 40 pages, PASS.
 - `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
   failed** (3 ignored); after the record/mailer/file/realtime/auto-backup hook
   merges, the integration branch reported **2,016 passed / 0 failed / 8
@@ -612,21 +642,26 @@ work and must not be re-opened as unexplained failures:
 - `npm run drill:backup`: 72/72.
 - Landed focused tests: mail-layout golden fixtures
   (`crates/ferrobase-api/src/mail_templates.rs`), template crate rendering
-  (lib 25 + rendering 44 + 2 doctests = 71, including the HTML text-context,
-  attribute/script-context, CSS-context/URL-scheme, CSS `url(...)` and the nine
-  JS-context/attribute-hardening tests), delete pre-scan
+  (lib 25 + rendering 46 + 2 doctests = 73, including the HTML text-context,
+  attribute/script-context, CSS-context/URL-scheme, CSS `url(...)`, URL/
+  normalization/CSS-string and the nine JS-context/attribute-hardening tests),
+  delete pre-scan
   (`collection_semantics.rs` reference
   messages) and truncate cascade/rollback
   (`truncate_pages_cascades_children_files_and_realtime`,
   `truncate_required_reference_rolls_back_everything`). The CLI `migrate` tests
   cover the shared registry, but **serve-startup migration
   ordering has no dedicated test**.
-- Still open: **full** Go `html/template` contextual analysis (no full JS/CSS
+- Still open: **full** Go `html/template` contextual analysis (no full JS
   parser; regexp heuristic; comments neutralized; `on*` character references
-  not decoded; `Value::Html` trusted; `srcset` comma split; conservative URL
-  normalization), the W23 HTTP read-path migration to `Record` (internal),
+  not decoded; `Value::Html` trusted; `srcset` comma split) plus the four
+  CSS/URL gaps (CSS `url(...)` not URL-normalized, no URL-part tracking after
+  `?`/`#`, `+` not emitted as `&#43;`, no full CSS parser/comment removal),
+  the W23 create/update write pipeline and post-hydration map processing
+  (the HTTP read path itself now hydrates through `Record`, `1d8bf0f`),
   caller-supplied TLS configuration, P0.3, P0.4 and the manual P0.2 `r5k`
-  rebuild/upload (`r5j` at `3bdcfaa` is stale). The API-level `RoutePlugin` HTTP
+  completeness/upload (`r5j` at `3bdcfaa` is stale; the macOS `r5k` pair is
+  rebuilt from `1d8bf0f`, Linux still blocked). The API-level `RoutePlugin` HTTP
   extension point is
   recorded in [RFC 0002](0002-core-server-lifecycle.md), and the CLI-command
   registry is **N/A / not a PocketBase contract**, so it is not on the remaining
