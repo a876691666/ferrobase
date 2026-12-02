@@ -715,9 +715,13 @@ async fn create(
     // only then validated.
     prepare_record_values(&collection, &mut data);
     // Go's `forms.RecordUpsert` reads the special auth password fields before
-    // the record fields; the password stays in `data` (so the field validator
-    // sees the plain text) while the two virtual fields are only form state.
+    // the record fields; the virtual fields stay form state while the password
+    // itself is hashed now, like `PasswordField.setValue` during `Load`, so the
+    // record/model hooks below see the bcrypt hash. The plain value is kept
+    // aside for the schema min/max/bcrypt checks.
     let auth_form = take_auth_password_form(&collection, &mut data);
+    let hash_targets = submitted_password_fields(&collection, &data);
+    let passwords = hash_password_fields_for_hooks(&collection, &mut data, &hash_targets);
     // The admin UI always submits `"id": ""` for new records; Go generates
     // an id when the submitted value is missing or blank. The create rule is
     // evaluated against Go's dummy record id (`__temp_id__<random>`) when the
@@ -734,9 +738,8 @@ async fn create(
     // merge as the internal create: an empty creating record is the base, the
     // prepared submitted values are loaded on top of it, the auth token key is
     // initialized and the storage map below is derived from the merged record.
-    // The password stays plain text through the field validation pass (so the
-    // schema reports Go's min/max/bcrypt errors); the submitted password fields
-    // are handed to the post-validation hashing step.
+    // The pre-hook hash travels through the merge so the hooks see the value
+    // that will be persisted.
     let AuthMergeOutcome {
         record: merged_record,
         data: merged_data,
@@ -760,7 +763,7 @@ async fn create(
     // turns that plain error into a 400 with empty `data` for non-superusers
     // (superusers skip the dummy export and get the field-level detail).
     if !superuser
-        && let Some(password) = data.get("password").and_then(Value::as_str)
+        && let Some(password) = passwords.plaintext.get("password").and_then(Value::as_str)
         && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
     {
         return ApiError::bad_request("Failed to create record.").into_response();
@@ -852,6 +855,10 @@ async fn create(
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
             return Err(error);
         }
+        // The validate hook payload carries the bcrypt hash computed before the
+        // hooks; the schema pass below still sees the plain value so Go's
+        // min/max/bcrypt field errors stay readable.
+        restore_password_plaintext(&mut data, &passwords);
         let mut errors = collection
             .validate_record_values(&data)
             .err()
@@ -867,14 +874,15 @@ async fn create(
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
             return Err(validation_errors(errors, "Failed to create record."));
         }
-        // Hash only after validation succeeded; a hash error must abort before the
-        // write so a plain-text password can never be persisted. Every
+        // Apply the hash the hooks already saw; a hash error must abort before
+        // the write so a plain-text password can never be persisted. Every
         // `password`-type field is hashed, not just the auth `password` column;
         // the submitted password fields come from the shared auth merge above.
         if let Err(error) = hash_password_fields_before_write(
             &collection,
             &mut data,
             &submitted_passwords,
+            &passwords.hashes,
             "Failed to create record.",
         ) {
             cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
@@ -1142,6 +1150,15 @@ pub(crate) async fn update_record_with_rules(
         return Err(only_superusers());
     }
 
+    // PocketBase's `RecordUpsert.Load` reads the special auth form fields and
+    // hashes every submitted password value before `Save` fires the hooks, so
+    // the record-before payload below already carries the bcrypt hash. The
+    // plain values stay in [`PasswordHashes`] for the form/schema checks.
+    let mut data = data;
+    let auth_form = take_auth_password_form(collection, &mut data);
+    let hash_targets = submitted_password_fields(collection, &data);
+    let passwords = hash_password_fields_for_hooks(collection, &mut data, &hash_targets);
+
     // PocketBase's `OnRecordUpdate` stage: fires after the local gates and
     // before the update rule, form preparation and validation. The event record
     // carries the submitted patch (plus the target id); a hook error aborts
@@ -1229,9 +1246,6 @@ pub(crate) async fn update_record_with_rules(
             (data.clone(), data)
         };
         prepare_record_values(collection, &mut patch);
-        // `forms.RecordUpsert` reads the special auth password fields from the
-        // submitted data (not from the merged record).
-        let auth_form = take_auth_password_form(collection, &mut patch);
 
         let original_record = existing.clone();
         let submitted_id = patch.get("id").cloned();
@@ -1250,13 +1264,10 @@ pub(crate) async fn update_record_with_rules(
         };
         // The auth password/tokenKey preparation goes through the same
         // Record-aware merge as the internal update: the hydrated row is the
-        // base, the prepared patch is loaded on top of it, the stored hidden
-        // columns are restored and the storage map below is derived from the
-        // merged record. The password stays plain text through the field
-        // validation pass (so the schema reports Go's min/max/bcrypt errors);
-        // the merge also carries the submitted password fields to the
-        // post-validation hashing step and the stored columns for the
-        // save-hook token-key decision.
+        // base, the prepared patch (already carrying the pre-hook bcrypt hash)
+        // is loaded on top of it, the stored hidden columns are restored and
+        // the storage map below is derived from the merged record. The plain
+        // values are only restored for the schema min/max/bcrypt checks below.
         let AuthMergeOutcome {
             data: mut merged,
             raw_auth,
@@ -1313,6 +1324,10 @@ pub(crate) async fn update_record_with_rules(
             cleanup_uploads(app, collection, id, &saved_files).await;
             return Err(error);
         }
+        // The validate hook payload carries the bcrypt hash computed before the
+        // hooks; the schema pass below still sees the plain value so Go's
+        // min/max/bcrypt field errors stay readable.
+        restore_password_plaintext(&mut merged, &passwords);
         let mut schema_errors = collection.validate_record_values(&merged).err();
         // Go's `TextField.ValidateValue` rejects any PK change on an existing
         // record (`validation_pk_change`), including an empty/numeric/`null` id
@@ -1351,6 +1366,7 @@ pub(crate) async fn update_record_with_rules(
             collection,
             &mut merged,
             &submitted_passwords,
+            &passwords.hashes,
             "Failed to update record.",
         ) {
             cleanup_uploads(app, collection, id, &saved_files).await;
@@ -1529,6 +1545,11 @@ pub(crate) async fn create_record_internal(
     sanitize_input(&mut data);
     prepare_record_values(collection, &mut data);
     let auth_form = take_auth_password_form(collection, &mut data);
+    // `forms.RecordUpsert.Load` hashes the submitted password values before
+    // `Save` fires the hooks; the merge below therefore carries the bcrypt
+    // hash. The plain values are kept for the form/schema checks only.
+    let hash_targets = submitted_password_fields(collection, &data);
+    let passwords = hash_password_fields_for_hooks(collection, &mut data, &hash_targets);
     let submitted_id = data
         .get("id")
         .and_then(Value::as_str)
@@ -1569,8 +1590,9 @@ pub(crate) async fn create_record_internal(
     let hook_context = record_hooks::request_context(auth, Some(&request_info));
     let mut hook_record = Some(record);
     // The error slot reports the record as submitted at the before stage
-    // (before the pipeline fills autodates or hashes passwords), while the
-    // working record below stays in sync for the later model hook stages.
+    // (before the pipeline fills autodates; the password is already the bcrypt
+    // hash the hooks see), while the working record below stays in sync for the
+    // later model hook stages.
     let error_record = hook_record.clone();
     if let Some(record) = hook_record.as_ref()
         && let Err(error) = record_hooks::trigger_before(
@@ -1617,7 +1639,7 @@ pub(crate) async fn create_record_internal(
         // Same create-rule dummy-export error as the HTTP create path (the OAuth2
         // internal create runs the real `recordCreate` handler).
         if !is_superuser(auth)
-            && let Some(password) = data.get("password").and_then(Value::as_str)
+            && let Some(password) = passwords.plaintext.get("password").and_then(Value::as_str)
             && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
         {
             return Err(ApiError::bad_request("Failed to create record."));
@@ -1637,6 +1659,9 @@ pub(crate) async fn create_record_internal(
         {
             return Err(error);
         }
+        // The validate hook already saw the bcrypt hash; restore the plain value
+        // for the schema password checks only.
+        restore_password_plaintext(&mut data, &passwords);
         let mut errors = collection
             .validate_record_values(&data)
             .err()
@@ -1649,6 +1674,7 @@ pub(crate) async fn create_record_internal(
             collection,
             &mut data,
             &submitted_passwords,
+            &passwords.hashes,
             "Failed to create record.",
         )?;
         for field in &submitted_passwords {
@@ -2049,6 +2075,11 @@ pub(crate) async fn update_record_internal(
     let submitted_id = patch.get("id").map(cast_string);
     prepare_record_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
+    // `forms.RecordUpsert.Load` hashes the submitted password values before
+    // `Save` fires the hooks; the merge below therefore carries the bcrypt
+    // hash. The plain values are kept for the form/schema checks only.
+    let hash_targets = submitted_password_fields(collection, &patch);
+    let passwords = hash_password_fields_for_hooks(collection, &mut patch, &hash_targets);
     // The shared Record-aware auth merge owns the hidden-column restore, the
     // submitted-value merge and the pre-hook token-key refresh.
     let AuthMergeOutcome {
@@ -2109,6 +2140,9 @@ pub(crate) async fn update_record_internal(
             return Err(error);
         }
 
+        // The validate hook already saw the bcrypt hash; restore the plain value
+        // for the schema password checks only.
+        restore_password_plaintext(&mut merged, &passwords);
         let mut errors = collection
             .validate_record_values(&merged)
             .err()
@@ -2148,6 +2182,7 @@ pub(crate) async fn update_record_internal(
             collection,
             &mut merged,
             &submitted_passwords,
+            &passwords.hashes,
             "Failed to update record.",
         )?;
         for field in &submitted_passwords {
@@ -4630,7 +4665,67 @@ fn submitted_password_fields(
         .collect()
 }
 
-/// Hashes **every** submitted `password`-type field value before the DB write.
+/// The bcrypt hashes computed once before the record/model hook payloads plus
+/// the submitted plain values kept only for the form/field validation pass.
+///
+/// `forms.RecordUpsert.Load` calls `PasswordField.setValue`, which hashes the
+/// plain value while the record is loaded, so PocketBase's `OnRecord*` /
+/// `OnModel*` hooks (fired from `Save`) and the field validators observe the
+/// bcrypt hash. Ferrobase keeps the storage map plain through the schema pass
+/// so the min/max/bcrypt errors stay readable, hence this snapshot: callers
+/// restore `plaintext` before validation and re-apply `hashes` before the
+/// write, so the value the hooks saw is exactly the one persisted.
+#[derive(Debug, Default)]
+struct PasswordHashes {
+    plaintext: Map<String, Value>,
+    hashes: Map<String, Value>,
+}
+
+/// Hashes every submitted `password`-type value once, before the hook payloads.
+///
+/// Go's `PasswordField.setValue` hashes any value set on a `password` field,
+/// regardless of the collection type or field name; the hash is what the
+/// before/validate hooks and the storage layer see. A hash error leaves the
+/// plain value in place: the schema validator reports Go's bcrypt error and
+/// [`hash_password_fields_before_write`] aborts before the write.
+fn hash_password_fields_for_hooks(
+    collection: &Collection,
+    data: &mut Map<String, Value>,
+    submitted: &std::collections::BTreeSet<String>,
+) -> PasswordHashes {
+    let mut outcome = PasswordHashes::default();
+    for field in &collection.fields {
+        if field.field_type != FieldType::Password || !submitted.contains(&field.name) {
+            continue;
+        }
+        let Some(value) = data.get(&field.name).map(cast_string) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        outcome
+            .plaintext
+            .insert(field.name.clone(), Value::String(value.clone()));
+        if let Ok(hash) = ferrobase_auth::password::hash_password(&value) {
+            data.insert(field.name.clone(), Value::String(hash.clone()));
+            outcome
+                .hashes
+                .insert(field.name.clone(), Value::String(hash));
+        }
+    }
+    outcome
+}
+
+/// Restores the submitted plain values for the schema password checks.
+fn restore_password_plaintext(data: &mut Map<String, Value>, passwords: &PasswordHashes) {
+    for (field, value) in &passwords.plaintext {
+        data.insert(field.clone(), value.clone());
+    }
+}
+
+/// Applies the hashes computed before the hooks and keeps the write-time
+/// hashing fallback for a value the pre-hook pass left as plain text.
 ///
 /// Go's `PasswordField.setValue` hashes any value set on a `password` field,
 /// regardless of the collection type or field name. Ferrobase used to hash only
@@ -4643,11 +4738,19 @@ fn hash_password_fields_before_write(
     collection: &Collection,
     data: &mut Map<String, Value>,
     submitted: &std::collections::BTreeSet<String>,
+    prehashed: &Map<String, Value>,
     message: &str,
 ) -> Result<(), ApiError> {
     let mut errors = Map::new();
     for field in &collection.fields {
         if field.field_type != FieldType::Password || !submitted.contains(&field.name) {
+            continue;
+        }
+        // Reuse the exact hash the hooks saw instead of hashing the value a
+        // second time (bcrypt salts differ, so a second pass would break
+        // `hook payload == stored row`).
+        if let Some(hash) = prehashed.get(&field.name) {
+            data.insert(field.name.clone(), hash.clone());
             continue;
         }
         let Some(value) = data.get(&field.name).map(cast_string) else {
@@ -17276,6 +17379,106 @@ mod internal_auth_merge_tests {
             "auth reads keep hiding password/tokenKey: {created:?}"
         );
     }
+
+    /// W23-T6: `forms.RecordUpsert.Load` hashes the password before `Save`, so
+    /// every record/model before+validate hook must carry the bcrypt hash that
+    /// is persisted (not the plain submitted value).
+    #[tokio::test]
+    async fn create_and_update_hooks_see_the_persisted_password_hash() {
+        use std::sync::Mutex;
+
+        let mut app = test_app().await;
+        let collection = auth_collection(&app, "auth_merge_hook_hash").await;
+
+        // (phase, action, password)
+        type Seen = Arc<Mutex<Vec<(&'static str, String, String)>>>;
+        let seen: Seen = Arc::default();
+
+        macro_rules! bind_record_phase {
+            ($hook:ident, $phase:expr) => {{
+                let log = Arc::clone(&seen);
+                app.hooks_mut().$hook.bind(move |event| {
+                    let entry = (
+                        $phase,
+                        format!("{:?}", event.action),
+                        event.record.get_str("password"),
+                    );
+                    let log = Arc::clone(&log);
+                    Box::pin(async move {
+                        log.lock().unwrap().push(entry);
+                        Ok(())
+                    })
+                });
+            }};
+        }
+        macro_rules! bind_model_phase {
+            ($hook:ident, $phase:expr) => {{
+                let log = Arc::clone(&seen);
+                app.hooks_mut().$hook.bind(move |event| {
+                    let entry = (
+                        $phase,
+                        format!("{:?}", event.action),
+                        event
+                            .model
+                            .as_record()
+                            .map(|record| record.get_str("password"))
+                            .unwrap_or_default(),
+                    );
+                    let log = Arc::clone(&log);
+                    Box::pin(async move {
+                        log.lock().unwrap().push(entry);
+                        Ok(())
+                    })
+                });
+            }};
+        }
+
+        bind_record_phase!(on_record_create, "record-before");
+        bind_model_phase!(on_model_create, "model-before");
+        bind_model_phase!(on_model_validate, "model-validate");
+        bind_record_phase!(on_record_update, "record-before");
+        bind_model_phase!(on_model_update, "model-before");
+
+        let mut create = Map::new();
+        create.insert("email".to_owned(), json!("hook@example.com"));
+        create.insert("password".to_owned(), json!("newpassword1"));
+        create.insert("passwordConfirm".to_owned(), json!("newpassword1"));
+        let created = create_record_internal(&app, &collection, create, None, None)
+            .await
+            .expect("internal auth create");
+        let created_id = created["id"].as_str().expect("created id").to_owned();
+        let stored_create = stored_auth(&app, &collection, &created_id).await;
+
+        let mut update = Map::new();
+        update.insert("password".to_owned(), json!("changedpassword2"));
+        update.insert("passwordConfirm".to_owned(), json!("changedpassword2"));
+        update_record_internal(&app, &collection, &created_id, update)
+            .await
+            .expect("internal auth update");
+        let stored_update = stored_auth(&app, &collection, &created_id).await;
+
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            6,
+            "three hook stages per create/update: {events:?}"
+        );
+        for (phase, action, password) in &events {
+            let stored = match action.as_str() {
+                "Create" => &stored_create.password,
+                "Update" => &stored_update.password,
+                other => panic!("unexpected action {other}"),
+            };
+            assert!(
+                password.starts_with("$2"),
+                "{action}/{phase} must see a bcrypt hash, got {password:?}"
+            );
+            assert_eq!(
+                password, stored,
+                "{action}/{phase} must see the hash that is persisted"
+            );
+        }
+    }
 }
 
 /// The HTTP record create path's special auth preparation (W23-T4).
@@ -17659,10 +17862,6 @@ mod http_create_auth_merge_tests {
         };
         assert_eq!(hook_id, id, "the hook sees the generated id");
         assert_eq!(email, "hook@example.com");
-        assert_eq!(
-            password, "newpassword1",
-            "the before hook sees the plain submitted password"
-        );
         assert!(
             !token_key.is_empty(),
             "the merge initialized tokenKey before the hook"
@@ -17678,9 +17877,13 @@ mod http_create_auth_merge_tests {
             token_key, stored.token_key,
             "the hook token key is the one written"
         );
-        assert_ne!(
+        assert!(
+            password.starts_with("$2"),
+            "the before hook sees the bcrypt hash, got {password:?}"
+        );
+        assert_eq!(
             password, stored.password,
-            "the plain hook password is not the stored hash"
+            "the hook sees the exact hash that is persisted"
         );
     }
 }
@@ -17904,6 +18107,59 @@ mod http_update_auth_merge_tests {
     }
 
     #[tokio::test]
+    async fn password_confirm_mismatch_keeps_the_form_error_and_does_not_write() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "http_update_auth_confirm").await;
+        let old_hash = ferrobase_auth::password::hash_password("oldpassword1").expect("hash");
+        seed_auth_row(
+            &app,
+            &collection,
+            "httpupdconfirm1",
+            "confirm@example.com",
+            &old_hash,
+            "stored-token-key-0123456789abcdef",
+        )
+        .await;
+        let superuser = seed_superuser_token(&app, "httpupdatesu0005").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        // The pre-hook hashing must keep the plain form values for
+        // `validateFormFields`: a mismatch is still reported on
+        // `passwordConfirm`, never on the bcrypt hash.
+        let (status, body) = send(
+            &router,
+            json_patch(
+                &records_uri(&collection, "httpupdconfirm1"),
+                json!({"password": "newpassword2", "passwordConfirm": "differentpassword3"}),
+                &superuser,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], json!("Failed to update record."), "{body}");
+        assert_eq!(
+            body["data"]["passwordConfirm"]["code"],
+            json!("validation_values_mismatch"),
+            "{body}"
+        );
+        assert!(
+            body["data"].get("password").is_none(),
+            "the form check must not expose/flag the hash: {body}"
+        );
+
+        let stored = stored_auth(&app, &collection, "httpupdconfirm1").await;
+        assert_eq!(
+            stored.password, old_hash,
+            "a failed password form must not write a new hash"
+        );
+        assert_eq!(
+            stored.token_key, "stored-token-key-0123456789abcdef",
+            "a failed password form must not rotate the token key"
+        );
+    }
+
+    #[tokio::test]
     async fn password_change_hashes_the_value_and_rotates_the_token_key() {
         let app = test_app().await;
         let collection = auth_collection(&app, "http_update_auth_password").await;
@@ -18055,14 +18311,24 @@ mod http_update_auth_merge_tests {
             })
         });
 
+        let before_seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let before_capture = Arc::clone(&before_seen);
+        app.hooks_mut().on_record_update.bind(move |event| {
+            let password = event.record.get_str("password");
+            let before_capture = Arc::clone(&before_capture);
+            Box::pin(async move {
+                before_capture.lock().unwrap().push(password);
+                Ok(())
+            })
+        });
         let superuser = seed_superuser_token(&app, "httpupdatesu0004").await;
         let app = Arc::new(app);
         let router = crate::router(Arc::clone(&app));
 
         // The patch changes the email and the password and flips `verified`:
-        // the validate stage sees the merged plain password, the rotated token
-        // key and the submitted fields; the execute stage sees the hash and the
-        // token key that is actually written.
+        // the record before slot and the validate stage see the merged bcrypt
+        // hash, the rotated token key and the submitted fields; the execute
+        // stage sees the hash and the token key that is actually written.
         let (status, body) = send(
             &router,
             json_patch(
@@ -18084,6 +18350,18 @@ mod http_update_auth_merge_tests {
         assert_eq!(row["email"], json!("hook@example.com"));
         assert_eq!(row["verified"], json!(true));
 
+        let before_passwords = before_seen.lock().unwrap().clone();
+        assert_eq!(
+            before_passwords.len(),
+            1,
+            "the record before hook runs once"
+        );
+        assert!(
+            before_passwords[0].starts_with("$2") && before_passwords[0] == stored.password,
+            "the record before hook sees the persisted bcrypt hash, got {:?}",
+            before_passwords[0]
+        );
+
         let events = seen.lock().unwrap();
         assert_eq!(
             events.len(),
@@ -18093,9 +18371,9 @@ mod http_update_auth_merge_tests {
         let (phase, email, token_key, password, verified, persisted) = events[0].clone();
         assert_eq!(phase, "validate");
         assert_eq!(email, "hook@example.com", "the hook sees the merged email");
-        assert_eq!(
-            password, "newpassword2",
-            "the validate hook sees the plain submitted password"
+        assert!(
+            password.starts_with("$2") && password == stored.password,
+            "the validate hook sees the persisted bcrypt hash, got {password:?}"
         );
         assert!(verified, "the hook sees the submitted field");
         assert!(
