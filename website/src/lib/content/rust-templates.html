@@ -3,21 +3,25 @@
 emails. Ferrobase has a standalone Rust-native <code>text/template</code> subset
 in the <code>ferrobase-template</code> crate, and the fixed auth-mail HTML layout
 now renders through it with byte-identical output. <code>TemplateKind::Html</code>
-applies basic HTML contextual autoescaping (text, attributes, <code>on*</code>/
-<code>&lt;script&gt;</code>, CSS contexts and a URL scheme allowlist);
+applies contextual autoescaping (text, attributes, <code>on*</code>/
+<code>&lt;script&gt;</code> JS contexts, CSS including <code>url(...)</code>, and
+a URL scheme allowlist);
 per-collection mail bodies are still plain placeholder substitution,
 and there is no general <code>App::render</code>.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template subset implemented; fixed mail layout integrated; basic HTML contextual autoescaping landed, including CSS contexts and URL schemes (<code>efa77ed</code>, <code>0df86e2</code>, RFC 0004).</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: template subset implemented; fixed mail layout integrated; HTML contextual autoescaping landed, including CSS <code>url(...)</code>, JS lexical contexts and URL schemes (<code>efa77ed</code>, <code>0df86e2</code>, <code>4507629</code>, <code>0aa9329</code>, RFC 0004).</strong>
 <code>TemplateRegistry</code>, <code>Renderer</code>, <code>Value</code>,
 <code>FuncMap</code> and the parser/renderer are tested as a library, and
 <code>crates/ferrobase-api/src/mail_templates.rs</code> parses and renders
 PocketBase's fixed layout with <code>ferrobase-template</code>. Golden fixtures
 keep the rendered bytes identical. <code>TemplateKind::Html</code> now selects
 an escaper from a minimal HTML state (text, tag, quoted/unquoted attribute
-value, comment, <code>&lt;script&gt;</code>/<code>&lt;style&gt;</code> body);
-<strong>full</strong> Go <code>html/template</code> contextual analysis (no
-CSS/JS parser, conservative URL normalization, no CSS URL context) is
+value, comment, <code>&lt;script&gt;</code>/<code>&lt;style&gt;</code> body,
+CSS <code>url(...)</code>); <strong>full</strong> Go <code>html/template</code>
+contextual analysis (no full JS/CSS parser, regexp heuristic, comments
+neutralized, <code>on*</code> character references not decoded,
+<code>Value::Html</code> trusted, <code>srcset</code> comma split, conservative
+URL normalization) is
 still not implemented. A per-collection template program and a general public
 render API are also not exposed; collection bodies still use literal
 placeholders.</p></div></div>
@@ -65,18 +69,20 @@ assert_eq!(renderer.render(&amp;data).unwrap(), &quot;Hello Ada!&quot;);</code><
 
 <h3 id="html-autoescaping">HTML contextual autoescaping</h3>
 <p>For <code>TemplateKind::Html</code>, the renderer tracks a minimal HTML state:
-text, tag, quoted/unquoted attribute value, comment, and a raw
-<code>&lt;script&gt;</code> or <code>&lt;style&gt;</code> body. It selects the
-escaper from the position where the action appears, instead of always applying
-HTML escaping:</p>
+text, tag, quoted/unquoted attribute value, comment, a raw
+<code>&lt;script&gt;</code> or <code>&lt;style&gt;</code> body, and CSS
+<code>url(...)</code> values. Inside script/event contexts it also tracks the
+JavaScript lexical state. It selects the escaper from the position where the
+action appears, instead of always applying HTML escaping:</p>
 
 <table>
 <thead><tr><th>Context</th><th>Escaping</th></tr></thead>
 <tbody>
-<tr><td>HTML text and attribute values</td><td>The Go-compatible <code>html.EscapeString</code> set (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&quot;</code>, <code>&#39;</code>)</td></tr>
-<tr><td><code>on*</code> event attributes and <code>&lt;script&gt;</code> bodies</td><td>The existing JavaScript escaper (<code>escape_js</code>): angle brackets, <code>&amp;</code> and <code>=</code> become <code>\u003C</code>-style escapes, quotes are backslash-escaped</td></tr>
+<tr><td>HTML text and attribute values</td><td>The Go-compatible <code>html.EscapeString</code> set (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&quot;</code>, <code>&#39;</code>); unquoted attribute values use no-space escaping</td></tr>
+<tr><td><code>on*</code> event attributes and <code>&lt;script&gt;</code> bodies</td><td>JavaScript-context escaping: value position is JSON-encoded (lists/maps become JSON), quoted strings, template literals (including <code>${...}</code>), <code>//</code> and <code>/* */</code> comments and <code>/.../</code> regexp literals are tracked; comments are neutralized so a value cannot close them</td></tr>
 <tr><td><code>&lt;style&gt;</code> bodies and <code>style</code> attributes</td><td>Minimal <code>escape_css</code>: ASCII alphanumerics, space/tab, <code>-</code>, <code>_</code>, <code>.</code>, <code>#</code> and <code>%</code> pass through; every other character becomes a CSS hex escape (<code>\XX </code>), so a value cannot break out into markup. There is no CSS parser</td></tr>
-<tr><td>URL attributes: <code>href</code>, <code>src</code>, <code>action</code>, <code>formaction</code>, <code>poster</code>, <code>cite</code>, <code>background</code>, <code>data</code>, <code>srcset</code></td><td>Scheme allowlist: relative values (<code>&quot;&quot;</code>, <code>/</code>, <code>./</code>, <code>../</code>, <code>#</code>, <code>?</code>) and <code>http</code>, <code>https</code>, <code>mailto</code>, <code>tel</code>, <code>ftp</code> are HTML-escaped; any other scheme (including <code>javascript:</code>, <code>vbscript:</code>, <code>data:</code>) becomes exactly <code>#ZgotmplZ</code></td></tr>
+<tr><td>CSS <code>url(...)</code> values</td><td>The URL filter (scheme allowlist plus conservative normalization) is used instead of the CSS hex escaper; the literal <code>url(</code> is recognized case-insensitively. There is no CSS tokenizer</td></tr>
+<tr><td>URL attributes: <code>href</code>, <code>src</code>, <code>action</code>, <code>formaction</code>, <code>poster</code>, <code>cite</code>, <code>background</code>, <code>data</code>, <code>srcset</code></td><td>Scheme allowlist: relative values (<code>&quot;&quot;</code>, <code>/</code>, <code>./</code>, <code>../</code>, <code>#</code>, <code>?</code>) and <code>http</code>, <code>https</code>, <code>mailto</code>, <code>tel</code>, <code>ftp</code> are HTML-escaped; any other scheme (including <code>javascript:</code>, <code>vbscript:</code>, <code>data:</code>) becomes exactly <code>#ZgotmplZ</code>; <code>srcset</code> is filtered candidate by candidate</td></tr>
 </tbody>
 </table>
 
@@ -107,12 +113,17 @@ assert_eq!(
     &quot;&lt;a title=\&quot;&amp;lt;q&amp;gt;&amp;#34;&amp;amp;\&quot; href=\&quot;#ZgotmplZ\&quot;&gt;&amp;lt;q&amp;gt;&amp;#34;&amp;amp;&lt;/a&gt;&quot;,
 );</code></pre>
 
-<p><strong>Scope:</strong> this is basic contextual escaping, not Go's full
+<p><strong>Scope:</strong> this is contextual escaping, not Go's full
 <code>html/template</code> analyzer. CSS values go through the minimal
-<code>escape_css</code> (there is no CSS parser), URL attributes use the
+<code>escape_css</code> (there is no CSS parser), except inside
+<code>url(...)</code> where the URL filter applies; URL attributes use the
 relative/<code>http</code>/<code>https</code>/<code>mailto</code>/<code>tel</code>/
-<code>ftp</code> allowlist with conservative normalization, and there is no
-JS/CSS parser and no CSS URL context. Use <code>js</code> and
+<code>ftp</code> allowlist with conservative normalization; <code>srcset</code>
+is filtered per candidate. There is no full JS/CSS parser: the
+regexp-vs-division test is a heuristic, comments are neutralized, character
+references in <code>on*</code> attributes are not decoded before tracking,
+<code>Value::Html</code> is trusted, and <code>srcset</code> is split on commas.
+Use <code>js</code> and
 <code>urlquery</code> explicitly where you need more; <code>raw</code> is an
 explicit opt-out and must only wrap trusted markup.</p>
 
@@ -143,14 +154,19 @@ expect them to execute; only the layout is a template program.</p>
 <h2 id="limits">Deliberate differences from Go templates</h2>
 <ul>
   <li><strong>No full <code>html/template</code> contextual analysis.</strong>
-  <code>TemplateKind::Html</code> implements <em>basic</em> contextual escaping
-  (text/attribute values HTML-escaped; <code>on*</code> and
-  <code>&lt;script&gt;</code> bodies JS-escaped; <code>&lt;style&gt;</code>
-  bodies and <code>style</code> attributes CSS-escaped by a minimal
-  <code>escape_css</code>; URL attributes allow only relative and
+  <code>TemplateKind::Html</code> implements contextual escaping
+  (text/attribute values HTML-escaped with no-space escaping when unquoted;
+  <code>on*</code> and <code>&lt;script&gt;</code> bodies use JS lexical
+  contexts with JSON-encoded value position; <code>&lt;style&gt;</code>
+  bodies and <code>style</code> attributes use a minimal
+  <code>escape_css</code>; CSS <code>url(...)</code> uses the URL filter; URL
+  attributes allow only relative and
   <code>http</code>/<code>https</code>/<code>mailto</code>/<code>tel</code>/
-  <code>ftp</code>), but there is no CSS/JS parser, URL normalization is
-  conservative, and there is no CSS URL context. Use
+  <code>ftp</code>; <code>srcset</code> is filtered per candidate), but there is
+  no full JS/CSS parser: the regexp test is a heuristic, comments are
+  neutralized, <code>on*</code> character references are not decoded,
+  <code>Value::Html</code> is trusted, <code>srcset</code> is comma-split, and
+  URL normalization is conservative. Use
   <code>js</code>/<code>urlquery</code> explicitly where needed;
   <code>raw</code> is an explicit opt-out and must only wrap trusted markup.</li>
   <li><strong>No methods, function values or Go method sets.</strong>
@@ -189,10 +205,12 @@ expect them to execute; only the layout is a template program.</p>
 <p>RFC 0004 tracks the remaining decisions: whether any general
 <code>App::render</code> API is exposed, whether collection bodies ever become
 template programs, and whether <strong>full</strong> Go
-<code>html/template</code> contextual analysis (no CSS/JS parser, conservative
-URL normalization, CSS URL context) is ever ported. Today the integrated
+<code>html/template</code> contextual analysis (no full JS/CSS parser; regexp
+heuristic; comments neutralized; <code>on*</code> character references not
+decoded; <code>Value::Html</code> trusted; <code>srcset</code> comma split;
+conservative URL normalization) is ever ported. Today the integrated
 surface is the fixed mail layout rendered by <code>ferrobase-template</code> plus
-the reusable HTML-kind renderer with basic contextual escaping; there is no
+the reusable HTML-kind renderer with contextual escaping; there is no
 plugin template hook and no full analyzer. The CLI-command
 registry is <strong>N/A / not a PocketBase contract</strong> (v0.42.3 has no
 <code>OnConsole</code>), so it is not remaining parity work. See

@@ -66,7 +66,10 @@ builder.route_plugin(AuditHttp);</code></pre>
 <p><code>routes()</code> is installed through the same <code>route_specs</code>
 path as host routes (same validation, global middleware and manifest), and
 <code>on_serve()</code> is appended to the startup pipeline after bind and
-before freeze, in registration order. The plugin is moved into the hook. This is
+before freeze, run by ascending <code>on_serve_priority()</code> with stable
+ties (host hooks use <code>on_serve_with_priority</code>; the plain
+<code>on_serve</code> priority is <code>0</code>). The plugin is moved into the
+hook. This is
 compile-time, API-level Rust — not Go's dynamic plugin ABI and not JavaScript.
 A plugin may implement both <code>Plugin</code> (state/hooks) and
 <code>RoutePlugin</code> (HTTP). See
@@ -115,9 +118,13 @@ hooks fire at the start of the HTTP REST handlers. Model hooks cover records,
 collection writes, <code>_logs</code> request-activity rows and arbitrary tables
 through <code>App::write_other_model</code> (a caller-owned SQL write wrapped
 by the action's before/validate/execute and after-success/error slots;
-<code>_logs</code> is one consumer). The record types/service
-themselves are not re-exported
-through this crate; that re-export is the remaining ABI stage under
+<code>_logs</code> is one consumer). The record types/service are reachable
+through the separate <code>ferrobase_api::plugin_api</code> facade
+(<code>Record</code>, <code>RecordService</code>, <code>RecordAppExt</code>,
+including <code>RecordService::transaction</code>); the frozen
+<code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
+cycle, so it keeps only the hook kinds and dbx. That facade is not a new ABI
+version. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="mapping">PocketBase concepts mapped to Rust</h2>
 <div class="table-wrap"><table><thead><tr><th>PocketBase</th><th>Ferrobase</th></tr></thead><tbody><tr><td>Go <code>On*</code> hooks / JS <code>on*</code> handlers</td><td>Typed <code>Hook&lt;Event&gt;</code> fields on <code>AppHooks</code></td></tr><tr><td><code>core.App</code> (199 methods, 88 hooks)</td><td>Grouped <code>App</code> accessors and a small typed hook set</td></tr><tr><td><code>e.Next()</code> handler chain</td><td>Ordered handlers, priority ascending, first error stops</td></tr><tr><td><code>pb_migrations/*.js</code></td><td>Compiled Rust migrations registered in the binary</td></tr><tr><td>Go / JS plugin runtime</td><td>Compile-time Rust <code>Plugin</code> (state/hooks) + API-level <code>RoutePlugin</code> (HTTP)</td></tr><tr><td><code>pb_hooks/</code></td><td>Rejected: no JavaScript runtime</td></tr></tbody></table></div>
@@ -136,7 +143,8 @@ handler can hold an <code>Arc</code> without locking the request path.
   <li><code>ferrobase_core::Plugin</code> stays registration-only; it has no
       <code>routes</code> method by design. HTTP routes come from the separate
       API-level <code>RoutePlugin</code> trait (<code>name</code>,
-      <code>routes</code>, <code>on_serve</code>; installed with
+      <code>routes</code>, <code>on_serve</code>,
+      <code>on_serve_priority</code>; installed with
       <code>ServerBuilder::route_plugin</code>) or directly from
       <code>ServerBuilder</code>/<code>RouteTable</code>/<code>RouteSpec</code>
       and the host <code>on_serve</code> hook. <code>RoutePlugin</code> is
@@ -146,12 +154,14 @@ handler can hold an <code>Arc</code> without locking the request path.
       collection, model, record, request-level record, mailer, file and realtime.
       Record hooks fire from the shared pipeline for both HTTP and
       <code>RecordService</code>, and the mailer/file/realtime/auto-backup hooks
-      are wired. The five request-level <code>OnRecord*Request</code> hooks have
-      landed and fire at the start of the HTTP REST handlers; model hooks cover
+      are wired. The five request-level <code>OnRecord*Request</code> hooks fire
+      at the start of the HTTP REST handlers; model hooks cover
       records, collection writes, <code>_logs</code> request-activity rows and
       arbitrary tables through <code>App::write_other_model</code>.
-      The record types/service are not re-exported through the frozen plugin ABI
-      yet.</li>
+      Use <code>ferrobase_api::plugin_api</code> for
+      <code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>;
+      the frozen <code>ferrobase-plugin-api</code> crate keeps only the hook
+      kinds and dbx (no new ABI version).</li>
   <li>Migrations are compile-time functions. <code>migrate create</code> writes a
       stub, but it stays inert until registered in the CLI and rebuilt;
       <code>migrate down</code> can only revert migrations the binary knows.</li>
