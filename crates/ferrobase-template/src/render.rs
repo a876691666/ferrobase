@@ -488,7 +488,10 @@ impl Execution<'_> {
         // The escape pass rewrites `{{esc arg1 ... argN}}` to
         // `{{_eval_args_ arg1 ... argN}}` so a trailing predefined escaper can
         // merge like Go's `ensurePipelineContains` (`evalArgs` semantics).
-        if name == EVAL_ARGS_NAME {
+        // Only an escaped Html tree contains it: Text kind must keep reporting
+        // a user-written `_eval_args_` as an undefined function, because
+        // `text/template` has no such function (Text bytes stay unchanged).
+        if name == EVAL_ARGS_NAME && self.inner.kind == TemplateKind::Html {
             return Ok(eval_args(args));
         }
         if name == "call" && !self.inner.funcs.contains_key("call") {

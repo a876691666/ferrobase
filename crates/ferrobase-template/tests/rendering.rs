@@ -339,6 +339,13 @@ fn reports_unknown_functions_and_templates_at_render() {
         unknown_template.render(&Value::Null),
         Err(TemplateError::TemplateNotFound { .. })
     ));
+    // `_eval_args_` is the Html escape pass's pseudo-command, not a function:
+    // the Text kind must keep Go's undefined-function error for it.
+    let pseudo = registry.load_string("{{_eval_args_ \"a\" \"b\"}}");
+    assert!(matches!(
+        pseudo.render(&Value::Null),
+        Err(TemplateError::UnknownFunction { .. })
+    ));
 }
 
 #[test]
