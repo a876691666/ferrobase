@@ -200,6 +200,14 @@ exact**.
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
 
+### Remaining work at a glance
+
+| Class | Items |
+|---|---|
+| **Closed** | W22 public record service + hooks; `ferrobase_api::plugin_api` facade (`b13673e`); `RecordService::transaction` (`3ed9843`; a separate batch handle is not needed); `OnServe` priority ordering (`f506cd6`); CSS `url(...)` (`4507629`); JS/HTML contextual hardening (`0aa9329`); event-hook priority ordering; CSS contexts and the URL scheme allowlist |
+| **Accepted residual** | W23 HTTP read path still builds `Map<String, Value>` rather than `Record` (internal; no byte-level purity claim); the full Go `html/template` analyzer limits (no full JS/CSS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split; conservative URL normalization); caller-supplied TLS configuration; the accepted P1.x residuals in [release-readiness.md](release-readiness.md#known-residuals-accepted-not-ga-blockers-by-themselves) |
+| **External / not run** | **P0.4** 72-hour soak (**NOT run**; the passed 300 s trend-gate run and bounded backup probes are pre-flight evidence only); **P0.3** real vendor certification (ACME/OAuth2/SMTP/S3); **P0.2** upload/tag and the Linux half of the `r5k` rebuild (2/4: both macOS targets built and verified, Linux blocked by the unavailable Docker daemon); **P0.1** clean-CI Docker build |
+
 ## Performance
 
 Performance is **not** implied by compatibility. The benchmark
