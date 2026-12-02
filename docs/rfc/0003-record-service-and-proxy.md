@@ -7,10 +7,15 @@
   `App::write_other_model`), staged file
   uploads in `save`, the `ferrobase_api::plugin_api` re-export, the public
   `RecordService::transaction` and the HTTP read-path hydration through
-  `Record` (`1d8bf0f`) implemented. W22 is closed; W23 is closed for the read
-  path and keeps only the create/update write-pipeline and post-hydration
-  map-processing residual (updated 2026-12-02).
-- **Baseline:** Ferrobase `master` `1d8bf0f` (the design was accepted at
+  `Record` (`1d8bf0f`) implemented. W22 is closed. W23 behavior is landed:
+  read-path hydration and the W23-T1..T6 create/update hook + auth-merge
+  Record-awareness (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
+  `18034a4`/`2e5b9d8`). The only W23 residual is **architectural** — the
+  storage/validation/SQL params and response boundary still assemble/merge
+  `Map<String, Value>`, and post-hydration read processing
+  (expand/visibility/fields) still runs on maps; no byte-level `Record` purity
+  is claimed (updated 2026-12-02).
+- **Baseline:** Ferrobase `master` `18034a4` (the design was accepted at
   `3bdcfaa`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
@@ -116,11 +121,13 @@
   create-with-bytes, update/replace-with-bytes and the transaction rollback),
   `crates/ferrobase-api/tests/plugin_api.rs` (the facade imports),
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. **Current
-  evidence at `master` `1d8bf0f`:** `cargo test --workspace` **2,083 passed /
-  0 failed / 10 ignored** and the curated oracle **537/537 passed, 0 failed,
-  0 xfail, 0 skipped** (first combined run 536/537 on the known
-  `import.unknown_field_type` wording flake, immediate rerun 537/537);
-  clippy/fmt clean (combined run, exit 0). The `3bdcfaa` numbers
+  evidence at `master` `18034a4`:** `cargo test --workspace` **2,186 passed /
+  0 failed / 10 ignored** (re-run for the docs pass), `cargo test -p
+  ferrobase-template` **154 passed**, strict context corpus **196 = 193 + 3
+  P4**, and the curated oracle **537/537 reported by the P3W run** (0 failed,
+  0 xfail, 0 skipped). The **final combined gate is pending**; the previous
+  tree `1d8bf0f` reported 2,083 tests and a clean combined run (historical).
+  The `3bdcfaa` numbers
   (**2,059 / 0 / 9**, oracle 536/537 then 537/537) are historical, as are the
   integration branch's **2,016 / 0 / 8 ignored**, the docs5 worktree's
   **2,026 / 0 / 8 ignored**, and the staged-upload commit `6e6c39c`'s
@@ -177,10 +184,15 @@ PocketBase's record path is a real model plus an event pipeline:
 The HTTP implementation is correct but was not reusable: before this work the
 model, validation, rules, file handling and realtime effects only existed inside
 `ferrobase-api`, and a plugin could not create or save a record with the same
-semantics (W22). `RecordService` is the reusable seam. The read path now
-hydrates through `Record` (`1d8bf0f`); the remaining extraction work is the
-create/update write pipeline and the post-hydration read processing
-(expand/visibility/fields).
+semantics (W22). `RecordService` is the reusable seam. The read path hydrates
+through `Record` (`1d8bf0f`), and W23-T1..T6 (`42b3800`, `fea1dfd`,
+`0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`) made the create/update
+hook/validation payloads and the auth password/tokenKey merge Record-aware,
+with hook payloads carrying the bcrypt hash like PB. The remaining extraction
+work is **architectural**: the storage/validation/SQL params and response
+boundary still assemble/merge `Map<String, Value>`, and post-hydration read
+processing (expand/visibility/fields) still runs on maps. That is not a
+behavioral parity gap, and no byte-level `Record` purity is claimed.
 
 ## Design
 
@@ -349,8 +361,13 @@ a service operation so truncate and collection delete share it (RFC 0004).
   crate cannot depend on core/api without a cycle, so the API crate is the
   stable facade) and `RecordService::transaction` provides the atomic
   `BEGIN IMMEDIATE` scope. A separate batch handle is not needed. The HTTP
-  read-path hydration landed in `1d8bf0f`; the remaining W23 item is the
-  create/update write pipeline plus post-hydration map processing. Event-hook
+  read-path hydration landed in `1d8bf0f`, and **W23-T1..T6 closed the
+  create/update Record-awareness**: internal create/update hydrate one `Record`
+  for the validation/hook payload, one `merge_auth_record` helper owns the auth
+  password/tokenKey merge for all four paths, and before/validate hook payloads
+  carry the bcrypt hash + final tokenKey. The remaining W23 item is the
+  **storage/validation/SQL map boundary** plus post-hydration map processing
+  (architectural, not behavioral). Event-hook
   `Hook`/`AsyncHook` priority ordering is implemented. Staged file uploads in
   `save` landed (see the status note).
 
@@ -361,8 +378,8 @@ a service operation so truncate and collection delete share it (RFC 0004).
 | 0 | This RFC | docs accepted | done |
 | 1 | Create `ferrobase-record`: `Record`, `RecordData`, typed accessors, `public_export`, projection traits; no call-site changes | crate unit/property tests; workspace green | done |
 | 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | done for hydration — `row_to_record` hydrates through `Record::from_data` and HTTP endpoints convert with `to_api_map` (`1d8bf0f`); expand/visibility/fields still process maps |
-| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial — `RecordService` reuses the shared internals, including staged uploads through `apply_uploads` (create) and the update pipeline's upload handling; the HTTP handlers were not converted |
-| 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — `RecordService` and the shared hook trigger landed; handlers still call the internals directly instead of the service facade |
+| 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial-by-design — hook/validation payloads and auth password/tokenKey merge are Record-aware (W23-T1..T6), but storage/validation/SQL params stay `Map<String, Value>`; `RecordService` reuses the shared internals, including staged uploads through `apply_uploads` (create) and the update pipeline's upload handling |
+| 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — `RecordService`, the shared hook trigger and the Record-aware create/update hooks landed; handlers still call the internals directly instead of the service facade |
 | 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | **done** — ABI v3 and the hook kinds landed; `ferrobase_api::plugin_api` re-exports the record types/service (`b13673e`) and `RecordService::transaction` (`3ed9843`) is the transaction unit (no separate batch handle) |
 | 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | done (this pass: 40 pages PASS) |
 
@@ -429,12 +446,14 @@ Pipeline:
 
 Compatibility:
 
-- `cargo test --workspace`: current tree `1d8bf0f` **2,083 passed / 0 failed /
-  10 ignored**; historical merged-tree gate **1,790 passed / 0 failed**,
+- `cargo test --workspace`: current tree `18034a4` **2,186 passed / 0 failed /
+  10 ignored** (re-run for the docs pass); historical merged-tree gate
+  **1,790 passed / 0 failed**,
   integration report **2,016 / 0 / 8 ignored**, docs5 re-run **2,026 / 0 / 8**,
-  previous master **2,075 / 0 / 10**.
-- `SKIP_BUILD=1 npm run compat:oracle`: current tree **537/537 exact** (first
-  combined run 536/537 on the known wording flake, immediate rerun 537/537);
+  previous baselines **2,075 / 0 / 10**, **2,083 / 0 / 10** and the last
+  pre-P3W **2,092 / 0 / 10**.
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 reported by the P3W run**
+  (0 failed, 0 xfail, 0 skipped); the final combined gate is pending;
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 - `npm run drill:backup` 72/72.
 

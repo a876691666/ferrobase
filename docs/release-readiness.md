@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** `master` `1d8bf0f` (this docs pass is the `feat/docs3` worktree;
+**Base:** `master` `18034a4` (this docs pass is the `feat/p3w` worktree;
 documentation changes only)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
@@ -9,7 +9,7 @@ documentation changes only)
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (source tree)** | **YES** | All code gates pass on `1d8bf0f`: **2,083 passed / 0 failed / 10 ignored**, oracle **537/537 passed / 0 failed / 0 xfail / 0 skipped** (first combined run 536/537 on the known `import.unknown_field_type` wording flake, immediate rerun 537/537), clippy/fmt clean. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (source tree)** | **YES** | Code gates pass on `18034a4`: `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass), `cargo test -p ferrobase-template` **154 passed**, strict Go context corpus **196 = 193 pass + 3 P4 gaps**. Curated oracle **537/537 reported by the P3W run**, but the **final combined gate (oracle + clippy/fmt after the docs edits) is still pending**. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `3bdcfaa`, but it is **stale** (it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f`). The `r5k` rebuild is **2/4**: both macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run; the 300 s trend-gate run and backup probes are pre-flight evidence only). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload (**P0.2**) remains manual. |
 
@@ -24,15 +24,17 @@ The gate rows below record the **current source tree**. The historical RC
 baseline (1,790 workspace tests, 537/537 differential) and the intermediate
 commit counts stay labeled as historical in
 [PARITY_STATUS.md](PARITY_STATUS.md#verification-gates). Current verification at
-`1d8bf0f`:
+`18034a4`:
 
 | Gate | Result |
 |---|---|
-| `cargo test --workspace` | **2,083 passed / 0 failed / 10 ignored** |
-| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 passed, 0 failed, 0 xfail, 0 skipped** (first combined run 536/537 on the known wording flake; immediate rerun 537/537) |
-| `cargo clippy --workspace --all-targets -- -D warnings` | clean (combined run, exit 0) |
-| `cargo fmt --all -- --check` | clean (combined run, exit 0) |
-| `npm run site:build` | 40 HTML pages checked, PASS |
+| `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass) |
+| `cargo test -p ferrobase-template` | **154 passed / 0 failed / 0 ignored** |
+| `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **196 cases = 193 pass + 3 P4 gaps, 0 fail** |
+| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped); final combined gate pending |
+| `cargo clippy --workspace --all-targets -- -D warnings` | pending final combined gate |
+| `cargo fmt --all -- --check` | pending final combined gate |
+| `npm run site:build` | 40 HTML pages PASS (historical; not re-run) |
 
 These are source-tree gates, not a re-certification of the older release
 archives.
@@ -41,26 +43,27 @@ archives.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,083 passed / 0 failed / 10 ignored** at `1d8bf0f`; historical RC baseline was 1,790 passed / 0 failed (3 ignored slow runs: two zip64 archives + one store microbenchmark) |
-| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 passed, 0 failed, 0 xfail, 0 skipped** at `1d8bf0f` (run on the W23 branch; same source). The first combined run was 536/537 on the known nondeterministic wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal"), and the immediate rerun was 537/537; the gate PASSES. Historical `3bdcfaa` also first ran 536/537 (body length 341 vs 338) then 537/537 |
-| 3 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — clean combined run at `1d8bf0f` (exit 0) |
-| 4 | Formatting | `cargo fmt --all -- --check` | **PASS** — clean combined run at `1d8bf0f` (exit 0) |
-| 5 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK |
-| 6 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — current tree** — the two macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
-| 7 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS on both built `r5k` targets (2/4)** — `aarch64-apple-darwin` natively and `x86_64-apple-darwin` returned `200` from `/api/health` and `/_/` in a clean data/migrations dir. The Linux targets must be built and smoke-tested before P0.2 closes; historical four-target smoke remains in [release-archives.md](release-archives.md). |
-| 8 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
-| 9 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL / NOT RUN** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` (P0.1) |
-| 10 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass; only the stale `r5j` set and a partial 2/4 `r5k` exist (P0.2) |
-| 11 | Security review (P0.4) | [audit/security-review.md](audit/security-review.md) | **PASS** — 0 open high/critical |
-| 12 | Restore drill (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — 72/72 checks + API restore |
-| 13 | Failure/DR drills (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — crash, lock, interrupted restore, S3/SMTP outage, cron backup (disk-full/power-loss documented, not physically simulated) |
-| 14 | **72-hour soak (P0.4)** | [audit/soak.md](audit/soak.md) | **FAIL / NOT RUN** — 95 s and 300 s smoke runs only; the 300 s trend-gate run passed and 20-backup/4-reader probes are bounded, but these are pre-flight evidence, not 72-hour stability |
-| 15 | **Real vendor certification (P0.3)** | [production.md](production.md) | **FAIL / NOT DONE** — mock/private-CA/MinIO only; no real ACME, Google/GitHub OAuth, SMTP relay or S3 vendor |
-| 16 | Rust license bundle (P0.5) | [RUST_DEPENDENCIES.md](RUST_DEPENDENCIES.md) | **PASS** — 406 crates, 262 texts, policy PASS, shipped in archives/image |
-| 17 | SDK package name (P0.6) | `tools/check-sdk-package.mjs` | **PASS** — examples use upstream `pocketbase`; CI-enforced |
-| 18 | Official JS SDK | `pocketbase@0.29.0`, two rounds | **PASS** — 46/46, 0 diffs |
-| 19 | Data-dir interop | Go ↔ Ferrobase both directions | **PASS** — 0 deterministic diffs |
-| 20 | Admin UI browser suite | Playwright on the branded build | **PASS** — 23/23 |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,186 passed / 0 failed / 10 ignored** at `18034a4` (re-run for this docs pass); the last pre-P3W count was 2,092 at `f52032e`/`3bda5b4` and the historical RC baseline was 1,790 passed / 0 failed |
+| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The **final combined gate is pending** — the oracle has not been re-run after the docs edits. Historical full runs at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal") |
+| 3 | Template package | `cargo test -p ferrobase-template` | **PASS** — **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 context vectors + 2 doctests) |
+| 4 | Strict Go context corpus | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **PASS with 3 known P4 gaps** — 196 cases, 193 pass, 3 `template/call-*` rows blocked on P4 named-template specialization, 0 fail |
+| 5 | Clippy / formatting | `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check` | **Pending final combined gate** (last clean combined run was at `1d8bf0f`) |
+| 6 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK (historical; not re-run in this docs pass) |
+| 7 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — built from `1d8bf0f`** — the two macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
+| 8 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS on both built `r5k` targets (2/4)** — `aarch64-apple-darwin` natively and `x86_64-apple-darwin` returned `200` from `/api/health` and `/_/` in a clean data/migrations dir. The Linux targets must be built and smoke-tested before P0.2 closes; historical four-target smoke remains in [release-archives.md](release-archives.md). |
+| 9 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
+| 10 | Docker image, clean CI | Official `.github/workflows/release.yml` | **PARTIAL / NOT RUN** — a local offline build using the cached base images and the Dockerfile without its BuildKit frontend directive passed (`--version`, `/api/health`, graceful stop); the official frontend fetch still fails with `docker.io ... EOF` (P0.1) |
+| 11 | GitHub release artifacts | `gh release create …` / workflow artifact upload | **NOT DONE** — manual step, no tag/push from this pass; only the stale `r5j` set and a partial 2/4 `r5k` exist (P0.2) |
+| 12 | Security review (P0.4) | [audit/security-review.md](audit/security-review.md) | **PASS** — 0 open high/critical |
+| 13 | Restore drill (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — 72/72 checks + API restore |
+| 14 | Failure/DR drills (P0.4) | [audit/backup-restore.md](audit/backup-restore.md) | **PASS** — crash, lock, interrupted restore, S3/SMTP outage, cron backup (disk-full/power-loss documented, not physically simulated) |
+| 15 | **72-hour soak (P0.4)** | [audit/soak.md](audit/soak.md) | **FAIL / NOT RUN** — 95 s and 300 s smoke runs only; the 300 s trend-gate run passed and 20-backup/4-reader probes are bounded, but these are pre-flight evidence, not 72-hour stability |
+| 16 | **Real vendor certification (P0.3)** | [production.md](production.md) | **FAIL / NOT DONE** — mock/private-CA/MinIO only; no real ACME, Google/GitHub OAuth, SMTP relay or S3 vendor |
+| 17 | Rust license bundle (P0.5) | [RUST_DEPENDENCIES.md](RUST_DEPENDENCIES.md) | **PASS** — 406 crates, 262 texts, policy PASS, shipped in archives/image |
+| 18 | SDK package name (P0.6) | `tools/check-sdk-package.mjs` | **PASS** — examples use upstream `pocketbase`; CI-enforced |
+| 19 | Official JS SDK | `pocketbase@0.29.0`, two rounds | **PASS** — 46/46, 0 diffs |
+| 20 | Data-dir interop | Go ↔ Ferrobase both directions | **PASS** — 0 deterministic diffs |
+| 21 | Admin UI browser suite | Playwright on the branded build | **PASS** — 23/23 |
 
 ## GA blockers
 
@@ -164,38 +167,34 @@ archives.
     separate batch handle is not needed: one record-service transaction is the
     unit. No new plugin ABI version is claimed. W23 read-path hydration is
     closed (`1d8bf0f`: `row_to_record` → `Record::from_data`, `to_api_map` at
-    the HTTP boundary; oracle 537/537, wire risk LOW). The remaining W23
-    residual is the create/update **write** pipeline (still assembling/merging
-    `Map<String, Value>`, including the auth password/tokenKey merge) and
-    post-hydration read processing (expand/visibility/fields still on maps);
-    no byte-level purity is claimed.
+    the HTTP boundary), and **W23-T1..T6 closed the create/update
+    Record-awareness** (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`,
+    `18034a4`/`2e5b9d8`): internal create/update hydrate one `Record` for the
+    validation/hook payload, one `merge_auth_record` helper owns the auth
+    password/tokenKey merge for all four paths, and hook payloads carry the
+    bcrypt hash + final tokenKey like PB. The remaining W23 residual is
+    **architectural, not behavioral**: the storage/validation/SQL params and
+    response boundary still assemble/merge `Map<String, Value>`, and
+    post-hydration read processing (expand/visibility/fields) still runs on
+    maps; no byte-level purity is claimed.
   - RFC 0004 — the fixed mail layout rendered through `ferrobase-template`
-    (byte-identical fixtures), `TemplateKind::Html` contextual escaping
-    (text values use the Go-compatible `& < > " '` set, quoted attribute
-    values use Go's `attrEscaper` (`+` → `&#43;`, NUL → U+FFFD) and unquoted
-    values use no-space escaping; `on*` and `<script>` bodies track JS
-    value/string/template-literal/comment/regexp contexts and JSON-encode value
-    position; quoted `<style>`/`style` CSS strings use Go's `cssEscaper`
-    (`\22`, `\27`, `\3c`, ...) and bare values use Go's `cssValueFilter`
-    (`red;}`/`expression(...)`/`-moz-binding` become `ZgotmplZ`); a CSS
-    `url(...)` value is URL-filtered then normalized like Go's `urlNormalizer`
-    in every quoting form and tracks the RFC 3986 part so `?`/`#` values use
-    `urlEscaper`; URL attributes use a scheme allowlist only at the start of
-    the URL — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
-    `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`
-    (spaces/quotes/non-ASCII percent-encoded; existing `%XX` preserved; `&`
-    preserved then HTML-escaped; unquoted values escaped once), any other
-    scheme becomes `#ZgotmplZ`, and after `?`/`#` the value is percent-encoded
-    with `urlEscaper`; `srcset` is filtered per candidate;
-    `Value::Html` verbatim and `html` escaped once),
-    startup-applied compiled Rust migrations, collection-delete reference
-    pre-scan and truncate-via-cascade are implemented. **Full** Go
-    `html/template` contextual analysis remains a deliberate limit: no full JS
-    parser (regexp heuristic, comments neutralized, `on*` character references
-    not decoded), `Value::Html` trusted, `srcset` comma split, no full CSS
-    parser or CSS comment removal, and character-based URL-part tracking
-    without CSS-escape/character-reference decoding or Go's `ErrAmbigContext`
-    (text-context `+` stays unescaped by design). The CLI-command registry is
+    (byte-identical fixtures) and `TemplateKind::Html` running Go's **load-time
+    escape engine** (PARSER-P3E/P3W): text rewriting (comments deleted, `<`
+    escaped, JS/CSS comment handling, JS-literal defanging) plus Go's ordered
+    escaper chain per action (`attrTypeMap` dispatch, `attrEscaper`/no-space
+    tables, `cssEscaper`/`cssValueFilter`, RCDATA, `srcset`, meta-content/name/
+    comment filters, `urlFilter`→`urlNormalizer`→`urlEscaper` by URL part). The
+    runtime `HtmlState`/`JsState`/`CssState` tracker is deleted; `Value::Html`
+    follows Go content types (**H2**; H1 rejected because it keeps G19 open);
+    strict Go corpus **196 = 193 + 3 P4 gaps**; template package **154 tests**.
+    Also implemented: startup-applied compiled Rust migrations, collection-delete reference
+    pre-scan and truncate-via-cascade are implemented. Remaining template
+    limits: **P4 named-template specialization** (a reachable `{{template}}`
+    returns `ErrOutputContext`), the **documented entity/HTML approximations**
+    (`unescape_html` numeric + XML named set only; `srcset` comma split; no
+    HTML5 tree construction; `on*` node-rest entity decoding; regexp
+    heuristic) and **Go error text/columns** (`EscapeCode` + line + template,
+    not Go's `file:line:col`). The CLI-command registry is
     **N/A / not a PocketBase contract**.
 
   These do not change the RC verdict for the shipped surface, and no new

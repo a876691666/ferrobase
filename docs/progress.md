@@ -2,9 +2,66 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — PARSER-P3W + W23-T1..T6 docs truth pass at `18034a4`
+
+- **Verification (current tree `18034a4`, re-run for this docs pass):**
+  `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**;
+  `cargo test -p ferrobase-template` **154 passed / 0 failed / 0 ignored**
+  (84 lib + 66 integration + 2 context vectors + 2 doctests);
+  `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test
+  context_vectors` **196 cases, 193 pass, 3 expected P4 gaps, 0 fail**. Curated
+  oracle **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped);
+  the **final combined gate (oracle + clippy/fmt after the docs edits) is
+  still pending**. Do not invent a newer workspace count: 2,092 at
+  `f52032e`/`3bda5b4` was the last pre-P3W count and is now historical.
+- **Landed — PARSER-P3E/P3W (`e42bdf1`, `dec2e9f`, `abc5ff1`, `2cd3e61`,
+  `04b523c`; B1–B4 `cb3398b`/`e50c295`/`aca69dc`/`70932a3`; P0 corpus
+  `52d35e2`):** `TemplateKind::Html` is now Go's **load-time whole-tree
+  rewrite**, not a runtime tracker. `context.rs`/`transition.rs`/`escapers.rs`/
+  `escape.rs` rewrite literal text (comment deletion, `<` escaping, JS/CSS
+  comment handling, JS-literal `<!--`/`<script`/`</script` defanging) and
+  attach Go's ordered escaper chain to every action; `registry.rs` stores the
+  plan or a deferred `TemplateError::Escape`; `render.rs` executes the escaped
+  tree and the old `HtmlState`/`JsState`/`CssState`/`html_action_text` tracker
+  is deleted (2,704 → 659 lines). `TemplateKind::Text` is untouched.
+- **H1 → H2 decision (recorded in RFC 0005 §3.6):** **H2 implemented** —
+  `Value::Html` follows Go's content types (trusted in text/RCDATA, not tag-stripped;
+  tag-stripped in attributes, URL-filtered/JSON-escaped in URL/JS), closing
+  **G19**. **H1 rejected** because unconditional pass-through keeps G19 open.
+  The public `Value` enum was not widened; other content types stay internal.
+- **P3W residual:** **P4 named-template specialization only**, owning the 3
+  strict-corpus rows `template/call-attr`, `template/call-text`,
+  `template/call-text-context`; meanwhile a reachable `{{template}}` returns
+  `ErrOutputContext` with a "requires P4" message. Also documented as accepted
+  limits: entity/HTML approximations (`unescape_html` numeric + XML named set
+  only; `srcset` comma split; no HTML5 tree construction; `on*` node-rest
+  entity decoding; regexp heuristic) and Go error text/columns.
+- **Landed — W23-T1..T6** (`42b3800` internal create hooks hydrate one Record,
+  `fea1dfd` internal update hooks, `0b5853f` one `merge_auth_record` helper,
+  `ba7213a` HTTP create auth through it, `7e57c0f` HTTP update auth through it,
+  `18034a4`/`2e5b9d8` bcrypt hash before hook payloads): the create/update
+  hook/validation payloads and the auth password/tokenKey merge are
+  Record-aware, and before/validate record+model hooks see the bcrypt hash and
+  final tokenKey like PB's `forms.RecordUpsert`. The **storage/validation/SQL
+  boundary is still `Map<String, Value>`** and post-hydration read processing
+  (expand/visibility/fields) still runs on maps: an **architectural boundary
+  residual, not a behavioral parity gap**; no byte-level `Record` purity is
+  claimed. T1–T6 are closed.
+- **Docs updated in this pass:** `rfc/0005-template-context-parser.md` (H2
+  decision, phase status, Appendix D), `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
+  `DOCS_PARITY`, `todo`, `release-readiness`, this log and `README`. The website
+  content pages were **not** re-edited in this pass; `npm run site:build` was
+  not re-run.
+- **Unchanged (do not overstate):** W23 storage/validation/SQL map boundary +
+  post-hydration map processing; caller-supplied TLS configuration; **P0.4
+  72-hour soak NOT run**; P0.3 real vendor certification not done; P0.2 `r5k`
+  is 2/4 (Linux targets blocked by the unavailable Docker daemon) and `r5j` is
+  stale; P0.1 clean-CI Docker build not run.
+
 ## 2026-12-02 — Template URL parts, CSS `url()` and attribute `+` at `3bda5b4`
 
-- **Verification (current tree):** `cargo test -p ferrobase-template` **82
+- **Verification (then-current tree `f52032e`/`3bda5b4`, historical):**
+  `cargo test -p ferrobase-template` **82
   passed / 0 failed / 0 ignored** (25 lib + 55 integration + 2 doctests);
   `cargo test --workspace` **2,092 passed / 0 failed / 10 ignored** (96 suites,
   +9 template tests); `cargo clippy --workspace --all-targets -- -D warnings`
@@ -62,7 +119,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 ## 2026-12-02 — Documentation truth pass at `master` `1d8bf0f`
 
-- **Verification (current tree):** `cargo test --workspace` **2,083 passed / 0
+- **Verification (then-current tree `1d8bf0f`, historical):** `cargo test --workspace` **2,083 passed / 0
   failed / 10 ignored**; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail** (run on the W23 branch;

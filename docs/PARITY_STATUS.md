@@ -9,7 +9,7 @@
 
 | Question | Answer |
 |---|---|
-| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). |
+| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). The 537/537 oracle result was reported by the P3W run; the final combined gate on the merged tree (workspace + oracle + clippy/fmt) is still pending. |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
 | Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no dynamic/Go plugin ABI; Rust compile-time plugins are the extension model. The API-level `RoutePlugin` trait lets a compiled extension contribute HTTP routes and an `OnServe` hook (ordered by PocketBase priority), while `ferrobase_core::Plugin` stays registration-only (`name`/`register`). The record model/proxy/service (W22/W23) and the record/mailer/file/realtime/auto-backup hooks are implemented as a Rust API, and the hook kinds are in ABI v3. `ferrobase_api::plugin_api` re-exports `Record`, `RecordService` and `RecordAppExt` as the stable compile-time facade (`ferrobase-plugin-api` cannot depend on core/api without a cycle); no new plugin ABI version is claimed. |
 | Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v3), see T07. |
@@ -33,7 +33,7 @@
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ dynamic ABI replaced by compile-time Rust `Plugin` + API-level `RoutePlugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
 | Plugin HTTP routes and `OnServe` | ✅ (Go) | ✅ API-level compile-time `RoutePlugin` (`routes()` installed through `route_specs`, `on_serve()` appended to the startup pipeline; core `Plugin` stays registration-only) | `crates/ferrobase-api/tests/route_plugin.rs` |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 mostly landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete plus `transaction` (`BEGIN IMMEDIATE` + task-local scope, multiple saves commit or roll back atomically), ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks on the HTTP path, the derive macro and staged file uploads in `save` (shared multipart pipeline; metadata-only files `400`) exist; `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/`RecordAppExt` (`b13673e`) and the transaction handle is closed (`3ed9843`). A batch handle is not needed: one record-service transaction is the unit. Residual: the create/update write pipelines still assemble/merge `Map<String, Value>` (including the auth password/tokenKey merge) and post-hydration read processing (expand/visibility/fields) still runs on maps; HTTP read-path hydration itself is closed (`1d8bf0f`), and no byte-level purity is claimed | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 W22/W23 behavior landed; one architectural boundary residual: `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete plus `transaction` (`BEGIN IMMEDIATE` + task-local scope), ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks, the derive macro and staged file uploads in `save` exist; `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/`RecordAppExt` (`b13673e`), the transaction handle is closed (`3ed9843`), and **W23-T1..T6 closed** the create/update pipeline's Record-awareness: internal create/update hydrate one `Record` for the hook/validation payload (`42b3800`, `fea1dfd`), one `merge_auth_record` helper owns the auth password/tokenKey merge for internal and HTTP create/update (`0b5853f`, `ba7213a`, `7e57c0f`), and hook payloads see the bcrypt hash like PocketBase's `forms.RecordUpsert` (`18034a4`/`2e5b9d8`). The remaining **storage/validation/SQL boundary is still `Map<String, Value>`** and post-hydration read processing (expand/visibility/fields) still runs on maps: this is an **architectural boundary residual, not a behavioral parity gap** — the wire/HTTP behavior is identical and no byte-level `Record` purity is claimed | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
@@ -102,50 +102,42 @@ Landed pieces and remaining work per RFC:
   transaction is the unit. W23 read-path hydration is closed (`1d8bf0f`):
   `row_to_record` hydrates through `Record::from_data`, and list/view/update/
   delete/expand convert with `Record::to_api_map()` only at the HTTP boundary.
-  The residual is the create/update write pipeline (still assembling/merging
-  `Map<String, Value>`, including the auth password/tokenKey merge) and
-  post-hydration read processing (expand/visibility/fields still on maps); no
-  byte-level purity is claimed.
+  The W23 read path is closed (`1d8bf0f`), and **W23-T1..T6 closed the
+  create/update pipeline's Record-awareness**: internal create/update hydrate one
+  `Record` for validation/hook payloads (`42b3800`, `fea1dfd`), the auth
+  password/tokenKey merge is one `merge_auth_record` helper shared by the
+  internal and HTTP create/update paths (`0b5853f`, `ba7213a`, `7e57c0f`), and
+  before/validate record and model hook payloads carry the bcrypt hash and final
+  tokenKey like PocketBase's `forms.RecordUpsert` (`18034a4`/`2e5b9d8`). The
+  residual is **architectural, not behavioral**: storage/validation/SQL params
+  and the response boundary still assemble/merge `Map<String, Value>`, and
+  post-hydration read processing (expand/visibility/fields) still runs on maps.
+  No byte-level `Record` purity is claimed.
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
-  through `ferrobase-template`, `TemplateKind::Html` contextual escaping,
-  startup-applied Rust migrations, the collection-delete reference pre-scan and
-  truncate-via-cascade are implemented. Escaping tracks text and attribute
-  values (Go-compatible `& < > " '` set, no-space escaping in unquoted
-  attributes), `<script>` bodies and `on*` event attributes (JS context:
-  value position is JSON-encoded; quoted strings, template literals,
-  `//`/`/* */` comments and a regexp heuristic are tracked), `<style>` bodies
-  and `style` attributes (minimal `escape_css`), and URL attributes (`href`,
-  `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`,
-  `srcset`) with a scheme allowlist — relative values (`""`, `/`, `./`, `../`,
-  `#`, `?`) and `http`, `https`, `mailto`, `tel`, `ftp` are HTML-escaped, any
-  other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly
-  `#ZgotmplZ`. Quoted CSS strings use Go's `cssEscaper` (`\22`, `\27`, `\3c`,
-  ...), while bare CSS values use Go's `cssValueFilter` (a token separator such
-  as `red;}` and `expression(...)`/`-moz-binding` become `ZgotmplZ`). URL
-  attributes normalize like Go's `urlNormalizer` (spaces, quotes and non-ASCII
-  bytes percent-encoded; existing `%XX` preserved; `&` preserved and then
-  HTML-escaped; unquoted values are escaped once, not twice). A CSS `url(...)`
-  value (quoted, single-quoted or unquoted) is URL-filtered at the start and
-  then normalized like Go's `urlNormalizer`; URL attributes and CSS `url(...)`
-  values track the RFC 3986 part, so a value after `?`/`#` uses Go's
-  `urlEscaper` and the scheme/authority/path part uses only the normalizer
-  (no URL filter). A `<style>` body emits URL output unescaped while a `style`
-  attribute appends the attribute escaper; quoted attribute values use Go's
-  `attrEscaper` (`+` → `&#43;`, NUL → U+FFFD) and text-context escaping keeps
-  `+` raw by design. `srcset` is filtered candidate by candidate, `Value::Html`
-  is verbatim and `html` escapes once. This is still **not** Go's full
-  `html/template`: there is no full JS parser (the regexp-vs-division test is a
-  heuristic, comments are neutralized and character references in `on*`
-  attributes are not decoded), `Value::Html` is trusted, `srcset` is split on
-  commas, and the remaining CSS/URL limits are: there is no full CSS parser or
-  CSS comment removal; URL-part tracking is character-based, so CSS `\`
-  escapes and HTML character references in literal text are not decoded before
-  choosing the part, and an ambiguous cross-branch part renders instead of
-  returning Go's `ErrAmbigContext`; the committed part persists across URLs in
-  a `<style>` body like Go's analyzer artifact; quoted event-handler strings
-  keep this crate's JS escaper spelling; text-context `+` stays unescaped by
-  design. See [`rust-templates.html`](../website/src/lib/content/rust-templates.html)
-  for the per-context table.
+  through `ferrobase-template`, the **load-time Go `html/template` escape
+  engine**, startup-applied Rust migrations, the collection-delete reference
+  pre-scan and truncate-via-cascade are implemented. `TemplateKind::Html` is now
+  a one-time whole-tree rewrite (PARSER-P3E/P3W): literal text is rewritten
+  (comments deleted, `<` escaped, JS/CSS comment handling, `<!--`/`<script`/
+  `</script` defanged inside JS literals) and every action carries Go's ordered
+  escaper chain (`attrTypeMap` dispatch, `urlFilter`→`urlNormalizer`→`urlEscaper`
+  by URL part, `cssEscaper`/`cssValueFilter`, RCDATA, `srcset`, meta-content,
+  comment and name filtering). The old runtime `HtmlState`/`JsState`/`CssState`
+  tracker is **deleted** (`render.rs` 2,704 → 659 lines); `TemplateKind::Text`
+  is untouched and the mail goldens are byte-identical. `Value::Html` follows
+  Go's content types (**H2**; H1 was rejected because it keeps G19 open), so it
+  is not tag-stripped in text/RCDATA (trusted HTML), tag-stripped in attributes and URL-filtered/
+  JSON-escaped in URL/JS. Strict Go corpus: **196 cases = 193 pass + 3 P4
+  gaps**; template package **154 tests**. Remaining limits are only: **P4
+  named-template specialization** (the 3 corpus rows; a reachable `{{template}}`
+  returns `ErrOutputContext`), the **documented entity/HTML approximations**
+  (`unescape_html` decodes numeric + XML named entities only; `srcset` comma
+  split; no HTML5 tree construction; `on*` entity decoding only on the node-rest
+  path; regexp-vs-division heuristic), and **Go error text/columns**
+  (`TemplateError::Escape` carries the Go code + line + template, not Go's
+  `file:line:col` message). See
+  [`rust-templates.html`](../website/src/lib/content/rust-templates.html) for
+  the per-context table.
   The CLI-command registry is **N/A / not a PocketBase contract** (v0.42.3 has
   no `OnConsole`); the fixed clap CLI covers the supported commands and no
   dynamic registry exists.
@@ -159,21 +151,26 @@ remaining work.
 
 ### Current verification (2026-12-02)
 
-**Tree:** `master` `1d8bf0f`; the `feat/docs3` worktree branches from it and
-changes documentation only. These are the current-tree figures.
+**Tree:** `master` `18034a4`; this docs pass is the `feat/p3w` worktree and
+changes documentation only. These are the current-tree figures where re-run;
+the **final combined gate (workspace + oracle + clippy/fmt) is pending** after
+PARSER-P3W and W23-T1..T6.
 
 | Gate | Command | Result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | **2,083 passed / 0 failed / 10 ignored** |
-| Differential oracle | `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 passed, 0 failed, 0 xfail, 0 skipped** (run on the W23 branch; same source). The first combined run was 536/537 on the known `import.unknown_field_type` wording flake ("unable to unmarshal" vs "cannot unmarshal"); the immediate rerun was 537/537, so the gate PASSES |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean (combined run, exit 0) |
-| Formatting | `cargo fmt --all -- --check` | clean (combined run, exit 0) |
-| Static site | `npm run site:build` | **40 HTML pages checked, PASS** (re-run in this pass) |
+| Workspace tests | `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass on `18034a4`) |
+| Template package | `cargo test -p ferrobase-template` | **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 context-vector + 2 doctests) |
+| Strict Go context corpus | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **196 cases, 193 pass, 3 expected P4 gaps, 0 fail** |
+| Differential oracle | `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The final combined gate has not been re-run for this docs pass; earlier full runs at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **Pending final combined gate** |
+| Formatting | `cargo fmt --all -- --check` | **Pending final combined gate** |
+| Static site | `npm run site:build` | 40 HTML pages PASS at `1d8bf0f` (historical; not re-run in this pass) |
 
 Everything below that cites an earlier commit is historical evidence **for that
-commit**, not a claim about `1d8bf0f`. The previous docs pass reported
-**2,075 / 0 / 10 ignored** at `23db619`, before `c594595`/`1d8bf0f`; that figure
-is historical.
+commit**, not a claim about `18034a4`. The previous docs pass reported
+**2,083 / 0 / 10 ignored** at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`;
+the last pre-P3W full count was **2,092 / 0 / 10** at `f52032e`/`3bda5b4`.
+Those figures are historical.
 
 ### Historical gates
 
@@ -215,12 +212,12 @@ exact**.
 | Workspace tests (generic other-model pipeline) | `cargo test --workspace` at `3bdcfaa` | **2,059 passed / 0 failed / 9 ignored** — adds `write_other_model_runs_update_hooks_around_the_write` (exact order update → validate → update-execute → update-success on table `widgets`, action `Update`) and `write_other_model_fires_error_and_skips_write_when_a_hook_rejects` (write error fires update-error with `hook error: boom`; a delete before-hook error skips the write) |
 | Workspace tests (docs truth pass) | `cargo test --workspace` at `23db619` | **2,075 passed / 0 failed / 10 ignored** — previous docs baseline, before `c594595`/`1d8bf0f`; template package had 71 tests |
 | Workspace tests (URL/CSS escaping + W23 hydration) | `cargo test --workspace` at `1d8bf0f` | **2,083 passed / 0 failed / 10 ignored** — adds the URL-normalization/CSS-escaping template tests (`c594595`; 73 template tests = 25 lib + 46 integration + 2 doctests) and the W23 read-path hydration tests (`1d8bf0f`) |
-| Workspace tests (URL parts + CSS `url()` + attribute `+`) | `cargo test --workspace` at `3bda5b4` | **2,092 passed / 0 failed / 10 ignored** (96 suites) — current; template package 82 tests = 25 lib + 55 integration + 2 doctests (+9): URL-part tracking for URL attributes and CSS `url(...)` (`?`/`#` use Go's `urlEscaper`; the scheme/authority/path part uses the normalizer without the URL filter), CSS `url(...)` normalization plus style-attribute escaping, and `attrEscaper`'s `+` → `&#43;`; a 700-vector Go differential (20 templates × 35 values) differs only on text-context `+` (intentional) and the pre-existing JS string-escaper spelling |
+| Workspace tests (URL parts + CSS `url()` + attribute `+`) | `cargo test --workspace` at `3bda5b4` (master equivalent `f52032e`) | **2,092 passed / 0 failed / 10 ignored** (96 suites) — **last full workspace count before PARSER-P3W/W23-T1..T6, historical**; template package 82 tests = 25 lib + 55 integration + 2 doctests (+9): URL-part tracking for URL attributes and CSS `url(...)` (`?`/`#` use Go's `urlEscaper`; the scheme/authority/path part uses the normalizer without the URL filter), CSS `url(...)` normalization plus style-attribute escaping, and `attrEscaper`'s `+` → `&#43;`; a 700-vector Go differential (20 templates × 35 values) differs only on text-context `+` (intentional) and the pre-existing JS string-escaper spelling |
 | Differential oracle (historical) | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) on the immediate rerun at `3bdcfaa`; the first run reported 536/537, with only `import.unknown_field_type` body length 341 vs 338 (known nondeterministic map-error text). Also reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
 | Site/link check (historical) | `npm run site:build` | 40 HTML pages, build + link/anchor check PASS |
-| Release archives (`r5j` **stale**; `r5k` **2/4**) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5j` (and `…/fb-release-r5k`) | `r5j`: 4/4 PASS **at `3bdcfaa`** (checksum, members, payload, extracted `--version`), before the `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f` work, so it is stale. `r5k` (current tree): **2/4** — both macOS targets rebuilt from `1d8bf0f` and verified, clean-dir smoke `/api/health` + `/_/` `200`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…`, `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…`; the two Linux targets are **not built** (Docker daemon unavailable). No upload/tag — [release-archives.md](release-archives.md) |
+| Release archives (`r5j` **stale**; `r5k` **2/4**) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5j` (and `…/fb-release-r5k`) | `r5j`: 4/4 PASS **at `3bdcfaa`** (checksum, members, payload, extracted `--version`), before the `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f` work, so it is stale. `r5k` (built from `1d8bf0f`): **2/4** — both macOS targets rebuilt from `1d8bf0f` and verified, clean-dir smoke `/api/health` + `/_/` `200`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…`, `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…`; the two Linux targets are **not built** (Docker daemon unavailable). No upload/tag — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
 | Clippy (historical) | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `3bdcfaa` |
 | Format (historical) | `cargo fmt --all -- --check` | reported clean at `3bdcfaa` |
@@ -232,8 +229,8 @@ still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
 
 | Class | Items |
 |---|---|
-| **Closed** | W22 public record service + hooks; `ferrobase_api::plugin_api` facade (`b13673e`); `RecordService::transaction` (`3ed9843`; a separate batch handle is not needed); `OnServe` priority ordering (`f506cd6`); CSS `url(...)` (`4507629`); JS/HTML contextual hardening (`0aa9329`); event-hook priority ordering; CSS contexts and the URL scheme allowlist; URL normalization + CSS string/value escaping (`c594595`); URL-part tracking, CSS `url(...)` normalization and the quoted-attribute `+` → `&#43;` table (`3bda5b4`); **W23 HTTP read-path hydration** through `Record` (`1d8bf0f`; oracle 537/537, wire risk LOW) |
-| **Accepted residual** | W23 create/update write pipelines still assemble/merge `Map<String, Value>` (including the auth password/tokenKey merge) and post-hydration read processing (expand/visibility/fields) still runs on maps (internal; read-path hydration is closed, no byte-level purity claim); the full Go `html/template` analyzer limits (no full JS parser; regexp heuristic; comments neutralized; `on*` character references not decoded; `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS comment removal; URL-part tracking is character-based, so CSS `\` escapes and HTML character references in literal text are not decoded before choosing the part, and an ambiguous cross-branch URL part renders instead of Go's `ErrAmbigContext`; `+` stays unescaped in text nodes by design; quoted event-handler strings keep this crate's JS escaper spelling); caller-supplied TLS configuration; the accepted P1.x residuals in [release-readiness.md](release-readiness.md#known-residuals-accepted-not-ga-blockers-by-themselves) |
+| **Closed** | W22 public record service + hooks; `ferrobase_api::plugin_api` facade (`b13673e`); `RecordService::transaction` (`3ed9843`; a separate batch handle is not needed); `OnServe` priority ordering (`f506cd6`); CSS `url(...)` (`4507629`); JS/HTML contextual hardening (`0aa9329`); event-hook priority ordering; CSS contexts and the URL scheme allowlist; URL normalization + CSS string/value escaping (`c594595`); URL-part tracking, CSS `url(...)` normalization and the quoted-attribute `+` → `&#43;` table (`f52032e`/`3bda5b4`); **W23 HTTP read-path hydration** through `Record` (`1d8bf0f`); **W23-T1..T6** Record-aware create/update hooks + auth merge (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`); **PARSER-P0/P1/P2/P3E/P3W** load-time escape engine (`52d35e2`, `f044da3`, `a10ac4c`, `e42bdf1`, `dec2e9f`, `abc5ff1`, `2cd3e61`, `04b523c`; B1–B4 `cb3398b`, `e50c295`, `aca69dc`, `70932a3`) |
+| **Accepted residual** | W23 **storage/validation/SQL boundary is still `Map<String, Value>`** and post-hydration read processing (expand/visibility/fields) still runs on maps — an **architectural boundary residual, not a behavioral parity gap**; no byte-level `Record` purity claim; **P4 named-template specialization** (3 strict-corpus rows; `ErrOutputContext` meanwhile); the **documented entity/HTML approximations** (`unescape_html` decodes numeric + XML named entities only; `srcset` comma split; no HTML5 tree construction; `on*` entity decoding only on the node-rest path; regexp-vs-division heuristic); **Go error text/columns** (`EscapeCode` + line + template, not Go's `file:line:col`/`context.String()` message); caller-supplied TLS configuration; the accepted P1.x residuals in [release-readiness.md](release-readiness.md#known-residuals-accepted-not-ga-blockers-by-themselves) |
 | **External / not run** | **P0.4** 72-hour soak (**NOT run**; the passed 300 s trend-gate run and bounded backup probes are pre-flight evidence only); **P0.3** real vendor certification (ACME/OAuth2/SMTP/S3); **P0.2** upload/tag and the Linux half of the `r5k` rebuild (2/4: both macOS targets rebuilt from `1d8bf0f` and verified, Linux blocked by the unavailable Docker daemon); **P0.1** clean-CI Docker build |
 
 ## Performance
@@ -289,14 +286,18 @@ implemented ([RFC 0002](rfc/0002-core-server-lifecycle.md)), and staged file
 uploads in `save` are implemented (create/update through the shared upload
 pipeline; metadata-only files return `400`). `ferrobase_api::plugin_api`
 re-exports `Record`/`RecordService`/`RecordAppExt`; a batch handle is not needed
-because one record-service transaction is the unit. The W23 HTTP read path now
+because one record-service transaction is the unit. The W23 HTTP read path
 hydrates through `Record` (`row_to_record` → `Record::from_data`, converted with
-`to_api_map` at the HTTP boundary); the remaining W23 residual is the
-create/update **write** pipeline (still assembling/merging `Map<String, Value>`,
-including the auth password/tokenKey merge) and post-hydration read processing
-(expand/visibility/fields), and no byte-level purity is claimed. The template
-engine now normalizes URL attributes like Go and escapes CSS strings/values
-like Go, with four documented CSS/URL limits. Release-readiness is a separate
+`to_api_map` at the HTTP boundary), and W23-T1..T6 made the create/update hooks
+and auth password/tokenKey merge Record-aware, with hook payloads carrying the
+bcrypt hash like PocketBase; the remaining W23 residual is the **storage/
+validation/SQL boundary** (still `Map<String, Value>`) and post-hydration read
+processing (expand/visibility/fields on maps) — an architectural boundary, not a
+behavioral divergence, and no byte-level purity is claimed. The template engine
+is now Go's **load-time rewrite** rather than a runtime tracker: strict corpus
+**196 = 193 pass + 3 P4 gaps**, **154** template tests, and the only remaining
+limits are P4 named-template specialization, the documented entity/HTML
+approximations and Go error text/columns. Release-readiness is a separate
 question: the RC is buildable and smoke-tested, but the `r5j` archives are stale
 (built at `3bdcfaa`), the `r5k` set is 2/4 (macOS rebuilt from `1d8bf0f`, Linux
 blocked) and GA still requires P0.3/P0.4 — see

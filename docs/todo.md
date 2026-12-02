@@ -1,18 +1,19 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `master` `1d8bf0f` (this docs pass is the `feat/docs3`
+**HEAD at this pass:** `master` `18034a4` (this docs pass is the `feat/p3w`
 worktree; documentation changes only)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: the `r5j` archive set verified 4/4 at `3bdcfaa`, but it is
 **stale** — it predates the plugin facade (`b13673e`), CSS `url()` (`4507629`),
 record-service transaction (`3ed9843`), `OnServe` priority (`f506cd6`),
-JS/HTML hardening (`0aa9329`), URL/CSS escaping (`c594595`) and W23 read-path
-hydration (`1d8bf0f`). The `r5k` rebuild is **partial (2/4)**: both macOS
-targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with
-clean-dir smoke (`/api/health` and `/_/` `200`), while the two Linux targets
-are **not built** because the Docker daemon is unavailable. Neither set is a complete current
-release, and P0.2 upload
+JS/HTML hardening (`0aa9329`), URL/CSS escaping (`c594595`), W23 read-path
+hydration (`1d8bf0f`), the W23-T1..T6 Record-aware create/update work and the
+PARSER-P3E/P3W template engine. The `r5k` rebuild is **partial (2/4)**: both
+macOS targets were rebuilt from `1d8bf0f` and verified in
+`/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`),
+while the two Linux targets are **not built** because the Docker daemon is
+unavailable. Neither set is a complete current release, and P0.2 upload
 has not run. The
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
@@ -37,20 +38,18 @@ semantics, the model hooks (`OnModel*`, covering records, collection
 writes, `_logs` request-activity rows and arbitrary tables through
 `App::write_other_model`; `_logs` is one consumer), and the record-service
 closed pieces (`ferrobase_api::plugin_api` re-export, `RecordService::transaction`).
-It is **not finished**: the W23 create/update **write** pipelines (still
-assembling/merging `Map<String, Value>`, including the auth password/tokenKey
-merge) and post-hydration read processing (expand/visibility/fields still on
-maps), **full** Go `html/template` contextual analysis (no full JS parser;
-regexp heuristic; comments neutralized; `on*` character references not
-decoded; `Value::Html` trusted; `srcset` comma split; no full CSS parser or
-CSS comment removal; character-based URL-part tracking without CSS-escape/
-character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
-unchanged by design),
+It is **not finished**: the W23 **storage/validation/SQL boundary** is still
+`Map<String, Value>` and post-hydration read processing
+(expand/visibility/fields) still runs on maps — an **architectural boundary
+residual, not a behavioral parity gap**; the create/update hook/validation
+payloads and auth password/tokenKey merge are Record-aware (W23-T1..T6), and
+the read path hydrates through `Record` (`1d8bf0f`), with no byte-level
+`Record` purity claimed. The template engine is now Go's load-time rewrite
+(P3E/P3W), with only **P4 named-template specialization** (3 strict-corpus
+rows), the documented entity/HTML approximations and Go error text/columns
+remaining (RFC 0005 Appendix D). Also open:
 caller-supplied TLS configuration, P0.3, P0.4
-and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload remain. The W23 HTTP
-read path now hydrates through `Record` (`1d8bf0f`; oracle 537/537, wire risk
-LOW), and template URL normalization/CSS string-value escaping landed
-(`c594595`). Event-hook
+and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -70,18 +69,20 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (**2026-12-02, `master` `1d8bf0f`**; historical
+Current verified headline (**2026-12-02, `master` `18034a4`**; historical
 merged-tree gates are kept as the baseline of record and labeled):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | **537 / 537 passed, 0 failed, 0 xfail, 0 skipped** at `1d8bf0f` (run on the W23 branch; same source) |
-| Workspace tests | **2,083 passed / 0 failed / 10 ignored** at `1d8bf0f` |
-| Clippy / fmt | clean (combined run, exit 0) |
+| Curated differential (exact) | **537 / 537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped); the final combined gate is pending |
+| Workspace tests | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass) |
+| Template package | **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 vectors + 2 doctests) |
+| Strict Go context corpus | **196 cases = 193 pass + 3 P4 gaps, 0 fail** |
+| Clippy / fmt | pending final combined gate |
 | Query fuzz (semantic) | 10,900 / 10,900 (historical) |
 | Schema fuzz (semantic) | 19,947 / 19,947 (historical) |
 | Playwright | 23 / 23 (historical) |
-| Static site build | 40 HTML pages checked, PASS |
+| Static site build | 40 HTML pages checked, PASS (historical; not re-run) |
 
 Historical workspace counts (baseline of record): 1,790; integration report
 2,016 / 0 / 8; docs5 re-run 2,026 / 0 / 8; staged uploads `6e6c39c`
@@ -90,10 +91,10 @@ Historical workspace counts (baseline of record): 1,790; integration report
 `RouteSpec` `dd2b313` 2,053 / 0 / 9; HTML attribute/script contexts `efa77ed`
 2,055 / 0 / 9; API `RoutePlugin` `2221f4d` 2,056 / 0 / 9; CSS contexts/URL
 schemes `0df86e2` 2,057 / 0 / 9; generic other-model pipeline `3bdcfaa`
-2,059 / 0 / 9; previous docs baseline `23db619` 2,075 / 0 / 10. Current
-`1d8bf0f`: **2,083 / 0 / 10** (adds the URL/CSS template tests and the W23
-read-path hydration tests); template package 73 tests (25 lib + 46 integration
-+ 2 doctests).
+2,059 / 0 / 9; previous docs baselines `23db619` 2,075 / 0 / 10,
+`1d8bf0f` 2,083 / 0 / 10, and the last pre-P3W count `f52032e`/`3bda5b4`
+2,092 / 0 / 10. Current `18034a4`: **2,186 / 0 / 10**; template package 154
+tests and strict corpus 196 = 193 + 3 P4.
 
 ---
 
@@ -303,12 +304,15 @@ is tracked work, not a product boundary:
   staged file uploads in `save` (bytes through the shared multipart
   select/validate/store pipeline on create and update; metadata-only files
   `400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
-  The HTTP read path now hydrates through `Record` (`1d8bf0f`: `row_to_record`
-  → `Record::from_data`, `to_api_map` at the HTTP boundary; oracle 537/537,
-  wire risk LOW). Remaining: the create/update **write** pipelines still
-  assemble/merge `Map<String, Value>` (including the auth password/tokenKey
-  merge), and post-hydration read processing (expand/visibility/fields) still
-  runs on maps.
+  The HTTP read path hydrates through `Record` (`1d8bf0f`: `row_to_record`
+  → `Record::from_data`, `to_api_map` at the HTTP boundary), and W23-T1..T6
+  (`42b3800`, `fea1dfd`, `0b5853f`, `ba7213a`, `7e57c0f`, `18034a4`/`2e5b9d8`)
+  made the create/update hook/validation payloads and the auth password/
+  tokenKey merge Record-aware, with hook payloads carrying the bcrypt hash like
+  PB. Remaining: the **storage/validation/SQL boundary** still assembles/merges
+  `Map<String, Value>`, and post-hydration read processing
+  (expand/visibility/fields) still runs on maps — an **architectural boundary
+  residual, not a behavioral parity gap**; no byte-level purity is claimed.
 - **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — **closed**:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
@@ -347,35 +351,33 @@ is tracked work, not a product boundary:
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
-  `TemplateKind::Html` contextual escaping (text values use the Go-compatible
-  `& < > " '` set, quoted attribute values use Go's `attrEscaper` (`+` →
-  `&#43;`, NUL → U+FFFD) and unquoted values use no-space escaping; `on*`
-  event attributes and `<script>` bodies track JS value/string/template
-  literal/comment/regexp contexts and JSON-encode value position; quoted
-  `<style>`/`style` CSS strings use Go's `cssEscaper` and bare values use Go's
-  `cssValueFilter`; a CSS `url(...)` value is URL-filtered then normalized like
-  Go's `urlNormalizer` and tracks the RFC 3986 part so `?`/`#` values use
-  `urlEscaper`; URL attributes use a scheme allowlist only at the start of the
-  URL — relative (`""`, `/`, `./`, `../`, `#`, `?`) and
-  `http`/`https`/`mailto`/`tel`/`ftp` are normalized like Go's `urlNormalizer`,
-  any other scheme including `javascript:`, `vbscript:`, `data:` becomes
-  `#ZgotmplZ`, and after `?`/`#` the value is percent-encoded with
-  `urlEscaper`; `srcset` is filtered per candidate; `Value::Html`
-  verbatim and `html` escaped once), startup-applied compiled Rust
+  and `TemplateKind::Html` is now Go's **load-time escape engine**
+  (PARSER-P3E/P3W, RFC 0005): `context.rs`/`transition.rs`/`escapers.rs`/
+  `escape.rs` rewrite literal text (comment removal, `<` escaping, JS/CSS
+  comment handling, JS-literal defanging) and attach Go's ordered escaper chain
+  to every action (`attrTypeMap` dispatch, `attrEscaper`/no-space tables,
+  `cssEscaper`/`cssValueFilter`, RCDATA, `srcset`, meta-content/name/comment
+  filters, `urlFilter`→`urlNormalizer`→`urlEscaper` by URL part). The old
+  runtime `HtmlState`/`JsState`/`CssState` tracker is **deleted**;
+  `Value::Html` follows Go content types (**H2**; H1 rejected because it keeps
+  G19 open); `Text` output stays byte-identical. Strict Go corpus **196 = 193
+  pass + 3 P4 gaps**; template package **154 tests**. Remaining: **P4
+  named-template specialization** (a reachable `{{template}}` returns
+  `ErrOutputContext`), the **documented entity/HTML approximations**
+  (`unescape_html` numeric + XML named set only; `srcset` comma split; no HTML5
+  tree construction; `on*` node-rest entity decoding; regexp heuristic) and
+  **Go error text/columns** (`EscapeCode` + line + template, not
+  `file:line:col`). Also implemented: startup-applied compiled Rust
   migrations (per-migration `transaction_immediate`, JS still rejected),
-  collection-delete reference pre-scan and truncate-via-cascade. Remaining:
-  **full** Go `html/template` contextual analysis (no full JS parser; regexp
-  heuristic; comments neutralized; `on*` character references not decoded;
-  `Value::Html` trusted; `srcset` comma split; no full CSS parser or CSS
-  comment removal; character-based URL-part tracking without CSS-escape/
-  character-reference decoding or Go's `ErrAmbigContext`; text-context `+`
-  unchanged by design), which stays a deliberate limit. The CLI-command registry is
+  collection-delete reference pre-scan and truncate-via-cascade. The CLI-command registry is
   **N/A / not a PocketBase contract**.
-- **Not landed anywhere:** the W23 create/update **write** pipelines (still
-  assembling/merging `Map<String, Value>`, including the auth password/tokenKey
-  merge) and post-hydration read processing (expand/visibility/fields on maps)
-  — internal residual, no byte-level purity claimed; the read-path hydration
-  itself is closed (`1d8bf0f`). Caller-supplied TLS configuration, P0.3, P0.4
+- **Not landed anywhere:** the W23 **storage/validation/SQL map boundary**
+  (still assembling/merging `Map<String, Value>`, including the auth
+  password/tokenKey merge) and post-hydration read processing
+  (expand/visibility/fields on maps) — an **architectural boundary residual,
+  not a behavioral gap**, no byte-level purity claimed; the read-path hydration
+  and create/update hook/auth-merge Record-awareness are closed (`1d8bf0f` plus
+  W23-T1..T6). Caller-supplied TLS configuration, P0.3, P0.4
   and the manual P0.2 `r5k` completeness/upload also remain (`r5j` at
   `3bdcfaa` is stale; the macOS `r5k` pair is rebuilt, Linux still blocked).
   The generic other-model write pipeline landed at `3bdcfaa`:
@@ -385,16 +387,16 @@ is tracked work, not a product boundary:
   boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record. **Current tree `1d8bf0f`:** `cargo test --workspace` **2,083 / 0 /
-10 ignored** and curated oracle **537/537 passed, 0 failed, 0 xfail, 0
-skipped** (run on the W23 branch; same source; the first combined run was
-536/537 on a known nondeterministic map-error wording flake —
-`import.unknown_field_type` "unable to unmarshal" vs "cannot unmarshal" — and
-the immediate rerun was 537/537, so the gate is PASS); clippy/fmt clean;
-site build 40 pages PASS. The earlier
-figures are historical: the integration branch reported 2,016 / 0 / 8, the
-request-hooks commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 /
-8**. The
+of record. **Current tree `18034a4`:** `cargo test --workspace` **2,186 / 0 /
+10 ignored** (re-run for this docs pass); `cargo test -p ferrobase-template`
+**154 passed**; strict Go context corpus **196 = 193 + 3 P4**; curated oracle
+**537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The
+**final combined gate (oracle + clippy/fmt after the docs edits) is pending**.
+The earlier figures are historical: the last pre-P3W count was **2,092 / 0 /
+10** at `f52032e`/`3bda5b4`, the previous docs baseline was **2,083 / 0 / 10**
+at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`; the integration branch
+reported 2,016 / 0 / 8, the request-hooks commit adds 9 tests, and the docs5
+re-run passed **2,026 / 0 / 8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 `OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
 text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
@@ -456,7 +458,9 @@ archives byte-identical to Go.
    (manual; the `r5j` set at `3bdcfaa` is stale).
 5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
    and P1.2/P1.5 are fixed. **P2 is in scope** (it overrides the earlier
-   exclusion); finish the remaining W23 create/update write pipeline and
-   post-hydration map processing, RFC 0002 TLS configuration and RFC 0004
-   full-parser stages listed above rather than treating them as boundaries. W22
-   is closed and the W23 read path is closed.
+   exclusion); finish the remaining W23 storage/validation/SQL map boundary and
+   post-hydration map processing (architectural residual), RFC 0002 TLS
+   configuration and RFC 0004 P4 named-template specialization (plus the
+   documented entity/HTML + error-text limits) rather than treating them as
+   boundaries. W22 is closed, the W23 read path and create/update
+   Record-awareness are landed, and PARSER-P0/P1/P2/P3E/P3W are done.

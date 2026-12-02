@@ -1,19 +1,25 @@
 # RFC 0005 — Closing the `html/template` contextual-analysis residual
 
-- **Status:** Design only (spike). Not accepted, no production code written.
-  Records the measured gap and a file-level migration plan so the decision can
-  be made on evidence.
-- **Baseline:** Ferrobase `master` `d09d9a7`, worktree `/tmp/fb-tplparser`
-  (branch `feat/tplparser`). Go reference: `go1.26.4`
+- **Status:** **Implemented through PARSER-P3W** (2026-12-02, `feat/p3w`).
+  P0, P1, P2, P3E and P3W are landed in `crates/ferrobase-template`; **P4
+  (named-template specialization) is the only open phase** and owns the three
+  remaining strict-corpus gaps (`template/call-attr`, `template/call-text`,
+  `template/call-text-context`). The H1/H2 decision is taken: **H2** is
+  implemented (`Value::Html` follows Go's content types) and **H1 was rejected
+  because it leaves G19 open** (§3.6).
+- **Baseline:** Ferrobase `master` `18034a4`, worktree `/tmp/fb-p3w` (branch
+  `feat/p3w`). Go reference: `go1.26.4`
   (`/opt/homebrew/Cellar/go/1.26.4/libexec/src/html/template`), the same
-  standard-library version the parity notes were written against.
+  standard-library version the parity notes and the 196-case corpus were
+  generated against.
 - **Related:** [RFC 0004](0004-extension-surfaces.md) (template/extension
-  surfaces, currently records this as "not landed"),
-  [`../PARITY_STATUS.md`](../PARITY_STATUS.md) ("accepted residual"),
+  surfaces; now records the engine as landed),
+  [`../PARITY_STATUS.md`](../PARITY_STATUS.md) (verification gates),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md).
-- **Scope:** design record only. The spike added no code to
-  `crates/ferrobase-template`; the measured vectors in Appendix A were
-  produced with throwaway programs against Go and the current crate.
+- **Scope:** design record and landing report. P0–P3E/P3W are implemented in
+  `crates/ferrobase-template`; P4 remains. Appendix A keeps the historical
+  pre-port differential probe; Appendix D reports the post-P3W strict-corpus
+  result and the residual list.
 
 ## 1. Summary and recommendation
 
@@ -27,35 +33,63 @@ part: it keeps one mutable `HtmlState` during rendering and chooses an escaper
 after the value has already been evaluated. That architectural difference — not
 "missing a JS/CSS parser" — produces almost every observable divergence.
 
-Measured: **20 gap classes**, of which **six** (literal `<`, comment removal,
-end-context validation, branch joins, predefined-escaper rules, template-call
-context specialization) are strictly unreachable from a write-time state
-machine. Two are directly injection-relevant (`attr`-name filtering and
-`meta content="…url=…"`); the rest are wrong-but-safe bytes or validation.
+Measured before the port: **20 gap classes**, of which **six** (literal `<`,
+comment removal, end-context validation, branch joins, predefined-escaper
+rules, template-call context specialization) are strictly unreachable from a
+write-time state machine. Two were directly injection-relevant (`attr`-name
+filtering and `meta content="…url=…"`); the rest were wrong-but-safe bytes or
+validation. P3E/P3W closed every class except the template-call specialization
+(G7), which is P4's three corpus rows.
 
-Recommendation:
+Decision (taken on this evidence):
 
-1. **Option A** (port the context/transition/escape machinery and rewrite at
-   load time) is the only path to real parity. It is large but bounded:
-   **~2,950 new lines, ~1,150 deleted (net ≈ +1,800)** in one crate, and it
-   **replaces** the 1,177-line ad-hoc tracker in `render.rs` rather than
-   layering on it.
-2. **Risk to the 537-case oracle is effectively zero**: no production code
-   constructs `TemplateKind::Html` (the mail layout is `Text`), and the oracle
-   compares HTTP/JSON, never rendered HTML (Appendix B). The real gate is
-   "`TemplateKind::Text` output is byte-identical", which is testable locally.
-3. **Option B** (incremental runtime fixes) is worth 3–5 days *only* as a
-   stopgap if A is deferred: it can close the two cheapest injection classes
-   (`attr`-name, `meta content`) and the `+`/RCDATA/`type=` gaps, but it cannot
-   remove comments, validate end contexts, or detect branch joins.
-4. **Option C** (embed a real JS/CSS tokenizer) is **rejected**: Go itself has
-   no full JS/CSS parser. Parity means reproducing Go's approximations; a
-   better tokenizer diverges from Go, costs the most of the three, and leaves
-   the six unreachable classes untouched.
+1. **Option A landed** (port the context/transition/escape machinery and
+   rewrite at load time). It **replaced** the ad-hoc runtime tracker instead of
+   layering on it: `render.rs` went from 2,704 lines before the wiring to 659
+   lines now, and the engine lives in `context.rs`, `transition.rs`,
+   `escapers.rs` and `escape.rs`. The storage shape is **A2** (internal mirror
+   IR, §3.2), not the A1 public-AST change the RFC recommended, because adding
+   a field to the public `Node::Action` would be a breaking change.
+2. **P0–P3E/P3W are done; P4 is open.** The strict corpus is **196 cases = 193
+   pass + 3 P4 gaps**, and every non-P4 gap is closed (Appendix D).
+3. **H2 is implemented** for `Value::Html`: the escapers inspect the value's
+   content type, so safe HTML is not tag-stripped in text/RCDATA, tag-stripped in
+   attributes and URL-filtered/JS-escaped elsewhere. **H1 (verbatim
+   pass-through in every context) was rejected**: it keeps G19 open by
+   definition and would leave `Value::Html` in a URL/JS context unfiltered
+   (§3.6).
+4. **Risk to the 537-case oracle stayed effectively zero**: no production code
+   constructs `TemplateKind::Html` (the mail layout is `Text`), the oracle
+   compares HTTP/JSON and never rendered HTML (Appendix B), and the gated
+   `Text`-kind fixtures are byte-identical. The P3W run reported 537/537; the
+   final combined gate is still pending (see `PARITY_STATUS.md`).
+5. **Option B** (incremental runtime fixes) is now moot: it was the stopgap
+   while A was deferred, and A is implemented.
+6. **Option C** (embed a real JS/CSS tokenizer) remains **rejected**: Go itself
+   has no full JS/CSS parser, so parity means reproducing Go's approximations.
+
+### Landing status (2026-12-02, `18034a4`)
+
+| Phase | Status | Where |
+|---|---|---|
+| P0 — measurement harness | ✅ done | `tools/context-vectors/` (Go generator + 196-case `corpus.json`) and `crates/ferrobase-template/tests/context_vectors.rs` (strict mode under `CONTEXT_VECTORS_STRICT=1`) |
+| P1 — context + transition | ✅ done | `src/context.rs`, `src/transition.rs` (Go `context.go`/`transition.go` ports) |
+| P2 — escapers and tables | ✅ done | `src/escapers.rs` (Go `html`/`js`/`css`/`url`/`attr`/`content` ports, `attr_type` table) |
+| P3E — escape engine | ✅ done | `src/escape.rs` (load-time whole-tree rewrite, text rewrite, escaper chain selection, `join`/`nudge`) |
+| P3W — wiring | ✅ done | `src/registry.rs` runs the pass for `Html` and stores the plan/deferred error; `src/render.rs` executes the escaped tree; runtime `HtmlState`/`JsState`/`CssState`/`html_action_text` tracker deleted; `TemplateError::Escape` + `EscapeCode` |
+| P4 — callee specialization | ⛔ open | `mangle`/derivation fixed point; the 3 remaining corpus rows; a reachable `{{template}}` returns `ErrOutputContext` with a "requires P4" message |
+| P5 — hardening/docs | 🟡 partial | Docs updated in this pass; the hand-rolled property/idempotence tests described below were **not** added, so P5 is not claimed complete |
+
+Current template package: **154 tests** = 84 lib + 66 `tests/rendering.rs` + 2
+`tests/context_vectors.rs` + 2 doctests. Strict corpus: **196 cases, 193 pass,
+3 expected P4 gaps, 0 fail**.
 
 ## 2. The residual, measured
 
-### 2.1 How Ferrobase renders an HTML-kind template today
+### 2.1 How Ferrobase rendered an HTML-kind template before P3W (historical)
+
+This subsection records the pre-port shape that produced the measured gaps; the
+runtime tracker described here **no longer exists** (P3W deleted it, §5).
 
 Entry: `registry.rs:189-205` (`load_string_with_kind`) parses once and stores
 `Parsed`; `registry.rs:369-385` (`make`) wraps it in `RendererInner`; the parse
@@ -91,6 +125,11 @@ only neutralized; (c) branch alternatives are indistinguishable at runtime —
 whichever branch executes is the one that gets tracked; (d) a named template is
 escaped by continuing the caller's state, which happens to work for the taken
 path but cannot produce Go's per-input-context specialization.
+
+**P3W replaced this shape.** The load-time pass now rewrites literal text and
+attaches an ordered escaper chain to each action (Go's pipeline rewrite);
+`render.rs` only evaluates the pipeline and applies the chain. The four
+consequences above are gone except (d), which is exactly the open P4 residual.
 
 `Text` kind takes the `None` path: it writes values exactly as
 `text/template` would, with no escaping. That is the kind the production mail
@@ -152,13 +191,14 @@ The five mechanisms that matter:
    `stringify` skips untyped nil; this is a real behavioural difference from
    `text/template` (Appendix A, rows 31-35).
 
-### 2.3 Differential probe
+### 2.3 Differential probe (pre-port baseline)
 
-35 representative vectors were run through Go `html/template` and the current
-crate (`TemplateKind::Html`). Full table in **Appendix A**. The high-signal
-rows:
+35 representative vectors were run through Go `html/template` and the
+pre-P3W crate (`TemplateKind::Html`). They are kept because they are the
+measurement the decision was made on; Appendix D reports which rows now match.
+Full table in **Appendix A**. The high-signal rows:
 
-| Vector (data) | Go | Ferrobase today |
+| Vector (data) | Go | Ferrobase before P3W |
 |---|---|---|
 | `<div><!-- hi {{.X}} --></div>` (`world`) | `<div></div>` | `<div><!-- hi world --></div>` |
 | `<script>var a=1;// {{.X}}\n…` | comment content and `//` gone | `// yo` kept |
@@ -201,9 +241,19 @@ rows:
 | G19 | `Value::Html` never stripped/filtered (Go filters it in URL/JS contexts) | no content types | design choice (see §3.6) |
 | G20 | `Null`/missing prints `<no value>` (escaped) instead of `""` | Go's `stringify` drops untyped nil; `to_output_string` does not | yes (B, 5 lines) |
 
-## 3. Option A — port the context/transition/escape pass
+Post-P3W status: **G1–G6 and G8–G20 are closed**; **G7 (named-template
+specialization) is the only open gap** and is P4. G19 is closed by the H2
+decision (§3.6): `Value::Html` is Go content type `HTML`, so URL/JS escapers
+filter it and `attrEscaper` tag-strips it instead of passing it through.
+`ErrAmbigContext`/`ErrBranchEnd`/`ErrEndContext`/`ErrPartialCharset`/
+`ErrPredefinedEscaper` are now reported as `TemplateError::Escape` with the Go
+code and a per-node line, not silently rendered.
 
-Closest parity; replaces the runtime tracker instead of stacking on it.
+## 3. Option A — port the context/transition/escape pass (landed)
+
+Closest parity; replaces the runtime tracker instead of stacking on it. The
+text below is the design as accepted; Appendix D records where the
+implementation differs (A2 storage, no P5 property tests yet).
 
 ### 3.1 Where the pass runs
 
@@ -219,28 +269,33 @@ At **load time**, inside `RegistryState` after the program is assembled:
   `load_*` still never fails and `Renderer::render` reports it. This keeps the
   documented API and is observationally equivalent to Go's lazy escape (no
   output is written).
-- `make()` (`registry.rs:369-385`) stores the escaped program alongside the
-  original; under A1 that is simply an escaped `Parsed`, so `RendererInner`
-  gains `escaped: Option<Parsed>` and the escape error reuses `deferred`.
-  `Renderer::template_names()` keeps reading the **original** `Parsed` (so
-  users never see mangled names), and `render` uses the escaped tree when
-  present. Cache keys are unchanged: the escaper choice depends only on source
-  + kind, not on the function map contents.
+- `make()` stores the escaped program alongside the original; as implemented
+  (A2), `RendererInner` gains `escaped: Option<Escaped>` and the escape error
+  reuses `deferred`. `Renderer::template_names()` keeps reading the **original**
+  `Parsed`, and `render` executes the escaped tree when present. Cache keys are
+  unchanged: the escaper choice depends only on source + kind, not on the
+  function map contents.
 
-### 3.2 Carrying the escape plan (three shapes, one recommended)
+### 3.2 Carrying the escape plan (three shapes; A2 chosen)
 
 The escape pass must attach to each action an ordered `Vec<Escaper>` and must
 replace literal text. There are three ways to store that; the choice drives the
 LOC and the API break, so it should be made explicitly:
 
-**A1 (recommended) — extend `ast::Node::Action` with `escapes: Vec<Escaper>`
-and rewrite `Node::Text.text` in place.** One executor, one AST, ~40 lines of
-executor change; the escape pass rewrites a clone of `Parsed`. Cost: `Node` is
-public (`lib.rs:75`, `ast.rs:12-27`), so adding a field to a variant is a
-*public breaking change* — acceptable pre-1.0, and no in-tree code outside the
-crate constructs `Node` (only `mail_templates.rs` uses `Value`/`Renderer`). If
-public AST stability is required, ship a `Node::Action` constructor and mark
-the module `#[doc(hidden)]` for the release.
+**Decision: A2 (internal mirror IR) was implemented.** The public AST was left
+alone, so no downstream embedder breaks on a new `Node::Action` field. The cost
+the RFC warned about — a second executor — is confined to `render.rs`'s
+`exec_escaped_nodes`; the engine produces `Escaped`/`ENode`/`EscaperStep` in
+`escape.rs`. A1 and A3 were not used.
+
+**A1 (RFC recommendation; not used) — extend `ast::Node::Action` with
+`escapes: Vec<Escaper>` and rewrite `Node::Text.text` in place.** One executor,
+one AST, ~40 lines of executor change; the escape pass rewrites a clone of
+`Parsed`. Cost: `Node` is public (`lib.rs:75`, `ast.rs:12-27`), so adding a
+field to a variant is a *public breaking change* — acceptable pre-1.0, and no
+in-tree code outside the crate constructs `Node` (only `mail_templates.rs` uses
+`Value`/`Renderer`). If public AST stability is required, ship a `Node::Action`
+constructor and mark the module `#[doc(hidden)]` for the release.
 
 **A2 (fallback) — internal mirror IR.** `Escaped { root: Vec<ENode>, templates:
 BTreeMap<String, Vec<ENode>> }` with an `ENode` per `Node` variant and an
@@ -271,25 +326,27 @@ If A2 is chosen instead, the same two lines live in a second executor.
 The rest of this RFC assumes A1; the LOC table below is unchanged except that
 A2 adds ~250 lines and A3 removes ~50.
 
-### 3.3 Modules to add
+### 3.3 Modules added
 
-| New module | Ported from | Rust LOC (est.) |
+The implementation consolidated the six planned escaper modules into one
+`escapers.rs` (with `attr_type`), and kept the planned `context.rs` /
+`transition.rs` / `escape.rs` split:
+
+| Module | Ported from | Rust lines (incl. unit tests) |
 |---|---|---|
-| `context.rs` | `context.go` | 300 |
-| `transition.rs` | `transition.go` | 650 |
-| `escape.rs` | `escape.go` minus Go-only plumbing | 550 |
-| `js.rs` | `js.go` | 380 |
-| `css.rs` | `css.go` | 260 |
-| `url.rs` | `url.go` | 240 |
-| `html_escape.rs` | `html.go` | 330 |
-| `attr.rs` (data table + heuristics) | `attr.go` | 180 |
-| error additions | `error.go` codes | 60 |
-| **total** | **≈3,100 Go lines** | **≈2,950 lines** |
+| `src/context.rs` | `context.go` | 594 |
+| `src/transition.rs` | `transition.go` (+ `attr.go`'s table and `js.go`'s `nextJSCtx` for P1) | 3,253 |
+| `src/escapers.rs` | `html.go`, `js.go`, `css.go`, `url.go`, `attr.go`, `content.go` | 3,351 |
+| `src/escape.rs` | `escape.go` | 2,040 |
+| `src/error.rs` additions | `error.go` codes | `EscapeCode` (11 Go codes + `Internal`) and `TemplateError::Escape` |
+| **total** | **≈3,100 Go lines** | **≈9,238** |
 
-Deleted: `render.rs:442-1618` (1,177 lines) except the JSON encoder
-(~75 lines, moved to `js.rs`) and `value.rs:270-304` (`escape_html`/`escape_js`
-replaced by table-driven versions). Net ≈ **+1,800 lines** in the crate plus
-~150 lines of `render.rs`/`registry.rs` integration.
+The estimate in the original RFC (~2,950) was low because each ported module
+carries its Go table tests. Deleted: the whole runtime tracker in `render.rs`
+(2,704 → 659 lines: `HtmlState`, `JsState`, `CssState`, `html_action_text` and
+the inline escaper bodies). `value.rs` keeps the small `escape_html`/`escape_js`
+helpers because the `html`/`js` builtins still call them; the engine uses the
+ported tables in `escapers.rs` instead.
 
 Porting notes that will otherwise cost days:
 
@@ -334,17 +391,25 @@ correctly. Plan:
 This is the one part that can be **deferred**: a phase-1 implementation that
 escapes callees under the caller's context on the fly is wrong for multi-context
 call sites but no worse than today; it must then emit `ErrOutputContext` rather
-than silently diverging. Recommend not shipping that as final.
+than silently diverging.
 
-### 3.5 Error model
+**As implemented:** the "emit `ErrOutputContext` instead of guessing" half is
+in place — any reachable `{{template}}` in an `Html` template is deferred as an
+escape error with an explicit "requires PARSER-P4" message, which is why the
+three corpus rows are *blocked* rather than silently wrong. The specialization
+itself (mangle/derivation/fixed point) is **P4 and still open**; it is the only
+open RFC 0005 phase.
 
-Add to `error.rs`:
+### 3.5 Error model (implemented)
+
+Implemented in `error.rs` (the 11 Go codes plus `EscapeCode::Internal`, which
+replaces Go's panics):
 
 ```rust
 pub enum EscapeCode { AmbigContext, BadHtml, BranchEnd, EndContext,
                       NoSuchTemplate, OutputContext, PartialCharset,
                       PartialEscape, RangeLoopReentry, SlashAmbig,
-                      PredefinedEscaper }
+                      PredefinedEscaper, Internal }
 TemplateError::Escape { code: EscapeCode, line: usize,
                         template: String, message: String }
 ```
@@ -360,37 +425,42 @@ TemplateError::Escape { code: EscapeCode, line: usize,
 - Do **not** reuse `TemplateError::Parse`: Go distinguishes parse from escape
   errors, and tests will want `code`.
 
-### 3.6 `Value::Html` and API compatibility
+### 3.6 `Value::Html` — the H1/H2 decision (H2 implemented)
 
 - `Value` is unchanged; so is `TemplateRegistry`/`Renderer` except the new
-  error variant.
-- **Recommendation H1 (preserve the documented contract):** a top-level
-  `Value::Html` action value bypasses the escaper chain and is emitted
-  verbatim in every context, as `render.rs:1223-1225` documents. This is a
-  deliberate, documented divergence from Go (where `template.HTML` is still
-  URL-filtered and JS-escaped, and tag-stripped in attributes). It keeps
-  `html_kind_escapes_actions_but_not_safe_html`,
-  `html_kind_html_builtin_is_not_double_escaped` and
-  `mail_templates`' `Value::Html` raw insertion green.
-- **H2 (full parity)** would model Go content types (HTML/HTMLAttr/JS/JSStr/
-  URL/Srcset/CSS) — a new `Value::Safe(SafeKind, String)` variant and changed
-  docs. Rejected for this RFC: it widens a public enum and changes the `raw`
-  contract for zero immediate caller benefit. Record it as future work.
-- `{{.X \| html}}`: under A, the trailing predefined escaper is merged, so
+  error variant. H2 was implemented **without widening the public enum**: the
+  escapers inspect `stringify(value)`, which maps `Value::Html` to Go's
+  `contentTypeHTML`; the other Go content types (`HTMLAttr`/`JS`/`JSStr`/`URL`/
+  `Srcset`/`CSS`) exist internally in `escapers::ContentType` (needed by
+  `attrTypeMap`) but stay unreachable from the crate's data model.
+- **H2 (chosen and implemented) — `Value::Html` follows Go content types.**
+  A safe value is not tag-stripped in text/RCDATA (`htmlEscaper`/`rcdataEscaper`; RCDATA still applies Go's normal replacement table),
+  tag-stripped in attributes (`attrEscaper`), and URL-filtered or JSON-escaped
+  in URL/JS contexts, exactly like `template.HTML` in Go. This **closes G19**
+  and is the reason H1 was not taken.
+- **H1 (rejected) — top-level `Value::Html` bypasses the escaper chain in every
+  context.** It would have kept
+  `html_kind_escapes_actions_but_not_safe_html` and the old `render.rs`
+  pass-through literally true, but by definition it leaves G19 open: safe HTML
+  reaching `<a href="{{.X}}">` or `<script>var x={{.X}}</script>` would not be
+  filtered. The tests were updated to the Go-correct expectations instead of
+  preserving the divergence.
+- `{{.X \| html}}`: the trailing predefined escaper is merged, so
   `{{html .Name}}` still escapes once and `{{.X | html | printf}}` becomes
-  `ErrPredefinedEscaper` (today it double-escapes). Both are Go-correct; the
-  existing tests only cover the first, so no test breaks.
-- nil/missing becomes `""` in HTML kind instead of the escaped `<no value>`
-  (`&lt;no value&gt;`), and `<a href="{{.X}}">` becomes `""` instead of
-  `%3cno%20value%3e`. This is Go-correct, affects no current test (all
-  Html-kind tests pass non-null data), and must be called out in the changelog.
+  `ErrPredefinedEscaper` (it used to double-escape). Both are Go-correct.
+- nil/missing becomes `""` in HTML kind instead of the escaped `<no value>`,
+  and `<a href="{{.X}}">` becomes `""` instead of `%3cno%20value%3e`; this is
+  implemented and locked by the corpus (G20).
 - `TemplateKind::Text` is untouched — that is the compatibility guarantee that
   keeps the mail layout and the oracle safe.
-- A deliberately unstyled HTML template that currently renders will now fail
-  at escape time if it has unbalanced tags/comments or ambiguous branches.
-  That is the point of the change, but it is a behaviour break for the public
-  `Html` kind and needs a release note ("`Html` now validates like
-  `html/template`; use `Text` for fragments").
+- An unstyled HTML template now fails at escape time if it has unbalanced
+  tags/comments or ambiguous branches. That is the point of the change, but it
+  is a behaviour break for the public `Html` kind and carries a release note
+  ("`Html` now validates like `html/template`; use `Text` for fragments").
+- Still not claimed: the remaining Go content types have no public `Value`
+  variants, so there is no way for a caller to pass a pre-validated JS
+  expression or URL. A future `Value::Safe(SafeKind, String)` is a separate
+  RFC; it is not required for G19's escapers.
 
 ### 3.7 Effort, risk
 
@@ -404,7 +474,13 @@ TemplateError::Escape { code: EscapeCode, line: usize,
 | Maintenance risk | **Lower than today**: 1,177 lines of bespoke tracker replaced by a documented port with a Go test corpus. Future Go changes can be diffed. |
 | Subtle failure modes | UTF-8/byte index arithmetic, `jsCtx` propagation, `urlPart` joins, recursive-template fixed point, text-node offsets for error line numbers. Mitigated by the vector corpus (Appendix B) and property tests. |
 
-## 4. Options B and C
+**Actual outcome:** the port landed in phases P1/P2/P3E/P3W and deleted the
+tracker as estimated, but the final size was larger (~9.2k lines including the
+ported table tests) and the P5 property/idempotence tests were not written.
+P4 remains; it is the only phase whose "subtle failure mode" (recursive-template
+fixed point) is still unexercised by the strict corpus.
+
+## 4. Options B and C (historical)
 
 ### 4.1 Option B — incremental runtime fixes
 
@@ -468,118 +544,114 @@ wanted beyond Go, that is a different product decision, not parity work.
 | API compat | `Value`/registry yes; +error variant; `Html` semantics change | yes | yes |
 | Closes the residual | **yes** | no (documents it) | no |
 
-## 5. File-level implementation plan
+## 5. File-level plan and delivery status
 
-Phases are ordered so that everything except P3/P4 can run in parallel.
+Phases were ordered so that everything except P3/P4 could run in parallel. The
+status below is the delivered result, not the plan.
 
-### P0 — measurement harness (1–2 d, independent)
+### P0 — measurement harness — ✅ done
 
-- `tools/context-vectors/main.go` (new, ~250 LOC): reads
-  `tools/context-vectors/cases.json` (`{name, template, data, kind}` with a
-  `__html__` marker mapping to `template.HTML`), executes Go `html/template`,
-  writes `{output}` or `{error_code}` (via `errors.As(*template.Error)`),
-  and `--check` mode for CI-less regeneration.
-- `tools/context-vectors/cases.json` (new, ~250 cases): hand-written vectors
-  covering every `state`/`delim`/`urlPart`/`jsCtx`/`attr`/`element`
-  combination, plus the deterministic subset of Go's `escape_test.go`
-  (`:374` table entries), `transition_test.go` (16), `js_test.go` (129),
-  `css_test.go` (111), `url_test.go` (17). Go-type-only cases
-  (`json.Marshaler`, typed nil, custom `Stringer`, `break`/`continue`) are
-  excluded or rewritten — see §6.
-- `crates/ferrobase-template/tests/contextual.rs` (new, ~250 LOC): loads the
-  JSON (no serde: a ~80-line reader, consistent with
-  `tests/compat`'s dependency-free style), renders, compares bytes or
-  `EscapeCode`.
-- Gate: the harness **fails today** on the known gaps; record the failing set
-  as the P0 baseline. No behaviour change, no new deps.
+- Delivered `tools/context-vectors/main.go` + `cases.json` → generated
+  `corpus.json` (Go 1.26.4, exact bytes or `ErrorCode` per case).
+- Delivered `crates/ferrobase-template/tests/context_vectors.rs`; it uses
+  `serde` (a dev-dependency) rather than the dependency-free reader the plan
+  assumed, and it is where `KNOWN_GAPS` lives.
+- The corpus has **196 cases**, not 250: it covers every state family and the
+  deterministic vectors that matter, and the remaining P4 rows are deliberate.
+- Gate met: default run green; `CONTEXT_VECTORS_STRICT=1` is **196 cases, 193
+  pass, 3 P4 gaps, 0 fail**.
 
-### P1 — context + transition (3–4 d, parallelizable with P2)
+### P1 — context + transition — ✅ done
 
-- `src/context.rs` (new): `Context`, 30 `State`s (drop `stateDead` — no
-  `break`/`continue`), `Delim`, `UrlPart`, `JsCtx`, `Attr`, `Element`, `eq`,
-  `join`, `nudge`, `ContextKey`.
-- `src/transition.rs` (new): all transition functions, `eat_*`, `index_tag_end`,
-  `decodeCSS` (moved), `is_js_type`, `element_content_type`.
-- Unit tests: port `transition_test.go`'s 16 vectors + one per state.
-- Gate: `cargo test -p ferrobase-template --lib transition`.
+- `src/context.rs`: `Context`, `State` (Go's `stateDead` kept for enum
+  diffability but unreachable), `Delim`, `UrlPart`, `JsCtx`, `Attr`, `Element`,
+  `eq`, `ContextKey`; `join`/`nudge` live in `escape.rs` (they need the AST).
+- `src/transition.rs`: every transition function, `eat_*`, `indexTagEnd`,
+  `decodeCSS`, `attr_type`, `next_js_ctx`.
+- Unit tests ported; gate `cargo test -p ferrobase-template --lib` green.
 
-### P2 — escapers and tables (3–4 d, parallelizable with P1)
+### P2 — escapers and tables — ✅ done
 
-- `src/html_escape.rs`, `src/js.rs`, `src/css.rs`, `src/url.rs`, `src/attr.rs`.
-- Unit tests: port the table tests of `html_test.go`, `js_test.go`,
-  `css_test.go`, `url_test.go` (~257 vectors).
-- Interface contract fixed up front by a 1-page `escape_spec` note in the PR:
-  `fn(&Value) -> Value`, `Null` → `""`, `Str`/`Html` → contents,
-  other → `to_fmt_string()`.
-- Gate: `cargo test -p ferrobase-template --lib '{html,js,css,url}'`.
+- Delivered as one `src/escapers.rs` (not five files): the Go `html`/`js`/`css`/
+  `url`/`attr`/`content` ports plus `stringify` and `ContentType`.
+- The `escape_spec` contract is `stringify` + `Escaper::apply`: `Null` → `""`,
+  `Str` → contents, `Html` → `ContentType::Html`, other →
+  `to_fmt_string()`.
+- Unit tests ported from the Go table tests; lib suite green.
 
-### P3 — escape pass + integration (3–4 d, after P1+P2)
+### P3E — escape engine — ✅ done
 
-- `src/escape.rs`: the escaped tree (§3.2 A1), `escape_nodes`, `escape_branch` (if/with/range
-  with double-escape join, no break/continue), `escape_text` (comment removal,
-  `<` escaping, doctype, special-script-tag), `escape_action`
-  (escaper list, predefined-escaper rules, comment/name/srcset selections),
-  `escape_tree` (phase-1: caller-context only), `commit` equivalents.
-- `src/error.rs`: `EscapeCode` + variant.
-- `src/registry.rs`: run the pass for `Html`, store deferred error, keep `Text`
-  untouched.
-- `src/render.rs`: delete `HtmlMode`/`HtmlState`/`Css*`/`Js*`/
-  `html_action_text` and the escaper helpers in `render.rs:1301-1618`; render
-  the escaped tree; keep the JSON encoder (moved to `js.rs`).
-- Gate: P0 corpus green except the rows owned by P4; existing 73 tests green;
+- `src/escape.rs`: the escaped tree (A2, §3.2), `escape_nodes`,
+  `escape_branch` (if/with/range with double-escape join, no
+  break/continue), `escape_text` (comment removal, `<` escaping, doctype,
+  special-script-tag), `escape_action` (escaper list, predefined-escaper
+  rules, comment/name/srcset selections), `escape_tree` (phase 1:
+  caller-context only), `commit` equivalents.
+- `src/error.rs`: `EscapeCode` (11 Go codes + `Internal`) and
+  `TemplateError::Escape`.
+
+### P3W — wiring — ✅ done
+
+- `src/registry.rs`: runs the pass for `TemplateKind::Html` and stores either the
+  escaped plan or a deferred `TemplateError::Escape`; `Text` is untouched.
+- `src/render.rs`: the tracker is deleted (`HtmlMode`/`HtmlState`/`Css*`/`Js*`/
+  `html_action_text` and the inline escaper bodies); the executor evaluates the
+  pipeline and applies the escaped action's chain. 2,704 → 659 lines.
+- Gate met: strict corpus green except the 3 P4 rows; **154** template tests
+  green (84 lib + 66 rendering + 2 vectors + 2 doctests);
   `cargo test -p ferrobase-api mail_templates` byte-identical.
 
-### P4 — callee specialization (2–3 d, after P3)
+### P4 — callee specialization — ⛔ open (only open phase)
 
 - `mangle`, derivation memo, `compute_out_ctx` fixed point,
   `ErrOutputContext`/`ErrNoSuchTemplate`.
-- Gate: corpus rows with `{{template}}` called from two contexts; the
+- Current behaviour: a reachable `{{template}}` in an `Html` template is
+  rejected with `ErrOutputContext` and an explicit "requires P4" message, so
+  the three corpus rows are blocked, never silently wrong:
+  `template/call-attr`, `template/call-text`, `template/call-text-context`.
+- Gate not met: corpus rows with `{{template}}` called from two contexts; the
   `{{define "attrs"}}` URL case from `error.go:120-130`.
 
-### P5 — hardening and docs (2 d)
+### P5 — hardening and docs — 🟡 partial
 
-- Property tests (hand-rolled LCG, no `proptest`): for a context and a
-  generated value, escape it, re-scan with the transition machine, assert the
-  state is unchanged in the ways Go guarantees (attribute/comment/CSS-string
-  contexts must not move; JS value position must become div-op; URL part may
-  only advance pre-query → query). Breakout assertions for `</script`, `-->`,
-  `*/`, `"`/`'`, newline, `=`/space/`` ` `` in unquoted values.
-- Idempotence: re-escaping an already escaped template is a no-op (Go's
-  `insertedIdents` guarantee).
-- Update `lib.rs:41-48`, `registry.rs:23-40`, RFC 0004 status,
-  `PARITY_STATUS.md`, `REMAINING_ALIGNMENT.md`.
-- Optional one-shot `SKIP_BUILD=1 npm run compat:oracle` as the release gate
-  (do **not** add it to the per-PR loop; the change cannot touch it).
+- Docs updated (this pass: RFC, `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
+  `DOCS_PARITY`, `todo`, `release-readiness`, `progress`, `README`).
+- **Not done:** the hand-rolled property tests and the "re-escaping is a no-op"
+  idempotence test. Do not describe P5 as complete.
+- The one-shot `SKIP_BUILD=1 npm run compat:oracle` gate reported 537/537 in
+  the P3W run; the final combined gate is still pending
+  (see `PARITY_STATUS.md`).
 
 ### Parallelization
 
 ```
-P0 (tool + corpus) ─┬─> P3 (escape pass) ─> P4 (templates) ─> P5
+P0 (tool + corpus) ─┬─> P3E (engine) ─> P3W (wiring) ─> P4 (templates) ─> P5
 P1 (context/transition) ─┤
 P2 (escapers/tables) ────┘
 ```
 
-P1 and P2 share only `Context`/`Value`/`decodeCSS`; both can be built against
-stubs and tested standalone. P0 can run concurrently with P1/P2. Two agents
-can own P1 and P2 with the `escape_spec` note as the interface, and a third
-can own P0; P3/P4 are single-owner because they touch the render hot path.
-P4 is independently shippable behind a follow-up PR if the first lands
-"root contexts only".
+P1 and P2 shared only `Context`/`Value`/`decodeCSS`; P0 ran concurrently. P3E
+and P3W are single-owner because they touch the render hot path. P4 is
+independently shippable behind a follow-up PR; P3W already returns
+`ErrOutputContext` for the cases P4 will specialize.
 
-### Acceptance tests (concrete)
+### Acceptance tests (delivered)
 
-1. `crates/ferrobase-template/tests/contextual.rs` — 250-vector Go corpus,
-   exact bytes or `EscapeCode`.
-2. `tests/rendering.rs` — the 46 existing tests are the migration's regression
-   net. The 20 `html_kind_*` tests will mostly stay green; the few that assert
-   the old neutralization (e.g. comment content kept) get a new expectation,
-   each justified by a Go vector — never by "the new code does this".
-3. Unit suites: ≥16 transition vectors, ≥250 escaper vectors.
-4. Property tests as in P5 (deterministic seed, no new deps).
-5. `cargo test -p ferrobase-api mail_templates` — 5 golden layout fixtures
+1. `crates/ferrobase-template/tests/context_vectors.rs` — 196-vector Go corpus,
+   exact bytes or `EscapeCode`; strict mode has 0 non-P4 failures.
+2. `tests/rendering.rs` — 66 tests, including the `html_kind_*` regression net.
+   Tests that asserted the old neutralization (comment kept, safe HTML never
+   filtered, nil as `<no value>`) were given Go-vector expectations; the
+   pre-port count was 46.
+3. Unit suites: `ferrobase-template` lib 84 tests (context/transition/escapers/
+   escape), plus 2 doctests.
+4. Property tests as in P5 — **not written** (see P5).
+5. `cargo test -p ferrobase-api mail_templates` — golden layout fixtures
    byte-identical (proves `Text` kind untouched).
-6. `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`.
-7. Optional final `compat:oracle` 537/537.
+6. `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`
+   — run separately from the docs pass; the final combined gate is pending.
+7. Optional final `compat:oracle` — **537/537 reported by the P3W run**; not
+   re-run for this docs pass.
 
 ## 6. What cannot, or should not, be matched exactly
 
@@ -594,23 +666,26 @@ Accepted residual (recommend recording these as such, not as defects):
    implemented.
 2. **Error text, not error codes.** Go's `Error.Error()` prints
    `html/template:{name}:{line}:{col}: …` using `parse.Tree.ErrorContext`
-   (`error.go:234-245`); Ferrobase has per-node lines but no columns and no
+   (`error.go:234-245`); Ferrobase has per-node lines but **no columns** and no
    `parse.Node` formatting. Match: `EscapeCode` + line + template name. Do not
    chase descriptions such as
    `{{if}} branches end in different contexts: {stateURL delimDoubleQuote …}`
-   (the `{…}` is Go's `context.String()` internals).
+   (the `{…}` is Go's `context.String()` internals). The message text is
+   Ferrobase's own; the code, line and `html/template:` prefix follow Go.
 3. **`parse.Node` sharing panics.** Go panics on duplicate node edits/infinite
    loops (`escape.go:819-821,898-919`). Not reproducible and not desirable;
-   return an internal error instead.
+   the pass returns `EscapeCode::Internal` instead.
 4. **Go version knobs.** `godebug` toggles `htmlmetacontenturlescape` and
    `jstmpllitinterp` (`escape.go:167-169`, `:230-239`) change behaviour between
-   Go versions. Pick the current default (both enabled) and document the pin.
+   Go versions. The port pins Go 1.26.4 (both enabled) in the module docs and
+   the corpus.
 5. **Content types.** `Value` has no `HTMLAttr`/`JS`/`JSStr`/`URL`/`Srcset`/
-   `CSS` markers (`content.go:13-94`). Consequences: no way to pass a
-   pre-validated JS expression or URL; `Value::Html` is a single, coarser
-   marker. Mitigation: H1 keeps today's documented `Value::Html` pass-through;
-   `stripTags` behaviour for `HTML` inside attributes is therefore not
-   reproduced. Future `Value::Safe(SafeKind, String)` is a separate RFC.
+   `CSS` markers (`content.go:13-94`). The escapers model `ContentType`
+   internally and map `Value::Html` to Go's `HTML` (H2), so URL/JS filtering
+   and attribute tag-stripping **are** reproduced; what remains is that a
+   caller cannot *declare* a pre-validated JS expression or URL. A future
+   `Value::Safe(SafeKind, String)` is a separate RFC and is not required for
+   G19.
 6. **Go's own unsoundness/approximations.** `template.HTML` is trusted
    (documented as dangerous); the regexp-vs-division heuristic is
    acknowledged-wrong for `x = ++/foo/i`; `on*` attribute values are entity-
@@ -618,35 +693,43 @@ Accepted residual (recommend recording these as such, not as defects):
    no HTML5 tree construction (SVG/MathML/`<template>` content, CDATA,
    foster-parenting). All of these are *equal* ignorance in Go; do not exceed
    Go, and do not try to.
-7. **Attribute-type map drift.** Porting `attrTypeMap` verbatim freezes Go
-   1.26's table. Note the Go version in the module docs and diff on upgrade.
+7. **Attribute-type map drift.** The port freezes Go 1.26's `attrTypeMap`. The
+   Go version is recorded in the module docs and the corpus so an upgrade can
+   be diffed mechanically.
 8. **Additions that would break Ferrobase callers.** `ErrEndContext` for the
-   root template will reject templates that currently render as fragments.
-   This is correct for `Html` (Go-compatible) but must be opt-out-able only via
-   `TemplateKind::Text`, which is already the escape hatch. Do not add a third
-   "HtmlLenient" kind in this RFC.
+   root template rejects templates that used to render as fragments. This is
+   correct for `Html` (Go-compatible) and opt-out is `TemplateKind::Text`, which
+   is already the escape hatch. No third "HtmlLenient" kind was added.
 9. **`html`/`urlquery` as user-overridable names.** Ferrobase allows
-   `add_func` to replace builtins; Go's `predefinedEscapers` check is name-based
-   regardless. Implement the name-based check and document that shadowing
-   `html` still triggers the rule.
+   `add_func` to replace builtins; the pass applies Go's name-based
+   `predefinedEscapers` check regardless, and shadowing `html` still triggers
+   the rule.
+10. **Entity decoding is an approximation.** Go's `html.UnescapeString` has no
+    dependency-free port here. `unescape_html` decodes numeric character
+    references and the XML named set (`amp`, `lt`, `gt`, `quot`, `apos`,
+    `nbsp`); other named entities are copied through unchanged. This is enough
+    for the attribute-quoting corpus and is a documented residual, not a
+    security hole (unknown entities stay literal).
 
-## 7. Decision requested
+## 7. Decisions taken
 
-1. Is `TemplateKind::Html` a supported product surface (embeddable API) or an
-   internal experiment? If the latter, **Option B + an accepted-residual note**
-   is the rational spend, and this RFC should be closed as "won't do".
-2. If A is chosen, confirm the two semantics changes in §3.6 (nil → `""`,
-   mid-pipeline `html` → error) and the new `TemplateError::Escape` variant
-   (or mark `TemplateError` `#[non_exhaustive]`).
-3. Confirm P4 (callee specialization) may slip one PR, with phase 1 returning
-   `ErrOutputContext` for multi-context call sites.
+1. `TemplateKind::Html` **is** a supported product surface (the escape engine
+   exists because the product needs it); Option A was chosen, not Option B.
+2. The two semantics changes in §3.6 were accepted: nil/missing → `""` and
+   mid-pipeline `html` → `ErrPredefinedEscaper`. `TemplateError::Escape` was
+   added (a pre-1.0 public enum addition) with `EscapeCode`.
+3. P4 was allowed to slip: P3W returns `ErrOutputContext` for reachable
+   `{{template}}` cases instead of guessing, and this RFC records P4 as the only
+   open phase. H2 was chosen over H1 (§3.6).
 
 ---
 
-## Appendix A — differential probe (Go 1.26.4 vs current crate)
+## Appendix A — differential probe (pre-port baseline, Go 1.26.4 vs crate)
 
 `<Go>` = `html/template` output/error; `<FB>` = Ferrobase
-`TemplateKind::Html` output today. Data are JSON-equivalent values.
+`TemplateKind::Html` output **before P3W**. Data are JSON-equivalent values.
+This table is the historical measurement; Appendix D lists which rows the
+landed engine now matches.
 
 | # | Template (data) | Go | Ferrobase |
 |---|---|---|---|
@@ -686,10 +769,11 @@ Accepted residual (recommend recording these as such, not as defects):
 | 34 | `<div class={{.X}}>` (nil) | `ZgotmplZ` | `&lt;no&#32;value&gt;` |
 | 35 | `<a href="{{.X}}">` (nil) | `""` | `%3cno%20value%3e` |
 
-Rows 16, 17, 19, 21, 23, 25-28 and 33 already match. Rows 31, 32, 34 and 35
-are the nil / `stringify` divergence (G20); row 12 shows the runtime tracker silently picking
-the taken branch; rows 19-20 show why the JSON case is *not* a gap but the
-`text/plain` case is.
+Rows 16, 17, 19, 21, 23, 25-28 and 33 already matched before the port. Rows 31,
+32, 34 and 35 were the nil / `stringify` divergence (G20, now closed); row 12
+showed the runtime tracker silently picking the taken branch (now an
+`ErrAmbigContext`); rows 19-20 show why the JSON case is *not* a gap but the
+`text/plain` case is. Appendix D gives the post-port disposition.
 
 ## Appendix B — why the 537-case oracle is not at risk
 
@@ -727,3 +811,51 @@ the taken branch; rows 19-20 show why the JSON case is *not* a gap but the
   `transition_test.go` (16), `js_test.go` (129), `css_test.go` (111),
   `url_test.go` (17), `html_test.go`, `content_test.go`, plus
   `testdata/*.tmpl`.
+## Appendix D — P3W landing report (2026-12-02, `18034a4`)
+
+**Engine.** `TemplateKind::Html` is now a one-time load-time rewrite, like Go:
+`registry.rs` runs `escape_with_name` after parsing (and after multi-file
+assembly) and stores either the escaped plan or a deferred
+`TemplateError::Escape`; `render.rs` evaluates pipelines and applies the
+per-action escaper chain. The runtime context tracker (`HtmlState`, `JsState`,
+`CssState`, `html_action_text`, the inline CSS/URL/JS escaper bodies) is
+deleted. `TemplateKind::Text` still executes the unmodified tree, which is the
+byte-identical guarantee for the mail layout and the oracle.
+
+**H1 → H2.** H2 is implemented: `escapers::stringify` maps `Value::Html` to
+Go's `contentTypeHTML`, so the escapers treat it exactly like `template.HTML`
+(trusted in text/RCDATA, tag-stripped in attributes, URL-filtered/JSON-escaped
+in URL/JS). H1 (unconditional verbatim pass-through at the top level) was
+rejected because it keeps **G19** open. The public `Value` enum was not
+widened; other Go content types remain internal (`ContentType`) and
+unreachable from callers.
+
+**Corpus.** `tools/context-vectors/corpus.json` is generated by the Go 1.26.4
+program and has **196 cases**. Strict mode (`CONTEXT_VECTORS_STRICT=1`):
+
+```
+context vectors (Go go1.26.4): 196 cases, 193 pass, 3 expected gaps, 0 fail
+known gaps by class: P4=3
+```
+
+The three P4 rows are `template/call-attr`, `template/call-text` and
+`template/call-text-context`; each is refused with `ErrOutputContext` rather
+than rendered with a guessed context, so they are blocked, not silently wrong.
+
+**Tests.** `cargo test -p ferrobase-template`: **154 passed / 0 failed / 0
+ignored** = 84 lib + 66 `rendering.rs` + 2 `context_vectors.rs` + 2 doctests.
+
+**Remaining limits (exhaustive for this RFC).**
+
+1. **P4 named-template specialization** — `mangle`/derivation/fixed point; the
+   3 corpus rows above. This is the only open phase.
+2. **Entity/HTML approximations** — `unescape_html` decodes numeric references
+   and the XML named set only (other named entities pass through), and Go's own
+   HTML approximations are inherited unchanged (`srcset` comma split, no HTML5
+   tree construction, `on*` entity decoding restricted to the node-rest path,
+   regexp-vs-division heuristic).
+3. **Go error text/columns** — `TemplateError::Escape` carries the Go
+   `EscapeCode`, line and template name plus a Ferrobase message; it does not
+   reproduce Go's `file:line:col` prefix or `context.String()` internals.
+4. **Not claimed** — the P5 property/idempotence tests and a public
+   `Value::Safe` content-type surface.
