@@ -66,6 +66,7 @@ pub mod value;
 
 mod builtins;
 mod context;
+mod escapers;
 mod glob;
 mod lexer;
 mod parser;
