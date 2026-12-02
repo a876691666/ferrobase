@@ -77,7 +77,7 @@ mod render;
 mod transition;
 
 pub use ast::{Command, Decl, Expr, Node, Pipeline};
-pub use error::TemplateError;
+pub use error::{EscapeCode, TemplateError};
 pub use func::{Func, FuncMap, func};
 pub use registry::{Renderer, TemplateKind, TemplateRegistry};
 pub use value::Value;

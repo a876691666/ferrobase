@@ -60,6 +60,7 @@ use crate::context::{
     Attr, Context, ContextError, Delim, Element, ErrorCode as TextErrorCode, JsCtx, State, UrlPart,
     is_comment, is_in_script_literal,
 };
+use crate::error::{EscapeCode, TemplateError};
 use crate::escapers::{self, Escaper};
 use crate::transition::{index_tag_end, transition_func};
 use crate::value::{Value, escape_html, escape_url_query};
@@ -70,57 +71,7 @@ use crate::value::{Value, escape_html, escape_url_query};
 /// the predefined escaper. The name is internal to the escaped tree.
 pub(crate) const EVAL_ARGS_NAME: &str = "_eval_args_";
 
-/// The `html/template.ErrorCode` values emitted by the escape pass.
-///
-/// The eleven Go codes are verbatim. [`EscapeCode::Internal`] is the Rust
-/// replacement for Go's `panic` on unrecoverable state (see module docs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum EscapeCode {
-    /// `ErrAmbigContext`: an action appears in an ambiguous URL part.
-    AmbigContext,
-    /// `ErrBadHTML`: malformed HTML in an attribute or tag name.
-    BadHtml,
-    /// `ErrBranchEnd`: branch alternatives end in different contexts.
-    BranchEnd,
-    /// `ErrEndContext`: the root template does not end in text context.
-    EndContext,
-    /// `ErrNoSuchTemplate`: a named template is missing or empty.
-    NoSuchTemplate,
-    /// `ErrOutputContext`: a callee output context cannot be computed.
-    OutputContext,
-    /// `ErrPartialCharset`: unfinished JS regexp character set.
-    PartialCharset,
-    /// `ErrPartialEscape`: unfinished escape sequence in a JS/CSS string.
-    PartialEscape,
-    /// `ErrPredefinedEscaper`: a predefined escaper is used illegally.
-    PredefinedEscaper,
-    /// `ErrSlashAmbig`: a `/` could be division or a regexp.
-    SlashAmbig,
-    /// `ErrRangeLoopReentry`: a range body ends in a different context.
-    RangeLoopReentry,
-    /// Not a Go code: an invariant of the port failed (Go panics instead).
-    Internal,
-}
-
 impl EscapeCode {
-    /// The Go `ErrorCode` name, or `"ErrInternal"` for [`EscapeCode::Internal`].
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::AmbigContext => "ErrAmbigContext",
-            Self::BadHtml => "ErrBadHTML",
-            Self::BranchEnd => "ErrBranchEnd",
-            Self::EndContext => "ErrEndContext",
-            Self::NoSuchTemplate => "ErrNoSuchTemplate",
-            Self::OutputContext => "ErrOutputContext",
-            Self::PartialCharset => "ErrPartialCharset",
-            Self::PartialEscape => "ErrPartialEscape",
-            Self::PredefinedEscaper => "ErrPredefinedEscaper",
-            Self::SlashAmbig => "ErrSlashAmbig",
-            Self::RangeLoopReentry => "ErrRangeLoopReentry",
-            Self::Internal => "ErrInternal",
-        }
-    }
-
     /// Maps a text-transition error code to its escape-pass spelling.
     const fn from_text_code(code: TextErrorCode) -> Self {
         match code {
@@ -129,12 +80,6 @@ impl EscapeCode {
             TextErrorCode::PartialEscape => Self::PartialEscape,
             TextErrorCode::PartialCharset => Self::PartialCharset,
         }
-    }
-}
-
-impl fmt::Display for EscapeCode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
     }
 }
 
@@ -198,6 +143,12 @@ impl fmt::Display for EscapeError {
 }
 
 impl std::error::Error for EscapeError {}
+
+impl From<EscapeError> for TemplateError {
+    fn from(error: EscapeError) -> Self {
+        Self::escape(error.code, error.line, error.template, error.message)
+    }
+}
 
 /// One step of the escaper chain attached to an action.
 ///

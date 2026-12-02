@@ -366,6 +366,13 @@ impl TemplateRegistry {
         }
     }
 
+    /// Assembles a renderer, running the load-time escape pass for
+    /// [`TemplateKind::Html`].
+    ///
+    /// Go runs the escape pass on the first `Execute`; Ferrobase runs it while
+    /// loading and reports a failure through the deferred-error channel, so
+    /// `load_*` still never fails and `render` reports the error before any
+    /// output is written (RFC 0005 §3.1).
     fn make(
         program: Parsed,
         deferred: Option<TemplateError>,
@@ -373,9 +380,22 @@ impl TemplateRegistry {
         source_key: String,
         funcs: FuncMap,
     ) -> Renderer {
+        let mut deferred = deferred;
+        let escaped = if deferred.is_none() && kind == TemplateKind::Html {
+            match crate::escape::escape_with_name(&program, "") {
+                Ok(escaped) => Some(escaped),
+                Err(error) => {
+                    deferred = Some(TemplateError::from(error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Renderer {
             inner: Arc::new(RendererInner {
                 program,
+                escaped,
                 funcs,
                 kind,
                 deferred,

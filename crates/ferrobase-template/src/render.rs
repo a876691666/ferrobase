@@ -14,6 +14,11 @@ use crate::{MAX_OUTPUT_BYTES, MAX_RENDER_STEPS, MAX_TEMPLATE_DEPTH};
 /// Everything a renderer owns.
 pub(crate) struct RendererInner {
     pub program: Parsed,
+    /// The load-time escape plan for [`TemplateKind::Html`]; `None` for text
+    /// templates and for HTML templates whose escape pass failed (the error is
+    /// stored in `deferred`).
+    #[allow(dead_code)] // P3W phase A plumbs the plan; phase B executes it.
+    pub escaped: Option<crate::escape::Escaped>,
     pub funcs: FuncMap,
     pub kind: TemplateKind,
     pub deferred: Option<TemplateError>,
