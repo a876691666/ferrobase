@@ -9,7 +9,7 @@
   not a PocketBase contract; the separate API-level `RoutePlugin` HTTP
   extension point is recorded in [RFC 0002](0002-core-server-lifecycle.md)
   (updated 2026-12-02).
-- **Baseline:** Ferrobase `master` `18034a4` (the design was accepted at
+- **Baseline:** Ferrobase merged tree `392fddd` (the design was accepted at
   `3bdcfaa`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0003](0003-record-service-and-proxy.md),
@@ -184,12 +184,15 @@
   truncate cascade/rollback) and the CLI `migrate` tests
   (`up_is_idempotent_and_down_reverts`,
   `explicit_js_migration_dir_names_the_flag_and_files`).
-  **Current tree `18034a4`:** workspace **2,186 passed / 0 failed / 10
-  ignored** (re-run for the docs pass), `cargo test -p ferrobase-template`
-  **154 passed**, strict context corpus **196 = 193 + 3 P4**, and curated oracle
-  **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The final
-  combined gate is pending; the previous tree `1d8bf0f` reported 2,083 tests
-  and a clean combined run (historical). Earlier figures are historical
+  **Current merged tree `392fddd` (final combined gate, 2026-12-02):** workspace
+  **2,186 passed / 0 failed / 10 ignored**, `cargo test -p ferrobase-template`
+  **154 passed**, strict context corpus **196 = 193 + 3 P4**, curated oracle
+  **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0
+  skipped), clippy **exit 0, 0 warnings**, `fmt --check` **exit 0, no diff**,
+  site build **40 HTML pages OK**. One standalone TLS test flake is tracked in
+  `PARITY_STATUS.md` (test-level, not a gate failure). The previous trees
+  `18034a4` (same workspace count) and `1d8bf0f` (2,083 tests, clean combined
+  run) are historical. Earlier figures are historical
   (integration
   branch **2,016 / 0 / 8**, request-hooks +9, docs5 **2,026 / 0 / 8**, and
   per-commit counts through `3bdcfaa`'s **2,059 / 0 / 9**). There is
@@ -628,16 +631,18 @@ work and must not be re-opened as unexplained failures:
 
 ## 7. Verification gates
 
-- **Current tree `18034a4` (2026-12-02):** `cargo test --workspace` **2,186
-  passed / 0 failed / 10 ignored** (re-run for the docs pass);
+- **Current merged tree `392fddd` (final combined gate, 2026-12-02):**
+  `cargo test --workspace` **2,186
+  passed / 0 failed / 10 ignored**;
   `cargo test -p ferrobase-template` **154 passed**; strict Go context corpus
   **196 = 193 pass + 3 P4 gaps**; `SKIP_BUILD=1
   PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
-  compat:oracle` **537/537 reported by the P3W run** (0 failed, 0 xfail, 0
-  skipped). The **final combined gate (oracle + clippy/fmt after the docs
-  edits) is pending**; the previous tree `1d8bf0f` reported 2,083 tests and a
-  clean combined run (historical). Site build 40 pages PASS (historical, not
-  re-run).
+  compat:oracle` **537/537 on both runs** (run1 and run2 identical; 0 failed,
+  0 xfail, 0 skipped); clippy **exit 0, 0 warnings**; `fmt --check` **exit 0,
+  no diff**; site build **40 pages PASS**. One standalone TLS test flake is
+  tracked in `PARITY_STATUS.md` (test-level, not a gate failure). The previous
+  trees `18034a4` (same workspace count) and `1d8bf0f` (2,083 tests, clean
+  combined run) are historical.
 - `cargo test --workspace`: historical merged-tree gate **1,790 passed / 0
   failed** (3 ignored); after the record/mailer/file/realtime/auto-backup hook
   merges, the integration branch reported **2,016 passed / 0 failed / 8

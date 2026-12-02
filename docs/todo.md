@@ -1,8 +1,8 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `master` `18034a4` (this docs pass is the `feat/p3w`
-worktree; documentation changes only)
+**HEAD at this pass:** merged **`392fddd`** (the `feat/p3w` worktree was reset
+to it; documentation changes only)
 **Status:** core non-JS functionality is complete and the release-engineering
 work is mostly done: the `r5j` archive set verified 4/4 at `3bdcfaa`, but it is
 **stale** — it predates the plugin facade (`b13673e`), CSS `url()` (`4507629`),
@@ -69,20 +69,28 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (**2026-12-02, `master` `18034a4`**; historical
-merged-tree gates are kept as the baseline of record and labeled):
+Current verified headline (**2026-12-02, merged `392fddd`**, the final combined
+gate; historical merged-tree gates are kept as the baseline of record and
+labeled):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | **537 / 537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped); the final combined gate is pending |
-| Workspace tests | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass) |
+| Curated differential (exact) | **537 / 537 on both final-gate runs** (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped) |
+| Workspace tests | **2,186 passed / 0 failed / 10 ignored** |
 | Template package | **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 vectors + 2 doctests) |
 | Strict Go context corpus | **196 cases = 193 pass + 3 P4 gaps, 0 fail** |
-| Clippy / fmt | pending final combined gate |
+| Clippy / fmt | **PASS** — clippy exit 0 with 0 warnings; fmt exit 0 with no diff |
 | Query fuzz (semantic) | 10,900 / 10,900 (historical) |
 | Schema fuzz (semantic) | 19,947 / 19,947 (historical) |
 | Playwright | 23 / 23 (historical) |
-| Static site build | 40 HTML pages checked, PASS (historical; not re-run) |
+| Static site build | 40 HTML pages checked, PASS |
+
+**TLS flake caveat:** the standalone test
+`tls_listener_matches_plain_abort_and_keep_alive_rules`
+(`crates/ferrobase-api/tests/realtime_transport.rs:746`, the 12 MiB JSON step)
+hung in 1 of 7 standalone executions (future never woken); workspace runs
+passed, and after killing the hung process the standalone test passed 3/3.
+This is a **test-level flake, not a gate failure**.
 
 Historical workspace counts (baseline of record): 1,790; integration report
 2,016 / 0 / 8; docs5 re-run 2,026 / 0 / 8; staged uploads `6e6c39c`
@@ -92,9 +100,10 @@ Historical workspace counts (baseline of record): 1,790; integration report
 2,055 / 0 / 9; API `RoutePlugin` `2221f4d` 2,056 / 0 / 9; CSS contexts/URL
 schemes `0df86e2` 2,057 / 0 / 9; generic other-model pipeline `3bdcfaa`
 2,059 / 0 / 9; previous docs baselines `23db619` 2,075 / 0 / 10,
-`1d8bf0f` 2,083 / 0 / 10, and the last pre-P3W count `f52032e`/`3bda5b4`
-2,092 / 0 / 10. Current `18034a4`: **2,186 / 0 / 10**; template package 154
-tests and strict corpus 196 = 193 + 3 P4.
+`1d8bf0f` 2,083 / 0 / 10, the `18034a4` docs pass 2,186 / 0 / 10 (historical),
+and the last pre-P3W count `f52032e`/`3bda5b4` 2,092 / 0 / 10. Current merged
+tree `392fddd` at the final combined gate: **2,186 / 0 / 10**; template package
+154 tests and strict corpus 196 = 193 + 3 P4.
 
 ---
 
@@ -387,14 +396,17 @@ is tracked work, not a product boundary:
   boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record. **Current tree `18034a4`:** `cargo test --workspace` **2,186 / 0 /
-10 ignored** (re-run for this docs pass); `cargo test -p ferrobase-template`
+of record. **Current merged tree `392fddd` (final combined gate):** `cargo test
+--workspace` **2,186 / 0 / 10 ignored**; `cargo test -p ferrobase-template`
 **154 passed**; strict Go context corpus **196 = 193 + 3 P4**; curated oracle
-**537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The
-**final combined gate (oracle + clippy/fmt after the docs edits) is pending**.
-The earlier figures are historical: the last pre-P3W count was **2,092 / 0 /
-10** at `f52032e`/`3bda5b4`, the previous docs baseline was **2,083 / 0 / 10**
-at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`; the integration branch
+**537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0
+skipped); clippy **exit 0, 0 warnings**; `cargo fmt --all -- --check` **exit 0,
+no diff**; `npm run site:build` **40 HTML pages OK**. The TLS flake caveat in
+the headline table applies (test-level only, not a gate failure). The earlier
+figures are historical: the `18034a4` docs pass also reported **2,186 / 0 /
+10**, the last pre-P3W count was **2,092 / 0 / 10** at `f52032e`/`3bda5b4`, the
+previous docs baseline was **2,083 / 0 / 10** at `1d8bf0f` and **2,075 / 0 / 10**
+at `23db619`; the integration branch
 reported 2,016 / 0 / 8, the request-hooks commit adds 9 tests, and the docs5
 re-run passed **2,026 / 0 / 8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS

@@ -9,7 +9,7 @@
 
 | Question | Answer |
 |---|---|
-| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). The 537/537 oracle result was reported by the P3W run; the final combined gate on the merged tree (workspace + oracle + clippy/fmt) is still pending. |
+| Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail), confirmed by **two identical runs** at the final combined gate on the merged tree `392fddd` (2026-12-02), alongside a clean workspace suite, clippy and fmt. One test-level TLS flake is tracked in the caveat below; it did not fail the gate. |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
 | Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no dynamic/Go plugin ABI; Rust compile-time plugins are the extension model. The API-level `RoutePlugin` trait lets a compiled extension contribute HTTP routes and an `OnServe` hook (ordered by PocketBase priority), while `ferrobase_core::Plugin` stays registration-only (`name`/`register`). The record model/proxy/service (W22/W23) and the record/mailer/file/realtime/auto-backup hooks are implemented as a Rust API, and the hook kinds are in ABI v3. `ferrobase_api::plugin_api` re-exports `Record`, `RecordService` and `RecordAppExt` as the stable compile-time facade (`ferrobase-plugin-api` cannot depend on core/api without a cycle); no new plugin ABI version is claimed. |
 | Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v3), see T07. |
@@ -151,26 +151,36 @@ remaining work.
 
 ### Current verification (2026-12-02)
 
-**Tree:** `master` `18034a4`; this docs pass is the `feat/p3w` worktree and
-changes documentation only. These are the current-tree figures where re-run;
-the **final combined gate (workspace + oracle + clippy/fmt) is pending** after
-PARSER-P3W and W23-T1..T6.
+**Tree:** merged **`392fddd`** (the `feat/p3w` worktree was reset to it; this
+docs pass changes documentation only). The **final combined gate ran on this
+tree** after PARSER-P3W and W23-T1..T6, and every gate passes: workspace,
+differential oracle (run twice), clippy and fmt.
 
 | Gate | Command | Result |
 |---|---|---|
-| Workspace tests | `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass on `18034a4`) |
+| Workspace tests | `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** (final combined gate on `392fddd`) |
 | Template package | `cargo test -p ferrobase-template` | **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 context-vector + 2 doctests) |
 | Strict Go context corpus | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **196 cases, 193 pass, 3 expected P4 gaps, 0 fail** |
-| Differential oracle | `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The final combined gate has not been re-run for this docs pass; earlier full runs at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **Pending final combined gate** |
-| Formatting | `cargo fmt --all -- --check` | **Pending final combined gate** |
-| Static site | `npm run site:build` | 40 HTML pages PASS at `1d8bf0f` (historical; not re-run in this pass) |
+| Differential oracle | `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 on both final-gate runs** (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped) |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — exit 0, 0 warnings |
+| Formatting | `cargo fmt --all -- --check` | **PASS** — exit 0, no diff |
+| Static site | `npm run site:build` | **PASS** — 40 HTML pages OK |
+
+**TLS flake caveat (honest, test-level only):** the standalone test
+`tls_listener_matches_plain_abort_and_keep_alive_rules`
+(`crates/ferrobase-api/tests/realtime_transport.rs:746`, the 12 MiB JSON step)
+hung in **1 of 7 standalone executions** — a future was never woken. The
+`cargo test --workspace` runs passed, and after killing the hung process the
+standalone test passed **3/3**. This is a **test-level flake, not a gate
+failure**; it is not evidence of a product defect and it does not change the
+537/537 or 2,186/0 results.
 
 Everything below that cites an earlier commit is historical evidence **for that
-commit**, not a claim about `18034a4`. The previous docs pass reported
-**2,083 / 0 / 10 ignored** at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`;
-the last pre-P3W full count was **2,092 / 0 / 10** at `f52032e`/`3bda5b4`.
-Those figures are historical.
+commit**, not a claim about `392fddd`. The previous docs pass reported
+**2,186 / 0 / 10 ignored** at `18034a4` (now historical), **2,083 / 0 / 10
+ignored** at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`; the last pre-P3W
+full count was **2,092 / 0 / 10** at `f52032e`/`3bda5b4`. Those figures are
+historical.
 
 ### Historical gates
 

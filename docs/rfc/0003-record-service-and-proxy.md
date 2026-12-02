@@ -15,7 +15,7 @@
   `Map<String, Value>`, and post-hydration read processing
   (expand/visibility/fields) still runs on maps; no byte-level `Record` purity
   is claimed (updated 2026-12-02).
-- **Baseline:** Ferrobase `master` `18034a4` (the design was accepted at
+- **Baseline:** Ferrobase merged tree `392fddd` (the design was accepted at
   `3bdcfaa`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
@@ -121,13 +121,16 @@
   create-with-bytes, update/replace-with-bytes and the transaction rollback),
   `crates/ferrobase-api/tests/plugin_api.rs` (the facade imports),
   `crates/ferrobase-record/src/tests.rs` and the crate unit tests. **Current
-  evidence at `master` `18034a4`:** `cargo test --workspace` **2,186 passed /
-  0 failed / 10 ignored** (re-run for the docs pass), `cargo test -p
-  ferrobase-template` **154 passed**, strict context corpus **196 = 193 + 3
-  P4**, and the curated oracle **537/537 reported by the P3W run** (0 failed,
-  0 xfail, 0 skipped). The **final combined gate is pending**; the previous
-  tree `1d8bf0f` reported 2,083 tests and a clean combined run (historical).
-  The `3bdcfaa` numbers
+  evidence at the merged tree `392fddd` (final combined gate, 2026-12-02):**
+  `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**;
+  `cargo test -p ferrobase-template` **154 passed**; strict context corpus
+  **196 = 193 + 3 P4**; curated oracle **537/537 on both runs** (run1 and run2
+  identical; 0 failed, 0 xfail, 0 skipped); clippy **exit 0, 0 warnings**;
+  `fmt --check` **exit 0, no diff**. One standalone TLS test flake is tracked
+  in `PARITY_STATUS.md` (test-level, not a gate failure). The previous tree
+  `18034a4` reported the same workspace count (now historical); `1d8bf0f`
+  reported 2,083 tests and a clean combined run (historical). The `3bdcfaa`
+  numbers
   (**2,059 / 0 / 9**, oracle 536/537 then 537/537) are historical, as are the
   integration branch's **2,016 / 0 / 8 ignored**, the docs5 worktree's
   **2,026 / 0 / 8 ignored**, and the staged-upload commit `6e6c39c`'s
@@ -446,14 +449,16 @@ Pipeline:
 
 Compatibility:
 
-- `cargo test --workspace`: current tree `18034a4` **2,186 passed / 0 failed /
-  10 ignored** (re-run for the docs pass); historical merged-tree gate
+- `cargo test --workspace`: current merged tree `392fddd` **2,186 passed / 0
+  failed / 10 ignored** (final combined gate); historical merged-tree gate
   **1,790 passed / 0 failed**,
   integration report **2,016 / 0 / 8 ignored**, docs5 re-run **2,026 / 0 / 8**,
-  previous baselines **2,075 / 0 / 10**, **2,083 / 0 / 10** and the last
+  previous baselines **2,075 / 0 / 10**, **2,083 / 0 / 10**, the `18034a4`
+  docs pass **2,186 / 0 / 10** and the last
   pre-P3W **2,092 / 0 / 10**.
-- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 reported by the P3W run**
-  (0 failed, 0 xfail, 0 skipped); the final combined gate is pending;
+- `SKIP_BUILD=1 npm run compat:oracle`: **537/537 on both final-gate runs**
+  (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped); clippy and
+  `fmt --check` are clean on the same tree;
 - `SKIP_BUILD=1 npm run compat:go-boot` PASS.
 - `npm run drill:backup` 72/72.
 

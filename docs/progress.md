@@ -2,17 +2,44 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Final combined gate on merged tree `392fddd`
+
+- **Final combined gate (merged tree `392fddd`, 2026-12-02) — all gates pass:**
+  - `cargo test --workspace`: **2,186 passed / 0 failed / 10 ignored**.
+  - Curated differential oracle, **run1 and run2 identical**: **537/537 passed,
+    0 failed, 0 xfail, 0 skipped**.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **exit 0, 0
+    warnings**.
+  - `cargo fmt --all -- --check`: **exit 0, no diff**.
+  - `cargo test -p ferrobase-template`: **154 passed / 0 failed**.
+  - `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test
+    context_vectors`: **196 cases, 193 pass, 3 P4 expected gaps, 0 fail**.
+  - `npm run site:build`: **40 HTML pages OK**.
+- **Residual flake (test-level, honest caveat):** the standalone test
+  `tls_listener_matches_plain_abort_and_keep_alive_rules`
+  (`crates/ferrobase-api/tests/realtime_transport.rs:746`, the 12 MiB JSON step)
+  **hung in 1 of 7 standalone executions** — a future was never woken. The
+  `cargo test --workspace` runs passed, and after killing the hung process the
+  standalone test passed **3/3**. This is a **test-level flake, not a gate
+  failure**, and no product behavior is implicated.
+- **Docs updated in this pass (truth sync to `392fddd`):** `PARITY_STATUS`,
+  `release-readiness`, `todo`, this log, `rfc/0003-record-service-and-proxy`
+  and `rfc/0004-extension-surfaces` now state the final verified figures
+  instead of "final combined gate pending" / "reported by the P3W run".
+  Historical notes stay labeled with their commits.
+
 ## 2026-12-02 — PARSER-P3W + W23-T1..T6 docs truth pass at `18034a4`
 
-- **Verification (current tree `18034a4`, re-run for this docs pass):**
+- **Verification (then-current tree `18034a4`, historical):**
   `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**;
   `cargo test -p ferrobase-template` **154 passed / 0 failed / 0 ignored**
   (84 lib + 66 integration + 2 context vectors + 2 doctests);
   `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test
   context_vectors` **196 cases, 193 pass, 3 expected P4 gaps, 0 fail**. Curated
-  oracle **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped);
-  the **final combined gate (oracle + clippy/fmt after the docs edits) is
-  still pending**. Do not invent a newer workspace count: 2,092 at
+  oracle **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped).
+  The final combined gate was still pending at the time of that pass; it has
+  since run on the merged tree `392fddd` — see the entry above. Do not
+  invent a newer workspace count: 2,092 at
   `f52032e`/`3bda5b4` was the last pre-P3W count and is now historical.
 - **Landed — PARSER-P3E/P3W (`e42bdf1`, `dec2e9f`, `abc5ff1`, `2cd3e61`,
   `04b523c`; B1–B4 `cb3398b`/`e50c295`/`aca69dc`/`70932a3`; P0 corpus

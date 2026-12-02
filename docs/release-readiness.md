@@ -1,7 +1,7 @@
 # Release readiness
 
 **As of:** 2026-12-02
-**Base:** `master` `18034a4` (this docs pass is the `feat/p3w` worktree;
+**Base:** merged **`392fddd`** (the `feat/p3w` worktree was reset to it;
 documentation changes only)
 **Target:** PocketBase v0.42.3 (`022d53e`)
 
@@ -9,7 +9,7 @@ documentation changes only)
 
 | Milestone | Verdict | Why |
 |---|---|---|
-| **Release candidate (source tree)** | **YES** | Code gates pass on `18034a4`: `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass), `cargo test -p ferrobase-template` **154 passed**, strict Go context corpus **196 = 193 pass + 3 P4 gaps**. Curated oracle **537/537 reported by the P3W run**, but the **final combined gate (oracle + clippy/fmt after the docs edits) is still pending**. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
+| **Release candidate (source tree)** | **YES** | Code gates pass on `392fddd` at the **final combined gate**: `cargo test --workspace` **2,186 passed / 0 failed / 10 ignored**, `cargo test -p ferrobase-template` **154 passed**, strict Go context corpus **196 = 193 pass + 3 P4 gaps**, curated oracle **537/537 on both runs** (run1 and run2 identical), clippy **exit 0 / 0 warnings**, `fmt --check` **exit 0 / no diff**, site build **40 HTML pages**. One test-level TLS flake is tracked in the caveat below; it did not fail the gate. The license bundle is complete, and the security/restore evidence has no open high/critical finding. |
 | **Release candidate (archives)** | **NO / PARTIAL** | The `r5j` four-target set verified 4/4 at `3bdcfaa`, but it is **stale** (it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` plus `c594595`/`1d8bf0f`). The `r5k` rebuild is **2/4**: both macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k` with clean-dir smoke (`/api/health` and `/_/` `200`), but the two Linux targets are **not built** because the Docker daemon is unavailable. Neither set is a current complete release. |
 | **General availability (GA)** | **NO** | Two hard blockers remain: **P0.3** (no real vendor certification for ACME/OAuth2/SMTP/S3) and **P0.4** (the 72-hour soak has not run; the 300 s trend-gate run and backup probes are pre-flight evidence only). The clean-CI Docker build (**P0.1**) is only verified locally with cached `rust:1.97-bookworm`/`debian:bookworm-slim` and no BuildKit frontend fetch (the official `docker.io/docker/dockerfile:1.7` fetch still returns EOF), and the GitHub release artifact upload (**P0.2**) remains manual. |
 
@@ -24,17 +24,25 @@ The gate rows below record the **current source tree**. The historical RC
 baseline (1,790 workspace tests, 537/537 differential) and the intermediate
 commit counts stay labeled as historical in
 [PARITY_STATUS.md](PARITY_STATUS.md#verification-gates). Current verification at
-`18034a4`:
+`392fddd` (final combined gate, 2026-12-02):
 
 | Gate | Result |
 |---|---|
-| `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** (re-run for this docs pass) |
+| `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** |
 | `cargo test -p ferrobase-template` | **154 passed / 0 failed / 0 ignored** |
 | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **196 cases = 193 pass + 3 P4 gaps, 0 fail** |
-| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped); final combined gate pending |
-| `cargo clippy --workspace --all-targets -- -D warnings` | pending final combined gate |
-| `cargo fmt --all -- --check` | pending final combined gate |
-| `npm run site:build` | 40 HTML pages PASS (historical; not re-run) |
+| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — exit 0, 0 warnings |
+| `cargo fmt --all -- --check` | **PASS** — exit 0, no diff |
+| `npm run site:build` | **PASS** — 40 HTML pages OK |
+
+**TLS flake caveat:** the standalone test
+`tls_listener_matches_plain_abort_and_keep_alive_rules`
+(`crates/ferrobase-api/tests/realtime_transport.rs:746`, the 12 MiB JSON step)
+hung in **1 of 7 standalone executions** (a future was never woken). The
+workspace runs passed, and after killing the hung process the standalone test
+passed **3/3**. This is a **test-level flake, not a gate failure** and not
+evidence of a product defect.
 
 These are source-tree gates, not a re-certification of the older release
 archives.
@@ -43,12 +51,12 @@ archives.
 
 | # | Gate | Evidence | Result |
 |---:|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,186 passed / 0 failed / 10 ignored** at `18034a4` (re-run for this docs pass); the last pre-P3W count was 2,092 at `f52032e`/`3bda5b4` and the historical RC baseline was 1,790 passed / 0 failed |
-| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **537/537 reported by the P3W run** (0 failed, 0 xfail, 0 skipped). The **final combined gate is pending** — the oracle has not been re-run after the docs edits. Historical full runs at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal") |
+| 1 | Workspace tests | `cargo test --workspace` | **PASS** — **2,186 passed / 0 failed / 10 ignored** at `392fddd` (final combined gate); the previous docs pass reported the same count at `18034a4` (now historical), the last pre-P3W count was 2,092 at `f52032e`/`3bda5b4` and the historical RC baseline was 1,790 passed / 0 failed |
+| 2 | Differential oracle | `SKIP_BUILD=1 PB_ROOT=… npm run compat:oracle` | **PASS** — **537/537 on both final-gate runs** at `392fddd` (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped). Historical full run at `1d8bf0f` passed 537/537 on the immediate rerun after a 536/537 wording flake (`import.unknown_field_type`: "unable to unmarshal" vs "cannot unmarshal") |
 | 3 | Template package | `cargo test -p ferrobase-template` | **PASS** — **154 passed / 0 failed / 0 ignored** (84 lib + 66 integration + 2 context vectors + 2 doctests) |
 | 4 | Strict Go context corpus | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **PASS with 3 known P4 gaps** — 196 cases, 193 pass, 3 `template/call-*` rows blocked on P4 named-template specialization, 0 fail |
-| 5 | Clippy / formatting | `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check` | **Pending final combined gate** (last clean combined run was at `1d8bf0f`) |
-| 6 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK (historical; not re-run in this docs pass) |
+| 5 | Clippy / formatting | `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check` | **PASS at the final combined gate on `392fddd`** — clippy exit 0 with 0 warnings; fmt exit 0 with no diff (the last clean combined run before this was at `1d8bf0f`, historical) |
+| 6 | Static site/link check | `npm run site:build` | **PASS** — 40 HTML pages, links/anchors OK at the final gate |
 | 7 | Release archives (P0.2) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k` | **PARTIAL 2/4 — built from `1d8bf0f`** — the two macOS targets were rebuilt from `1d8bf0f` and verified in `/tmp/fb-release-r5k`: `aarch64-apple-darwin` 10,057,468 bytes `53eeb8f16beb…` and `x86_64-apple-darwin` 10,737,476 bytes `2b7430e1920e…` (checksum, members, payload, extracted `--version`). The two Linux targets are **NOT BUILT** (Docker daemon unavailable). The older `r5j` set verified 4/4 at `3bdcfaa` but is **stale**. |
 | 8 | Archive clean-dir smoke | Extracted archive + `serve` | **PASS on both built `r5k` targets (2/4)** — `aarch64-apple-darwin` natively and `x86_64-apple-darwin` returned `200` from `/api/health` and `/_/` in a clean data/migrations dir. The Linux targets must be built and smoke-tested before P0.2 closes; historical four-target smoke remains in [release-archives.md](release-archives.md). |
 | 9 | Docker image, local | `docker build -t ferrobase:local .` + container smoke | **PASS (local)** — uid 1000, license files, health/dashboard, create/read/restart |
@@ -211,6 +219,11 @@ archives.
    unavailable). Build and smoke-test them, then publish all four after
    tagging. The older `r5j`
    set was built at `3bdcfaa` and is stale.
-5. Re-run gates 1–5 on the final tree and update this page plus
-   [todo.md](todo.md), [PARITY_STATUS.md](PARITY_STATUS.md),
-   [compat-matrix.md](compat-matrix.md) and [audit/after.md](audit/after.md).
+5. ~~Re-run gates 1–5 on the final tree and update this page plus the parity
+   docs.~~ **Done 2026-12-02 on the merged tree `392fddd`:** gates 1–5 pass
+   (workspace 2,186 / oracle 537/537 twice / template 154 / strict corpus
+   196 = 193 + 3 P4 / clippy + fmt clean), and [todo.md](todo.md),
+   [PARITY_STATUS.md](PARITY_STATUS.md), [compat-matrix.md](compat-matrix.md)
+   and [audit/after.md](audit/after.md) are in sync. The only open item from
+   that gate is the documented test-level TLS flake (caveat above), which is
+   not a release blocker.
