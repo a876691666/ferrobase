@@ -11,7 +11,7 @@
 |---|---|
 | Can an existing PocketBase client/SDK use Ferrobase unchanged? | **Yes for the tested REST/SSE/JWT/file/dashboard surface** — 537 differential cases pass (537 exact, 0 tracked xfail). |
 | Can PocketBase open a Ferrobase `pb_data`, and vice versa? | **Yes** — schema, settings, `_migrations` baseline, records, auth and backups verified in both directions. |
-| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no dynamic/Go plugin ABI; Rust compile-time plugins are the extension model. The API-level `RoutePlugin` trait now lets a compiled extension contribute HTTP routes and an `OnServe` hook, while `ferrobase_core::Plugin` stays registration-only (`name`/`register`). The record model/proxy/service (W22/W23) and the record/mailer/file/realtime/auto-backup hooks are implemented as a Rust API, and the hook kinds are in ABI v3, but the record types/service are not re-exported through the frozen plugin ABI. |
+| Does Ferrobase expose PocketBase's **Go/JS extension ABI**? | **No, by design.** No `pb_hooks`, no goja, no dynamic/Go plugin ABI; Rust compile-time plugins are the extension model. The API-level `RoutePlugin` trait lets a compiled extension contribute HTTP routes and an `OnServe` hook (ordered by PocketBase priority), while `ferrobase_core::Plugin` stays registration-only (`name`/`register`). The record model/proxy/service (W22/W23) and the record/mailer/file/realtime/auto-backup hooks are implemented as a Rust API, and the hook kinds are in ABI v3. `ferrobase_api::plugin_api` re-exports `Record`, `RecordService` and `RecordAppExt` as the stable compile-time facade (`ferrobase-plugin-api` cannot depend on core/api without a cycle); no new plugin ABI version is claimed. |
 | Does Ferrobase expose a **dbx-style typed query API** to plugins? | **Yes** — frozen `ferrobase_plugin_api::dbx` subset (ABI v3), see T07. |
 | Is performance identical? | **Measured, not assumed.** See [`bench/`](bench/) and the summary below; results are machine- and workload-specific. |
 | Are all internal Go implementation details identical? | **No.** The contract is replicated; internal library choices differ where they are not observable. |
@@ -33,7 +33,7 @@
 | JS hooks / `pb_hooks` / JS migrations | ✅ (Go) | ❌ intentional product boundary | [ADR 0005](adr/0005-no-js-migrations.md) |
 | Go plugin ABI / dynamic loading | ✅ (Go) | ❌ dynamic ABI replaced by compile-time Rust `Plugin` + API-level `RoutePlugin` | [rust-overview](../website/src/lib/content/rust-overview.html) |
 | Plugin HTTP routes and `OnServe` | ✅ (Go) | ✅ API-level compile-time `RoutePlugin` (`routes()` installed through `route_specs`, `on_serve()` appended to the startup pipeline; core `Plugin` stays registration-only) | `crates/ferrobase-api/tests/route_plugin.rs` |
-| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 partially landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete, ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks on the HTTP path, the derive macro and staged file uploads in `save` (shared multipart pipeline; metadata-only files `400`) exist; the plugin-ABI re-export and a transaction/batch handle are pending | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
+| Record CRUD pipeline from plugins (`app.Save`, proxy) | ✅ (Go) | 🚧 mostly landed (W22/W23): `ferrobase-record` `Record`/`RecordProxy`/`ProxyRecord`, public `RecordService` find/save/delete plus `transaction` (`BEGIN IMMEDIATE` + task-local scope, multiple saves commit or roll back atomically), ABI-v3 record hooks wired for HTTP and the service, the five request-level hooks on the HTTP path, the derive macro and staged file uploads in `save` (shared multipart pipeline; metadata-only files `400`) exist; `ferrobase_api::plugin_api` re-exports `Record`/`RecordService`/`RecordAppExt` (`b13673e`) and the transaction handle is closed (`3ed9843`). A batch handle is not needed: one record-service transaction is the unit. Residual: the HTTP read path is still not fully migrated to `Record` (W23, not byte-level purity) | [W22/W23](REMAINING_ALIGNMENT.md), [RFC 0003](rfc/0003-record-service-and-proxy.md) |
 | Plugin query API | Go `dbx` (internal) | ✅ frozen `ferrobase_plugin_api::dbx` | [RFC](rfc/0001-dbx-layer.md), [T07](tickets/dbx-runtime-alignment/T07-freeze-and-re-export-the-public-dbx-api.md) |
 
 `🟡` means a deliberately bounded subset, not an untested claim. The strict,
@@ -63,14 +63,17 @@ Landed pieces and remaining work per RFC:
   `on_serve(&mut ServeEvent<'_>) -> Result<(), ApiError>` (default `Ok`);
   `ServerBuilder::route_plugin` installs `routes()` immediately through the
   existing `route_specs` path and appends `on_serve` to the same startup
-  pipeline (after bind, before freeze, registration order), moving the plugin
-  into the hook. Routes and `on_serve` use the same validation, global
-  middleware and manifest. This is compile-time Rust, not Go's dynamic plugin
-  ABI or JS; core `Plugin` stays `name`/`register`-only, and a plugin may
-  implement both. OnServe callbacks still run in registration order rather than
-  PocketBase's priority tiers, and a caller-supplied TLS configuration (mTLS,
-  custom certificate sources) remains. Event-hook `Hook`/`AsyncHook` priority
-  ordering is implemented (priority ascending, stable registration order).
+  pipeline (after bind, before freeze), moving the plugin into the hook. Routes
+  and `on_serve` use the same validation, global middleware and manifest.
+  `OnServe` ordering follows PocketBase: `on_serve_with_priority(priority, …)`
+  and `RoutePlugin::on_serve_priority()` sort hooks by ascending priority with a
+  stable tie order (`f506cd6`), matching `hook.Priority` (`-99` file cleanup,
+  `999` cron start); plain `on_serve` is priority `0`. This is compile-time
+  Rust, not Go's dynamic plugin ABI or JS; core `Plugin` stays
+  `name`/`register`-only, and a plugin may implement both. A caller-supplied TLS
+  configuration (mTLS, custom certificate sources) remains. Event-hook
+  `Hook`/`AsyncHook` priority ordering is implemented (priority ascending,
+  stable registration order).
 - [RFC 0003](rfc/0003-record-service-and-proxy.md) — the authoritative
   `ferrobase-record` model, Rust-native proxy (no Go reflection), the public
   `RecordService` find/save/delete facade and the record hooks (ABI v3) are
@@ -88,22 +91,38 @@ Landed pieces and remaining work per RFC:
   caller-owned SQL write, then fires the matching after-success or after-error
   slot, and a before-hook error aborts without running the write. The public
   `trigger_other_model_create`/`_update`/`_delete` helpers remain for custom
-  write boundaries (only create has success/error wrappers). The ABI re-export
-  and a transaction/batch handle remain.
+  write boundaries (only create has success/error wrappers). The public
+  transaction is `RecordService::transaction` (`3ed9843`): the future runs inside
+  one `BEGIN IMMEDIATE` scope, nested record calls reuse it, and `Ok` commits
+  while `Err` rolls back every record write; `transaction_rolls_back_all_record_writes_on_error`
+  covers a create-then-invalid-save rollback. `ferrobase_api::plugin_api`
+  re-exports `Record`/`RecordService`/`RecordAppExt` (`b13673e`); the frozen
+  `ferrobase-plugin-api` crate cannot depend on core/api (cycle), so the API
+  crate is the stable facade. A batch handle is not needed — the record-service
+  transaction is the unit. The HTTP read path is still not fully migrated to
+  `Record` (W23 residual).
 - [RFC 0004](rfc/0004-extension-surfaces.md) — the fixed mail layout rendered
-  through `ferrobase-template`, `TemplateKind::Html` basic contextual escaping
-  (text and attribute values use the Go-compatible `& < > " '` set; `on*`
-  event attributes and `<script>` bodies use the JS escaper; `<style>` bodies
-  and `style` attributes use a minimal `escape_css` — ASCII alphanumerics,
-  space/tab, `-`, `_`, `.`, `#` and `%` pass through and every other character
-  becomes a CSS hex escape (`\XX `); URL attributes use a scheme allowlist —
-  relative values (`""`, `/`, `./`, `../`, `#`, `?`) and `http`, `https`,
-  `mailto`, `tel`, `ftp` are HTML-escaped, every other scheme (including
-  `javascript:`, `vbscript:`, `data:`) becomes exactly `#ZgotmplZ`;
-  `Value::Html` verbatim and `html` escaped once), startup-applied Rust
-  migrations, the collection-delete reference pre-scan and truncate-via-cascade
-  are implemented. This is still **not** Go's full `html/template`: no CSS/JS
-  parser, conservative URL normalization, no CSS URL context.
+  through `ferrobase-template`, `TemplateKind::Html` contextual escaping,
+  startup-applied Rust migrations, the collection-delete reference pre-scan and
+  truncate-via-cascade are implemented. Escaping tracks text and attribute
+  values (Go-compatible `& < > " '` set, no-space escaping in unquoted
+  attributes), `<script>` bodies and `on*` event attributes (JS context:
+  value position is JSON-encoded; quoted strings, template literals,
+  `//`/`/* */` comments and a regexp heuristic are tracked), `<style>` bodies
+  and `style` attributes (minimal `escape_css`), and URL attributes (`href`,
+  `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`,
+  `srcset`) with a scheme allowlist — relative values (`""`, `/`, `./`, `../`,
+  `#`, `?`) and `http`, `https`, `mailto`, `tel`, `ftp` are HTML-escaped, any
+  other scheme (including `javascript:`, `vbscript:`, `data:`) becomes exactly
+  `#ZgotmplZ`; inside a CSS `url(...)` the value uses the URL filter
+  (`4507629`), `srcset` is filtered candidate by candidate, `Value::Html` is
+  verbatim and `html` escapes once. This is still **not** Go's full
+  `html/template`: there is no full JS/CSS parser, the regexp-vs-division test
+  is a heuristic, comment values are neutralized rather than rejected,
+  character references in `on*` attributes are not decoded before tracking,
+  `Value::Html` is trusted, `srcset` is split on commas, and URL normalization
+  is conservative. See [`rust-templates.html`](../website/src/lib/content/rust-templates.html)
+  for the per-context table.
   The CLI-command registry is **N/A / not a PocketBase contract** (v0.42.3 has
   no `OnConsole`); the fixed clap CLI covers the supported commands and no
   dynamic registry exists.
@@ -114,6 +133,24 @@ hosted demo) and accepted non-byte-alignable residuals are listed in
 remaining work.
 
 ## Verification gates
+
+### Current verification (2026-12-02)
+
+**Tree:** `master` `23db619`; the `feat/docstruth` worktree branches from it and
+changes documentation only. These are the current-tree figures.
+
+| Gate | Command | Result |
+|---|---|---|
+| Workspace tests | `cargo test --workspace` | **2,075 passed / 0 failed / 10 ignored**, 96 suites |
+| Differential oracle | `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 passed, 0 failed, 0 xfail, 0 skipped** |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| Formatting | `cargo fmt --all -- --check` | clean |
+| Static site | `npm run site:build` | **40 HTML pages checked, PASS** |
+
+Everything below that cites an earlier commit is historical evidence **for that
+commit**, not a claim about `23db619`.
+
+### Historical gates
 
 Historical gates on the earlier merged tree (`2e9519e`), kept as the baseline of
 record. After the record/mailer/file/realtime/auto-backup hook merges, the
@@ -129,13 +166,14 @@ commit `122f1f8` passed **2,052 / 0 / 9 ignored**; the declarative host
 `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9 ignored**; the HTML
 attribute/script context commit `efa77ed` passed **2,055 / 0 / 9 ignored**; the
 API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0 / 9 ignored**; the
-CSS-context/URL-scheme commit `0df86e2` passed **2,057 / 0 / 9 ignored**, and
-the generic other-model write pipeline commit `3bdcfaa` passes **2,059 / 0 / 9
-ignored** (the two `other_model_pipeline.rs` tests), with clippy/fmt clean.
+CSS-context/URL-scheme commit `0df86e2` passed **2,057 / 0 / 9 ignored**; the
+generic other-model write pipeline commit `3bdcfaa` passed **2,059 / 0 / 9
+ignored** (the two `other_model_pipeline.rs` tests). Those numbers predate the
+`b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` batch and are historical.
 Oracle at `3bdcfaa`: the first run reported **536/537** — the only diff was
 `import.unknown_field_type` with a body length of 341 vs 338, the known
 nondeterministic map-error text — and an immediate rerun reported **537/537
-exact**, which is the figure recorded below.
+exact**.
 
 | Gate | Command | Recorded result |
 |---|---|---|
@@ -150,15 +188,14 @@ exact**, which is the figure recorded below.
 | Workspace tests (API `RoutePlugin`) | `cargo test --workspace` at `2221f4d` | **2,056 passed / 0 failed / 9 ignored** — adds `route_plugin_installs_routes_and_runs_on_serve` (`crates/ferrobase-api/tests/route_plugin.rs`): a pre-bind `/plugin/ping` route returns `pong`, and `on_serve` asserts a bound local address, registers `/plugin/on-serve` and returns `200` |
 | Workspace tests (CSS contexts/URL schemes) | `cargo test --workspace` at `0df86e2` | **2,057 passed / 0 failed / 9 ignored** — adds `html_kind_escapes_css_contexts_and_url_schemes`: a `red;}</style><script>` `style` attribute is CSS-escaped (no literal `</style>`), a `data:` URL becomes `#ZgotmplZ`, and `https://example.com/a?b=1` is preserved; `ferrobase-template` lib 25 + rendering 31 + doctests |
 | Workspace tests (generic other-model pipeline) | `cargo test --workspace` at `3bdcfaa` | **2,059 passed / 0 failed / 9 ignored** — adds `write_other_model_runs_update_hooks_around_the_write` (exact order update → validate → update-execute → update-success on table `widgets`, action `Update`) and `write_other_model_fires_error_and_skips_write_when_a_hook_rejects` (write error fires update-error with `hook error: boom`; a delete before-hook error skips the write) |
-| Workspace tests (current) | `cargo test --workspace` at `3bdcfaa` | **2,059 passed / 0 failed / 9 ignored** — current tree at the generic other-model write pipeline commit; full Go `html/template` contextual analysis (no CSS/JS parser, conservative URL normalization, no CSS URL context) is still absent |
-| Differential oracle | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) on the immediate rerun at `3bdcfaa`; the first run reported 536/537, with only `import.unknown_field_type` body length 341 vs 338 (known nondeterministic map-error text). Also reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
+| Differential oracle (historical) | `SKIP_BUILD=1 npm run compat:oracle` | **537/537 exact** (0 failed, 0 tracked xfail) on the immediate rerun at `3bdcfaa`; the first run reported 536/537, with only `import.unknown_field_type` body length 341 vs 338 (known nondeterministic map-error text). Also reported at `0df86e2`, `2221f4d`, `efa77ed`, `a121979`, `122f1f8`, `dd2b313` and at the request-hooks and TLS `OnServe` commits |
 | Go → Ferrobase data dir | `SKIP_BUILD=1 npm run compat:go-boot` | PASS |
 | Backup/restore/crash drill | `npm run drill:backup` | 72/72 passed |
-| Release archives | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5j` | 4/4 targets PASS at `3bdcfaa` (checksum, members, payload, extracted `--version`); current-set clean-dir smoke 2/4 (mac arm native, Linux x64 container; health/dashboard `200`) — [release-archives.md](release-archives.md) |
+| Site/link check (historical) | `npm run site:build` | 40 HTML pages, build + link/anchor check PASS |
+| Release archives (`r5j` **stale**; `r5k` **2/4**) | `node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5j` (and `…/fb-release-r5k`) | `r5j`: 4/4 PASS **at `3bdcfaa`** (checksum, members, payload, extracted `--version`), before the `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329` batch, so it is stale. `r5k` (current tree): **2/4** — both macOS targets built and verified, clean-dir smoke `/api/health` + `/_/` `200`; the two Linux targets are **not built** (Docker daemon unavailable). No upload/tag — [release-archives.md](release-archives.md) |
 | Docker image | `docker build -t ferrobase:local .` + container smoke | **local offline PASS; clean CI unverified** (P0.1 frontend fetch) |
-| Site/link check | `npm run site:build` | re-run for this docs pass: 40 HTML pages, build + link/anchor check PASS |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `3bdcfaa` |
-| Format | `cargo fmt --all -- --check` | reported clean at `3bdcfaa` |
+| Clippy (historical) | `cargo clippy --workspace --all-targets -- -D warnings` | reported clean at `3bdcfaa` |
+| Format (historical) | `cargo fmt --all -- --check` | reported clean at `3bdcfaa` |
 
 These are compatibility and content gates, not a release certification. GA is
 still blocked by P0.3/P0.4 (see [release-readiness.md](release-readiness.md)).
@@ -205,17 +242,20 @@ files, auth, logs, backups — Ferrobase has the same tested capabilities, with
 documented deviations in the audit. For **extending** PocketBase with Go or
 JavaScript, it deliberately does not; Rust plugins and the frozen dbx API are
 the supported equivalent. The public record model, Rust-native proxy,
-find/save/delete service, the pipeline record hooks, the five request-level
-record hooks, the model hooks (records, collection writes, `_logs`
-request-activity rows and arbitrary tables via `App::write_other_model`) and
-the record/mailer/file/realtime/auto-backup hooks
-are implemented, with the hook kinds in ABI v3
+find/save/delete service plus the `RecordService::transaction` scope, the
+pipeline record hooks, the five request-level record hooks, the model hooks
+(records, collection writes, `_logs` request-activity rows and arbitrary tables
+via `App::write_other_model`) and the record/mailer/file/realtime/auto-backup
+hooks are implemented, with the hook kinds in ABI v3
 ([RFC 0003](rfc/0003-record-service-and-proxy.md)); the API-level `RoutePlugin`
-trait (compile-time routes + `on_serve`, not a dynamic ABI) is implemented
-([RFC 0002](rfc/0002-core-server-lifecycle.md)), and staged file uploads in
-`save` are implemented (create/update through the shared upload pipeline;
-metadata-only files return `400`), but the record types/service
-are not yet re-exported through the frozen plugin ABI, and a transaction/batch handle
-is still open. Release-readiness is a
-separate question: the RC is buildable and smoke-tested, but GA still requires
-P0.3/P0.4 — see [`release-readiness.md`](release-readiness.md).
+trait (compile-time routes + priority-ordered `on_serve`, not a dynamic ABI) is
+implemented ([RFC 0002](rfc/0002-core-server-lifecycle.md)), and staged file
+uploads in `save` are implemented (create/update through the shared upload
+pipeline; metadata-only files return `400`). `ferrobase_api::plugin_api`
+re-exports `Record`/`RecordService`/`RecordAppExt`; a batch handle is not needed
+because one record-service transaction is the unit. The remaining internal
+residual is the W23 HTTP read path, which still builds `Map<String, Value>`
+rather than `Record` — no byte-level purity is claimed there. Release-readiness
+is a separate question: the RC is buildable and smoke-tested, but the `r5j`
+archives are stale (built at `3bdcfaa`) and GA still requires P0.3/P0.4 — see
+[`release-readiness.md`](release-readiness.md).

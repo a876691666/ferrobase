@@ -9,23 +9,23 @@ same screens and API contract, **without the JavaScript hook runtime**.
 - Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
   Differential oracle: 537/537; records 311/311 semantic; query fuzz
-  10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. After the
-  record/mailer/file/realtime/auto-backup hook merges, the integration branch
-  reported 2,016 workspace tests passed / 0 failed / 8 ignored; after the
-  request hooks, model hooks, typed `RecordProxy` derive, staged file uploads,
-  TLS/HTTPS `OnServe`, the declarative host `RouteSpec`, the API-level
-  `RoutePlugin` extension trait, HTML contextual escaping (including CSS
-  contexts and URL schemes) and the generic other-model write pipeline
-  (`App::write_other_model`) the current `master` suite is **2,059 passed / 0
-  failed / 9 ignored** at `3bdcfaa`; the differential oracle's first run
-  reported **536/537** (only `import.unknown_field_type` body length 341 vs
-  338, the known nondeterministic map-error text) and an immediate rerun
-  **537/537 exact** (historical merged-tree gate: 1,790). See
+  10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. Current
+  `master` (`23db619`) verification: workspace **2,075 passed / 0 failed / 10
+  ignored** (96 suites), differential oracle **537/537 passed / 0 failed / 0
+  xfail / 0 skipped**, clippy and fmt clean, static site 40 pages PASS. The
+  suite covers the record pipeline (including `RecordService::transaction`),
+  the `ferrobase_api::plugin_api` facade, `OnServe` priority ordering and
+  HTML/JS/CSS contextual escaping. Earlier merged-tree gates stay historical
+  (1,790; integration report 2,016 / 0 / 8; later per-commit counts in
+  [`docs/progress.md`](docs/progress.md)). See
   `docs/audit/after.md` for the independent scoreboard
   and the remaining non-JS differences. See
   [`docs/progress.md`](docs/progress.md) and [`docs/compat-matrix.md`](docs/compat-matrix.md).
   Remaining release work and open decisions: [`docs/todo.md`](docs/todo.md);
   release verdict and GA blockers: [`docs/release-readiness.md`](docs/release-readiness.md).
+  The `r5j` release archives are stale (built at `3bdcfaa`). The `r5k` rebuild
+  is partial (2/4): both macOS targets are built and verified, while the Linux
+  targets are not built because the Docker daemon is unavailable.
 
 ## Why
 

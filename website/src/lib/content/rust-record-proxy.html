@@ -6,18 +6,22 @@ the <code>RecordProxy</code>/<code>ProxyRecord</code> seam and the field
 accessors, and the public <code>RecordService</code> finds, saves and deletes
 records through the same pipeline as the HTTP endpoints.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: W23 model/proxy and the public service are implemented; a few stages remain.</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: W23 model/proxy, the public service, the plugin facade and the transaction scope are implemented; the HTTP read-path migration remains.</strong>
 The model and proxy are Rust-native, not a port of Go reflection.
 <code>Record</code>, <code>RecordProxy</code>, <code>ProxyRecord</code>,
 <code>TableName</code> and <code>RecordService::{find_by_id,
-find_by_id_with_expand, save, delete}</code> exist and are tested, and
+find_by_id_with_expand, save, delete, transaction}</code> exist and are tested, and
 <code>RecordService</code> fires the record hooks from the shared pipeline, as do the
 HTTP record handlers (plugin ABI v3), and the five request-level
 <code>OnRecord*Request</code> hooks have landed on the HTTP path.
 <code>save</code> also accepts staged file uploads with bytes (metadata-only
-files return <code>400</code>) through the shared multipart pipeline. Still
-pending: the
-record types' re-export through the frozen plugin ABI. See
+files return <code>400</code>) through the shared multipart pipeline.
+<code>ferrobase_api::plugin_api</code> re-exports
+<code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>; the
+frozen <code>ferrobase-plugin-api</code> crate cannot depend on core/api without
+a cycle, so this is the stable facade, not a new ABI version. Remaining: the
+HTTP read path still builds <code>Map&lt;String, Value&gt;</code> rather than
+<code>Record</code> (internal residual; no byte-level purity claim). See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>
 for the design and implementation status.</p></div></div>
 
@@ -32,10 +36,14 @@ for the design and implementation status.</p></div></div>
 </tbody></table></div>
 
 <p><code>RecordService</code> lives in <code>ferrobase-api</code>, so code that
-builds its own binary or embeds the API can use it today. It is not yet
-re-exported by <code>ferrobase-plugin-api</code>: the frozen plugin ABI exposes
-the hook <code>HookKind</code>s (including the record kinds) and the dbx subset,
-but not the record types or the service facade.</p>
+builds its own binary or embeds the API can use it today, and
+<code>ferrobase_api::plugin_api</code> re-exports
+<code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code> as the
+stable facade for compiled extensions. The separate frozen
+<code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
+dependency cycle, so it still exposes only the hook <code>HookKind</code>s
+(including the record kinds) and the dbx subset; this is not a new plugin ABI
+version.</p>
 
 <h2 id="example">Rust-native example</h2>
 <pre><code>use std::sync::Arc;
@@ -149,18 +157,18 @@ impl RecordProxy for PostRecord {
   slots exist and are in ABI v3; <code>crates/ferrobase-api/src/record_hooks.rs</code>
   triggers them from the shared pipeline, so HTTP create/update/delete and
   <code>RecordService</code> each fire them exactly once. The five request-level
-  <code>OnRecord*Request</code> hooks have landed and fire at the start of the
-  HTTP REST handlers. The hook payload
-  types and the service are not exported from
-  <code>ferrobase-plugin-api</code>, so a plugin that depends only on the frozen
-  ABI cannot consume them yet. Mailer/file/realtime/auto-backup hooks have
+  <code>OnRecord*Request</code> hooks fire at the start of the
+  HTTP REST handlers. Use <code>ferrobase_api::plugin_api</code> for the record
+  types, the service and <code>RecordAppExt</code>; the frozen
+  <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
+  cycle, so it keeps only the hook kinds and the dbx subset.
+  Mailer/file/realtime/auto-backup hooks have
   landed and are documented in
   <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</li>
-  <li><strong>Record types are not in the frozen ABI yet.</strong> Plugins that
-  depend only on <code>ferrobase-plugin-api</code> still use dbx queries or the
-  HTTP record API. Re-exporting <code>Record</code>/<code>RecordProxy</code>/<code>RecordService</code>
-  is the remaining ABI re-export stage; the hook kinds already shipped in
-  ABI v3.</li>
+  <li><strong>The HTTP read path is not fully migrated.</strong> The REST read
+  handlers still build <code>Map&lt;String, Value&gt;</code> rather than
+  <code>Record</code>. This is an internal W23 residual; no byte-level purity
+  is claimed for that path.</li>
   <li><strong>Custom data is not persisted by <code>save</code>.</strong>
   <code>Record::json</code> excludes the custom map, matching PocketBase's
   default <code>WithCustomData(false)</code> export.</li>

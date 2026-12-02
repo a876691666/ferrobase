@@ -2,10 +2,11 @@
 
 - **Status:** Accepted design (2026-12-02); host lifecycle (plain HTTP and the
   HTTPS CLI path), route table, request/response API, declarative **host**
-  `RouteSpec` and the **API-level** `RoutePlugin` extension trait implemented;
-  caller-supplied TLS configuration remains (updated 2026-12-02).
-- **Baseline:** Ferrobase master `2221f4d` (`feat/docs14` worktree); PocketBase
-  v0.42.3.
+  `RouteSpec`, the **API-level** `RoutePlugin` extension trait and `OnServe`
+  priority ordering implemented; caller-supplied TLS configuration remains
+  (updated 2026-12-02).
+- **Baseline:** Ferrobase master `23db619` (the design was accepted on the
+  `feat/docs14` tree at `2221f4d`); PocketBase v0.42.3.
 - **Related:** [RFC 0003](0003-record-service-and-proxy.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md),
@@ -21,7 +22,8 @@
   `serve()` / `serve_with_shutdown()`. `ServeEvent` exposes the already-bound
   listener, the mutable `RouteTable`, `ServeTls`, installer state and the
   banner; `ServeTls` has `Local` and `Acme` variants. `on_serve` hooks are
-  synchronous, run in registration order after bind and before freeze, and an
+  synchronous, run after bind and before freeze in ascending PocketBase priority
+  with stable ties (`f506cd6`; plain `on_serve` is priority `0`), and an
   error aborts startup. `listener(factory)` and `bind_addr(...)` let embedders
   supply a pre-bound socket or an explicit address. `ServeError` distinguishes
   `Build`, `Bind`, `ListenerFactory`, `Listener`, `OnServe` and `Server`
@@ -80,21 +82,29 @@
   `on_serve(&self, &mut ServeEvent<'_>) -> Result<(), ApiError>` (default
   `Ok`). `ServerBuilder::route_plugin(plugin)` installs `routes()` immediately
   through the existing `route_specs` path and appends `on_serve` to the same
-  startup pipeline (after bind, before freeze, registration order), moving the
+  startup pipeline (after bind, before freeze), moving the
   plugin into the hook. Routes and `on_serve` therefore use the same
   validation, global middleware and manifest as host registrations. Coverage:
   `route_plugin_installs_routes_and_runs_on_serve` in
   `crates/ferrobase-api/tests/route_plugin.rs` — the pre-bind `/plugin/ping`
   route returns `pong`; `OnServe` asserts a bound local address, registers
-  `/plugin/on-serve` and both return `200`. This is **compile-time, API-level**
+  `/plugin/on-serve` and both return `200`.
+  `OnServe` ordering landed at `f506cd6`: `RoutePlugin::on_serve_priority()`
+  supplies the hook priority and `ServerBuilder::on_serve_with_priority`
+  exposes the same for host hooks (ascending priority, stable ties, matching
+  PocketBase's `hook.Priority` `-99`/`999` bands). Coverage:
+  `on_serve_hooks_run_by_priority_then_registration_order` in
+  `crates/ferrobase-api/tests/serve_lifecycle.rs`. This is **compile-time, API-level**
   Rust: not Go's dynamic plugin ABI and not JavaScript.
   `ferrobase_core::Plugin` stays registration-only (`name`/`register`); a
   plugin may implement both traits. The design's axum-free
   `ferrobase-plugin-api` `RouteSpec`/`PluginRouteHandler` in §2 was **not**
   adopted: the landed trait uses the host `RouteSpec` in `ferrobase-api`.
-- **Not landed:** hook priority ordering on `OnServe` (hooks, host and plugin,
-  run in registration order; PocketBase priorities `0/999/9999` are not
-  reproduced), adopting a caller-supplied TLS **configuration** through the
+- **Landed — `OnServe` priority ordering (`f506cd6`), superseding the earlier
+  registration-order-only behavior:** `ServerBuilder::on_serve_with_priority`
+  and `RoutePlugin::on_serve_priority` sort hooks ascending with a stable tie
+  order before they run; `on_serve` is the priority-`0` convenience form.
+- **Not landed:** adopting a caller-supplied TLS **configuration** through the
   host lifecycle (mTLS terminators, custom certificate sources; the CLI still
   terminates TLS), and an explicit frozen-table marker (the table is consumed
   at build time, so post-build mutation is impossible by ownership rather than
@@ -291,7 +301,7 @@ Ferrobase order (new):
 | 2 | `App::bootstrap()` (schema, settings, plugins) | exit 1 |
 | 3 | Apply compiled Rust migrations | exit 1 before listen |
 | 4 | Bind the listener (or use the `listener(factory)` result) | exit 1 |
-| 5 | Trigger `OnServe` (registration order; priority ordering is design-only) | abort, close listener |
+| 5 | Trigger `OnServe` (ascending priority, stable ties; `f506cd6`) | abort, close listener |
 | 6 | Validate/merge the route table and apply layers | abort, close listener |
 | 7 | Log banner using the **actual** bound address, serve | graceful shutdown |
 | 8 | Trigger `OnTerminate`, stop watcher/cron, `App::shutdown()` | best effort |

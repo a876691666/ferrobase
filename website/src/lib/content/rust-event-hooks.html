@@ -342,12 +342,15 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   <li><strong>Tags:</strong> collection, model and record hooks are triggered
   with the collection/table name, so <code>bind_tagged("posts", ..)</code>
   observes only that collection and untagged handlers observe all of them.</li>
-  <li><strong>Not re-exported through the plugin ABI:</strong> the record/model
+  <li><strong>Use the API facade:</strong> the record/model
   event types and <code>RecordService</code> live in <code>ferrobase-core</code>
-  / <code>ferrobase-api</code>. A plugin that depends only on
-  <code>ferrobase-plugin-api</code> can enumerate
-  <code>HookKind::RecordCreate</code>/<code>HookKind::ModelCreate</code> etc.
-  but cannot construct or consume the payloads yet.</li>
+  / <code>ferrobase-api</code>; <code>ferrobase_api::plugin_api</code>
+  re-exports <code>Record</code>, <code>RecordService</code> and
+  <code>RecordAppExt</code> for compiled extensions. The frozen
+  <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
+  cycle, so it still exposes only the <code>HookKind</code> enumeration
+  (including <code>HookKind::RecordCreate</code>/<code>HookKind::ModelCreate</code>)
+  and the dbx subset; this is not a new plugin ABI version.</li>
 </ul>
 
 <h3 id="other-model">Generic other-table writes</h3>
@@ -481,12 +484,13 @@ explicit <code>Err</code> values.</p>
   collection save/delete, from the request logger's <code>_logs</code> batch
   write and from <code>App::write_other_model</code> for any other table;
   collection writes additionally keep their dedicated <code>on_collection_*</code> slots.</li>
-  <li><strong>Plugin-ABI payloads:</strong> <code>HookKind</code> and
-  <code>AppHooks</code> exist, but the record/model/mailer/file/realtime event
-  types
-  and <code>RecordService</code> are not re-exported through
-  <code>ferrobase-plugin-api</code> yet. A plugin depending only on the frozen
-  ABI can enumerate the kinds but cannot construct the payloads.</li>
+  <li><strong>Plugin payloads use the API facade:</strong> <code>HookKind</code>
+  and <code>AppHooks</code> exist, and the record types/service are reachable
+  through <code>ferrobase_api::plugin_api</code> (<code>Record</code>,
+  <code>RecordService</code>, <code>RecordAppExt</code>). The frozen
+  <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
+  cycle, so a plugin depending only on that crate can enumerate the kinds but
+  cannot construct the payloads; this is not a new ABI version.</li>
   <li><strong>Other PocketBase kinds:</strong> no cron hook kind and no generic
   request/response-query hook kinds are declared. <code>HookKind</code> lists
   only kinds core actually triggers.</li>

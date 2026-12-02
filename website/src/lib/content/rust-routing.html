@@ -53,7 +53,12 @@ values.</p>
   address (including an ephemeral <code>:0</code> port) and a bind failure never
   runs user hook code.</li>
   <li><code>on_serve(|event: &amp;mut ServeEvent| …)</code> runs synchronously
-  after bind and before freeze, in registration order. Hook errors abort startup
+  after bind and before freeze, in ascending priority with a stable tie order.
+  <code>on_serve_with_priority(priority, hook)</code> and
+  <code>RoutePlugin::on_serve_priority()</code> match PocketBase's
+  <code>hook.Priority</code> bands (<code>-99</code> file cleanup,
+  <code>999</code> cron start); plain <code>on_serve</code> is priority
+  <code>0</code>. Hook errors abort startup
   with <code>ServeError::OnServe</code>, release the port and still run the
   terminate sequence.</li>
   <li><code>ServeEvent</code> exposes <code>routes</code>,
@@ -168,8 +173,9 @@ implement <code>ferrobase_core::Plugin</code> for registration/state and
   by <code>ServerBuilder::route_plugin</code> through the same
   <code>route_specs</code> path; the default is empty.</li>
   <li><code>on_serve(&amp;self, &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt;</code>
-  — appended to the same startup pipeline, after bind and before freeze, in
-  registration order; the default returns <code>Ok(())</code>.</li>
+  — appended to the same startup pipeline, after bind and before freeze, run in
+  ascending <code>on_serve_priority()</code> order with stable ties; the default
+  priority is <code>0</code> and the default hook returns <code>Ok(())</code>.</li>
 </ul>
 <pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
 
@@ -237,8 +243,9 @@ ownership of the non-blocking listener.</p>
   host lifecycle yet. The CLI still owns TLS/ACME termination on its HTTPS
   path.</li>
   <li><strong>Hook priorities and runtime registration.</strong> <code>OnServe</code>
-  hooks (host and plugin) run in registration order; PocketBase's default/cron/UI
-  priorities (<code>0</code>/<code>999</code>/<code>9999</code>) are not modelled.
+  hooks (host and plugin) run in ascending priority with stable ties
+  (<code>on_serve_with_priority</code>/<code>on_serve_priority</code>), so the
+  PocketBase <code>-99</code>/<code>999</code> bands are reproduced.
   The table is consumed at build/serve time: no hot reload, no second freeze and
   no route-level hook surface.</li>
 </ul>
@@ -266,9 +273,8 @@ ownership of the non-blocking listener.</p>
 <h2 id="planned">What remains</h2>
 <p>RFC 0002 tracks the remaining routing work: a caller-supplied TLS
 configuration (mTLS/custom certificate sources). <code>OnServe</code> hooks
-(host and plugin) run in registration order rather than PocketBase's
-default/cron/UI priority tiers, and the route table is consumed at build/serve
-time — there is no hot reload or second freeze. See
+(host and plugin) run in ascending priority with stable ties; the route table is
+consumed at build/serve time — there is no hot reload or second freeze. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
 and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported
 surface.</p>

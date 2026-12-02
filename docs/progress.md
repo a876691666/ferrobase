@@ -2,6 +2,59 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Documentation truth pass at `master` `23db619`
+
+- **Verification (current tree):** `cargo test --workspace` **2,075 passed / 0
+  failed / 10 ignored**, 96 suites; `SKIP_BUILD=1
+  PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
+  compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped**; clippy
+  (`--all-targets -- -D warnings`) and `cargo fmt --all -- --check` clean;
+  `npm run site:build` 40 HTML pages, PASS (re-run after the docs edits).
+- **Landed since the docs' `3bdcfaa` freeze:**
+  - `b13673e` — `ferrobase_api::plugin_api` re-exports `Record`,
+    `RecordService` and `RecordAppExt`; the frozen `ferrobase-plugin-api` crate
+    cannot depend on core/api without a cycle, so `ferrobase_api` is the stable
+    facade. No new plugin ABI version is claimed (hook kinds stay ABI v3).
+  - `4507629` — a CSS `url(...)` value uses the URL filter.
+  - `3ed9843` — public `RecordService::transaction`: `BEGIN IMMEDIATE` +
+    task-local scope; multiple saves commit/roll back atomically; test
+    `transaction_rolls_back_all_record_writes_on_error`. The transaction handle
+    is closed, and a separate batch handle is not needed (one transaction is
+    the unit).
+  - `f506cd6` — `OnServe` priority ordering: `on_serve_with_priority`,
+    `RoutePlugin::on_serve_priority`, stable ties, matching PocketBase
+    `hook.Priority` (`-99`/`999`).
+  - `0aa9329` — JS/HTML contextual hardening: value-position JSON encoding,
+    quoted strings, template literals, line/block comments, regexp heuristic,
+    no-space escaping for unquoted attributes, per-candidate `srcset`. Nine new
+    rendering tests; the template package has 71 tests.
+- **Soak (P0.4, do not overstate):** the 300 s trend-gate run **PASSED**
+  (`/tmp/fb-soak-p04e`) and the 20-backup and 4-reader probes are bounded, but
+  the **72-hour soak has NOT run — P0.4 is incomplete**. Evidence stays in
+  [audit/soak.md](audit/soak.md), which is final and was not edited here.
+- **Archives (P0.2):** `r5j` verified 4/4 at `3bdcfaa` but is **stale**; it
+  predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`. The `r5k` rebuild is
+  **2/4**: both macOS targets are built and verified in `/tmp/fb-release-r5k`
+  (`aarch64-apple-darwin` `7de068597e83…`, `x86_64-apple-darwin`
+  `4824f775a13c…`) and pass clean-dir smoke (`/api/health` and `/_/` `200`);
+  the two Linux targets are **not built** because the Docker daemon is
+  unavailable. No upload/tag ran, and the partial set is not publishable.
+- **Docs corrected in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
+  `DOCS_PARITY`, `todo`, `release-readiness`, `release-archives`, RFC 0002/0003/
+  0004, `README` and the website `rust-record-operations`,
+  `rust-record-proxy`, `rust-event-hooks`, `rust-overview`, `rust-routing`,
+  `rust-templates`, `rust-sending-emails` and `use-as-framework` pages. The
+  pages now separate **closed**, **accepted residual** and **external not-run**
+  items instead of carrying the old transaction/batch and "no CSS URL context"
+  claims.
+- **Remaining (accurate list):** the W23 HTTP read path is still not fully
+  migrated to `Record` (internal residual; no byte-level purity claimed); full
+  Go `html/template` contextual analysis remains (no full JS/CSS parser; regexp
+  heuristic; comments neutralized; `on*` character references not decoded;
+  `Value::Html` trusted; `srcset` comma split; conservative URL normalization);
+  caller-supplied TLS configuration; external not-run: 72 h soak (P0.4), real
+  vendor certification (P0.3), P0.2 upload/`r5k`, P0.1 clean CI.
+
 ## 2026-12-02 — Generic other-model write pipeline (`App::write_other_model`)
 
 - **Landed on master `3bdcfaa`:** public
@@ -47,7 +100,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   website `rust-event-hooks`, `rust-database`, `rust-overview`,
   `use-as-framework` and `rust-logging` pages now describe the pipeline and
   remove "generic write pipeline beyond `_logs`" from the remaining list.
-- **Remaining (current list):** full Go `html/template` contextual analyzer (no
+- **Remaining (list at `3bdcfaa`, superseded by the entry above):** full Go `html/template` contextual analyzer (no
   CSS/JS parser; conservative URL normalization; no CSS URL context), plugin-ABI
   `Record`/`RecordService` re-export plus a transaction/batch handle,
   caller-supplied TLS configuration, P0.3 real vendor certification, P0.4

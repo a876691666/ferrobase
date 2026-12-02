@@ -2,21 +2,26 @@
 <p class="lede">PocketBase's Go API exposes record models and
 <code>app.Save</code>/<code>FindRecordById</code>. Ferrobase now has an
 authoritative <code>ferrobase_record::Record</code> and a public
-<code>RecordService</code> for find/save/delete, backed by the same pipeline as
-the REST endpoints. The frozen plugin ABI does not re-export them yet.</p>
+<code>RecordService</code> for find/save/delete and atomic transactions, backed
+by the same pipeline as the REST endpoints. Compiled extensions can use the
+<code>ferrobase_api::plugin_api</code> facade.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service, hooks and staged file uploads implemented; plugin re-export pending (W22/W23, RFC 0003).</strong>
-<code>RecordService::{find_by_id, find_by_id_with_expand, save, delete}</code>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: service, hooks, staged file uploads, plugin facade and transaction implemented (W22 closed; RFC 0003).</strong>
+<code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code>
 is public in <code>ferrobase-api</code> and tested, and the
 <code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from
 the shared pipeline for both HTTP and this service. The five request-level
-<code>OnRecord*Request</code> hooks have also landed and fire at the start of
+<code>OnRecord*Request</code> hooks also fire at the start of
 the HTTP REST handlers. <code>save</code> stores staged file bytes through the
 same select/validate/store pipeline as multipart HTTP; metadata-only staged
-files return <code>400</code>. Remaining
-gaps: the plugin-ABI re-export of the record types and service and transaction
-handles. The typed `RecordProxy` derive macro has landed.
-This is not a shipped plugin API yet.</p></div></div>
+files return <code>400</code>. <code>ferrobase_api::plugin_api</code> re-exports
+<code>Record</code>, <code>RecordService</code> and <code>RecordAppExt</code>
+(the frozen <code>ferrobase-plugin-api</code> crate cannot depend on
+core/api without a dependency cycle, so <code>ferrobase_api</code> is the
+stable facade; this is not a new plugin ABI version).</p>
+<p>Remaining: the HTTP read path still builds <code>Map&lt;String, Value&gt;</code>
+rather than <code>Record</code> (internal W23 residual, no byte-level purity
+claim). The typed <code>RecordProxy</code> derive macro has landed.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>A Go extension works with <code>*core.Record</code> and the app methods
@@ -55,6 +60,27 @@ app.record_service().delete(&amp;found.expect(&quot;saved record&quot;), None).a
 <p>The record proxy sits on the same model; see
 <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a> for a
 <code>ProxyRecord</code> example and the exact field/expand semantics.</p>
+
+<h2 id="transaction">Atomic multi-record writes</h2>
+<p><code>RecordService::transaction</code> runs a future inside one
+<code>BEGIN IMMEDIATE</code> transaction. Every record operation awaited inside
+the future is routed through the same SQLite connection (the database layer's
+task-local transaction scope): <code>Ok</code> commits all writes,
+<code>Err</code> rolls back all of them, and nested record calls reuse the
+surrounding scope instead of opening a second transaction. A separate batch
+handle is not needed — one transaction is the unit.</p>
+
+<pre><code>let service = app.record_service();
+service
+    .transaction(async {
+        service.save(&amp;mut first, None).await?;
+        service.save(&amp;mut second, None).await
+    })
+    .await?;</code></pre>
+
+<p>The test
+<code>transaction_rolls_back_all_record_writes_on_error</code> asserts that a
+valid first insert followed by an invalid second save leaves zero rows.</p>
 
 <h2 id="files">Staged file uploads</h2>
 <p><code>ferrobase_record::StagedFile</code> holds the target field, original
@@ -105,12 +131,16 @@ must be rule-scoped.</p>
 
 <h2 id="limits">Remaining limits</h2>
 <ul>
-  <li><strong>Not re-exported through the frozen ABI.</strong>
-  <code>ferrobase-plugin-api</code> exposes the hook kinds (including
+  <li><strong>Use the API facade, not an internal path.</strong>
+  <code>ferrobase_api::plugin_api</code> re-exports <code>Record</code>,
+  <code>RecordService</code> and <code>RecordAppExt</code> for compiled
+  extensions. The frozen <code>ferrobase-plugin-api</code> crate still exposes
+  only the hook kinds (including
   <code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>
-  in ABI v3) and the dbx subset, but not the record event payload types, the
-  record model or the service. Re-exporting them is the remaining ABI stage;
-  plugins that depend only on the stable ABI keep using dbx or HTTP.</li>
+  in ABI v3) and the dbx subset: it cannot depend on <code>ferrobase-core</code>
+  / <code>ferrobase-api</code> without a dependency cycle, so
+  <code>ferrobase_api</code> is the stable facade. This does not change the
+  plugin ABI version.</li>
   <li><strong>Staged uploads need bytes.</strong> <code>StagedFile</code> can
   carry upload bytes via <code>with_bytes(...)</code>; <code>save</code> then
   uses the shared multipart selection/validation/storage pipeline on create and
@@ -121,22 +151,28 @@ must be rule-scoped.</p>
   <li><strong>Hooks are wired on both paths.</strong> The
   <code>on_record_*</code> slots exist and are in ABI v3, and the shared pipeline
   triggers them for HTTP create/update/delete and <code>RecordService</code>.
-  The five request-level <code>OnRecord*Request</code> hooks have landed and
-  fire at the start of the HTTP REST handlers, before body/query/row work; they
+  The five request-level <code>OnRecord*Request</code> hooks fire at the start
+  of the HTTP REST handlers, before body/query/row work; they
   do not fire for <code>RecordService</code> calls. Do not port
   <code>pb_hooks</code> request interception onto this API.</li>
-  <li><strong>Single-record operations.</strong> There is no public transaction
-  handle or batch API; each call owns its pipeline transaction. Use
-  <code>app.db()</code> only for maintenance where you reproduce validation,
-  rules, timestamps, files and realtime yourself.</li>
+  <li><strong>Transactions, not a batch handle.</strong> Use
+  <code>RecordService::transaction</code> for multi-record atomicity. It owns
+  <code>BEGIN IMMEDIATE</code> and commit/rollback; there is no separate public
+  batch API. Use <code>app.db()</code> only for maintenance where you reproduce
+  validation, rules, timestamps, files and realtime yourself.</li>
+  <li><strong>The HTTP read path is not fully migrated.</strong> Reads through
+  the REST handlers still build <code>Map&lt;String, Value&gt;</code> rather
+  than <code>Record</code>. This is an internal W23 residual; no byte-level
+  purity is claimed for that path.</li>
   <li><strong>Custom data is not persisted.</strong> <code>save</code> uses
   <code>Record::json</code>, which omits the custom (unknown field) map.</li>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0003 tracks the remaining path: the plugin-ABI re-export of the record
-types/service and a transaction/batch surface. Staged
-file uploads in <code>save</code> have landed, as has the typed
+<p>RFC 0003 tracks the remaining path: the HTTP read-path migration to
+<code>Record</code> (internal). The plugin facade and
+<code>RecordService::transaction</code> have landed, as have staged
+file uploads in <code>save</code> and the typed
 <code>RecordProxy</code> derive. The request-level
 <code>OnRecord*Request</code> hooks have landed on the
 HTTP path. The HTTP

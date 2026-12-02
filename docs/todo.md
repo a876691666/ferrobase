@@ -1,10 +1,18 @@
 # Ferrobase — open work and release checklist
 
 **As of:** 2026-12-02
-**HEAD at this pass:** `feat/docs16` (from `master` `3bdcfaa`)
+**HEAD at this pass:** `master` `23db619` (this docs pass is the `feat/docstruth`
+worktree; documentation changes only)
 **Status:** core non-JS functionality is complete and the release-engineering
-work is mostly done: release archives are 4/4 PASS at `3bdcfaa` (`r5j`, P0.2),
-but they predate `3bdcfaa`, so a rebuild is pending. The
+work is mostly done: the `r5j` archive set verified 4/4 at `3bdcfaa`, but it is
+**stale** — it predates the plugin facade (`b13673e`), CSS `url()` (`4507629`),
+record-service transaction (`3ed9843`), `OnServe` priority (`f506cd6`) and
+JS/HTML hardening (`0aa9329`). The `r5k` rebuild is **partial (2/4)**: both macOS
+targets are built and verified in `/tmp/fb-release-r5k` with clean-dir smoke
+(`/api/health` and `/_/` `200`), while the two Linux targets are **not built**
+because the Docker daemon is unavailable. Neither set is a complete current
+release, and P0.2 upload
+has not run. The
 Rust dependency license bundle and SDK name are closed (P0.5/P0.6), and the P1
 residuals are fixed or accepted with evidence. **GA is still blocked by real
 vendor certification (P0.3) and the 72-hour soak (P0.4).** The Docker image is
@@ -15,22 +23,26 @@ JS-migration path is **decided, not open**: no runner, new projects only
 The in-scope core alignment (P2) has landed in part: the host `ServerBuilder`
 lifecycle (plain HTTP and HTTPS), the expanded route/request API, the
 declarative host `RouteSpec`, the API-level compile-time `RoutePlugin` trait
-(`routes()` + `on_serve()`, installed with `ServerBuilder::route_plugin`; core
-`Plugin` stays registration-only), the public
+(`routes()` + priority-ordered `on_serve()`, installed with
+`ServerBuilder::route_plugin`; core `Plugin` stays registration-only), the
+public
 record service/model, the
 record hooks wired from the shared pipeline for HTTP and `RecordService`, the
 request-level `OnRecord*Request` hooks on the HTTP path, the
 mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
-layout, basic HTML contextual escaping, startup migrations, delete/truncate
-semantics and the model hooks (`OnModel*`, covering records, collection
+layout, HTML/JS/CSS contextual escaping (including CSS `url(...)`), startup
+migrations, delete/truncate
+semantics, the model hooks (`OnModel*`, covering records, collection
 writes, `_logs` request-activity rows and arbitrary tables through
-`App::write_other_model`; `_logs` is one consumer). It is
-**not finished**: **full** Go `html/template` contextual analysis (no CSS/JS
-parser; conservative URL normalization; no CSS URL context), the plugin-ABI
-`Record`/`RecordService` re-export
-plus a transaction/batch handle, caller-supplied TLS configuration, P0.3, P0.4
-and the manual P0.2 upload/rebuild remain. OnServe callbacks run in registration order.
-Event-hook
+`App::write_other_model`; `_logs` is one consumer), and the record-service
+closed pieces (`ferrobase_api::plugin_api` re-export, `RecordService::transaction`).
+It is **not finished**: the W23 HTTP read-path migration to `Record` (internal;
+the read path still builds `Map<String, Value>`), **full** Go `html/template`
+contextual analysis (no full JS/CSS parser; regexp heuristic; comments
+neutralized; `on*` character references not decoded; `Value::Html` trusted;
+`srcset` comma split; conservative URL normalization), caller-supplied TLS
+configuration, P0.3, P0.4
+and the manual P0.2 `/tmp/fb-release-r5k` rebuild/upload remain. Event-hook
 `Hook`/`AsyncHook` priority ordering is implemented; the CLI-command registry is
 **N/A / not a PocketBase contract**
 (v0.42.3 has no `OnConsole`, and the fixed clap CLI covers the supported
@@ -50,32 +62,27 @@ Related evidence:
 - [Schema fuzz semantic report](audit/schema-fuzz-semantic.md)
 - [Licensing guide](licensing.md)
 
-Current verified headline (historical merged-tree gates are kept as the baseline
-of record; after the record/mailer/file/realtime/auto-backup hook merges the
-integration branch reported 2,016 workspace tests passed / 0 failed / 8 ignored,
-the request-hooks commit adds 9 tests, a docs5 re-run passed 2,026 / 0 / 8
-ignored, a master run before the staged-upload commit passed 2,045 / 0 / 9, and
-the staged-upload commit `6e6c39c` passed 2,047 / 0 / 9; the TLS/HTTPS `OnServe`
-commit `ace4964` passed 2,048 / 0 / 9, the HTML text-context autoescaping
-commit `a121979` passed **2,051 / 0 / 9**, the model-hooks-for-`_logs` commit
-`122f1f8` passed **2,052 / 0 / 9**, the declarative host `RouteSpec` commit
-`dd2b313` passed **2,053 / 0 / 9**, the HTML attribute/script context commit
-`efa77ed` passed **2,055 / 0 / 9**, the API-level `RoutePlugin` commit
-`2221f4d` passed **2,056 / 0 / 9**, the CSS-context/URL-scheme commit
-`0df86e2` passed **2,057 / 0 / 9**, and the generic other-model write pipeline
-commit `3bdcfaa` passes **2,059 / 0 / 9**. At `3bdcfaa` the oracle's first run
-reported 536/537 — only `import.unknown_field_type` body length 341 vs 338, the
-known nondeterministic map-error text — and the immediate rerun reported
-**537/537 exact**):
+Current verified headline (**2026-12-02, `master` `23db619`**; historical
+merged-tree gates are kept as the baseline of record and labeled):
 
 | Check | Result |
 |---|---:|
-| Curated differential (exact) | 537 / 537 on the immediate `3bdcfaa` rerun (first run 536/537, known `import.unknown_field_type` map-text length); 0 failed, 0 xfail |
-| Query fuzz (semantic) | 10,900 / 10,900 |
-| Schema fuzz (semantic) | 19,947 / 19,947 |
-| Workspace tests | **2,059 passing / 0 failed / 9 ignored** at `3bdcfaa` (adds the two `other_model_pipeline.rs` tests); historical: 1,790 (3 ignored slow runs), integration report 2,016, docs5 re-run 2,026 / 0 / 8, staged uploads 2,047, TLS `OnServe` 2,048, HTML autoescaping 2,051, model hooks for `_logs` 2,052, host `RouteSpec` 2,053, HTML attribute/script contexts 2,055, API `RoutePlugin` 2,056, CSS contexts/URL schemes 2,057 |
-| Playwright | 23 / 23 |
-| Static site build | 37 content pages (40 HTML pages incl. landing/404); links/anchors OK |
+| Curated differential (exact) | **537 / 537 passed, 0 failed, 0 xfail, 0 skipped** at `23db619` |
+| Workspace tests | **2,075 passed / 0 failed / 10 ignored**, 96 suites at `23db619` |
+| Clippy / fmt | clean (`-D warnings`; `--check`) at `23db619` |
+| Query fuzz (semantic) | 10,900 / 10,900 (historical) |
+| Schema fuzz (semantic) | 19,947 / 19,947 (historical) |
+| Playwright | 23 / 23 (historical) |
+| Static site build | 40 HTML pages checked, PASS |
+
+Historical workspace counts (baseline of record): 1,790; integration report
+2,016 / 0 / 8; docs5 re-run 2,026 / 0 / 8; staged uploads `6e6c39c`
+2,047 / 0 / 9; TLS `OnServe` `ace4964` 2,048 / 0 / 9; HTML autoescaping
+`a121979` 2,051 / 0 / 9; model hooks for `_logs` `122f1f8` 2,052 / 0 / 9; host
+`RouteSpec` `dd2b313` 2,053 / 0 / 9; HTML attribute/script contexts `efa77ed`
+2,055 / 0 / 9; API `RoutePlugin` `2221f4d` 2,056 / 0 / 9; CSS contexts/URL
+schemes `0df86e2` 2,057 / 0 / 9; generic other-model pipeline `3bdcfaa`
+2,059 / 0 / 9.
 
 ---
 
@@ -103,8 +110,12 @@ checks pass — the local half is done, the clean-CI half is not.
 
 ### P0.2 Produce and verify release archives
 
-**Status:** **4/4 PASS at `3bdcfaa`** — four targets packaged, checksummed and
-verified after the generic other-model pipeline (`r5j`). GitHub release upload
+**Status:** the `r5j` set verified **4/4 PASS at `3bdcfaa`** (four targets
+packaged, checksummed and verified after the generic other-model pipeline), but
+it is now **stale**: it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/
+`0aa9329`. The `r5k` rebuild is **2/4**: both macOS targets are built and
+verified in `/tmp/fb-release-r5k` with clean-dir smoke, while the two Linux
+targets are **not built** (Docker daemon unavailable). GitHub release upload
 remains manual
 
 **Owner:** release
@@ -116,7 +127,7 @@ remains manual
       absolute/`..` paths or symlinks, file bytes, `0755` mode and
       `ferrobase --version`.
 - [x] All four targets build and pass `--version` from the extracted archive
-      (current `r5j` set built at `3bdcfaa`):
+      (stale `r5j` set, built at `3bdcfaa`):
 
 | Target | Bytes | SHA-256 |
 |---|---:|---|
@@ -128,21 +139,34 @@ remains manual
 - [x] Each archive contains `ferrobase`, `README.md`, `LICENSE`,
       `THIRD_PARTY_NOTICES.md`, `production.md` and `docs/RUST_DEPENDENCIES.md`.
 - [x] Historical four-target clean-dir smoke passed (see
-      [release-archives.md](release-archives.md)). For the current `r5j` set,
+      [release-archives.md](release-archives.md)). For the stale `r5j` set,
       clean-dir smoke is **2/4**: `aarch64-apple-darwin` natively and
       `x86_64-unknown-linux-gnu` in a `linux/amd64` container were extracted
       into an empty data/migrations directory and served, with `/api/health` and
       `/_/` both returning `200`; the other two targets pass extracted
       `--version`.
-- [x] Rebuilt the four-target set after `3bdcfaa` (`r5j`).
-      at `0df86e2`; no newer build exists).
-- [ ] Attach the archives to a GitHub release (manual; requires a `v0.1.0` tag).
-      The `r5j` set in `/tmp/fb-release-r5j` was built at `3bdcfaa`. Archives live outside the repository
-      and are **not** committed.
+- [x] Built the four-target set at `3bdcfaa` (`r5j`).
+- [ ] Rebuild the four targets as `r5k` at the current tree. **Current 2/4:**
 
-**Done when:** all four archives exist, checksums match, and each passes the
-smoke test — met for `0df86e2`, pending rebuild at `3bdcfaa`.
-Publishing is the remaining manual step.
+| Target | Bytes | SHA-256 | Status |
+|---|---:|---|---|
+| `aarch64-apple-darwin` | 10,046,518 | `7de068597e830808ca669865230be26697baf55f8a8fabd48825ac17b6d265f3` | built, `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `x86_64-apple-darwin` | 10,722,130 | `4824f775a13c7b9255002c41e3ffa36564c120cd7a305fb1383c298f74cb1af9` | built, `--version` PASS, clean-dir smoke `/api/health` + `/_/` `200` |
+| `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
+| `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** — Docker daemon unavailable |
+
+      The `r5j` hashes above remain historical. Record the two Linux checksums
+      here and in [release-archives.md](release-archives.md) once their build
+      host has a working Docker daemon.
+- [ ] Attach the complete four-target `r5k` archives to a GitHub release
+      (manual; requires a `v0.1.0` tag). The partial `r5k` (2/4) is not
+      publishable, and the `r5j` set in `/tmp/fb-release-r5j` was built at
+      `3bdcfaa` and must not be published as current. Archives live outside the
+      repository and are **not** committed.
+
+**Done when:** all four current-tree archives exist, checksums match, and each
+passes the smoke test — `r5k` has the two macOS targets; the Linux targets and
+publishing remain.
 
 ### P0.3 Certify public external integrations
 
@@ -167,8 +191,10 @@ MinIO are not a substitute.
 
 ### P0.4 Security review, soak and disaster recovery
 
-**Status:** security review and restore drill pass; **72-hour soak not run** —
-only 95 s and 300 s smoke runs; **hard blocker for GA**
+**Status:** security review and restore drill pass; the 300 s trend-gate run
+**PASSED** (`/tmp/fb-soak-p04e`) and the 20-backup / 4-reader probes are
+bounded, but that is pre-flight evidence only — **the 72-hour soak has NOT been
+run**, so P0.4 is incomplete; **hard blocker for GA** ([soak.md](audit/soak.md))
 
 **Owner:** security / ops
 
@@ -266,16 +292,20 @@ is tracked work, not a product boundary:
   select/validate/store pipeline on create and update; metadata-only files
   `400`), custom data not persisted and `find_by_id` bypassing `viewRule`.
   Remaining: HTTP read-path migration to `Record`.
-- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — implemented:
+- **W22 / [RFC 0003](rfc/0003-record-service-and-proxy.md)** — **closed**:
   public `RecordService` over the shared pipeline plus record hooks fired from
   that pipeline for both HTTP and the service, the five request-level
   `OnRecord*Request` hooks on the HTTP path, the model hooks (records,
   collection writes, `_logs` request-activity rows and arbitrary tables
   through `App::write_other_model`; `_logs` is one consumer), and the
   mailer/file/realtime/
-  auto-backup hooks. Remaining: the
-  `ferrobase-plugin-api` re-export of
-  `Record`/`RecordProxy`/`RecordService`, and a transaction/batch handle.
+  auto-backup hooks. `ferrobase_api::plugin_api` re-exports
+  `Record`/`RecordService`/`RecordAppExt` (`b13673e`) and
+  `RecordService::transaction` (`3ed9843`, `BEGIN IMMEDIATE` + task-local
+  scope) closes the transaction handle; a batch handle is not needed because
+  one transaction is the unit. The frozen `ferrobase-plugin-api` crate cannot
+  depend on core/api without a cycle, so `ferrobase_api` is the facade; no new
+  plugin ABI version is claimed.
 - **[RFC 0002](rfc/0002-core-server-lifecycle.md)** — implemented:
   `ServerBuilder` host lifecycle (bind → OnServe → freeze → accept →
   terminate), `ServeEvent`/`ServeTls`/`ServeError`, `on_serve`, listener factory,
@@ -288,33 +318,39 @@ is tracked work, not a product boundary:
   into the same table, validation, layers and manifest; test
   `route_spec_installs_handler_auth_and_manifest_name`), and the **API-level**
   `RoutePlugin` trait (`ferrobase_api::server::RoutePlugin` with
-  `name`/`routes`/`on_serve`; `ServerBuilder::route_plugin` installs routes
-  through `route_specs` and appends `on_serve` after bind, before freeze; test
-  `route_plugin_installs_routes_and_runs_on_serve`). Core
+  `name`/`routes`/`on_serve`/`on_serve_priority`; `ServerBuilder::route_plugin`
+  installs routes through `route_specs` and appends `on_serve` after bind,
+  before freeze; `on_serve_with_priority` sorts by ascending priority with
+  stable ties, matching PocketBase `-99`/`999`; test
+  `route_plugin_installs_routes_and_runs_on_serve` and
+  `on_serve_hooks_run_by_priority_then_registration_order`). Core
   `ferrobase_core::Plugin` stays registration-only by design; a plugin may
   implement both. Remaining: a caller-supplied TLS configuration (mTLS,
-  custom certificate sources). OnServe callbacks run in registration order.
+  custom certificate sources).
   Event-hook `Hook`/`AsyncHook` priority ordering is implemented.
 - **[RFC 0004](rfc/0004-extension-surfaces.md)** — implemented: the fixed mail
   layout rendered through `ferrobase-template` with byte-identical fixtures,
-  `TemplateKind::Html` basic contextual escaping (text/attribute values use the
-  Go-compatible `& < > " '` set; `on*` event attributes and `<script>` bodies
-  use the JS escaper; `<style>` bodies and `style` attributes use a minimal
-  `escape_css` — ASCII alphanumerics, space/tab, `-`, `_`, `.`, `#`, `%` pass
-  through and every other character becomes a CSS hex escape `\XX `; URL
-  attributes use a scheme allowlist — relative (`""`, `/`, `./`, `../`, `#`,
-  `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are HTML-escaped, any other
-  scheme including `javascript:`, `vbscript:`, `data:` becomes `#ZgotmplZ`;
-  `Value::Html` verbatim and `html` escaped once), startup-applied compiled Rust
+  `TemplateKind::Html` contextual escaping (text/attribute values use the
+  Go-compatible `& < > " '` set with no-space escaping when unquoted;
+  `on*` event attributes and `<script>` bodies track JS value/string/template
+  literal/comment/regexp contexts and JSON-encode value position; `<style>`
+  bodies and `style` attributes use a minimal `escape_css`; a CSS `url(...)`
+  value uses the URL filter; URL attributes use a scheme allowlist — relative
+  (`""`, `/`, `./`, `../`, `#`, `?`) and `http`/`https`/`mailto`/`tel`/`ftp` are
+  HTML-escaped, any other scheme including `javascript:`, `vbscript:`, `data:`
+  becomes `#ZgotmplZ`; `srcset` is filtered per candidate; `Value::Html`
+  verbatim and `html` escaped once), startup-applied compiled Rust
   migrations (per-migration `transaction_immediate`, JS still rejected),
   collection-delete reference pre-scan and truncate-via-cascade. Remaining:
-  **full** Go `html/template` contextual analysis (no CSS/JS parser;
-  conservative URL normalization; no CSS URL context), which stays a
-  deliberate limit. The CLI-command registry is **N/A / not a PocketBase
-  contract**.
-- **Not landed anywhere:** the plugin-ABI `Record`/`RecordService`
-  re-export plus a transaction/batch handle. Caller-supplied TLS
-  configuration, P0.3, P0.4 and the manual P0.2 upload/rebuild also remain.
+  **full** Go `html/template` contextual analysis (no full JS/CSS parser;
+  regexp heuristic; comments neutralized; `on*` character references not
+  decoded; `Value::Html` trusted; `srcset` comma split; conservative URL
+  normalization), which stays a deliberate limit. The CLI-command registry is
+  **N/A / not a PocketBase contract**.
+- **Not landed anywhere:** the W23 HTTP read-path migration to `Record` (the
+  read path still builds `Map<String, Value>`; internal residual, no byte-level
+  purity claimed). Caller-supplied TLS configuration, P0.3, P0.4 and the manual
+  P0.2 `r5k` rebuild/upload also remain (`r5j` at `3bdcfaa` is stale).
   The generic other-model write pipeline landed at `3bdcfaa`:
   `App::write_other_model(table, value, action, write)` wraps a caller-owned
   SQL write with the model-hook phase order, and
@@ -322,8 +358,12 @@ is tracked work, not a product boundary:
   boundaries (only create has success/error wrappers).
 
 The historical 1,790 workspace tests / 537 differential output remains the gate
-of record; the integration branch reported 2,016 / 0 / 8, the request-hooks
-commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 / 8**. The
+of record. **Current tree `23db619`:** `cargo test --workspace` **2,075 / 0 /
+10 ignored** (96 suites) and curated oracle **537/537 passed, 0 failed, 0
+xfail, 0 skipped**; clippy/fmt clean; site build 40 pages PASS. The earlier
+figures are historical: the integration branch reported 2,016 / 0 / 8, the
+request-hooks commit adds 9 tests, and the docs5 re-run passed **2,026 / 0 /
+8**. The
 staged-upload commit `6e6c39c` passed **2,047 / 0 / 9 ignored**; the TLS/HTTPS
 `OnServe` commit `ace4964` passed **2,048 / 0 / 9 ignored**; the HTML
 text-context autoescaping commit `a121979` passed **2,051 / 0 / 9 ignored**;
@@ -331,10 +371,9 @@ the model-hooks-for-`_logs` commit `122f1f8` passed **2,052 / 0 / 9 ignored**;
 the declarative host `RouteSpec` commit `dd2b313` passed **2,053 / 0 / 9
 ignored**; the HTML attribute/script context commit `efa77ed` passed **2,055 /
 0 / 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
-/ 9 ignored**; the API-level `RoutePlugin` commit `2221f4d` passed **2,056 / 0
 / 9 ignored**; the CSS-context/URL-scheme commit `0df86e2` passed **2,057 /
 0 / 9 ignored**; and the generic other-model write pipeline commit `3bdcfaa`
-passes **2,059 / 0 / 9 ignored**. The curated oracle's first run at `3bdcfaa`
+passed **2,059 / 0 / 9 ignored**. The curated oracle's first run at `3bdcfaa`
 reported 536/537 (only `import.unknown_field_type` body length 341 vs 338, the
 known nondeterministic map-error text); the immediate rerun reported
 **537/537 exact**.
@@ -380,9 +419,12 @@ archives byte-identical to Go.
 2. **P0.4** 72-hour soak on a dedicated host — GA blocker.
 3. **P0.1** clean-CI Docker build and image-digest record — closes the local/CI
    verification gap.
-4. **P0.2** GitHub release upload once a `v0.1.0` tag exists (manual; archives
-   are already verified).
+4. **P0.2** finish the `r5k` rebuild — the two macOS archives are done and
+   verified (2/4), the two Linux targets are blocked by the unavailable Docker
+   daemon — then attach all four once a `v0.1.0` tag exists (manual; the `r5j`
+   set at `3bdcfaa` is stale).
 5. P1 items need no action: P1.1/P1.3/P1.4/P1.6/P1.7/P1.8 are accepted residuals
    and P1.2/P1.5 are fixed. **P2 is in scope** (it overrides the earlier
-   exclusion); finish the remaining W22/W23, RFC 0002 and RFC 0004 stages listed
-   above rather than treating them as boundaries.
+   exclusion); finish the remaining W23 read-path migration, RFC 0002 TLS
+   configuration and RFC 0004 full-parser stages listed above rather than
+   treating them as boundaries. W22 is closed.

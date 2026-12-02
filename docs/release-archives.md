@@ -1,17 +1,25 @@
 # Release archives (P0.2)
 
-> **2026-12-02 update:** the four-target set is **4/4 PASS at `3bdcfaa`** in
-> `/tmp/fb-release-r5j` (checksum, exact members, payload, extracted
-> `--version`), built after the generic other-model write pipeline. The matrix
-> below documents
+> **2026-12-02 update (latest):** the `r5j` four-target set verified **4/4 PASS
+> at `3bdcfaa`** in `/tmp/fb-release-r5j` (checksum, exact members, payload,
+> extracted `--version`), but it is **stale**: `3bdcfaa` predates the plugin
+> facade (`b13673e`), CSS `url()` (`4507629`), record-service transaction
+> (`3ed9843`), `OnServe` priority (`f506cd6`) and JS/HTML hardening (`0aa9329`).
+> The **`r5k` rebuild is in progress and partial: 2/4** — the two macOS targets
+> are built and verified in `/tmp/fb-release-r5k`, with clean-dir smoke
+> (`/api/health` and `/_/` both `200`); the two Linux targets are **not built**
+> because the Docker daemon is unavailable. `r5k` is not a complete set, `r5j`
+> remains stale, and neither is published. The matrix below documents
 > the earlier `/tmp/fb-release-final` set from `44507eb` and is kept as
 > historical evidence.
 
 Produced and verified on 2026-12-01 from final tree **`44507eb`** (the
 packaging tool was introduced in **`a800c12`**). Built with
-`tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). This closes
-the P0.2 "four archives exist, checksums match, each passes the smoke test"
-criterion; see [`docs/todo.md`](todo.md) for the remaining manual publish step.
+`tools/release/package.mjs` (Node 22.23.0, Rust/cargo 1.97.1). The historical
+P0.2 "four archives exist, checksums match, each passes the smoke test"
+criterion was met for that tree and later for `r5j` at `3bdcfaa`; both sets are
+now historical. See [`docs/todo.md`](todo.md) for the partial `r5k` rebuild and
+the remaining manual publish step.
 
 Archives live outside the repository (`/tmp/fb-release-final`) and are **not**
 committed. The workflow remains read-only: publishing a GitHub release is still
@@ -45,9 +53,10 @@ Version **0.1.0** for every archive. `--version` was executed from the
 Independent checks (`shasum -a 256` vs the shipped `.sha256`) match for all four
 archives.
 
-### Current `r5j` smoke (`3bdcfaa`)
+### `r5j` smoke (`3bdcfaa`) — **stale**
 
-The current post-HTML-context set was also exercised beyond `--version`:
+The post-HTML-context set was also exercised beyond `--version`. It is kept as
+historical evidence for `3bdcfaa`; `r5k` must repeat these checks.
 
 | Target | Clean data/migrations dir | `/api/health` | `/_/` |
 | --- | --- | --- | --- |
@@ -56,6 +65,24 @@ The current post-HTML-context set was also exercised beyond `--version`:
 
 The `aarch64-unknown-linux-gnu` and `x86_64-apple-darwin` `r5j` archives pass
 extracted `--version`; they were not re-run under loopback smoke in this pass.
+
+### `r5k` partial rebuild (current tree) — **2/4**
+
+Built in `/tmp/fb-release-r5k` from the current source tree (`master`
+`23db619`; the docs-only `feat/docstruth` branch does not change the binary).
+The two macOS targets are complete and verified; the Linux targets could not be
+packaged because the Docker daemon is unavailable on this host.
+
+| Target | Bytes | SHA-256 | Archive `--version` | Clean-dir smoke |
+| --- | ---: | --- | --- | --- |
+| `aarch64-apple-darwin` | 10,046,518 | `7de068597e830808ca669865230be26697baf55f8a8fabd48825ac17b6d265f3` | PASS | PASS — native macOS process; `/api/health` and `/_/` `200` |
+| `x86_64-apple-darwin` | 10,722,130 | `4824f775a13c7b9255002c41e3ffa36564c120cd7a305fb1383c298f74cb1af9` | PASS | PASS — native/translated macOS process; `/api/health` and `/_/` `200` |
+| `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
+| `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
+
+`r5k` is **not a complete four-target set**: do not publish it as one, and do not
+describe `r5j` as current. The Linux targets must be built and verified (with a
+clean-dir smoke) on a host with a working Docker daemon before P0.2 can close.
 
 ### Smoke test evidence
 
@@ -143,8 +170,12 @@ exits `0` only when every archive passes checksum, member, payload and
 
 ## Blockers and environment notes
 
-**No blocker remains: all four archives exist, checksums match and each binary
-ran.** The following are environment observations, not product gaps:
+**The historical `44507eb` and `r5j` (`3bdcfaa`) sets each had all four
+archives, matching checksums and a binary that ran.** The `r5j` set is stale
+relative to the current tree. The `r5k` rebuild is **partial (2/4)**: both
+macOS targets are built and smoke-tested, while the two Linux targets are
+blocked because the Docker daemon is unavailable on this host. The following
+are environment observations, not product gaps:
 
 - This host has only `aarch64-apple-darwin`, `x86_64-apple-darwin` and
   `x86_64-unknown-linux-gnu` installed, and no Linux C toolchain. Linux builds
@@ -161,14 +192,18 @@ ran.** The following are environment observations, not product gaps:
 
 ## Publishing (manual)
 
-The release workflow uploads artifacts and never publishes. To attach these
-archives to a release once a `v0.1.0` tag exists:
+The release workflow uploads artifacts and never publishes. `/tmp/fb-release-r5k`
+currently holds only the two macOS archives (Linux not built because the Docker
+daemon is unavailable), so **do not publish it yet**. Once all four targets are
+built and verified into `/tmp/fb-release-r5k` and a `v0.1.0` tag exists:
 
 ```bash
+node tools/release/package.mjs --verify-only --dist /tmp/fb-release-r5k
 gh release create v0.1.0 \
-  /tmp/fb-release-final/ferrobase-0.1.0-*.tar.gz \
-  /tmp/fb-release-final/ferrobase-0.1.0-*.tar.gz.sha256
+  /tmp/fb-release-r5k/ferrobase-0.1.0-*.tar.gz \
+  /tmp/fb-release-r5k/ferrobase-0.1.0-*.tar.gz.sha256
 ```
 
 That step is intentionally out of scope for this change (no push/remote writes
-from the P0.2 verification run).
+from the P0.2 verification run). Do not publish the stale `r5j` or
+`/tmp/fb-release-final` sets.

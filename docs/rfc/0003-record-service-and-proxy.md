@@ -4,11 +4,13 @@
   record hooks, the request-level `OnRecord*Request` hooks, the typed
   `RecordProxy` derive, the model hooks (records, collection writes, `_logs`
   request-activity rows and arbitrary tables through
-  `App::write_other_model`) and staged file
-  uploads in `save` implemented; the plugin ABI re-export and a transaction
-  handle still pending (updated 2026-12-02).
-- **Baseline:** Ferrobase `feat/docs16` (from `master` `3bdcfaa`);
-  PocketBase v0.42.3.
+  `App::write_other_model`), staged file
+  uploads in `save`, the `ferrobase_api::plugin_api` re-export and the public
+  `RecordService::transaction` implemented. W22 is closed; the remaining W23
+  stage is the HTTP read-path migration to `Record` (internal) (updated
+  2026-12-02).
+- **Baseline:** Ferrobase `master` `23db619` (the design was accepted at
+  `3bdcfaa`); PocketBase v0.42.3.
 - **Related:** [RFC 0002](0002-core-server-lifecycle.md),
   [RFC 0004](0004-extension-surfaces.md),
   [`../REMAINING_ALIGNMENT.md`](../REMAINING_ALIGNMENT.md) W22/W23,
@@ -72,10 +74,24 @@
   `bool`, `i64`, `f64`, `Vec<String>`, `serde_json::Value`,
   `chrono::DateTime<Utc>` and `Option` of those. There is no reflection and no
   schema inference.
-- **Not landed:** a public transaction/batch handle and an ABI-v3 re-export of
-  `Record`/`RecordProxy`/`RecordService` through `ferrobase-plugin-api` (the
-  frozen plugin surface still re-exports only dbx plus the event kinds).
-  Event-hook `Hook`/`AsyncHook` priority ordering is implemented. The
+- **Landed — plugin facade and transaction (`b13673e`, `3ed9843`):**
+  `ferrobase_api::plugin_api` re-exports `Record`, `RecordService` and
+  `RecordAppExt`, so a compiled extension uses a stable facade instead of
+  internal module paths. The frozen `ferrobase-plugin-api` crate cannot depend
+  on core/api without a dependency cycle, so `ferrobase_api` is the facade;
+  this is **not** a new plugin ABI version (the hook kinds stay ABI v3).
+  `RecordService::transaction` runs a future inside one `BEGIN IMMEDIATE`
+  scope using the database layer's task-local transaction routing: nested
+  record calls reuse the scope, `Ok` commits and `Err` rolls back every record
+  write. Coverage:
+  `transaction_rolls_back_all_record_writes_on_error` in
+  `crates/ferrobase-api/tests/record_service.rs` (a valid first insert and an
+  invalid second save leave zero rows). **The transaction handle is closed; a
+  separate batch handle is not needed because one transaction is the unit.**
+- **Not landed:** the full W23 HTTP read-path migration to `Record` — the HTTP
+  read path still builds `Map<String, Value>`, so this is an internal residual
+  and **no byte-level purity is claimed**. Event-hook `Hook`/`AsyncHook`
+  priority ordering is implemented. The
   record-pipeline model hooks (`OnModel*`) are wired and tested for records,
   collection writes and `_logs` request-activity rows; custom data is
   still not persisted.
@@ -88,17 +104,17 @@
   `on_model_create` tagged `_logs` and observes the logger's rows),
   `crates/ferrobase-api/tests/request_hooks.rs` (nine tests: per-operation
   aborts, list/view, tags and coexistence with the pipeline hooks),
-  `crates/ferrobase-api/tests/record_service.rs` (13 tests, including
-  create-with-bytes and update/replace-with-bytes),
-  `crates/ferrobase-record/src/tests.rs` and the crate unit tests. Current
-  evidence at `3bdcfaa`: `cargo test --workspace` **2,059 passed / 0 failed /
-  9 ignored**; the curated oracle's first run reported **536/537** (only
-  `import.unknown_field_type` body length 341 vs 338, the known nondeterministic
-  map-error text) and the immediate rerun **537/537 exact**. Earlier figures
-  remain
-  historical: the integration branch reported **2,016 / 0 / 8 ignored**, the
-  docs5 worktree re-run passed **2,026 / 0 / 8 ignored**, and the staged-upload
-  commit `6e6c39c` reported **2,047 / 0 / 9**.
+  `crates/ferrobase-api/tests/record_service.rs` (14 tests, including
+  create-with-bytes, update/replace-with-bytes and the transaction rollback),
+  `crates/ferrobase-api/tests/plugin_api.rs` (the facade imports),
+  `crates/ferrobase-record/src/tests.rs` and the crate unit tests. **Current
+  evidence at `master` `23db619`:** `cargo test --workspace` **2,075 passed /
+  0 failed / 10 ignored** (96 suites) and the curated oracle **537/537 passed,
+  0 failed, 0 xfail, 0 skipped**; clippy/fmt clean. The `3bdcfaa` numbers
+  (**2,059 / 0 / 9**, oracle 536/537 then 537/537) are historical, as are the
+  integration branch's **2,016 / 0 / 8 ignored**, the docs5 worktree's
+  **2,026 / 0 / 8 ignored**, and the staged-upload commit `6e6c39c`'s
+  **2,047 / 0 / 9**.
 
 PocketBase references are `path:line` in the v0.42.3 tree.
 
@@ -128,9 +144,11 @@ PocketBase references are `path:line` in the v0.42.3 tree.
    derive macro landed in `ferrobase-record-derive`. The 13 `Model*` kinds are
    in ABI v3 and fire from the same record pipeline for create/update/delete
    (records, collection writes and `_logs` request-activity rows), and
-   `App::write_other_model` covers arbitrary other tables. **Still pending:** the
-   plugin-visible `Record`/`RecordService` re-export and a transaction/batch
-   handle.
+   `App::write_other_model` covers arbitrary other tables. **Closed:** the
+   plugin-facing `Record`/`RecordService` re-export via
+   `ferrobase_api::plugin_api` (`b13673e`) and the public transaction
+   `RecordService::transaction` (`3ed9843`); a separate batch handle is not
+   needed because one record transaction is the unit.
 
 ## Context and current state
 
@@ -314,9 +332,12 @@ a service operation so truncate and collection delete share it (RFC 0004).
   loading, are tagged by collection name and map a handler error to the generic
   `500`. They are independent from the pipeline slots above and do not fire for
   `RecordService` calls.
-- **Still not landed:** re-exporting `Record`/`RecordProxy`/`RecordService`
-  through `ferrobase-plugin-api` (a plugin still cannot call the service
-  through the frozen ABI) and a public transaction/batch handle. Event-hook
+- **Closed (`b13673e`, `3ed9843`):** `ferrobase_api::plugin_api` re-exports
+  `Record`/`RecordService`/`RecordAppExt` (the frozen `ferrobase-plugin-api`
+  crate cannot depend on core/api without a cycle, so the API crate is the
+  stable facade) and `RecordService::transaction` provides the atomic
+  `BEGIN IMMEDIATE` scope. A separate batch handle is not needed. The remaining
+  W23 item is the HTTP read-path migration to `Record`. Event-hook
   `Hook`/`AsyncHook` priority ordering is implemented. Staged file uploads in
   `save` landed (see the status note).
 
@@ -329,8 +350,8 @@ a service operation so truncate and collection delete share it (RFC 0004).
 | 2 | Move read paths: `row_to_record`, list/view/expand/fields, realtime serialization | 537/537 differential; 1,790 tests | **not done** — the HTTP read path still builds `Map<String, Value>` |
 | 3 | Move write paths: create/update/delete/cascade/validation/file handling | 537/537; 1,790; file/cascade suites | partial — `RecordService` reuses the shared internals, including staged uploads through `apply_uploads` (create) and the update pipeline's upload handling; the HTTP handlers were not converted |
 | 4 | Introduce `RecordService`; route handlers call it; internal hooks; truncate via service | new hook/transaction tests; compat unchanged | partial — `RecordService` and the shared hook trigger landed; handlers still call the internals directly instead of the service facade |
-| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | partial — ABI v3 and the hook kinds landed; the record-type re-export and a public transaction handle did not |
-| 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | in progress (this pass) |
+| 5 | Public `Record`/`RecordProxy`/`RecordService` re-export + ABI v3; W22 pipeline | plugin example compiles; ABI docs; compat unchanged | **done** — ABI v3 and the hook kinds landed; `ferrobase_api::plugin_api` re-exports the record types/service (`b13673e`) and `RecordService::transaction` (`3ed9843`) is the transaction unit (no separate batch handle) |
+| 6 | Docs: `rust-record-operations`, `rust-record-proxy`, `DOCS_PARITY` | site build | done (this pass: 40 pages PASS) |
 
 A stage is not merged unless the full differential suite is green. The HTTP
 contract is the invariant; internal call graphs may change freely.
@@ -435,7 +456,10 @@ Compatibility:
    export, so insertion order has no contract value.
 2. Should the first public `RecordService` facade expose transactions to
    plugins (`run_in_transaction`) or only single-record operations? Defer to
-   W22; single-record first, transaction/batch handle later.
+   W22; single-record first, transaction/batch handle later. **Resolved
+   (`3ed9843`):** `RecordService::transaction(future)` exposes the
+   `BEGIN IMMEDIATE` scope; no separate batch handle is needed because one
+   transaction is the unit.
 3. Does `RecordProxy` derive need a compile-time schema source, or is runtime
    field validation enough for v1? Recommendation: runtime validation in
    phase 5; a compile-time source is a separate generator project.
