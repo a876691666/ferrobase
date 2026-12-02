@@ -450,13 +450,119 @@ enum HtmlMode {
     Comment,
 }
 
+/// Position within a CSS `url(...)` value.
+///
+/// This is deliberately not a CSS tokenizer: it recognizes the literal,
+/// case-insensitive `url(` function name and keeps just enough state to find
+/// the quote-parenthesis that closes it. Comments, backslash escapes and
+/// whitespace between `url` and `(` are ignored. The only goal is choosing
+/// between [`safe_url`] and [`escape_css`] for action values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CssUrlPhase {
+    #[default]
+    Idle,
+    /// Matched a `u`, `ur` or `url` prefix, waiting for the rest of `url(`.
+    ScanU,
+    ScanUr,
+    ScanUrl,
+    /// Inside `url(`, before a quoted argument starts.
+    Unquoted,
+    /// Inside a quoted argument; holds the quote character.
+    Quoted(char),
+    /// Closing quote was seen, waiting for the `)`.
+    AfterQuote,
+}
+
+/// Minimal tracker for CSS `url(...)` values across literal text and actions.
+#[derive(Debug, Default)]
+struct CssUrlState {
+    phase: CssUrlPhase,
+    previous: Option<char>,
+}
+
+impl CssUrlState {
+    fn push(&mut self, ch: char) {
+        use CssUrlPhase::{AfterQuote, Idle, Quoted, ScanU, ScanUr, ScanUrl, Unquoted};
+        self.phase = match self.phase {
+            Idle => Self::start(self.previous, ch),
+            ScanU => {
+                if ch.eq_ignore_ascii_case(&'r') {
+                    ScanUr
+                } else {
+                    Self::start(self.previous, ch)
+                }
+            }
+            ScanUr => {
+                if ch.eq_ignore_ascii_case(&'l') {
+                    ScanUrl
+                } else {
+                    Self::start(self.previous, ch)
+                }
+            }
+            ScanUrl => {
+                if ch == '(' {
+                    Unquoted
+                } else {
+                    Self::start(self.previous, ch)
+                }
+            }
+            Unquoted => match ch {
+                ')' => Idle,
+                '"' | '\'' => Quoted(ch),
+                _ => Unquoted,
+            },
+            Quoted(quote) => {
+                if ch == quote {
+                    AfterQuote
+                } else {
+                    Quoted(quote)
+                }
+            }
+            AfterQuote => {
+                if ch == ')' {
+                    Idle
+                } else if ch.is_whitespace() {
+                    AfterQuote
+                } else {
+                    Self::start(self.previous, ch)
+                }
+            }
+        };
+        self.previous = Some(ch);
+    }
+
+    /// Starts a fresh `url(` match, but only on a CSS identifier boundary so
+    /// that e.g. `myurl(` is not mistaken for the `url` function.
+    fn start(previous: Option<char>, ch: char) -> CssUrlPhase {
+        let boundary = previous.is_none_or(|prev| !is_css_ident_char(prev));
+        if boundary && ch.eq_ignore_ascii_case(&'u') {
+            CssUrlPhase::ScanU
+        } else {
+            CssUrlPhase::Idle
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(
+            self.phase,
+            CssUrlPhase::Unquoted | CssUrlPhase::Quoted(_) | CssUrlPhase::AfterQuote
+        )
+    }
+}
+
+fn is_css_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')
+}
+
 /// Minimal HTML context tracker for `html/template`-style escaping.
 ///
-/// It recognizes text, tag names, attribute values, comments and raw
-/// `<script>`/`<style>` bodies. It is deliberately not Go's full contextual
-/// analyzer (no CSS/JS parser); it selects the appropriate escaper for the
-/// current syntactic position, rejects non-navigational URL schemes and
-/// CSS-escapes values in `<style>`/`style`.
+/// It recognizes text, tag names, attribute values, comments, raw
+/// `<script>`/`<style>` bodies and (minimally) CSS `url(...)` values. It is
+/// deliberately not Go's full contextual analyzer (no CSS/JS parser); it
+/// selects the appropriate escaper for the current syntactic position,
+/// rejects non-navigational URL schemes and CSS-escapes values in
+/// `<style>`/`style`, except inside `url(...)` where values use the URL
+/// escaper.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -466,6 +572,7 @@ struct HtmlState {
     in_tag_name: bool,
     comment_dashes: u8,
     closing: String,
+    css_url: CssUrlState,
 }
 
 impl HtmlState {
@@ -484,12 +591,19 @@ impl HtmlState {
                     self.attr.clear();
                     self.in_tag_name = true;
                     self.quote = None;
+                    self.css_url = CssUrlState::default();
                 }
             }
             HtmlMode::Tag => self.advance_tag(ch),
             HtmlMode::AttrValue => self.advance_attr(ch),
             HtmlMode::Script => self.advance_raw(ch, HtmlMode::Script, "script"),
-            HtmlMode::Style => self.advance_raw(ch, HtmlMode::Style, "style"),
+            HtmlMode::Style => {
+                self.css_url.push(ch);
+                self.advance_raw(ch, HtmlMode::Style, "style");
+                if self.mode != HtmlMode::Style {
+                    self.css_url = CssUrlState::default();
+                }
+            }
             HtmlMode::Comment => {
                 if ch == '-' {
                     self.comment_dashes = self.comment_dashes.saturating_add(1);
@@ -541,14 +655,23 @@ impl HtmlState {
                 self.mode = HtmlMode::Tag;
                 self.quote = None;
                 self.attr.clear();
+                self.css_url = CssUrlState::default();
+            } else if self.attr == "style" {
+                self.css_url.push(ch);
             }
         } else if ch == '"' || ch == '\'' {
+            if self.attr == "style" {
+                self.css_url.push(ch);
+            }
             self.quote = Some(ch);
         } else if ch == '>' {
             self.finish_tag();
         } else if ch.is_whitespace() {
             self.mode = HtmlMode::Tag;
             self.attr.clear();
+            self.css_url = CssUrlState::default();
+        } else if self.attr == "style" {
+            self.css_url.push(ch);
         }
     }
 
@@ -583,6 +706,14 @@ impl HtmlState {
         self.quote = None;
         self.in_tag_name = false;
         self.closing.clear();
+        self.css_url = CssUrlState::default();
+    }
+
+    /// True when an action value lands in a CSS `url(...)` argument.
+    fn in_css_url(&self) -> bool {
+        self.css_url.active()
+            && (self.mode == HtmlMode::Style
+                || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
     }
 
     fn is_url_attribute(&self) -> bool {
@@ -608,6 +739,9 @@ impl HtmlState {
 fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
     if matches!(value, Value::Html(_)) {
         return text.to_owned();
+    }
+    if state.in_css_url() {
+        return safe_url(text);
     }
     match state.mode {
         HtmlMode::Script => escape_js(text),
@@ -647,6 +781,8 @@ fn safe_url(text: &str) -> String {
 /// Alphanumerics, spaces, tabs, `-`, `_`, `.`, `#` and `%` pass through; every
 /// other character is emitted as a CSS hex escape (`\XX `). This is not a CSS
 /// parser, but it prevents breaking out of the declaration into markup.
+/// Values inside a `url(...)` argument use [`safe_url`] instead; see
+/// [`CssUrlState`].
 fn escape_css(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {

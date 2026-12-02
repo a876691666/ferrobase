@@ -625,3 +625,74 @@ fn html_kind_escapes_css_contexts_and_url_schemes() {
         "<a href=\"https://example.com/a?b=1\">x</a>"
     );
 }
+
+#[test]
+fn html_kind_css_url_uses_url_escaping() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        r#"<style>.x{background:url("{{.Url}}")}</style>"#,
+        TemplateKind::Html,
+    );
+    let render_url = |url: &str| {
+        renderer
+            .render(&map(&[("Url", Value::Str(url.into()))]))
+            .unwrap()
+    };
+    assert_eq!(
+        render_url("javascript:alert(1)"),
+        r##"<style>.x{background:url("#ZgotmplZ")}</style>"##
+    );
+    assert_eq!(
+        render_url("data:text/html,x"),
+        r##"<style>.x{background:url("#ZgotmplZ")}</style>"##
+    );
+    assert_eq!(
+        render_url("https://example.com/a?b=1"),
+        r#"<style>.x{background:url("https://example.com/a?b=1")}</style>"#
+    );
+}
+
+#[test]
+fn html_kind_css_unquoted_url_uses_url_escaping() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        "<style>.x{background:url({{.Url}})}</style>",
+        TemplateKind::Html,
+    );
+    assert_eq!(
+        renderer
+            .render(&map(&[("Url", Value::Str("javascript:alert(1)".into()))]))
+            .unwrap(),
+        "<style>.x{background:url(#ZgotmplZ)}</style>"
+    );
+}
+
+#[test]
+fn html_kind_css_style_attribute_url_cannot_break_out() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        r#"<div style="background:url('{{.Url}}')">x</div>"#,
+        TemplateKind::Html,
+    );
+    let rendered = renderer
+        .render(&map(&[("Url", Value::Str("x');}</style><script>".into()))]))
+        .unwrap();
+    assert!(!rendered.contains("</style><script>"), "{rendered}");
+    assert_eq!(
+        rendered,
+        r##"<div style="background:url('x&#39;);}&lt;/style&gt;&lt;script&gt;')">x</div>"##
+    );
+}
+
+#[test]
+fn html_kind_css_action_outside_url_still_uses_css_escaping() {
+    let registry = TemplateRegistry::new();
+    let renderer =
+        registry.load_string_with_kind("<style>.x{color:{{.Color}}}</style>", TemplateKind::Html);
+    assert_eq!(
+        renderer
+            .render(&map(&[("Color", Value::Str("red;}".into()))]))
+            .unwrap(),
+        r"<style>.x{color:red\3b \7d }</style>"
+    );
+}
