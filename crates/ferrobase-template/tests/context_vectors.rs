@@ -5,10 +5,10 @@
 //! case, the exact bytes Go emits or the `html/template` escape `ErrorCode`.
 //!
 //! This test renders each case through [`TemplateKind::Html`] and compares
-//! strictly. Cases where the current runtime tracker is known to diverge are
+//! strictly. Cases where the current implementation is known to diverge are
 //! listed one by one in [`KNOWN_GAPS`] with the RFC 0005 gap class. A known gap
-//! that starts matching fails the harness, so P1/P2 implementations must delete
-//! the entry instead of leaving a stale suppression behind.
+//! that starts matching fails the harness, so implementations must delete the
+//! entry instead of leaving a stale suppression behind.
 //!
 //! Regenerate the corpus after editing `cases.json`:
 //!
@@ -50,9 +50,9 @@ struct Expect {
     error_code: Option<String>,
 }
 
-/// Known gaps at P0. Each entry is exact: a case may only be suppressed here
-/// while its strict Go assertion fails. When P1/P2 fixes a case the harness
-/// reports "gap closed" and the entry must be removed.
+/// Known gaps after PARSER-P3W. Each entry is exact: a case may only be
+/// suppressed here while its strict Go assertion fails. When a later phase
+/// fixes a case the harness reports "gap closed" and the entry must be removed.
 const KNOWN_GAPS: &[(&str, &str)] = &[
     ("template/call-attr", "P4"),
     ("template/call-text", "P4"),
