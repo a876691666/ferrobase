@@ -22,20 +22,25 @@ use crate::value::Value;
 
 /// Template flavor.
 ///
-/// [`TemplateKind::Text`] renders Go's `text/template` semantics. [`TemplateKind::Html`]
-/// enables **basic contextual autoescaping**: action results are HTML-escaped
-/// in text/attribute contexts, JavaScript-escaped in event handlers and
-/// `<script>` bodies, CSS-escaped in `<style>`/`style`, and URLs outside the
-/// allowlist are replaced with `#ZgotmplZ`. Already safe [`Value::Html`] values
-/// (from `raw` or `html`) are emitted verbatim. This is not Go's full
-/// `html/template` parser: there is no CSS/JS parser and URL normalization is
-/// intentionally conservative; use `js`/`urlquery` explicitly where needed.
+/// [`TemplateKind::Text`] renders Go's `text/template` semantics verbatim.
+///
+/// [`TemplateKind::Html`] runs Go's `html/template` contextual analyzer as a
+/// **load-time escape pass** (RFC 0005): literal text is rewritten (HTML
+/// comments deleted, `<` escaped, JS/CSS comments removed) and every action
+/// gets the escaper chain its static context requires (HTML, attribute,
+/// RCDATA, URL, srcset, JS, CSS, comment), with branch contexts joined and the
+/// root validated to end in text. A malformed or ambiguous template is
+/// rejected with [`crate::TemplateError::Escape`] before any output is
+/// written, like `html/template`.
+///
+/// [`Value::Html`] follows Go's content types: verbatim in text and RCDATA,
+/// tag-stripped in attributes, URL-filtered and JS-escaped in those contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateKind {
     /// Plain text; no escaping.
     #[default]
     Text,
-    /// Basic HTML contextual autoescaping; see the type documentation.
+    /// Go-style load-time contextual autoescaping; see the type documentation.
     Html,
 }
 
@@ -184,8 +189,9 @@ impl TemplateRegistry {
 
     /// Loads a template with an explicit [`TemplateKind`].
     ///
-    /// [`TemplateKind::Html`] enables basic contextual autoescaping; see the
-    /// type documentation.
+    /// [`TemplateKind::Html`] runs the load-time escape pass; see the type
+    /// documentation. An escape failure is deferred to
+    /// [`Renderer::render`] like a parse error, so `load_*` never fails.
     pub fn load_string_with_kind(&self, source: &str, kind: TemplateKind) -> Renderer {
         let key = format!("source:{}:{source}", kind.tag());
         if let Some(renderer) = self.lock().cache.get(&key).cloned() {

@@ -1052,7 +1052,12 @@ fn html_kind_script_body_uses_javascript_escaping() {
         .render(&map(&[("Name", Value::Str("</script><b>".into()))]))
         .unwrap();
     assert!(!rendered.contains("</script><b>"), "{rendered}");
-    assert!(rendered.contains(r"\u003C/script\u003E"), "{rendered}");
+    // Go 1.26.4 `jsStrEscaper` vector: `<` `>` `/` are escaped as
+    // `\u003c`, `\u003e`, `\/`.
+    assert_eq!(
+        rendered,
+        r#"<script>const x = "\u003c\/script\u003e\u003cb\u003e";</script>"#
+    );
 }
 
 #[test]
@@ -1310,37 +1315,35 @@ fn render_html(source: &str, value: &str) -> String {
 
 #[test]
 fn html_kind_js_quoted_strings_cannot_break_out() {
-    // Double-quoted JS string: the value's own quote is escaped, so neither the
-    // string nor the script element can be terminated.
+    // Double-quoted JS string: Go vectors for `jsStrEscaper` (`"` -> `\u0022`,
+    // `/` -> `\/`), so neither the string nor the script element can be
+    // terminated.
     assert_eq!(
         render_html(
             r#"<script>var s = "{{.V}}";</script>"#,
             r#""; alert(1); //"#
         ),
-        r#"<script>var s = "\"; alert(1); //";</script>"#
+        r#"<script>var s = "\u0022; alert(1); \/\/";</script>"#
     );
     assert_eq!(
         render_html(r#"<script>var s = "{{.V}}";</script>"#, "</script><b>"),
-        r#"<script>var s = "\u003C/script\u003E\u003Cb\u003E";</script>"#
+        r#"<script>var s = "\u003c\/script\u003e\u003cb\u003e";</script>"#
     );
 
     // Single-quoted JS string.
     assert_eq!(
         render_html("<script>var s = '{{.V}}';</script>", "'; alert(1); //"),
-        r"<script>var s = '\'; alert(1); //';</script>"
+        r"<script>var s = '\u0027; alert(1); \/\/';</script>"
     );
 
     // Event-handler attributes get the same JavaScript string handling, then
-    // the quoted attribute escaper. Go's `jsStrEscaper` would have spelled the
-    // apostrophe `\u0027`; this crate's JavaScript escaper writes a backslash
-    // escape, whose raw quote the attribute escaper then encodes. Both keep the
-    // value inside the JS string.
+    // the quoted attribute escaper (which leaves `\u0027` alone).
     assert_eq!(
         render_html(
             "<button onclick=\"var s = '{{.V}}'; go(s)\">x</button>",
             "';alert(1);//"
         ),
-        r#"<button onclick="var s = '\&#39;;alert(1);//'; go(s)">x</button>"#
+        r#"<button onclick="var s = '\u0027;alert(1);\/\/'; go(s)">x</button>"#
     );
 }
 
@@ -1352,7 +1355,7 @@ fn html_kind_js_template_literal_cannot_break_out() {
     );
     assert_eq!(
         rendered,
-        r"<script>var s = `\u0060; alert(1); \u0024{alert(2)}`;</script>"
+        r"<script>var s = `\u0060; alert(1); \u0024\u007balert(2)\u007d`;</script>"
     );
     assert!(!rendered.contains("`; alert(1);"), "{rendered}");
     assert!(!rendered.contains("${alert(2)}"), "{rendered}");
@@ -1360,7 +1363,7 @@ fn html_kind_js_template_literal_cannot_break_out() {
     // The script element cannot be closed either.
     assert_eq!(
         render_html("<script>var s = `{{.V}}`;</script>", "</script><b>"),
-        r"<script>var s = `\u003C/script\u003E\u003Cb\u003E`;</script>"
+        r"<script>var s = `\u003c\/script\u003e\u003cb\u003e`;</script>"
     );
 
     // A `${...}` interpolation puts the action back in value position.
@@ -1605,17 +1608,16 @@ fn html_kind_js_comment_actions_are_dropped_in_event_attributes() {
 
 #[test]
 fn html_kind_js_comment_like_action_output_does_not_swallow_text() {
-    // `Value::Html` stays verbatim in value position (the documented crate
-    // contract), but action output is never re-lexed as template source: an
-    // emitted `<!--` or `//` must not turn the following literal text into a
-    // comment. Go JSON-quotes an HTML value here instead, so the value bytes
-    // are a deliberate divergence; the trailing text is not.
+    // RFC 0005 §3.6 H2: `Value::Html` follows Go's content types, so
+    // `jsValEscaper` JSON-quotes it in JS value position (Go 1.26.4 vector).
+    // The emitted `\u003c!--` cannot open an HTML-like comment, so the
+    // following literal text is never re-lexed as template source.
     assert_eq!(
         render_html_with(
             "<script>{{.H}}var x=1;</script>",
             map(&[("H", Value::Html("<!--".into()))]),
         ),
-        "<script><!--var x=1;</script>"
+        r#"<script>"\u003c!--"var x=1;</script>"#
     );
 }
 
@@ -1626,12 +1628,12 @@ fn html_kind_js_regexp_cannot_break_out() {
             "<script>var re = /{{.V}}/g; var d = a / 2;</script>",
             "x/; alert(1); //"
         ),
-        r"<script>var re = /x\/; alert(1); \/\//g; var d = a / 2;</script>"
+        r"<script>var re = /x\/; alert\(1\); \/\//g; var d = a / 2;</script>"
     );
     // `</script>` is neutralized in regexp context as well.
     assert_eq!(
         render_html("<script>var re = /{{.V}}/;</script>", "</script>"),
-        r"<script>var re = /\u003C\/script\u003E/;</script>"
+        r"<script>var re = /\u003c\/script\u003e/;</script>"
     );
 }
 
@@ -1701,7 +1703,7 @@ fn html_kind_js_state_resets_after_script_and_stays_outside_strings() {
         .unwrap();
     assert_eq!(
         rendered,
-        "<script>var s = \"\\\";alert(1);//\";</script><p>&lt;b&gt;</p>"
+        r#"<script>var s = "\u0022;alert(1);\/\/";</script><p>&lt;b&gt;</p>"#
     );
 
     // Two script elements: the second starts in value position again.
@@ -1710,7 +1712,7 @@ fn html_kind_js_state_resets_after_script_and_stays_outside_strings() {
             "<script>var a = '{{.V}}';</script><script>var b = {{.V}};</script>",
             "</script>"
         ),
-        "<script>var a = '\\u003C/script\\u003E';</script><script>var b = \"\\u003c/script\\u003e\";</script>"
+        r#"<script>var a = '\u003c\/script\u003e';</script><script>var b = "\u003c/script\u003e";</script>"#
     );
 }
 
@@ -2158,7 +2160,8 @@ fn html_kind_quoted_attributes_escape_plus_like_go() {
         "<div class=\"a\u{fffd}b\">x</div>"
     );
 
-    // Plain text escaping is deliberately unchanged; Go would emit `&#43;`.
-    assert_eq!(render_html("<p>{{.V}}</p>", "a+b"), "<p>a+b</p>");
-    assert_eq!(render_html("<p>{{.V}}</p>", "+"), "<p>+</p>");
+    // Text context uses Go's `htmlReplacementTable`, which encodes `+`
+    // (`text/action-plus` in the Go corpus).
+    assert_eq!(render_html("<p>{{.V}}</p>", "a+b"), "<p>a&#43;b</p>");
+    assert_eq!(render_html("<p>{{.V}}</p>", "+"), "<p>&#43;</p>");
 }

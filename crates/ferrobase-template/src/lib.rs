@@ -40,16 +40,18 @@
 //!
 //! # Deliberately unsupported Go features
 //!
-//! * the full `html/template` contextual analyzer. [`TemplateKind::Html`]
-//!   implements text/attribute escaping, event-handler/`<script>` JS escaping,
-//!   CSS-escaped `<style>`/`style`, a conservative URL scheme allowlist and
-//!   `Value::Html` pass-through; there is no CSS/JS parser and URL
-//!   normalization is conservative. Use `js`/`urlquery` explicitly where needed.
+//! * `html/template`'s callee specialization (PARSER-P4): an
+//!   [`TemplateKind::Html`] template that reaches a `{{template}}` call reports
+//!   [`TemplateError::Escape`] with `EscapeCode::OutputContext` instead of
+//!   guessing a context. Everything else in the analyzer is implemented as a
+//!   load-time escape pass (RFC 0005): text/comment rewriting, branch joins,
+//!   end-context validation and the contextual escaper chains.
 //! * Methods on values, function values and custom Go method sets.
 //! * `break` / `continue` actions and `{{else with}}` / `{{else range}}`.
 //! * Channels, structs, pointers and non-`i64`/`f64` numeric types.
-//! * The `missingkey` option: a missing map key is always
-//!   [`TemplateError::MissingKey`] rather than a zero value.
+//! * The `missingkey` option: [`TemplateKind::Text`] reports a missing map key
+//!   as [`TemplateError::MissingKey`]; [`TemplateKind::Html`] renders `""`, as
+//!   `html/template` does.
 //! * `range` over strings or channels (lists, maps and integers are supported).
 //! * `printf` verbs outside `%s %d %v %q %t %f` (unknown verbs render Go-style
 //!   `%!verb(...)` markers); `%0Nd` width is supported.

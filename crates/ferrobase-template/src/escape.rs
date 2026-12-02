@@ -1,9 +1,10 @@
 //! Port of Go 1.26.4 `html/template/escape.go`.
 //!
-//! This is PARSER-P3E of `docs/rfc/0005-template-context-parser.md`: the
+//! This is PARSER-P3E/P3W of `docs/rfc/0005-template-context-parser.md`: the
 //! load-time pass that walks a parsed template with a [`Context`], rewrites
 //! literal text and decides the escaper chain of every value-producing action.
-//! It is not wired into [`crate::render`] yet; that is PARSER-P3W.
+//! `registry.rs` runs it for [`crate::TemplateKind::Html`] and `render.rs`
+//! executes the resulting [`Escaped`] tree.
 //!
 //! The pass is the one-time whole-tree rewrite Go performs on the first
 //! `Execute`, adapted to the Ferrobase AST:
@@ -22,15 +23,17 @@
 //!
 //! # Storage shape: RFC 0005 §3.2 A2 (internal mirror IR)
 //!
-//! Adding a field to the public [`crate::ast::Node`] would be an API break and
-//! is out of scope for P3E, so the pass produces an internal [`Escaped`] tree
-//! instead: [`ENode::Action`] carries the original pipeline plus the
-//! [`EscaperStep`] chain the executor must apply after evaluating it. This is
-//! the `A2` shape from the RFC; P3W owns the second executor in `render.rs`.
-//! Escapers stay separate from the pipeline because `Value::Html` handling
-//! (RFC 0005 §3.6 H1) is an executor decision: the pass records the documented
-//! policy in `ENode::Action::literal_html_passthrough` and P3W applies it
-//! before running the chain.
+//! Adding a field to the public [`crate::ast::Node`] would be an API break, so
+//! the pass produces an internal [`Escaped`] tree instead: [`ENode::Action`]
+//! carries the original pipeline plus the [`EscaperStep`] chain the executor
+//! applies after evaluating it. `render.rs` owns that second executor.
+//!
+//! Escapers stay separate from the pipeline because the executor applies them
+//! to the evaluated value, exactly as Go's `commit` appends escaper functions
+//! to `Pipe.Cmds`. `Value::Html` follows Go's content types (RFC 0005 §3.6 H2):
+//! the escapers inspect [`crate::escapers::stringify`], so safe HTML is
+//! verbatim in text/RCDATA, tag-stripped in attributes and filtered or
+//! JSON-escaped in URL/JS contexts.
 //!
 //! # Deliberate deviations
 //!
@@ -49,8 +52,6 @@
 //! * Go panics where it detects a shared node or a non-advancing text
 //!   transition. The pass returns [`EscapeCode::Internal`] instead (RFC 0005
 //!   §6.3).
-
-#![allow(dead_code)] // P3E lands before P3W wires the pass into the renderer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -168,17 +169,6 @@ pub(crate) enum EscaperStep {
     UrlQuery,
 }
 
-impl EscaperStep {
-    /// The Go name of the step, for tests and diagnostics.
-    pub(crate) fn go_name(self) -> &'static str {
-        match self {
-            Self::Context(escaper) => escaper.go_name(),
-            Self::Html => "html",
-            Self::UrlQuery => "urlquery",
-        }
-    }
-}
-
 /// A rewritten template node.
 ///
 /// Mirrors [`Node`] one-to-one except that an action now carries its escaper
@@ -200,16 +190,6 @@ pub(crate) enum ENode {
         pipe: Pipeline,
         /// Escapers to apply to the evaluated value, in order.
         escapes: Vec<EscaperStep>,
-        /// Whether a top-level [`Value::Html`] may bypass `escapes` and be
-        /// written verbatim.
-        ///
-        /// This is Ferrobase's documented `Value::Html` contract (RFC 0005
-        /// §3.6 H1), which is intentionally narrower than Go's content types:
-        /// content positions pass safe HTML through, while structural
-        /// positions (attribute/tag names, `<meta content>` URL parts and
-        /// comments) still run the structural escaper. P3W's executor reads
-        /// this flag; it is `true` for an ordinary HTML-kind interpolation.
-        literal_html_passthrough: bool,
         /// 1-based source line.
         line: usize,
     },
@@ -252,8 +232,9 @@ pub(crate) enum ENode {
         /// 1-based source line.
         line: usize,
     },
-    /// A `template` call. Unreachable in P3E: calls are rejected before the
-    /// escaped tree is built (PARSER-P4 owns them).
+    /// A `template` call. Unreachable until PARSER-P4 constructs it: calls are
+    /// rejected before the escaped tree is built.
+    #[allow(dead_code)]
     Template {
         /// Callee name (the mangled name once P4 lands).
         name: String,
@@ -269,11 +250,6 @@ pub(crate) enum ENode {
 pub(crate) struct Escaped {
     /// Escaped root body.
     pub(crate) root: Vec<ENode>,
-}
-
-/// Escapes a parsed template for `TemplateKind::Html`.
-pub(crate) fn escape(parsed: &Parsed) -> Result<Escaped, EscapeError> {
-    escape_with_name(parsed, "")
 }
 
 /// Escapes a parsed template, attributing errors to `name`.
@@ -307,6 +283,7 @@ pub(crate) fn escape_with_name(parsed: &Parsed, name: &str) -> Result<Escaped, E
 /// `output`/`called` are the P4 memo for derived templates. P3E only records
 /// the mangled names it would need so P4 can pick the map up unchanged.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // `output`/`called` are the P4 derivation memo.
 struct EscaperState {
     /// Output context per mangled template name (P4).
     output: BTreeMap<String, Context>,
@@ -340,14 +317,12 @@ impl EscaperState {
                 Ok((next, ENode::Text { text, line: *line }))
             }
             Node::Action { pipe, line } => {
-                let (next, pipe, escapes, literal_html_passthrough) =
-                    self.escape_action(context, pipe, *line)?;
+                let (next, pipe, escapes) = self.escape_action(context, pipe, *line)?;
                 Ok((
                     next,
                     ENode::Action {
                         pipe,
                         escapes,
-                        literal_html_passthrough,
                         line: *line,
                     },
                 ))
@@ -486,10 +461,10 @@ impl EscaperState {
         context: Context,
         pipe: &Pipeline,
         line: usize,
-    ) -> Result<(Context, Pipeline, Vec<EscaperStep>, bool), EscapeError> {
+    ) -> Result<(Context, Pipeline, Vec<EscaperStep>), EscapeError> {
         if pipe.decl.is_some() {
             // A local variable assignment, not an interpolation.
-            return Ok((context, pipe.clone(), Vec::new(), false));
+            return Ok((context, pipe.clone(), Vec::new()));
         }
 
         let mut context = nudge(context.clone());
@@ -516,24 +491,11 @@ impl EscaperState {
             }
         }
 
-        let literal_html_passthrough = literal_html_passthrough(&context);
         let mut escapes = context_escapers(&mut context, line)?;
         let mut pipe = pipe.clone();
         ensure_pipeline_contains(&mut pipe, &mut escapes);
-        Ok((context, pipe, escapes, literal_html_passthrough))
+        Ok((context, pipe, escapes))
     }
-}
-
-/// Whether Ferrobase's documented `Value::Html` pass-through applies here.
-///
-/// Structure positions (tag/attribute names, the `<meta content>` URL part and
-/// comments) must still run their structural escaper; ordinary content
-/// positions keep the existing "safe HTML is written verbatim" contract.
-fn literal_html_passthrough(context: &Context) -> bool {
-    !matches!(
-        context.state,
-        State::Tag | State::AttrName | State::MetaContentUrl
-    ) && !is_comment(context.state)
 }
 
 /// Port of Go's `nudge`: follows the zero-width transitions that happen when
@@ -1502,52 +1464,52 @@ mod tests {
         Ok(output)
     }
 
+    /// RFC 0005 §3.6 H2: `Value::Html` follows Go's content types.
+    ///
+    /// Every expected byte is a Go 1.26.4 `html/template` vector; this is the
+    /// policy the removed runtime tracker got wrong (`H1` passed safe HTML
+    /// through in every context).
     #[test]
-    fn literal_html_passthrough_matches_the_documented_contract() {
-        fn flag(source: &str) -> bool {
-            let escaped = escape_source(source).unwrap_or_else(|error| {
-                panic!("escape {source:?} failed: {error}");
-            });
-            find_action(&escaped.root).expect("test template has an action")
+    fn safe_html_follows_go_content_types() {
+        fn render(source: &str, value: Value) -> String {
+            let escaped = escape_source(source).expect("template escapes");
+            let mut output = String::new();
+            render_nodes(&escaped.root, &map(&[("H", value)]), &mut output);
+            output
         }
 
-        fn find_action(nodes: &[ENode]) -> Option<bool> {
-            nodes.iter().find_map(|node| match node {
-                ENode::Action {
-                    literal_html_passthrough,
-                    ..
-                } => Some(*literal_html_passthrough),
-                ENode::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => find_action(then_body).or_else(|| find_action(else_body)),
-                ENode::Range {
-                    body, else_body, ..
-                }
-                | ENode::With {
-                    body, else_body, ..
-                } => find_action(body).or_else(|| find_action(else_body)),
-                ENode::Text { .. } | ENode::Template { .. } => None,
-            })
-        }
-
-        assert!(flag("<div>{{.X}}</div>"), "text content passes through");
-        assert!(flag("<a href=\"{{.X}}\">"), "URL content follows H1");
-        assert!(
-            flag("<script>var x={{.X}}</script>"),
-            "JS content follows H1"
+        let html = Value::Html("<b>y</b>".to_owned());
+        assert_eq!(
+            render("<div>{{.H}}</div>", html.clone()),
+            "<div><b>y</b></div>",
+            "text content is verbatim"
         );
-        assert!(
-            flag("<style>a{color:{{.X}}}</style>"),
-            "CSS content follows H1"
+        assert_eq!(
+            render(r#"<div class="{{.H}}">x</div>"#, html.clone()),
+            r#"<div class="y">x</div>"#,
+            "attribute values strip tags"
         );
-        assert!(!flag("<div {{.X}}=\"a\">"), "attribute names are structure");
-        assert!(
-            !flag("<meta content=\"0; url={{.X}}\">"),
-            "meta content URL is structure"
+        assert_eq!(
+            render("<textarea>{{.H}}</textarea>", html),
+            "<textarea>&lt;b&gt;y&lt;/b&gt;</textarea>",
+            "RCDATA escapes with the normalized table"
         );
-        assert!(!flag("<!-- {{.X}} -->"), "comments never pass through");
+        assert_eq!(
+            render(
+                r#"<a href="{{.H}}">"#,
+                Value::Html("javascript:alert(1)".to_owned())
+            ),
+            r##"<a href="#ZgotmplZ">"##,
+            "URL filtering still applies"
+        );
+        assert_eq!(
+            render(
+                "<script>var x={{.H}};</script>",
+                Value::Html("<!--".to_owned())
+            ),
+            r#"<script>var x="\u003c!--";</script>"#,
+            "JS value position JSON-quotes"
+        );
     }
 
     #[test]

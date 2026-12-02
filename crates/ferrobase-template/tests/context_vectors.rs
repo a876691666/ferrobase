@@ -54,34 +54,9 @@ struct Expect {
 /// while its strict Go assertion fails. When P1/P2 fixes a case the harness
 /// reports "gap closed" and the entry must be removed.
 const KNOWN_GAPS: &[(&str, &str)] = &[
-    ("attr/event-string-breakout", "G12"),
-    ("attr/event-string-plus", "G12"),
-    ("comment/action-only", "G2"),
-    ("comment/between-text", "G2"),
-    ("comment/conditional", "G2"),
-    ("comment/dashes", "G2"),
-    ("comment/literal-lt-inside", "G2"),
-    ("comment/simple", "G2"),
-    ("comment/with-action", "G2"),
-    ("css/style-comment", "G3"),
-    ("css/style-line-comment", "G3"),
-    ("js/event-string", "G12"),
-    ("js/string-breakout", "G12"),
-    ("js/string-newline", "G12"),
-    ("js/string-plus", "G12"),
-    ("js/template-literal", "G12"),
-    ("js/type-module", "G12"),
-    ("text/action-html-specials", "G12"),
-    ("text/action-missing-key", "G20"),
-    ("text/action-nul", "G12"),
-    ("text/action-plus", "G12"),
-    ("text/doctype-literal-lt", "G1"),
     ("template/call-attr", "P4"),
     ("template/call-text", "P4"),
     ("template/call-text-context", "P4"),
-    ("text/literal-lt", "G1"),
-    ("text/literal-lt-in-tag", "G1"),
-    ("url/href-safe-html", "G19"),
 ];
 
 /// RFC 0005 §2.4 gap taxonomy, used as the human-readable half of the table.
