@@ -2234,7 +2234,17 @@ class Sampler {
     if (ctx.probe) {
       const elapsed = mono() - ctx.stats.workload_started_mono;
       let phase = 'sample';
-      if (ctx.stats.rss_warm_kb === null && elapsed >= 60.0) {
+      // Warm-up includes at least two scheduled backup ticks (or three
+      // minutes when backups are disabled). A backup runs `VACUUM INTO`, which
+      // fills SQLite's 32 MiB page cache; sampling before that would count the
+      // cache warm-up as a leak. The long-run gate still measures post-warmup
+      // growth, just after the backup/snapshot path has reached steady state.
+      const backupsSeen = ctx.stats.backups?.count ?? 0;
+      if (
+        ctx.stats.rss_warm_kb === null
+        && elapsed >= 60.0
+        && (backupsSeen >= 2 || elapsed >= 180.0)
+      ) {
         phase = 'warm';
       }
       if (final) phase = 'end';
