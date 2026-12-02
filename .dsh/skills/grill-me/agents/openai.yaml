@@ -1,0 +1,5 @@
+interface:
+  display_name: "Grill Me"
+  short_description: "Relentless stateless interview to sharpen a plan"
+policy:
+  allow_implicit_invocation: false

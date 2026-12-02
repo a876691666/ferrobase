@@ -12,5 +12,8 @@
 /website/.svelte-kit
 /.codegraph
 
+# Per-task scratch state: tickets, progress boards, subagent reports
+/.scratch
+
 # Generated dependency diagrams (local artifacts)
 docs/architecture/*.png
