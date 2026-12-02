@@ -95,13 +95,15 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
   (`/tmp/fb-soak-p04e`) and the 20-backup and 4-reader probes are bounded, but
   the **72-hour soak has NOT run — P0.4 is incomplete**. Evidence stays in
   [audit/soak.md](audit/soak.md), which is final and was not edited here.
-- **Archives (P0.2):** `r5j` verified 4/4 at `3bdcfaa` but is **stale**; it
-  predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`. The `r5k` rebuild is
-  **2/4**: both macOS targets are built and verified in `/tmp/fb-release-r5k`
-  (`aarch64-apple-darwin` `7de068597e83…`, `x86_64-apple-darwin`
-  `4824f775a13c…`) and pass clean-dir smoke (`/api/health` and `/_/` `200`);
-  the two Linux targets are **not built** because the Docker daemon is
-  unavailable. No upload/tag ran, and the partial set is not publishable.
+- **Archives (P0.2, then-current build):** `r5j` verified 4/4 at `3bdcfaa` but
+  is **stale**; it predates `b13673e`/`4507629`/`3ed9843`/`f506cd6`/`0aa9329`.
+  The `r5k` rebuild at `23db619` was **2/4**: both macOS targets were built and
+  verified in `/tmp/fb-release-r5k` (`aarch64-apple-darwin`
+  `7de068597e83…`, `x86_64-apple-darwin` `4824f775a13c…`) and passed clean-dir
+  smoke (`/api/health` and `/_/` `200`); the two Linux targets were **not
+  built** because the Docker daemon is unavailable. That pair is superseded by
+  the `1d8bf0f` rebuild in the entry above. No upload/tag ran, and the partial
+  set is not publishable.
 - **Docs corrected in this pass:** `PARITY_STATUS`, `REMAINING_ALIGNMENT`,
   `DOCS_PARITY`, `todo`, `release-readiness`, `release-archives`, RFC 0002/0003/
   0004, `README` and the website `rust-record-operations`,

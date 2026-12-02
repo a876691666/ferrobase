@@ -4,9 +4,10 @@
 > at `3bdcfaa`** in `/tmp/fb-release-r5j` (checksum, exact members, payload,
 > extracted `--version`), but it is **stale**: `3bdcfaa` predates the plugin
 > facade (`b13673e`), CSS `url()` (`4507629`), record-service transaction
-> (`3ed9843`), `OnServe` priority (`f506cd6`) and JS/HTML hardening (`0aa9329`).
-> The **`r5k` rebuild is in progress and partial: 2/4** — the two macOS targets
-> are built and verified in `/tmp/fb-release-r5k`, with clean-dir smoke
+> (`3ed9843`), `OnServe` priority (`f506cd6`), JS/HTML hardening (`0aa9329`),
+> URL/CSS escaping (`c594595`) and W23 read-path hydration (`1d8bf0f`).
+> The **`r5k` rebuild is partial: 2/4** — both macOS targets were rebuilt from
+> `1d8bf0f` and verified in `/tmp/fb-release-r5k`, with clean-dir smoke
 > (`/api/health` and `/_/` both `200`); the two Linux targets are **not built**
 > because the Docker daemon is unavailable. `r5k` is not a complete set, `r5j`
 > remains stale, and neither is published. The matrix below documents
@@ -69,14 +70,14 @@ extracted `--version`; they were not re-run under loopback smoke in this pass.
 ### `r5k` partial rebuild (current tree) — **2/4**
 
 Built in `/tmp/fb-release-r5k` from the current source tree (`master`
-`23db619`; the docs-only `feat/docstruth` branch does not change the binary).
+`1d8bf0f`; the docs-only `feat/docs3` branch does not change the binary).
 The two macOS targets are complete and verified; the Linux targets could not be
 packaged because the Docker daemon is unavailable on this host.
 
 | Target | Bytes | SHA-256 | Archive `--version` | Clean-dir smoke |
 | --- | ---: | --- | --- | --- |
-| `aarch64-apple-darwin` | 10,046,518 | `7de068597e830808ca669865230be26697baf55f8a8fabd48825ac17b6d265f3` | PASS | PASS — native macOS process; `/api/health` and `/_/` `200` |
-| `x86_64-apple-darwin` | 10,722,130 | `4824f775a13c7b9255002c41e3ffa36564c120cd7a305fb1383c298f74cb1af9` | PASS | PASS — native/translated macOS process; `/api/health` and `/_/` `200` |
+| `aarch64-apple-darwin` | 10,057,468 | `53eeb8f16beb6e57aabf293153b0e59fa78c081392609350edadd7030e9d865f` | PASS | PASS — native macOS process; `/api/health` and `/_/` `200` |
+| `x86_64-apple-darwin` | 10,737,476 | `2b7430e1920e17d5a28b11ae72037693fdfc784ec4ec9fa4b6b321d8e70fd3c5` | PASS | PASS — native/translated macOS process; `/api/health` and `/_/` `200` |
 | `x86_64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
 | `aarch64-unknown-linux-gnu` | — | — | **NOT BUILT** | Docker daemon unavailable |
 

@@ -6,7 +6,7 @@ the <code>RecordProxy</code>/<code>ProxyRecord</code> seam and the field
 accessors, and the public <code>RecordService</code> finds, saves and deletes
 records through the same pipeline as the HTTP endpoints.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: W23 model/proxy, the public service, the plugin facade and the transaction scope are implemented; the HTTP read-path migration remains.</strong>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: W23 model/proxy, the public service, the plugin facade, the transaction scope and the HTTP read-path hydration are implemented; the write pipeline and post-hydration map processing remain.</strong>
 The model and proxy are Rust-native, not a port of Go reflection.
 <code>Record</code>, <code>RecordProxy</code>, <code>ProxyRecord</code>,
 <code>TableName</code> and <code>RecordService::{find_by_id,
@@ -19,9 +19,13 @@ files return <code>400</code>) through the shared multipart pipeline.
 <code>ferrobase_api::plugin_api</code> re-exports
 <code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>; the
 frozen <code>ferrobase-plugin-api</code> crate cannot depend on core/api without
-a cycle, so this is the stable facade, not a new ABI version. Remaining: the
-HTTP read path still builds <code>Map&lt;String, Value&gt;</code> rather than
-<code>Record</code> (internal residual; no byte-level purity claim). See
+a cycle, so this is the stable facade, not a new ABI version. The HTTP read
+path now hydrates through <code>Record</code> (<code>row_to_record</code> →
+<code>Record::from_data</code>, <code>to_api_map</code> at the boundary,
+<code>1d8bf0f</code>; oracle 537/537). Remaining: the create/update
+<strong>write</strong> pipeline (still maps, including the auth password/
+tokenKey merge) and post-hydration read processing (expand/visibility/fields on
+maps); no byte-level purity claim. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>
 for the design and implementation status.</p></div></div>
 
@@ -165,10 +169,13 @@ impl RecordProxy for PostRecord {
   Mailer/file/realtime/auto-backup hooks have
   landed and are documented in
   <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</li>
-  <li><strong>The HTTP read path is not fully migrated.</strong> The REST read
-  handlers still build <code>Map&lt;String, Value&gt;</code> rather than
-  <code>Record</code>. This is an internal W23 residual; no byte-level purity
-  is claimed for that path.</li>
+  <li><strong>The HTTP read path hydrates through <code>Record</code>.</strong>
+  <code>row_to_record</code> calls <code>Record::from_data</code> and the REST
+  endpoints convert with <code>Record::to_api_map()</code> only at the boundary
+  (<code>1d8bf0f</code>). The remaining W23 residual is the create/update
+  write pipeline (still maps, including the auth password/tokenKey merge) and
+  post-hydration read processing (expand/visibility/fields on maps); no
+  byte-level purity is claimed.</li>
   <li><strong>Custom data is not persisted by <code>save</code>.</strong>
   <code>Record::json</code> excludes the custom map, matching PocketBase's
   default <code>WithCustomData(false)</code> export.</li>

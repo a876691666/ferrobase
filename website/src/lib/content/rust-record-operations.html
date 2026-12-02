@@ -19,9 +19,14 @@ files return <code>400</code>. <code>ferrobase_api::plugin_api</code> re-exports
 (the frozen <code>ferrobase-plugin-api</code> crate cannot depend on
 core/api without a dependency cycle, so <code>ferrobase_api</code> is the
 stable facade; this is not a new plugin ABI version).</p>
-<p>Remaining: the HTTP read path still builds <code>Map&lt;String, Value&gt;</code>
-rather than <code>Record</code> (internal W23 residual, no byte-level purity
-claim). The typed <code>RecordProxy</code> derive macro has landed.</p></div></div>
+<p>The W23 HTTP read path now hydrates through <code>Record</code>
+(<code>row_to_record</code> → <code>Record::from_data</code>, converted with
+<code>Record::to_api_map()</code> at the HTTP boundary, <code>1d8bf0f</code>;
+oracle 537/537, wire risk LOW). The remaining W23 residual is the create/update
+<strong>write</strong> pipeline (still assembling/merging
+<code>Map&lt;String, Value&gt;</code>, including the auth password/tokenKey
+merge) and post-hydration read processing (expand/visibility/fields still on
+maps); no byte-level purity is claimed.</p></div></div>
 
 <h2 id="pocketbase">What PocketBase provides</h2>
 <p>A Go extension works with <code>*core.Record</code> and the app methods
@@ -160,17 +165,25 @@ must be rule-scoped.</p>
   <code>BEGIN IMMEDIATE</code> and commit/rollback; there is no separate public
   batch API. Use <code>app.db()</code> only for maintenance where you reproduce
   validation, rules, timestamps, files and realtime yourself.</li>
-  <li><strong>The HTTP read path is not fully migrated.</strong> Reads through
-  the REST handlers still build <code>Map&lt;String, Value&gt;</code> rather
-  than <code>Record</code>. This is an internal W23 residual; no byte-level
-  purity is claimed for that path.</li>
+  <li><strong>The HTTP read path hydrates through <code>Record</code>.</strong>
+  <code>row_to_record</code> decodes a SQL row and calls
+  <code>Record::from_data</code>; list/view/update/delete/expand convert with
+  <code>Record::to_api_map()</code> only at the HTTP boundary
+  (<code>1d8bf0f</code>). The remaining W23 residual is the create/update
+  write pipeline (still maps, including the auth password/tokenKey merge) and
+  post-hydration read processing (expand/visibility/fields on maps); no
+  byte-level purity is claimed.</li>
   <li><strong>Custom data is not persisted.</strong> <code>save</code> uses
   <code>Record::json</code>, which omits the custom (unknown field) map.</li>
 </ul>
 
 <h2 id="planned">What remains</h2>
-<p>RFC 0003 tracks the remaining path: the HTTP read-path migration to
-<code>Record</code> (internal). The plugin facade and
+<p>RFC 0003 tracks the remaining path: the create/update
+<strong>write</strong> pipeline migration to <code>Record</code> (still
+assembling/merging <code>Map&lt;String, Value&gt;</code>, including the auth
+password/tokenKey merge) and moving post-hydration read processing
+(expand/visibility/fields) off maps. The HTTP read-path hydration has landed
+(<code>1d8bf0f</code>); the plugin facade and
 <code>RecordService::transaction</code> have landed, as have staged
 file uploads in <code>save</code> and the typed
 <code>RecordProxy</code> derive. The request-level
