@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
 use crate::error::TemplateError;
+use crate::escapers::{ContentType, attr_type};
 use crate::func::FuncMap;
 use crate::registry::TemplateKind;
 use crate::value::{Value, escape_html, escape_html_attr, escape_js, format_float_go};
@@ -1923,7 +1924,7 @@ impl HtmlState {
                 // element, including `urlPart` (Go's `contextAfterText`).
                 self.reset_url_context();
                 self.reset_meta_context();
-            } else if self.attr == "style" {
+            } else if self.is_css_attribute() {
                 self.push_css(ch);
             } else if self.is_event_attribute() {
                 self.js.advance(ch);
@@ -1958,7 +1959,7 @@ impl HtmlState {
             self.reset_meta_context();
         } else {
             self.value_started = true;
-            if self.attr == "style" {
+            if self.is_css_attribute() {
                 self.push_css(ch);
             } else if self.is_event_attribute() {
                 self.js.advance(ch);
@@ -2039,14 +2040,14 @@ impl HtmlState {
     fn in_css_url(&self) -> bool {
         self.css.in_url()
             && (self.mode == HtmlMode::Style
-                || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
+                || (self.mode == HtmlMode::AttrValue && self.is_css_attribute()))
     }
 
     /// True when an action value lands inside a CSS `"..."`/`'...'` string.
     fn in_css_string(&self) -> bool {
         self.css.in_string()
             && (self.mode == HtmlMode::Style
-                || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
+                || (self.mode == HtmlMode::AttrValue && self.is_css_attribute()))
     }
 
     /// True when an action value lands in a `<script>` body or an `on*`
@@ -2056,19 +2057,30 @@ impl HtmlState {
             || (self.mode == HtmlMode::AttrValue && self.is_event_attribute())
     }
 
+    /// The value type Go's `attrType` assigns to the current attribute.
+    ///
+    /// `render` uses the P2 table instead of a local allowlist so every
+    /// `contentTypeURL` attribute (`archive`, `icon`, `classid`, `codebase`,
+    /// `profile`, `usemap`, `xmlns`, the `data-`/`:` prefixes and the
+    /// `*src*`/`*uri*`/`*url*` heuristics) is URL-filtered like Go.
+    fn content_type(&self) -> ContentType {
+        attr_type(&self.attr)
+    }
+
     fn is_url_attribute(&self) -> bool {
-        matches!(
-            self.attr.as_str(),
-            "href" | "src" | "action" | "formaction" | "poster" | "cite" | "background" | "data"
-        )
+        self.content_type() == ContentType::Url
     }
 
     fn is_srcset_attribute(&self) -> bool {
-        self.attr == "srcset"
+        self.content_type() == ContentType::Srcset
     }
 
     fn is_event_attribute(&self) -> bool {
-        self.attr.len() > 2 && self.attr.starts_with("on")
+        self.content_type() == ContentType::Js
+    }
+
+    fn is_css_attribute(&self) -> bool {
+        self.content_type() == ContentType::Css
     }
 }
 
@@ -2156,7 +2168,7 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
             let processed = url_part_escape(state.url_part, text);
             escape_attribute_value(&processed, unquoted)
         }
-        HtmlMode::AttrValue if state.attr == "style" => {
+        HtmlMode::AttrValue if state.is_css_attribute() => {
             let filtered = css_value_filter(text);
             escape_attribute_value(&filtered, unquoted)
         }

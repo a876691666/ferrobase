@@ -585,6 +585,69 @@ fn html_kind_escapes_attribute_and_event_contexts() {
     );
 }
 
+#[test]
+fn html_kind_url_attributes_use_go_attr_type_table() {
+    // Go oracle: `attrType` from `html/template/attr.go`. Every attribute the
+    // table marks `contentTypeURL` gets `urlFilter` first, not just the old
+    // eight-name allowlist (`href`, `src`, ...). `archive`, `icon`, `classid`
+    // and `codebase` are the P0 G21 witnesses.
+    let table_url_attrs = [
+        "action",
+        "archive",
+        "background",
+        "cite",
+        "classid",
+        "codebase",
+        "data",
+        "formaction",
+        "href",
+        "icon",
+        "longdesc",
+        "manifest",
+        "poster",
+        "profile",
+        "src",
+        "usemap",
+        "xmlns",
+    ];
+    for attr in table_url_attrs {
+        assert_eq!(
+            render_html(
+                &format!(r#"<div {attr}="{{{{.V}}}}">"#),
+                "javascript:alert(1)"
+            ),
+            format!(r##"<div {attr}="#ZgotmplZ">"##),
+            "{attr} must be URL-filtered"
+        );
+        assert_eq!(
+            render_html(&format!(r#"<div {attr}="{{{{.V}}}}">"#), "a b"),
+            format!(r#"<div {attr}="a%20b">"#),
+            "{attr} must be URL-normalized"
+        );
+    }
+    // `attrType` also applies the `data-`/`:`/`*src*`/`*uri*`/`*url*`
+    // heuristics, so custom URL-ish attributes are URL attributes too.
+    for attr in ["data-action", "data-url", "svg:href", "xlink:href"] {
+        assert_eq!(
+            render_html(
+                &format!(r#"<div {attr}="{{{{.V}}}}">"#),
+                "javascript:alert(1)"
+            ),
+            format!(r##"<div {attr}="#ZgotmplZ">"##),
+            "{attr} must be URL-filtered"
+        );
+    }
+    // Control: a plain attribute is not URL-filtered; spaces and schemes stay.
+    assert_eq!(
+        render_html(r#"<div title="{{.V}}">"#, "javascript:alert(1)"),
+        r#"<div title="javascript:alert(1)">"#
+    );
+    assert_eq!(
+        render_html(r#"<div class="{{.V}}">"#, "a b"),
+        r#"<div class="a b">"#
+    );
+}
+
 fn render_html_with(source: &str, data: Value) -> String {
     let registry = TemplateRegistry::new();
     registry

@@ -96,9 +96,7 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ("text/literal-lt", "G1"),
     ("text/literal-lt-in-tag", "G1"),
     ("url/action-predefined-html", "G13"),
-    ("url/archive", "G21"),
     ("url/href-safe-html", "G19"),
-    ("url/icon", "G21"),
 ];
 
 /// RFC 0005 §2.4 gap taxonomy, used as the human-readable half of the table.
@@ -124,7 +122,6 @@ fn gap_reason(class: &str) -> &'static str {
         "G18" => "on* attribute character references are not decoded",
         "G19" => "Value::Html bypasses URL/JS filtering",
         "G20" => "a missing map key is an error instead of \"\" (nil prints \"\" now)",
-        "G21" => "URL attribute allowlist is narrower than Go's attrTypeMap",
         other => panic!("unknown gap class {other:?}"),
     }
 }

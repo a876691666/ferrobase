@@ -611,6 +611,86 @@
       }
     },
     {
+      "name": "url/background",
+      "category": "url",
+      "template": "<body background=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/classid",
+      "category": "url",
+      "template": "<object classid=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/codebase",
+      "category": "url",
+      "template": "<object codebase=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/data",
+      "category": "url",
+      "template": "<object data=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/longdesc",
+      "category": "url",
+      "template": "<img longdesc=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/manifest",
+      "category": "url",
+      "template": "<html manifest=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/poster",
+      "category": "url",
+      "template": "<video poster=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/profile",
+      "category": "url",
+      "template": "<head profile=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/usemap",
+      "category": "url",
+      "template": "<img usemap=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/xmlns",
+      "category": "url",
+      "template": "<html xmlns=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
       "name": "url/urlquery",
       "category": "url",
       "template": "<a href=\"{{.X | urlquery}}\">",

@@ -1736,6 +1736,17 @@
       }
     },
     {
+      "name": "url/background",
+      "category": "url",
+      "template": "<body background=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<body background=\"#ZgotmplZ\">"
+      }
+    },
+    {
       "name": "url/cite",
       "category": "url",
       "template": "<blockquote cite=\"{{.X}}\">",
@@ -1744,6 +1755,39 @@
       },
       "expect": {
         "output": "<blockquote cite=\"https://example.com/\">"
+      }
+    },
+    {
+      "name": "url/classid",
+      "category": "url",
+      "template": "<object classid=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<object classid=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/codebase",
+      "category": "url",
+      "template": "<object codebase=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<object codebase=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/data",
+      "category": "url",
+      "template": "<object data=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<object data=\"#ZgotmplZ\">"
       }
     },
     {
@@ -1969,6 +2013,50 @@
       }
     },
     {
+      "name": "url/longdesc",
+      "category": "url",
+      "template": "<img longdesc=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<img longdesc=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/manifest",
+      "category": "url",
+      "template": "<html manifest=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<html manifest=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/poster",
+      "category": "url",
+      "template": "<video poster=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<video poster=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/profile",
+      "category": "url",
+      "template": "<head profile=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<head profile=\"#ZgotmplZ\">"
+      }
+    },
+    {
       "name": "url/src-javascript",
       "category": "url",
       "template": "<img src=\"{{.X}}\">",
@@ -2010,6 +2098,28 @@
       },
       "expect": {
         "output": "<a href=\"a%26b\">"
+      }
+    },
+    {
+      "name": "url/usemap",
+      "category": "url",
+      "template": "<img usemap=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<img usemap=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/xmlns",
+      "category": "url",
+      "template": "<html xmlns=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<html xmlns=\"#ZgotmplZ\">"
       }
     }
   ]
