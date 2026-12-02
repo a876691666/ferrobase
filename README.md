@@ -8,12 +8,13 @@ same screens and API contract, **without the JavaScript hook runtime**.
 - License: MIT
 - Status: **M0–M5 implemented** — REST/SSE, auth/OAuth2/OTP/MFA, collections,
   filters, files (local/S3), backups/restore, rate limits, cron, logs, admin UI.
-  Differential oracle: 537/537; records 311/311 semantic; query fuzz
+  Differential oracle: 537/537 ×2; records 311/311 semantic; query fuzz
   10,900/10,900 semantic; official JS SDK 46/46; Playwright 23/23. Current
-  `master` (`18034a4`) verification: workspace **2,186 passed / 0 failed / 10
-  ignored** (re-run for this docs pass), differential oracle **537/537 reported
-  by the P3W run** (0 failed, 0 xfail, 0 skipped; the final combined gate is
-  still pending), static site 40 pages PASS (historical). The
+  merged tree (`392fddd`) final combined gate: workspace **2,186 passed / 0
+  failed / 10 ignored**, differential oracle **537/537 on both runs** (run1 and
+  run2 identical; 0 failed, 0 xfail, 0 skipped), clippy and `fmt --check`
+  clean, static site **40 pages PASS**. One test-level TLS flake is tracked in
+  [`docs/PARITY_STATUS.md`](docs/PARITY_STATUS.md); it did not fail the gate. The
   suite covers the record pipeline (including `RecordService::transaction`),
   the `ferrobase_api::plugin_api` facade, `OnServe` priority ordering, W23
   HTTP read-path hydration plus the W23-T1..T6 Record-aware create/update

@@ -7,7 +7,7 @@
   `template/call-text-context`). The H1/H2 decision is taken: **H2** is
   implemented (`Value::Html` follows Go's content types) and **H1 was rejected
   because it leaves G19 open** (§3.6).
-- **Baseline:** Ferrobase `master` `18034a4`, worktree `/tmp/fb-p3w` (branch
+- **Baseline:** Ferrobase merged tree `392fddd`, worktree `/tmp/fb-p3w` (branch
   `feat/p3w`). Go reference: `go1.26.4`
   (`/opt/homebrew/Cellar/go/1.26.4/libexec/src/html/template`), the same
   standard-library version the parity notes and the 196-case corpus were
@@ -62,7 +62,8 @@ Decision (taken on this evidence):
    constructs `TemplateKind::Html` (the mail layout is `Text`), the oracle
    compares HTTP/JSON and never rendered HTML (Appendix B), and the gated
    `Text`-kind fixtures are byte-identical. The P3W run reported 537/537; the
-   final combined gate is still pending (see `PARITY_STATUS.md`).
+   final combined gate on the merged tree `392fddd` confirmed **537/537 on both
+   runs** with clean clippy/fmt (see `PARITY_STATUS.md`).
 5. **Option B** (incremental runtime fixes) is now moot: it was the stopgap
    while A was deferred, and A is implemented.
 6. **Option C** (embed a real JS/CSS tokenizer) remains **rejected**: Go itself
@@ -619,8 +620,9 @@ status below is the delivered result, not the plan.
 - **Not done:** the hand-rolled property tests and the "re-escaping is a no-op"
   idempotence test. Do not describe P5 as complete.
 - The one-shot `SKIP_BUILD=1 npm run compat:oracle` gate reported 537/537 in
-  the P3W run; the final combined gate is still pending
-  (see `PARITY_STATUS.md`).
+  the P3W run (historical); the final combined gate on the merged tree
+  `392fddd` re-confirmed **537/537 on both runs** with clean clippy/fmt and a
+  40-page site build (see `PARITY_STATUS.md`).
 
 ### Parallelization
 
@@ -649,9 +651,10 @@ independently shippable behind a follow-up PR; P3W already returns
 5. `cargo test -p ferrobase-api mail_templates` — golden layout fixtures
    byte-identical (proves `Text` kind untouched).
 6. `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`
-   — run separately from the docs pass; the final combined gate is pending.
-7. Optional final `compat:oracle` — **537/537 reported by the P3W run**; not
-   re-run for this docs pass.
+   — **PASS at the final combined gate on `392fddd`** (clippy exit 0 / 0
+   warnings; fmt exit 0 / no diff).
+7. Final `compat:oracle` — **537/537 on both runs** at the final gate (run1 and
+   run2 identical); the earlier P3W-run 537/537 is historical.
 
 ## 6. What cannot, or should not, be matched exactly
 

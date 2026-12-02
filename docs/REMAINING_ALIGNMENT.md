@@ -15,7 +15,7 @@
 > file, realtime and auto-backup hook merges, reported **2,016 workspace tests
 > passed / 0 failed / 8 ignored**; the request-hooks commit adds **9** more
 > tests, and the curated oracle was reported at **537/537 exact** at that
-> commit. A `cargo test --workspace` re-run in the docs5 worktree passed
+> commit (historical). A `cargo test --workspace` re-run in the docs5 worktree passed
 > **2,026 / 0 failed / 8 ignored**, the staged-upload commit `6e6c39c` passed
 > **2,047 / 0 failed / 9 ignored**, the TLS/HTTPS `OnServe` commit
 > `ace4964` passed **2,048 / 0 failed / 9 ignored**, the HTML text-context
@@ -30,16 +30,21 @@
 > passes **2,059 / 0 failed / 9 ignored**. At `3bdcfaa` the curated oracle's
 > first run reported **536/537** — only `import.unknown_field_type` body length
 > 341 vs 338, the known nondeterministic map-error text — and an immediate
-> rerun reported **537/537 exact**. Those are reported/re-run evidence, not a
-> new certification. **Current tree (`master` `18034a4`, 2026-12-02):**
-> `cargo test --workspace` re-run for this docs pass: **2,186 passed / 0 failed
-> / 10 ignored**; `cargo test -p ferrobase-template` **154 passed / 0 failed**;
-> strict Go context corpus **196 cases = 193 pass + 3 P4 gaps**; curated oracle
-> **537/537 reported by the P3W run**. The **final combined gate on the merged
-> tree (oracle + clippy/fmt after the docs edits) is still pending**. The last
-> pre-P3W full count **2,092 / 0 / 10** at `f52032e`/`3bda5b4`, the previous
-> docs baselines **2,083 / 0 / 10** at `1d8bf0f` and **2,075 / 0 / 10** at
-> `23db619`, and the `3bdcfaa` figures below are **historical**.
+> rerun reported **537/537 exact** (historical). Those are reported/re-run
+> evidence, not a new certification. **Current merged tree (`392fddd`,
+> 2026-12-02), final combined gate — all gates pass:** `cargo test --workspace`
+> **2,186 passed / 0 failed / 10 ignored**; `cargo test -p ferrobase-template`
+> **154 passed / 0 failed**; strict Go context corpus **196 cases = 193 pass +
+> 3 P4 gaps**; curated oracle **537/537 on both runs** (run1 and run2
+> identical; 0 failed, 0 xfail, 0 skipped); clippy **exit 0 / 0 warnings**;
+> `fmt --check` **exit 0 / no diff**; site build **40 HTML pages OK**. One
+> standalone TLS test flake
+> (`tls_listener_matches_plain_abort_and_keep_alive_rules`, 1 of 7 standalone
+> executions, future never woken) is tracked as a test-level flake, not a gate
+> failure. The `18034a4` docs pass **2,186 / 0 / 10**, the last pre-P3W full
+> count **2,092 / 0 / 10** at `f52032e`/`3bda5b4`, the previous docs baselines
+> **2,083 / 0 / 10** at `1d8bf0f` and **2,075 / 0 / 10** at `23db619`, and the
+> `3bdcfaa` figures below are **historical**.
 >
 > **2026-12-02 rescope — W22/W23 are no longer non-goals.** The approved core
 > alignment moves the public record pipeline (W22) and the dynamic record proxy
@@ -522,14 +527,18 @@ plugin ABI) have landed. `OnServe` callbacks are no longer registration-order
 only.
 
 Gates: **1,790 passed / 0 failed** and **537/537 exact** remain the historical
-merged-tree gates. **Current tree `master` `18034a4` (2026-12-02):**
-`cargo test --workspace` re-run for this docs pass: **2,186 passed / 0 failed /
-10 ignored**; `cargo test -p ferrobase-template` **154 passed**; strict Go
-context corpus **196 = 193 + 3 P4**; curated oracle **537/537 reported by the
-P3W run** (0 failed, 0 xfail, 0 skipped). The **final combined gate on the
-merged tree is pending** — clippy/fmt and the oracle have not been re-run after
-the docs edits. The previous docs baseline **2,083 / 0 / 10** at `1d8bf0f` and
-**2,075 / 0 / 10** at `23db619`, and the last pre-P3W count **2,092 / 0 / 10**
+merged-tree gates. **Current merged tree `392fddd` (2026-12-02), final combined
+gate — all gates pass:** `cargo test --workspace` **2,186 passed / 0 failed / 10
+ignored**; `cargo test -p ferrobase-template` **154 passed**; strict Go
+context corpus **196 = 193 + 3 P4**; curated oracle **537/537 on both runs**
+(run1 and run2 identical; 0 failed, 0 xfail, 0 skipped); clippy **exit 0 / 0
+warnings**; `fmt --check` **exit 0 / no diff**; site build **40 HTML pages
+OK**. One standalone TLS test flake
+(`tls_listener_matches_plain_abort_and_keep_alive_rules`, 1 of 7 standalone
+executions) is tracked as a test-level flake, not a gate failure. The previous
+docs baseline **2,083 / 0 / 10** at `1d8bf0f`, **2,075 / 0 / 10** at `23db619`,
+the `18034a4` docs pass **2,186 / 0 / 10**, and the last pre-P3W count
+**2,092 / 0 / 10**
 at `f52032e`/`3bda5b4`, are historical. Earlier figures stay historical: the
 integration branch reported
 **2,016 / 0 / 8 ignored**, the request-hooks commit adds **9** tests, the docs5
