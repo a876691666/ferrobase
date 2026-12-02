@@ -1,50 +1,54 @@
 //! Port of the Go 1.26.4 `html/template` escapers and attribute tables.
 //!
-//! This is PARSER-P2 of `docs/rfc/0005-template-context-parser.md`: the value
-//! escapers from the Go standard library, with no renderer integration. It is a
-//! literal port of `src/html/template/{html,js,css,url,attr,content}.go` as of
-//! `go1.26.4`; the Go source anchors are named per function so a later Go
-//! upgrade can be diffed mechanically.
+//! This is the escaper half of `docs/rfc/0005-template-context-parser.md`: the
+//! value escapers from the Go standard library. It is a literal port of
+//! `src/html/template/{html,js,css,url,attr,content}.go` as of `go1.26.4`; the
+//! Go source anchors are named per function so a later Go upgrade can be diffed
+//! mechanically.
 //!
 //! # Contract
 //!
 //! Every escaper takes a [`Value`] and returns the `String` Go would write,
-//! which is what the RFC 0005 P2 note calls `fn(&Value) -> Value` with the type
+//! which is what RFC 0005 calls `fn(&Value) -> Value` with the type
 //! erasure dropped. [`stringify`] is the port of Go's `stringify`: a single
 //! [`Value::Html`] is content type [`ContentType::Html`] (Go's
 //! `template.HTML`), every other value is [`ContentType::Plain`] and renders
 //! through `fmt.Sprint` semantics, except that [`Value::Null`] becomes `""`
 //! because Go's `stringify` skips untyped nil (issue 25875). That single line
-//! is what closes RFC 0005 gap G20 for the escapers; P3 inherits it.
+//! is what closes RFC 0005 gap G20 for the escapers; the escape pass inherits
+//! it.
 //!
 //! `Value` has no `HTMLAttr`/`CSS`/`JS`/`JSStr`/`URL`/`Srcset` variants
 //! (RFC 0005 §3.6 rejects widening the public enum), so the corresponding
 //! content-type fast paths are ported and documented but unreachable from the
-//! crate's own data model: `ContentType` exists so [`attr_type`] and P3's
-//! escaper selection can talk about them.
+//! crate's own data model: `ContentType` exists so [`attr_type`] and the escape
+//! pass's escaper selection can talk about them.
 //!
 //! # Deliberate omissions
 //!
-//! * `nextJSCtx` and the `jsCtx`/`context` machinery belong to PARSER-P1
-//!   (`transition.rs`); they are not needed to escape a value.
+//! * `nextJSCtx` and the `jsCtx`/`context` machinery belong to
+//!   [`crate::transition`]; they are not needed to escape a value.
 //! * Go's variadic escaper argument list collapses to one value: a template
 //!   action always evaluates one pipeline value.
 //! * Byte-level invalid UTF-8 is unrepresentable in a Rust `&str`. Go passes
 //!   such bytes through unchanged; the equivalent inputs (`"foo\xA0bar"` in
 //!   `js_test.go`) are therefore not ported.
 //! * `stripTags` is a self-contained port of the subset of `transition.go` that
-//!   it uses. Once P1 lands, `transition.rs` can replace it; outputs are
-//!   identical on the Go vectors.
+//!   it uses. [`crate::transition`] could replace it; outputs are identical on
+//!   the Go vectors.
 //! * Types with a custom `json.Marshaler` do not exist here, so
 //!   `jsValEscaper`'s marshal-error branch is only reachable for `NaN`/`±Inf`.
 //!
-//! # Not integrated yet
+//! # Integration
 //!
-//! Nothing calls this module: it is compiled so P1/P3 can build on it. P3's
-//! escape pass carries an ordered `Vec<Escaper>` per action (RFC 0005 §3.2 A1)
-//! and calls [`Escaper::apply`] when it emits the action's value.
+//! [`crate::escape`] attaches an ordered `Vec<Escaper>` to every rewritten
+//! action (RFC 0005 §3.2 A2, the internal mirror IR) and [`crate::render`]
+//! calls [`Escaper::apply`] on the evaluated value when it emits that action.
 
-#![allow(dead_code)] // P2 lands ahead of its consumers (P1 transition, P3 escape pass).
+// Ported for parity with Go's escaper sources: `ends_with_css_keyword` and
+// `decode_last_rune` have no caller outside the ported vector tests, and
+// `ContentType::go_name` only feeds test failure messages.
+#![allow(dead_code)]
 
 use crate::value::Value;
 
@@ -270,7 +274,8 @@ fn attr_type_map(name: &str) -> Option<ContentType> {
 }
 
 /// Port of Go's `isJSType`: whether a `<script type=...>` MIME type is a
-/// JavaScript container. Used by P1's `attrScriptType` handling (gap G10).
+/// JavaScript container. Used by the escape pass's `attrScriptType` handling
+/// (gap G10).
 pub fn is_js_type(mime_type: &str) -> bool {
     let mime_type = mime_type
         .split_once(';')
@@ -1268,7 +1273,7 @@ fn filter_srcset_element(text: &str, left: usize, right: usize, out: &mut Vec<u8
 /// For example `<b>&iexcl;Hi!</b> <script>...</script>` becomes `&iexcl;Hi! `.
 /// Go runs its contextual transition functions with `<script>`/`<style>` bodies
 /// treated as RCDATA; only the states that function can reach are ported here.
-/// PARSER-P1's `transition.rs` can replace this module with identical output.
+/// [`crate::transition`] could replace this module with identical output.
 pub fn strip_tags(html: &str) -> String {
     strip::strip_tags(html)
 }
@@ -1712,12 +1717,12 @@ mod strip {
 }
 
 // ---------------------------------------------------------------------------
-// The escaper set, as P3's escape pass will carry it.
+// The escaper set the escape pass carries.
 // ---------------------------------------------------------------------------
 
 /// One Go `html/template` escaper, by its `escape.go` `funcMap` name.
 ///
-/// RFC 0005 §3.2 A1 stores an ordered `Vec<Escaper>` on each rewritten action;
+/// RFC 0005 §3.2 A2 stores an ordered `Vec<Escaper>` on each rewritten action;
 /// the executor calls [`Escaper::apply`] on the evaluated value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // Go's escape.go names these `_html_template_urlescaper` and friends, so the
@@ -3257,9 +3262,9 @@ mod tests {
         );
     }
 
-    /// Corpus cases owned by PARSER-P2 (RFC 0005 gaps G12, G21 and the G19 URL
-    /// content-type case). P3 deletes these names from `KNOWN_GAPS` once the
-    /// escape pass routes action values through these escapers.
+    /// Corpus cases that covered RFC 0005 gaps G12, G21 and the G19 URL
+    /// content-type case. The escape pass now routes action values through
+    /// these escapers, so the corresponding names left `KNOWN_GAPS`.
     #[test]
     fn g12_and_g21_corpus_classes_match_go() {
         // text/action-plus, text/action-html-specials, text/action-nul.
@@ -3294,7 +3299,7 @@ mod tests {
             r"\u0024\u007balert(1)\u007d"
         );
 
-        // js/type-module (G10's MIME test, used by P1's transition).
+        // js/type-module (G10's MIME test, used by the escape pass).
         assert!(is_js_type("module"));
 
         // attr/plain-nil (G20): Null stringifies to "".

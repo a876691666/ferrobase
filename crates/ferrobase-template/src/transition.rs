@@ -5,20 +5,28 @@
 //! slice. Like Go, the scanners work on bytes rather than `char`s: every
 //! delimiter is ASCII and byte offsets are what the escape pass uses.
 //!
-//! Two helpers that Go keeps in other files are included here because the
-//! transitions call them directly and P1 must be testable standalone:
+//! Three helpers that Go keeps in other files are included here because the
+//! transitions call them directly and they work on bytes like the scanners they
+//! serve:
 //!
 //! * [`attr_type`] from `attr.go` — `tTag` needs the attribute value type to
-//!   pick `attrURL`/`attrStyle`/`attrScript`/`attrSrcset`. P2's `attr.rs`
-//!   should own this table once it lands; the table here is verbatim Go 1.26.
+//!   pick `attrURL`/`attrStyle`/`attrScript`/`attrSrcset`. This is the
+//!   byte-oriented copy returning the crate-local [`ContentType`] below;
+//!   [`crate::escapers::attr_type`] is the `&str` version the escape pass uses
+//!   to select escapers.
 //! * [`next_js_ctx`] from `js.go` — `tJS` needs the one-token lookbehind that
-//!   decides whether `/` is a regexp or division. P2's `js.rs` may lift it.
-//! * [`decode_css`] from `css.go` — `tCSSStr` uses it to update URL parts.
+//!   decides whether `/` is a regexp or division.
+//! * [`decode_css`] from `css.go` — `tCSSStr` uses it to update URL parts;
+//!   [`crate::escapers::decode_css`] is the `Vec<u8>`-building counterpart the
+//!   CSS escapers use.
 //!
-//! Deliberately not ported in P1: `is_js_type` (`js.go`, used only when
-//! leaving a non-JS `<script type=...>` attribute in `escape.go`), and
-//! `escape.go`'s `contextAfterText`/`join`/`nudge`, which are P3.
-#![allow(dead_code)] // P1 lands before P3 wires these functions into the escape pass.
+//! `is_js_type` (`js.go`) lives in [`crate::escapers`] instead, because the
+//! escape pass is its only caller. `escape.go`'s `contextAfterText`/`join`/
+//! `nudge` live in [`crate::escape`].
+
+// [`ContentType`] mirrors Go's `attr.go` verbatim, including the variants the
+// text transitions never produce (`HTMLAttr`, `JSStr`).
+#![allow(dead_code)]
 
 use std::borrow::Cow;
 
@@ -849,8 +857,8 @@ pub(crate) enum ContentType {
 
 /// Go's `attrType`: the lower-case attribute name's value type.
 ///
-/// The table is verbatim Go 1.26.4 `attr.go`; P2 owns `attr.rs` and should
-/// move it there when the escaper tables land.
+/// The table is verbatim Go 1.26.4 `attr.go`, kept in step with the `&str`
+/// table in [`crate::escapers`] when the Go pin moves.
 pub(crate) fn attr_type(name: &[u8]) -> ContentType {
     let mut name = name;
     if name.starts_with(b"data-") {
@@ -1127,8 +1135,8 @@ fn is_js_ident_part(byte: u8) -> bool {
 
 /// `decodeCSS`: decodes CSS3 escapes in a sequence of string characters.
 ///
-/// Returns the input unchanged when there is no backslash. P2's `css.rs`
-/// should own this once the escaper tables land.
+/// Returns the input unchanged when there is no backslash. [`crate::escapers`]
+/// carries the `Vec<u8>`-building variant used by the CSS escapers.
 pub(crate) fn decode_css(s: &[u8]) -> Cow<'_, [u8]> {
     if index_byte(s, b'\\').is_none() {
         return Cow::Borrowed(s);
@@ -1346,8 +1354,8 @@ mod tests {
     /// Test-only port of the `escape.go` driver that feeds text to transitions.
     ///
     /// This is a reference oracle for the Go vectors, not production code.
-    /// P3 owns the real `contextAfterText`; entity decoding is omitted, so the
-    /// generated table below excludes inputs containing `&`.
+    /// [`crate::escape`] owns the real `contextAfterText`; entity decoding is
+    /// omitted, so the generated table below excludes inputs containing `&`.
     fn context_after_text(c: Context, s: &[u8]) -> (Context, usize) {
         if c.delim == Delim::None {
             let (next, i) = t_special_tag_end(c.clone(), s);
@@ -1514,7 +1522,7 @@ mod tests {
     #[test]
     fn go_escape_text_vectors_match_transitions() {
         // All 153 Go TestEscapeText vectors except the 12 that require HTML
-        // entity decoding (escape.go, P3). Each case is a copy of Go's input
+        // entity decoding (escape.go, crate::escape). Each case is a copy of Go's input
         // and expected context; `jsBraceDepth` vectors are included.
         let vectors: Vec<(&str, Context)> = vec![
             ("", Context::default()),
@@ -2676,7 +2684,7 @@ mod tests {
     #[test]
     fn decode_css_matches_go() {
         // Ported from Go 1.26.4 css_test.go TestDecodeCSS (decode half only:
-        // the round-trip half needs cssEscaper, which is P2).
+        // the round-trip half needs cssEscaper, which is in crate::escapers).
         let vectors: &[(&str, &str)] = &[
             ("", ""),
             ("foo", "foo"),

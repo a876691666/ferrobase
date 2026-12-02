@@ -15,11 +15,12 @@
 //! | `element` | [`Context::element`] |
 //! | `err` | [`Context::err`] |
 //!
-//! This is the PARSER-P1 half of RFC 0005: it lands the context algebra and
-//! transitions only. `escape.rs` (P3) owns `join`/`nudge`, the escape pass and
-//! Renderer integration; nothing here is reachable from [`crate::render`] yet.
+//! These are the context types the HTML parser threads through
+//! [`crate::transition`] while analysing text. [`crate::escape`] walks the tree
+//! with them and owns `join`/`nudge` and the escape pass; [`crate::render`]
+//! executes the escaped result. This module holds the context algebra only.
 //!
-//! Intentional P1 deviations, all deferred to the P3 escape pass:
+//! Intentional deviations from Go's `context`:
 //!
 //! * Go's `n parse.Node` field exists only for `{{break}}`/`{{continue}}`.
 //!   Ferrobase does not support those actions, so it is omitted.
@@ -30,7 +31,11 @@
 //! * `err` is an owned [`ContextError`] rather than Go's `*Error`, so equality
 //!   compares the description. Go compares error pointers; transitions only
 //!   produce fresh errors, so the observable difference is nil-vs-error.
-#![allow(dead_code)] // P1 lands before P3 wires these types into the escape pass.
+
+// Ported for parity with Go's `context.go`: `State::Dead` is only ever matched
+// (Ferrobase has no `break`/`continue`) and `is_in_tag` has no production
+// caller, but both keep the enum and predicates directly diffable against Go.
+#![allow(dead_code)]
 
 use std::fmt;
 
@@ -278,8 +283,9 @@ go_stringer!(Attr {
 /// The `ErrorCode`s that a text transition can produce.
 ///
 /// Go's `ErrorCode` has eleven members; the remaining seven are emitted by the
-/// escape pass (P3), which owns the public error variant. Keeping this enum
-/// narrow means P1 cannot silently claim a code it does not produce.
+/// escape pass ([`crate::escape`]), which owns the public error variant.
+/// Keeping this enum narrow means the text transitions cannot silently claim a
+/// code they do not produce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ErrorCode {
     /// Malformed HTML such as a quote inside an attribute name.
@@ -314,7 +320,7 @@ impl fmt::Display for ErrorCode {
 ///
 /// Go's `Error` also carries the template name and source line. Text
 /// transitions always build errors with a nil node and line 0, so only the
-/// code and description are meaningful here. P3 turns this into
+/// code and description are meaningful here. The escape pass turns this into
 /// `TemplateError::Escape` with the node's line.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ContextError {
