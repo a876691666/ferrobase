@@ -1874,8 +1874,65 @@ fn refresh_token_key_on_auth_change(
     }
 }
 
+/// Builds the storage merge base for an internal update from the hydrated
+/// existing/current [`Record`].
+///
+/// `query_one` decodes the stored row through [`Record::from_data`], which is
+/// the single row hydration of the internal update pipeline: the record keeps
+/// the loaded row as both its current values and its original snapshot.
+/// [`update_hook_record`] then applies the submitted patch on top of it, so the
+/// record hooks and the model validate/execute stages all share one model.
+/// This helper is the only storage-map derivation from the row; the returned
+/// object is exactly the API map the pipeline merged the patch into before, so
+/// the auth password/tokenKey merge, the SQL parameters and the response bytes
+/// are unchanged.
+fn update_merge_base(existing: &Record) -> Map<String, Value> {
+    existing.to_api_map()
+}
+
+/// Hydrates the current (existing row + submitted patch) state of an internal
+/// update into the [`Record`] delivered to every update-pipeline hook.
+///
+/// PocketBase's OAuth2 flow updates an existing record with `app.Save(record)`:
+/// the model is the record loaded from the database (which keeps its original
+/// snapshot) with the submitted patch loaded on top. Reusing the already
+/// hydrated existing record here mirrors that and keeps one hydration per
+/// update; the storage write path below still merges and writes
+/// `Map<String, Value>`.
+fn update_hook_record(existing: Record, merged: &Map<String, Value>) -> Option<Record> {
+    let mut record = existing;
+    match record.load(merged.clone()) {
+        Ok(()) => Some(record),
+        Err(error) => {
+            tracing::warn!(%error, "internal record update hook hydration failed");
+            None
+        }
+    }
+}
+
+/// Mirrors one value the internal update pipeline fills into the storage map
+/// after the current-state slot into the already-hydrated hook [`Record`].
+///
+/// The values covered are the rotated `tokenKey` and the hashed password
+/// fields, so the `on_model_update_execute` event carries the values that are
+/// actually written. A field missing from the map is a no-op, so callers can
+/// sync unconditionally.
+fn sync_update_hook_record(record: &mut Option<Record>, data: &Map<String, Value>, field: &str) {
+    let Some((record, value)) = record.as_mut().zip(data.get(field)) else {
+        return;
+    };
+    record.set(field, value.clone());
+}
+
 /// Applies a partial update bypassing the collection CRUD rules and without
 /// file uploads (the OAuth2 flow's record update path).
+///
+/// Go updates the existing record through `app.Save(record)`, so the model and
+/// record update hooks fire here: `on_record_update` → `on_model_update` →
+/// `on_model_validate` → `on_model_update_execute` → `on_model_after_update_success`
+/// (or the matching after-error slots). The event record is the existing row
+/// with the submitted patch applied, hydrated once; the SQL parameters, the
+/// auth password/tokenKey merge and the returned map stay `Map<String, Value>`.
 pub(crate) async fn update_record_internal(
     app: &App,
     collection: &Collection,
@@ -1903,10 +1960,13 @@ pub(crate) async fn update_record_internal(
             ApiError::internal("Something went wrong while processing your request.")
         })?;
 
-    let Some(existing) = existing else {
+    // The row is hydrated exactly once, by `query_one` above. Keep the
+    // resulting record as the authoritative existing/current state for the
+    // rest of the update instead of dropping it after the map conversion.
+    let Some(existing_record) = existing else {
         return Err(ApiError::not_found());
     };
-    let mut existing = existing.to_api_map();
+    let mut existing = update_merge_base(&existing_record);
 
     let existing_email = existing
         .get("email")
@@ -1951,100 +2011,202 @@ pub(crate) async fn update_record_internal(
     merged.insert("id".to_owned(), json!(id));
     populate_autodate_values(collection, &mut merged, false);
 
-    let mut errors = collection
-        .validate_record_values(&merged)
-        .err()
-        .unwrap_or_default();
-    // Go's `TextField.ValidateValue` rejects a primary key change for an
-    // existing record (the submitted `id` reaches the model through
-    // `Record.Load`).
-    if submitted_id
-        .as_deref()
-        .is_some_and(|submitted| submitted != id)
+    // PocketBase's `app.Save` lifecycle for an internal update (the OAuth2 flow
+    // writes the existing record model): the current record carries the
+    // existing row plus the submitted patch and reaches every update hook. The
+    // record slots are Go's Record-proxy counterparts of the model slots, so
+    // Ferrobase fires both as separate events at the same points the HTTP
+    // update path uses. The internal path has no HTTP request (Go's
+    // `app.Save` runs with the default context), hence no actor.
+    let hook_actor = record_hooks::actor_from_auth(None);
+    let hook_context = record_hooks::request_context(None, None);
+    let mut hook_record = update_hook_record(existing_record, &merged);
+    // The error slot reports the current record as it entered the hook
+    // envelope (before the pipeline rotates the token key or hashes passwords),
+    // while the working record stays in sync for the execute stage.
+    let error_record = hook_record.clone();
+    if let Some(record) = hook_record.as_ref()
+        && let Err(error) = record_hooks::trigger_before(
+            app,
+            RecordAction::Update,
+            &collection.name,
+            record.clone(),
+            hook_actor.clone(),
+            hook_context.clone(),
+        )
+        .await
     {
-        errors.insert(
-            0,
-            ferrobase_schema::ValidationError::new(
-                "validation_pk_change",
-                "The record primary key cannot be changed.",
-            )
-            .at("id"),
-        );
+        return Err(error);
     }
-    errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
-    if !errors.is_empty() {
-        return Err(validation_errors(errors, "Failed to update record."));
-    }
-    // Go's `onRecordSaveExecute` rotation applies to internal saves too (the
-    // OAuth2 flow sets random passwords and links provider emails).
-    if collection.collection_type == ferrobase_schema::CollectionType::Auth {
-        let password_changed = !auth_form.password().is_empty();
-        let email_changed =
-            merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
-        if password_changed || email_changed {
-            merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+
+    let updated: Result<Map<String, Value>, ApiError> = async {
+        // PocketBase's `OnModelUpdate` stage for the internal update: after the
+        // record-before slot and before validation.
+        if let Some(record) = hook_record.as_ref() {
+            record_hooks::trigger_model_before(app, RecordAction::Update, record.clone()).await?;
+        }
+        // PocketBase's `OnModelValidate` stage (see the HTTP update path).
+        if let Some(record) = hook_record.clone()
+            && let Err(error) =
+                record_hooks::trigger_model_validate(app, RecordAction::Update, record).await
+        {
+            return Err(error);
+        }
+
+        let mut errors = collection
+            .validate_record_values(&merged)
+            .err()
+            .unwrap_or_default();
+        // Go's `TextField.ValidateValue` rejects a primary key change for an
+        // existing record (the submitted `id` reaches the model through
+        // `Record.Load`).
+        if submitted_id
+            .as_deref()
+            .is_some_and(|submitted| submitted != id)
+        {
+            errors.insert(
+                0,
+                ferrobase_schema::ValidationError::new(
+                    "validation_pk_change",
+                    "The record primary key cannot be changed.",
+                )
+                .at("id"),
+            );
+        }
+        errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
+        if !errors.is_empty() {
+            return Err(validation_errors(errors, "Failed to update record."));
+        }
+        // Go's `onRecordSaveExecute` rotation applies to internal saves too (the
+        // OAuth2 flow sets random passwords and links provider emails).
+        if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+            let password_changed = !auth_form.password().is_empty();
+            let email_changed =
+                merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
+            if password_changed || email_changed {
+                merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+                sync_update_hook_record(&mut hook_record, &merged, "tokenKey");
+            }
+        }
+        hash_password_fields_before_write(
+            collection,
+            &mut merged,
+            &submitted_passwords,
+            "Failed to update record.",
+        )?;
+        for field in &submitted_passwords {
+            sync_update_hook_record(&mut hook_record, &merged, field);
+        }
+
+        // PocketBase's `OnModelUpdateExecute` stage: after validation succeeded
+        // and before the UPDATE SQL.
+        if let Some(record) = hook_record.clone()
+            && let Err(error) =
+                record_hooks::trigger_model_execute(app, RecordAction::Update, record).await
+        {
+            return Err(error);
+        }
+
+        let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
+            merged
+                .get("tokenKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != raw.token_key
+        });
+
+        let statement = update_statement(collection, &merged, id).map_err(|error| {
+            tracing::warn!(%error, "internal record update query build failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        })?;
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        let collection_for_query = Arc::new(collection.clone());
+        let id_for_query = id.to_owned();
+        let otp_collection_id = collection.id.clone();
+        let result = app
+            .db()
+            .with_write_transaction(move |conn| {
+                conn.execute(&sql, params_from_iter(values.iter()))?;
+                if token_key_rotated {
+                    delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+                }
+                query_one_by_id(conn, &collection_for_query, &id_for_query)
+            })
+            .await;
+
+        match result {
+            Ok(Some(mut record)) => {
+                record.insert("collectionId".to_owned(), json!(collection.id));
+                record.insert("collectionName".to_owned(), json!(collection.name));
+                if token_key_rotated {
+                    unset_clients_auth_for_record(app, collection, id);
+                }
+                broadcast_record(
+                    app,
+                    collection,
+                    &record,
+                    ferrobase_realtime::RecordAction::Update,
+                )
+                .await;
+                Ok(record)
+            }
+            Ok(None) => Err(ApiError::not_found()),
+            Err(error) => {
+                tracing::warn!(%error, "internal record update failed");
+                let unique_errors = normalize_unique_constraint_error(&error, collection);
+                if unique_errors.is_empty() {
+                    Err(ApiError::bad_request("Failed to update record."))
+                } else {
+                    Err(validation_errors(unique_errors, "Failed to update record."))
+                }
+            }
         }
     }
-    hash_password_fields_before_write(
-        collection,
-        &mut merged,
-        &submitted_passwords,
-        "Failed to update record.",
-    )?;
+    .await;
 
-    let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
-        merged
-            .get("tokenKey")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            != raw.token_key
-    });
-
-    let statement = update_statement(collection, &merged, id).map_err(|error| {
-        tracing::warn!(%error, "internal record update query build failed");
-        ApiError::internal("Something went wrong while processing your request.")
-    })?;
-    let values = dbx_bind_values(&statement);
-    let sql = statement.sql;
-    let collection_for_query = Arc::new(collection.clone());
-    let id_for_query = id.to_owned();
-    let otp_collection_id = collection.id.clone();
-    let result = app
-        .db()
-        .with_write_transaction(move |conn| {
-            conn.execute(&sql, params_from_iter(values.iter()))?;
-            if token_key_rotated {
-                delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+    match updated {
+        Ok(record) => {
+            // The success slots see the stored row, exactly like the HTTP
+            // update path (this internal path has no expand step).
+            if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
+                record_hooks::trigger_model_success(app, RecordAction::Update, hook_record.clone())
+                    .await;
+                record_hooks::trigger_success(
+                    app,
+                    RecordAction::Update,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                )
+                .await;
             }
-            query_one_by_id(conn, &collection_for_query, &id_for_query)
-        })
-        .await;
-
-    match result {
-        Ok(Some(mut record)) => {
-            record.insert("collectionId".to_owned(), json!(collection.id));
-            record.insert("collectionName".to_owned(), json!(collection.name));
-            if token_key_rotated {
-                unset_clients_auth_for_record(app, collection, id);
-            }
-            broadcast_record(
-                app,
-                collection,
-                &record,
-                ferrobase_realtime::RecordAction::Update,
-            )
-            .await;
             Ok(record)
         }
-        Ok(None) => Err(ApiError::not_found()),
         Err(error) => {
-            tracing::warn!(%error, "internal record update failed");
-            let unique_errors = normalize_unique_constraint_error(&error, collection);
-            if unique_errors.is_empty() {
-                Err(ApiError::bad_request("Failed to update record."))
-            } else {
-                Err(validation_errors(unique_errors, "Failed to update record."))
+            // The error slots keep the current record as it entered the hook
+            // envelope, mirroring the HTTP update path's before-stage record.
+            if let Some(hook_record) = error_record {
+                record_hooks::trigger_model_error(
+                    app,
+                    RecordAction::Update,
+                    hook_record.clone(),
+                    error.message.clone(),
+                )
+                .await;
+                record_hooks::trigger_error(
+                    app,
+                    RecordAction::Update,
+                    &collection.name,
+                    hook_record,
+                    hook_actor,
+                    hook_context,
+                    error.message.clone(),
+                )
+                .await;
             }
+            Err(error)
         }
     }
 }
@@ -16376,5 +16538,434 @@ mod create_hook_record_tests {
         assert_eq!(record.json()["created"], data["created"]);
         assert_eq!(record.get_str("title"), "kept");
         assert_eq!(record.get_i64("score"), 42);
+    }
+}
+
+/// The internal update pipeline's single existing/current hydration point.
+///
+/// `update_record_internal` loads the stored row through `query_one`, which
+/// decodes it with [`Record::from_data`] (the loaded values also become the
+/// record's original snapshot). That record is the authoritative
+/// existing/current state the update hook envelope receives, and
+/// [`update_merge_base`] derives the storage map from it; the auth
+/// password/tokenKey merge, SQL parameters and the response keep working on
+/// that `Map<String, Value>`.
+#[cfg(test)]
+mod update_record_merge_base_tests {
+    use super::*;
+
+    fn collection() -> Collection {
+        let mut collection = Collection::new_base("update_merge_base");
+        collection.add_field(Field::text("title"));
+        collection.add_field(Field::number("score"));
+        collection
+    }
+
+    #[test]
+    fn existing_record_is_hydrated_once_and_reused_as_the_merge_base() {
+        let collection = collection();
+        // The decoded row `query_one` hands to `Record::from_data`.
+        let mut row = Map::new();
+        row.insert("id".to_owned(), json!("updaterec01"));
+        row.insert("title".to_owned(), json!("stored"));
+        row.insert("score".to_owned(), json!(7));
+        // Unknown columns stay available on the record (PocketBase keeps the
+        // `SELECT *` extras), so a partial update still merges over them.
+        row.insert("legacy_column".to_owned(), json!("kept"));
+
+        // One hydration for the whole update pipeline: the row is loaded as
+        // the persisted existing/current record.
+        let record =
+            record_hooks::stored_record(&collection, &row).expect("hydrated existing record");
+        assert_eq!(record.id(), "updaterec01");
+        assert_eq!(record.original_id(), "updaterec01");
+        assert_eq!(record.get_str("title"), "stored");
+        assert_eq!(record.get_i64("score"), 7);
+
+        // The storage merge base is derived from that same record, so the
+        // validation input still sees the equivalent existing values.
+        let mut merged = update_merge_base(&record);
+        let mut expected = Map::new();
+        expected.insert("id".to_owned(), json!("updaterec01"));
+        expected.insert("title".to_owned(), json!("stored"));
+        expected.insert("score".to_owned(), json!(7));
+        expected.insert("legacy_column".to_owned(), json!("kept"));
+        assert_eq!(merged, expected);
+
+        // The pipeline mutates only the derived map (auth restore, patch,
+        // autodates). The existing/current record must not be re-hydrated or
+        // reset by that.
+        merged.insert("title".to_owned(), json!("patched"));
+        merged.insert("score".to_owned(), json!(9));
+        assert_eq!(record.get_str("title"), "stored");
+        assert_eq!(record.get_i64("score"), 7);
+        assert_eq!(record.original_id(), "updaterec01");
+        assert!(
+            record.changed_fields().is_empty(),
+            "deriving/mutating the merge base must not touch the record state"
+        );
+    }
+}
+
+/// The internal update pipeline's PocketBase `app.Save` hook envelope.
+///
+/// The OAuth2 flow updates an existing record with `app.Save`, which fires
+/// `OnModelUpdate` → `OnModelValidate` → `OnModelUpdateExecute` →
+/// `OnModelAfterUpdateSuccess` (or `OnModelAfterUpdateError`). PocketBase's
+/// record hooks are Record proxies of those model events, so Ferrobase fires
+/// both event families at the same points the HTTP update path uses.
+#[cfg(test)]
+mod internal_update_hooks_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Bootstraps a throw-away app in a unique temp directory.
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-update-hooks-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    async fn public_collection(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_base(name);
+        collection.add_field(Field::text("title"));
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save collection");
+        collection
+    }
+
+    fn row(id: &str, title: &str) -> Map<String, Value> {
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!(id));
+        data.insert("title".to_owned(), json!(title));
+        data
+    }
+
+    /// Inserts a row directly (no HTTP and no create hooks).
+    async fn seed_row(app: &App, collection: &Collection, data: Map<String, Value>) {
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("seed row");
+    }
+
+    async fn stored_title(app: &App, collection: &Collection, id: &str) -> String {
+        let collection = collection.clone();
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| query_one_by_id(conn, &collection, &id))
+            .await
+            .expect("load row")
+            .and_then(|row| row.get("title").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn model_title(event: &ferrobase_core::ModelEvent) -> String {
+        event
+            .model
+            .as_record()
+            .map(|record| record.get_str("title"))
+            .unwrap_or_default()
+    }
+
+    fn model_error_title(event: &ferrobase_core::ModelErrorEvent) -> String {
+        event
+            .model
+            .as_record()
+            .map(|record| record.get_str("title"))
+            .unwrap_or_default()
+    }
+
+    fn bind_record_before(app: &mut App, log: &Log) {
+        let log = Arc::clone(log);
+        app.hooks_mut().on_record_update.bind(move |event| {
+            let entry = format!(
+                "record-before:{}:{}",
+                event.record.get_str("title"),
+                event
+                    .record
+                    .original()
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(entry);
+                Ok(())
+            })
+        });
+    }
+
+    fn bind_record_success(app: &mut App, log: &Log) {
+        let log = Arc::clone(log);
+        app.hooks_mut().on_record_update_success.bind(move |event| {
+            let entry = format!("record-success:{}", event.record.get_str("title"));
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(entry);
+                Ok(())
+            })
+        });
+    }
+
+    fn bind_record_error(app: &mut App, log: &Log) {
+        let log = Arc::clone(log);
+        app.hooks_mut().on_record_update_error.bind(move |event| {
+            let entry = format!("record-error:{}", event.record.get_str("title"));
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(entry);
+                Ok(())
+            })
+        });
+    }
+
+    macro_rules! bind_model_phase {
+        ($app:expr, $log:expr, $hook:ident, $phase:expr) => {{
+            let log = Arc::clone(&$log);
+            $app.hooks_mut().$hook.bind(move |event| {
+                let entry = format!("{}:{}", $phase, model_title(event));
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().unwrap().push(entry);
+                    Ok(())
+                })
+            });
+        }};
+    }
+
+    macro_rules! bind_model_error_phase {
+        ($app:expr, $log:expr, $hook:ident, $phase:expr) => {{
+            let log = Arc::clone(&$log);
+            $app.hooks_mut().$hook.bind(move |event| {
+                let entry = format!("{}:{}", $phase, model_error_title(event));
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().unwrap().push(entry);
+                    Ok(())
+                })
+            });
+        }};
+    }
+
+    #[tokio::test]
+    async fn update_hook_envelope_runs_in_pocketbase_save_order() {
+        let mut app = test_app().await;
+        let collection = public_collection(&app, "internal_update_hooks").await;
+        seed_row(&app, &collection, row("updrec000000001", "stored")).await;
+
+        let log: Log = Arc::default();
+        bind_record_before(&mut app, &log);
+        bind_model_phase!(app, log, on_model_update, "model-before");
+        bind_model_phase!(app, log, on_model_validate, "model-validate");
+        bind_model_phase!(app, log, on_model_update_execute, "model-execute");
+        bind_model_phase!(app, log, on_model_after_update_success, "model-success");
+        bind_record_success(&mut app, &log);
+
+        let mut patch = Map::new();
+        patch.insert("title".to_owned(), json!("patched"));
+        let updated = update_record_internal(&app, &collection, "updrec000000001", patch)
+            .await
+            .expect("internal update");
+
+        // The before record is the existing row + patch (original snapshot
+        // kept); the execute/success stages see the values that are written.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "record-before:patched:stored".to_owned(),
+                "model-before:patched".to_owned(),
+                "model-validate:patched".to_owned(),
+                "model-execute:patched".to_owned(),
+                "model-success:patched".to_owned(),
+                "record-success:patched".to_owned(),
+            ]
+        );
+        assert_eq!(updated["title"], json!("patched"));
+        assert_eq!(updated["collectionName"], json!("internal_update_hooks"));
+        assert_eq!(
+            stored_title(&app, &collection, "updrec000000001").await,
+            "patched"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_before_rejection_skips_the_write_and_fires_error_slots() {
+        let mut app = test_app().await;
+        let collection = public_collection(&app, "internal_update_reject").await;
+        seed_row(&app, &collection, row("updrec000000002", "stored")).await;
+
+        let log: Log = Arc::default();
+        app.hooks_mut().on_record_update.bind(|_event| {
+            Box::pin(async { Err(ferrobase_core::Error::Hook("reject".to_owned())) })
+        });
+        bind_model_phase!(app, log, on_model_update, "model-before");
+        bind_model_phase!(app, log, on_model_update_execute, "model-execute");
+        bind_record_error(&mut app, &log);
+
+        let mut patch = Map::new();
+        patch.insert("title".to_owned(), json!("patched"));
+        let error = update_record_internal(&app, &collection, "updrec000000002", patch)
+            .await
+            .expect_err("before hook rejects the update");
+
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.message, record_hooks::GENERIC_INTERNAL_ERROR);
+        // Only the record error slot fires: no model stage and no write.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["record-error:patched".to_owned()]
+        );
+        assert_eq!(
+            stored_title(&app, &collection, "updrec000000002").await,
+            "stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_error_fires_the_after_error_slots_and_skips_the_write() {
+        let mut app = test_app().await;
+        let collection = public_collection(&app, "internal_update_execute_error").await;
+        seed_row(&app, &collection, row("updrec000000003", "stored")).await;
+
+        let log: Log = Arc::default();
+        bind_record_before(&mut app, &log);
+        bind_model_phase!(app, log, on_model_update, "model-before");
+        bind_model_phase!(app, log, on_model_validate, "model-validate");
+        bind_model_phase!(app, log, on_model_update_execute, "model-execute");
+        app.hooks_mut()
+            .on_model_update_execute
+            .bind(|_event| Box::pin(async { Err(ferrobase_core::Error::Hook("boom".to_owned())) }));
+        bind_model_error_phase!(app, log, on_model_after_update_error, "model-error");
+        bind_record_error(&mut app, &log);
+
+        let mut patch = Map::new();
+        patch.insert("title".to_owned(), json!("patched"));
+        let error = update_record_internal(&app, &collection, "updrec000000003", patch)
+            .await
+            .expect_err("execute hook rejects the update");
+
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.message, record_hooks::GENERIC_INTERNAL_ERROR);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "record-before:patched:stored".to_owned(),
+                "model-before:patched".to_owned(),
+                "model-validate:patched".to_owned(),
+                "model-execute:patched".to_owned(),
+                "model-error:patched".to_owned(),
+                "record-error:patched".to_owned(),
+            ]
+        );
+        assert_eq!(
+            stored_title(&app, &collection, "updrec000000003").await,
+            "stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_hook_internal_update_keeps_the_same_result_map() {
+        let app = test_app().await;
+        let collection = public_collection(&app, "internal_update_plain").await;
+        seed_row(&app, &collection, row("updrec000000004", "stored")).await;
+
+        let mut patch = Map::new();
+        patch.insert("title".to_owned(), json!("patched"));
+        let updated = update_record_internal(&app, &collection, "updrec000000004", patch)
+            .await
+            .expect("internal update");
+
+        assert_eq!(updated["id"], json!("updrec000000004"));
+        assert_eq!(updated["title"], json!("patched"));
+        assert_eq!(updated["collectionId"], json!(collection.id));
+        assert_eq!(updated["collectionName"], json!(collection.name));
+        assert_eq!(
+            stored_title(&app, &collection, "updrec000000004").await,
+            "patched"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_update_syncs_the_hashed_password_and_rotated_token_key() {
+        let mut app = test_app().await;
+        let mut collection = Collection::new_auth("internal_update_auth_hooks");
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save auth collection");
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!("authrec00000001"));
+        data.insert("email".to_owned(), json!("user@example.com"));
+        data.insert("password".to_owned(), json!("stored-hash-placeholder"));
+        data.insert("tokenKey".to_owned(), json!("storedtokenkey"));
+        data.insert("verified".to_owned(), json!(false));
+        seed_row(&app, &collection, data).await;
+
+        // The execute stage must carry the values the SQL writes, not the
+        // plaintext/key from the current-state slot.
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let captured = Arc::clone(&seen);
+        app.hooks_mut().on_model_update_execute.bind(move |event| {
+            let record = event.model.as_record();
+            let password = record
+                .map(|record| record.get_str("password"))
+                .unwrap_or_default();
+            let token_key = record
+                .map(|record| record.get_str("tokenKey"))
+                .unwrap_or_default();
+            let captured = Arc::clone(&captured);
+            Box::pin(async move {
+                captured.lock().unwrap().push((password, token_key));
+                Ok(())
+            })
+        });
+
+        let mut patch = Map::new();
+        patch.insert("password".to_owned(), json!("secret12345"));
+        update_record_internal(&app, &collection, "authrec00000001", patch)
+            .await
+            .expect("internal auth update");
+
+        let (password, token_key) = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("execute hook ran");
+        let stored = load_raw_auth_columns(&app, &collection, "authrec00000001")
+            .await
+            .expect("load raw auth columns")
+            .expect("auth row");
+        assert_ne!(password, "secret12345");
+        assert!(password.starts_with("$2"), "password is bcrypt-hashed");
+        assert_eq!(
+            password, stored.password,
+            "execute payload matches the write"
+        );
+        assert_ne!(token_key, "storedtokenkey");
+        assert_eq!(token_key, stored.token_key, "rotated key matches the write");
     }
 }
