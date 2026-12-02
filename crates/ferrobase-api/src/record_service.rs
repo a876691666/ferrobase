@@ -142,6 +142,49 @@ impl<'a> RecordService<'a> {
         self.app
     }
 
+    /// Runs `future` inside one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Every record operation awaited inside the future is routed through the
+    /// same SQLite connection (the database layer's task-local transaction
+    /// scope), so a plugin can create/update/delete several records atomically:
+    ///
+    /// ```ignore
+    /// service
+    ///     .transaction(async {
+    ///         service.save(&mut first, None).await?;
+    ///         service.save(&mut second, None).await
+    ///     })
+    ///     .await?;
+    /// ```
+    ///
+    /// The future is committed only when it returns `Ok`; an `Err` rolls the
+    /// whole scope back and is returned unchanged. Nested record calls reuse the
+    /// surrounding scope instead of starting a second SQLite transaction.
+    pub async fn transaction<T, F>(&self, future: F) -> Result<T, ApiError>
+    where
+        F: std::future::Future<Output = Result<T, ApiError>>,
+    {
+        let scope = self
+            .app
+            .db()
+            .begin_transaction_scope()
+            .await
+            .map_err(|error| ApiError::internal(format!("failed to start transaction: {error}")))?;
+        let result = scope.run(future).await;
+        match result {
+            Ok(value) => {
+                scope
+                    .commit()
+                    .map_err(|error| ApiError::internal(format!("failed to commit transaction: {error}")))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = scope.rollback();
+                Err(error)
+            }
+        }
+    }
+
     /// Loads a record by id, or `None` when the row does not exist.
     ///
     /// This is the Rust equivalent of Go's `FindRecordById`: it performs the

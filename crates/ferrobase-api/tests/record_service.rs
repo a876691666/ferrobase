@@ -624,3 +624,26 @@ async fn update_error_envelope_matches_http() {
         "a rejected update must not persist"
     );
 }
+
+#[tokio::test]
+async fn transaction_rolls_back_all_record_writes_on_error() {
+    let app = test_app().await;
+    let mut title = Field::text("title");
+    title.required = Some(true);
+    let collection = base_collection(&app, "svc_tx", vec![title]).await;
+    let service = app.record_service();
+
+    let mut first = Record::new(Arc::clone(&collection));
+    first.set("title", "kept-only-on-commit");
+    let mut invalid = Record::new(Arc::clone(&collection));
+
+    let error = service
+        .transaction(async {
+            service.save(&mut first, None).await?;
+            service.save(&mut invalid, None).await
+        })
+        .await
+        .expect_err("second save must fail validation");
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(count_rows(&app, "svc_tx").await, 0, "first insert rolled back");
+}
