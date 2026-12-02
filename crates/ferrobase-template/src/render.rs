@@ -6,7 +6,7 @@ use crate::ast::{Command, Expr, Node, Parsed, Pipeline};
 use crate::error::TemplateError;
 use crate::func::FuncMap;
 use crate::registry::TemplateKind;
-use crate::value::{Value, escape_html, escape_js};
+use crate::value::{Value, escape_html, escape_js, format_float_go};
 use crate::{MAX_OUTPUT_BYTES, MAX_RENDER_STEPS, MAX_TEMPLATE_DEPTH};
 
 /// Everything a renderer owns.
@@ -456,7 +456,7 @@ enum HtmlMode {
 /// case-insensitive `url(` function name and keeps just enough state to find
 /// the quote-parenthesis that closes it. Comments, backslash escapes and
 /// whitespace between `url` and `(` are ignored. The only goal is choosing
-/// between [`safe_url`] and [`escape_css`] for action values.
+/// between [`filter_url`] and [`escape_css`] for action values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CssUrlPhase {
     #[default]
@@ -554,15 +554,379 @@ fn is_css_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')
 }
 
+/// JavaScript lexical context at an action position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum JsMode {
+    /// Expression position, outside every literal, comment and regexp.
+    #[default]
+    Value,
+    /// Inside a `'...'` or `"..."` string literal; holds the quote character.
+    Quoted(char),
+    /// Inside a `` `...` `` template literal (but not its `${...}` pieces).
+    TemplateLiteral,
+    /// Inside a `// ...` line comment.
+    LineComment,
+    /// Inside a `/* ... */` block comment.
+    BlockComment,
+    /// Inside a `/.../` regular expression literal.
+    Regexp,
+}
+
+/// Minimal JavaScript context tracker.
+///
+/// It follows only the lexical states that change how an interpolated value
+/// must be escaped — expression position, `'`/`"` strings, template literals
+/// (including their `${...}` interpolations), `//` and `/* */` comments, and
+/// `/.../` regexp literals — plus a one-token lookbehind that decides whether
+/// a `/` starts a regexp literal or is a division operator.
+///
+/// Limits, by design:
+/// - This is not a JavaScript parser. Regexp-vs-division is a heuristic: a `/`
+///   after an identifier, number, string, `)` or `]` is treated as division,
+///   so a regexp literal written in one of those positions (for example
+///   `if (ok) /re/.test(x)`) is not recognized as a regexp and an action inside
+///   it is escaped for value position instead. A `/` after `}`, an operator,
+///   `(`, `[`, `{`, `,`, `;`, `:` or a keyword such as `return` starts a
+///   regexp, which covers the usual `var re = /<action>/` shape.
+/// - Value position is JSON-encoded like Go's `jsValEscaper`: strings are
+///   quoted and escaped, numbers/bools/`null` and nested lists/maps become JSON
+///   values, so a value cannot add statements or close the script element.
+///   Floats are emitted as JS numeric literals, whose formatting can differ
+///   from Go's `encoding/json` for very large or small magnitudes.
+/// - Top-level [`Value::Html`] is still emitted verbatim in every context (the
+///   documented "already safe" contract); a nested `Html` inside a list or map
+///   in value position is JSON-encoded as a string.
+/// - Go's `html/template` rejects some of these contexts; here the action is
+///   neutralized instead. In `//` comments line terminators, `<` and `>` are
+///   escaped; in `/* */` comments `*` and `/` are escaped as well, so the
+///   comment cannot be closed from a value.
+/// - Character references in event-handler attributes (for example `&#10;`)
+///   are not decoded before tracking, so the tracked state can differ from what
+///   the browser runs. Template literals and their `${...}` interpolations are
+///   tracked (including one nested inside another), but the tracker models only
+///   the lexical states above, not JavaScript grammar.
+#[derive(Debug, Default)]
+struct JsState {
+    mode: JsMode,
+    /// A `\` escape is in progress in the current literal or value context.
+    escaped: bool,
+    /// Whether the previous significant token ended an operand, i.e. a `/`
+    /// here divides rather than starting a regexp literal.
+    operand: bool,
+    /// The identifier/number token currently being read in value position.
+    word: String,
+    /// Saw a `$` inside a template literal (possible `${` interpolation).
+    template_dollar: bool,
+    /// Saw a `[` inside a regexp (a `/` there does not close the literal).
+    regexp_class: bool,
+    /// Saw a `*` inside a block comment (possible `*/` close).
+    block_star: bool,
+    /// A `/` was just read in value position and the next character decides
+    /// whether it opened a comment; the mode is already set as if it were a
+    /// regexp (when an operand was expected) or a division operator.
+    slash_pending: bool,
+    /// Brace depth of every open `${...}` interpolation.
+    interpolations: Vec<usize>,
+}
+
+impl JsState {
+    fn advance(&mut self, ch: char) {
+        if self.slash_pending {
+            self.slash_pending = false;
+            if ch == '/' {
+                self.mode = JsMode::LineComment;
+                self.operand = false;
+                return;
+            }
+            if ch == '*' {
+                self.mode = JsMode::BlockComment;
+                self.block_star = false;
+                self.operand = false;
+                return;
+            }
+            // The slash was a division operator or the regexp opener; the mode
+            // already reflects that, so process this character in it.
+        }
+        match self.mode {
+            JsMode::Value => self.advance_value(ch),
+            JsMode::Quoted(quote) => {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == quote {
+                    self.mode = JsMode::Value;
+                    self.operand = true;
+                }
+            }
+            JsMode::TemplateLiteral => self.advance_template(ch),
+            JsMode::LineComment => {
+                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    self.mode = JsMode::Value;
+                    self.operand = false;
+                }
+            }
+            JsMode::BlockComment => {
+                if ch == '*' {
+                    self.block_star = true;
+                } else if ch == '/' && self.block_star {
+                    self.mode = JsMode::Value;
+                    self.operand = false;
+                    self.block_star = false;
+                } else {
+                    self.block_star = false;
+                }
+            }
+            JsMode::Regexp => {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '[' {
+                    self.regexp_class = true;
+                } else if ch == ']' {
+                    self.regexp_class = false;
+                } else if ch == '/' && !self.regexp_class {
+                    self.mode = JsMode::Value;
+                    self.operand = true;
+                }
+            }
+        }
+    }
+
+    fn advance_value(&mut self, ch: char) {
+        if self.escaped {
+            self.escaped = false;
+            return;
+        }
+        if is_js_word_char(ch) {
+            self.word.push(ch);
+            return;
+        }
+        self.finish_word();
+        if ch == '\\' {
+            self.escaped = true;
+            return;
+        }
+        match ch {
+            '\'' | '"' => self.mode = JsMode::Quoted(ch),
+            '`' => {
+                self.mode = JsMode::TemplateLiteral;
+                self.template_dollar = false;
+                self.word.clear();
+            }
+            '/' => {
+                self.slash_pending = true;
+                if self.operand {
+                    // Division operator: an operand comes next.
+                    self.operand = false;
+                } else {
+                    self.mode = JsMode::Regexp;
+                    self.regexp_class = false;
+                    self.escaped = false;
+                }
+            }
+            '{' => {
+                if let Some(depth) = self.interpolations.last_mut() {
+                    *depth += 1;
+                }
+                self.operand = false;
+            }
+            ')' | ']' => self.operand = true,
+            '}' => match self.interpolations.last_mut() {
+                Some(depth) if *depth == 0 => {
+                    self.interpolations.pop();
+                    self.mode = JsMode::TemplateLiteral;
+                    self.template_dollar = false;
+                }
+                Some(depth) => *depth -= 1,
+                // Like Go's `nextJSCtx`, a `}` may precede a regexp so that
+                // `function () { ... } /re/.test(x)` is handled.
+                None => self.operand = false,
+            },
+            _ if ch.is_whitespace() => {}
+            _ => self.operand = false,
+        }
+    }
+
+    fn advance_template(&mut self, ch: char) {
+        if self.escaped {
+            self.escaped = false;
+            return;
+        }
+        match ch {
+            '\\' => self.escaped = true,
+            '`' => {
+                self.mode = JsMode::Value;
+                self.operand = true;
+                self.template_dollar = false;
+            }
+            '$' => self.template_dollar = true,
+            '{' if self.template_dollar => {
+                self.template_dollar = false;
+                self.interpolations.push(0);
+                self.mode = JsMode::Value;
+                self.operand = false;
+                self.word.clear();
+            }
+            _ => self.template_dollar = false,
+        }
+    }
+
+    fn finish_word(&mut self) {
+        if self.word.is_empty() {
+            return;
+        }
+        // Keywords that are followed by an operand: a `/` after them starts a
+        // regexp. Every other identifier ends an operand. This is Go's
+        // `regexpPrecederKeywords` plus `of`/`new`/`yield`/`await`.
+        self.operand = !matches!(
+            self.word.as_str(),
+            "break"
+                | "case"
+                | "continue"
+                | "delete"
+                | "do"
+                | "else"
+                | "finally"
+                | "in"
+                | "instanceof"
+                | "return"
+                | "throw"
+                | "try"
+                | "typeof"
+                | "void"
+                | "of"
+                | "new"
+                | "yield"
+                | "await"
+        );
+        self.word.clear();
+    }
+}
+
+fn is_js_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
+}
+
+/// Escapes a value for the JavaScript context [`JsMode`] describes.
+///
+/// All contexts start from [`escape_js`], which already escapes quotes,
+/// backslashes, control characters, line/paragraph separators and the
+/// HTML-sensitive characters (`<`, `>`, `&`, `=`, `"`, `'`). The
+/// context-specific pass then neutralizes the delimiter that [`escape_js`]
+/// leaves alone (`$`/backtick, `*`/`/`, or `/`).
+fn escape_js_for(mode: JsMode, text: &str) -> String {
+    let escaped = escape_js(text);
+    match mode {
+        // Value position is handled by [`js_value_escaper`]; this arm keeps
+        // the match exhaustive for callers that only have the text.
+        JsMode::Value => escaped,
+        JsMode::Quoted(_) | JsMode::LineComment => escaped,
+        JsMode::TemplateLiteral => escaped.replace('`', "\\u0060").replace('$', "\\u0024"),
+        JsMode::BlockComment => escaped.replace('*', "\\u002A").replace('/', "\\u002F"),
+        JsMode::Regexp => escaped.replace('/', "\\/"),
+    }
+}
+
+/// JSON-encodes a value for JavaScript value position, following Go's
+/// `jsValEscaper`.
+///
+/// Strings become quoted JSON strings, numbers/bools/`null` become literals,
+/// and lists/maps become JSON arrays/objects. `<`, `>`, `&`, U+2028 and U+2029
+/// are escaped so the result stays safe inside a `<script>` element, and the
+/// result is padded with spaces when it starts or ends with an identifier
+/// character so it cannot merge with adjacent source (`42` cannot become
+/// `foo42`). Unlike Go's escaper this does not quote [`Value::Html`] at the
+/// top level (that stays verbatim, as documented on [`Value`]); a nested
+/// `Html` value inside a list or map is encoded as a JSON string.
+fn js_value_escaper(value: &Value) -> String {
+    let mut out = String::new();
+    encode_json(value, &mut out);
+    let first = out.chars().next();
+    let last = out.chars().next_back();
+    if first.is_some_and(is_js_ident_part) || last.is_some_and(is_js_ident_part) {
+        format!(" {out} ")
+    } else {
+        out
+    }
+}
+
+fn is_js_ident_part(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '$' | '_')
+}
+
+fn encode_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Int(number) => out.push_str(&number.to_string()),
+        Value::Float(number) if number.is_finite() => out.push_str(&format_float_go(*number)),
+        // Go's `jsValEscaper` degrades non-finite floats to `null`.
+        Value::Float(_) => out.push_str("null"),
+        Value::Str(text) | Value::Html(text) => encode_json_string(text, out),
+        Value::List(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                encode_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Map(map) => {
+            out.push('{');
+            for (index, (key, item)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                encode_json_string(key, out);
+                out.push(':');
+                encode_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn encode_json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
 /// Minimal HTML context tracker for `html/template`-style escaping.
 ///
 /// It recognizes text, tag names, attribute values, comments, raw
-/// `<script>`/`<style>` bodies and (minimally) CSS `url(...)` values. It is
-/// deliberately not Go's full contextual analyzer (no CSS/JS parser); it
-/// selects the appropriate escaper for the current syntactic position,
-/// rejects non-navigational URL schemes and CSS-escapes values in
-/// `<style>`/`style`, except inside `url(...)` where values use the URL
-/// escaper.
+/// `<script>`/`<style>` bodies, (minimally) CSS `url(...)` values and
+/// comma-separated `srcset` candidates. Inside `<script>` bodies and `on*`
+/// event attributes it also tracks the JavaScript lexical context (see
+/// [`JsState`]) and picks the matching escaper. It is deliberately not Go's
+/// full contextual analyzer (no HTML/CSS/JS parser); it selects the appropriate
+/// escaper for the current syntactic position, rejects non-navigational URL
+/// schemes, CSS-escapes values in `<style>`/`style` (except inside `url(...)`,
+/// which uses the URL filter), URL-filters each `srcset` candidate, and uses
+/// no-space escaping in unquoted attribute values. See [`JsState`] for the
+/// JavaScript limits.
 #[derive(Debug, Default)]
 struct HtmlState {
     mode: HtmlMode,
@@ -573,6 +937,7 @@ struct HtmlState {
     comment_dashes: u8,
     closing: String,
     css_url: CssUrlState,
+    js: JsState,
 }
 
 impl HtmlState {
@@ -596,7 +961,13 @@ impl HtmlState {
             }
             HtmlMode::Tag => self.advance_tag(ch),
             HtmlMode::AttrValue => self.advance_attr(ch),
-            HtmlMode::Script => self.advance_raw(ch, HtmlMode::Script, "script"),
+            HtmlMode::Script => {
+                self.js.advance(ch);
+                self.advance_raw(ch, HtmlMode::Script, "script");
+                if self.mode != HtmlMode::Script {
+                    self.js = JsState::default();
+                }
+            }
             HtmlMode::Style => {
                 self.css_url.push(ch);
                 self.advance_raw(ch, HtmlMode::Style, "style");
@@ -638,10 +1009,12 @@ impl HtmlState {
             '=' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = None;
+                self.js = JsState::default();
             }
             '"' | '\'' => {
                 self.mode = HtmlMode::AttrValue;
                 self.quote = Some(ch);
+                self.js = JsState::default();
             }
             _ if ch.is_whitespace() => self.attr.clear(),
             '/' => {}
@@ -656,8 +1029,11 @@ impl HtmlState {
                 self.quote = None;
                 self.attr.clear();
                 self.css_url = CssUrlState::default();
+                self.js = JsState::default();
             } else if self.attr == "style" {
                 self.css_url.push(ch);
+            } else if self.is_event_attribute() {
+                self.js.advance(ch);
             }
         } else if ch == '"' || ch == '\'' {
             if self.attr == "style" {
@@ -670,8 +1046,11 @@ impl HtmlState {
             self.mode = HtmlMode::Tag;
             self.attr.clear();
             self.css_url = CssUrlState::default();
+            self.js = JsState::default();
         } else if self.attr == "style" {
             self.css_url.push(ch);
+        } else if self.is_event_attribute() {
+            self.js.advance(ch);
         }
     }
 
@@ -707,6 +1086,7 @@ impl HtmlState {
         self.in_tag_name = false;
         self.closing.clear();
         self.css_url = CssUrlState::default();
+        self.js = JsState::default();
     }
 
     /// True when an action value lands in a CSS `url(...)` argument.
@@ -716,19 +1096,22 @@ impl HtmlState {
                 || (self.mode == HtmlMode::AttrValue && self.attr == "style"))
     }
 
+    /// True when an action value lands in a `<script>` body or an `on*`
+    /// event-handler attribute, i.e. where [`JsState`] applies.
+    fn in_javascript(&self) -> bool {
+        self.mode == HtmlMode::Script
+            || (self.mode == HtmlMode::AttrValue && self.is_event_attribute())
+    }
+
     fn is_url_attribute(&self) -> bool {
         matches!(
             self.attr.as_str(),
-            "href"
-                | "src"
-                | "action"
-                | "formaction"
-                | "poster"
-                | "cite"
-                | "background"
-                | "data"
-                | "srcset"
+            "href" | "src" | "action" | "formaction" | "poster" | "cite" | "background" | "data"
         )
+    }
+
+    fn is_srcset_attribute(&self) -> bool {
+        self.attr == "srcset"
     }
 
     fn is_event_attribute(&self) -> bool {
@@ -740,22 +1123,63 @@ fn html_action_text(state: &HtmlState, text: &str, value: &Value) -> String {
     if matches!(value, Value::Html(_)) {
         return text.to_owned();
     }
+    let unquoted = state.mode == HtmlMode::AttrValue && state.quote.is_none();
     if state.in_css_url() {
-        return safe_url(text);
+        let filtered = filter_url(text);
+        return if unquoted {
+            escape_html_nospace(&filtered)
+        } else {
+            escape_html(&filtered)
+        };
+    }
+    if state.in_javascript() {
+        let escaped = if state.js.mode == JsMode::Value {
+            js_value_escaper(value)
+        } else {
+            escape_js_for(state.js.mode, text)
+        };
+        return if unquoted {
+            escape_html_nospace(&escaped)
+        } else {
+            escaped
+        };
     }
     match state.mode {
-        HtmlMode::Script => escape_js(text),
         HtmlMode::Style => escape_css(text),
-        HtmlMode::AttrValue if state.is_event_attribute() => escape_js(text),
-        HtmlMode::AttrValue if state.is_url_attribute() => safe_url(text),
-        HtmlMode::AttrValue if state.attr == "style" => escape_css(text),
+        HtmlMode::AttrValue if state.is_srcset_attribute() => {
+            let candidates = filter_srcset(text);
+            if unquoted {
+                escape_html_nospace(&candidates)
+            } else {
+                escape_html(&candidates)
+            }
+        }
+        HtmlMode::AttrValue if state.is_url_attribute() => {
+            let filtered = filter_url(text);
+            if unquoted {
+                escape_html_nospace(&filtered)
+            } else {
+                escape_html(&filtered)
+            }
+        }
+        HtmlMode::AttrValue if state.attr == "style" => {
+            let escaped = escape_css(text);
+            if unquoted {
+                escape_html_nospace(&escaped)
+            } else {
+                escaped
+            }
+        }
+        HtmlMode::AttrValue if unquoted => escape_html_nospace(text),
         _ => escape_html(text),
     }
 }
 
-/// Rejects script/data URLs (Go's `#ZgotmplZ` placeholder) and HTML-escapes
-/// the rest. Relative URLs and the common navigational schemes are allowed.
-fn safe_url(text: &str) -> String {
+/// Filters a URL, rejecting the schemes Go's `urlFilter` rejects (everything
+/// but `http`, `https` and `mailto`, plus this crate's `tel`/`ftp`) with the
+/// `#ZgotmplZ` placeholder. Relative URLs pass. The caller still HTML-escapes
+/// the result for its attribute context.
+fn filter_url(text: &str) -> String {
     let compact: String = text
         .chars()
         .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
@@ -773,7 +1197,141 @@ fn safe_url(text: &str) -> String {
     {
         return "#ZgotmplZ".to_owned();
     }
-    escape_html(text)
+    text.to_owned()
+}
+
+/// Filters a `srcset` attribute value candidate by candidate, following Go's
+/// `srcsetFilterAndEscaper`.
+///
+/// A `srcset` value is a comma-separated list of `url descriptor` candidates.
+/// Each candidate's URL is URL-filtered and normalized (percent-encoded) while
+/// its descriptor is kept when it only contains HTML whitespace and ASCII
+/// alphanumerics; otherwise the whole candidate becomes `#ZgotmplZ`. The
+/// caller still HTML-escapes the result for its attribute context.
+fn filter_srcset(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for index in 0..=bytes.len() {
+        if index == bytes.len() || bytes[index] == b',' {
+            filter_srcset_candidate(text, start, index, &mut out);
+            if index < bytes.len() {
+                out.push(',');
+            }
+            start = index + 1;
+        }
+    }
+    out
+}
+
+fn filter_srcset_candidate(text: &str, left: usize, right: usize, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut start = left;
+    while start < right && is_html_space(bytes[start]) {
+        start += 1;
+    }
+    let mut end = right;
+    for (index, byte) in bytes.iter().enumerate().take(right).skip(start) {
+        if is_html_space(*byte) {
+            end = index;
+            break;
+        }
+    }
+    let url = &text[start..end];
+    let metadata_ok = bytes[end..right]
+        .iter()
+        .all(|byte| is_html_space_or_ascii_alnum(*byte));
+    if is_safe_url(url) && metadata_ok {
+        out.push_str(&text[left..start]);
+        push_normalized_url(url, out);
+        out.push_str(&text[end..right]);
+    } else {
+        out.push_str("#ZgotmplZ");
+    }
+}
+
+/// Percent-encodes a URL like the `norm` mode of Go's `processURLOnto`.
+fn push_normalized_url(url: &str, out: &mut String) {
+    let bytes = url.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        let byte = *byte;
+        let keep = match byte {
+            b'!' | b'#' | b'$' | b'&' | b'*' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?'
+            | b'@' | b'[' | b']' => true,
+            b'-' | b'.' | b'_' | b'~' => true,
+            b'%' => {
+                index + 2 < bytes.len()
+                    && bytes[index + 1].is_ascii_hexdigit()
+                    && bytes[index + 2].is_ascii_hexdigit()
+            }
+            _ => byte.is_ascii_alphanumeric(),
+        };
+        if keep {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
+        }
+    }
+}
+
+fn is_safe_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return true;
+    };
+    if scheme.contains('/') {
+        return true;
+    }
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "mailto" | "tel" | "ftp"
+    )
+}
+
+fn is_html_space(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+fn is_html_space_or_ascii_alnum(byte: u8) -> bool {
+    is_html_space(byte) || byte.is_ascii_alphanumeric()
+}
+
+/// Escapes a value for an unquoted attribute value, following Go's
+/// `htmlNospaceEscaper`.
+///
+/// Every character that can terminate an unquoted value (`>`, whitespace) or
+/// start another attribute (`=`, quotes, backtick) is emitted as an entity, as
+/// are the other HTML specials and `+`; an empty value becomes `ZgotmplZ`.
+/// This keeps `class={{.V}}` from splitting into extra attributes when the
+/// value contains whitespace.
+fn escape_html_nospace(value: &str) -> String {
+    if value.is_empty() {
+        return "ZgotmplZ".to_owned();
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\0' => escaped.push_str("&#xfffd;"),
+            '\t' => escaped.push_str("&#9;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\u{b}' => escaped.push_str("&#11;"),
+            '\u{c}' => escaped.push_str("&#12;"),
+            '\r' => escaped.push_str("&#13;"),
+            ' ' => escaped.push_str("&#32;"),
+            '"' => escaped.push_str("&#34;"),
+            '&' => escaped.push_str("&amp;"),
+            '\'' => escaped.push_str("&#39;"),
+            '+' => escaped.push_str("&#43;"),
+            '<' => escaped.push_str("&lt;"),
+            '=' => escaped.push_str("&#61;"),
+            '>' => escaped.push_str("&gt;"),
+            '`' => escaped.push_str("&#96;"),
+            ch if matches!(ch as u32, 0xfdd0..=0xfdef | 0xfff0..=0xffff) => {
+                escaped.push_str(&format!("&#x{:x};", ch as u32));
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 /// Minimal CSS value escaping for `<style>` bodies and `style` attributes.
@@ -781,7 +1339,7 @@ fn safe_url(text: &str) -> String {
 /// Alphanumerics, spaces, tabs, `-`, `_`, `.`, `#` and `%` pass through; every
 /// other character is emitted as a CSS hex escape (`\XX `). This is not a CSS
 /// parser, but it prevents breaking out of the declaration into markup.
-/// Values inside a `url(...)` argument use [`safe_url`] instead; see
+/// Values inside a `url(...)` argument use [`filter_url`] instead; see
 /// [`CssUrlState`].
 fn escape_css(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

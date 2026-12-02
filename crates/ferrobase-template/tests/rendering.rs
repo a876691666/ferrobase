@@ -696,3 +696,293 @@ fn html_kind_css_action_outside_url_still_uses_css_escaping() {
         r"<style>.x{color:red\3b \7d }</style>"
     );
 }
+
+/// Renders an HTML-kind template with a single `V` value.
+fn render_html(source: &str, value: &str) -> String {
+    let registry = TemplateRegistry::new();
+    registry
+        .load_string_with_kind(source, TemplateKind::Html)
+        .render(&map(&[("V", Value::Str(value.into()))]))
+        .unwrap()
+}
+
+#[test]
+fn html_kind_js_quoted_strings_cannot_break_out() {
+    // Double-quoted JS string: the value's own quote is escaped, so neither the
+    // string nor the script element can be terminated.
+    assert_eq!(
+        render_html(
+            r#"<script>var s = "{{.V}}";</script>"#,
+            r#""; alert(1); //"#
+        ),
+        r#"<script>var s = "\"; alert(1); //";</script>"#
+    );
+    assert_eq!(
+        render_html(r#"<script>var s = "{{.V}}";</script>"#, "</script><b>"),
+        r#"<script>var s = "\u003C/script\u003E\u003Cb\u003E";</script>"#
+    );
+
+    // Single-quoted JS string.
+    assert_eq!(
+        render_html("<script>var s = '{{.V}}';</script>", "'; alert(1); //"),
+        r"<script>var s = '\'; alert(1); //';</script>"
+    );
+
+    // Event-handler attributes get the same JavaScript string handling.
+    assert_eq!(
+        render_html(
+            "<button onclick=\"var s = '{{.V}}'; go(s)\">x</button>",
+            "';alert(1);//"
+        ),
+        r#"<button onclick="var s = '\';alert(1);//'; go(s)">x</button>"#
+    );
+}
+
+#[test]
+fn html_kind_js_template_literal_cannot_break_out() {
+    let rendered = render_html(
+        "<script>var s = `{{.V}}`;</script>",
+        "`; alert(1); ${alert(2)}",
+    );
+    assert_eq!(
+        rendered,
+        r"<script>var s = `\u0060; alert(1); \u0024{alert(2)}`;</script>"
+    );
+    assert!(!rendered.contains("`; alert(1);"), "{rendered}");
+    assert!(!rendered.contains("${alert(2)}"), "{rendered}");
+
+    // The script element cannot be closed either.
+    assert_eq!(
+        render_html("<script>var s = `{{.V}}`;</script>", "</script><b>"),
+        r"<script>var s = `\u003C/script\u003E\u003Cb\u003E`;</script>"
+    );
+
+    // A `${...}` interpolation puts the action back in value position.
+    assert_eq!(
+        render_html("<script>var s = `${ {{.V}} }`;</script>", "</script><b>"),
+        r#"<script>var s = `${ "\u003c/script\u003e\u003cb\u003e" }`;</script>"#
+    );
+}
+
+#[test]
+fn html_kind_js_line_comment_cannot_break_out() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        "<script>// note: {{.V}}\nvar t = \"{{.W}}\";</script>",
+        TemplateKind::Html,
+    );
+    let rendered = renderer
+        .render(&map(&[
+            ("V", Value::Str("x\nalert(1)".into())),
+            ("W", Value::Str("\";alert(2);//".into())),
+        ]))
+        .unwrap();
+    assert_eq!(
+        rendered,
+        "<script>// note: x\\u000Aalert(1)\nvar t = \"\\\";alert(2);//\";</script>"
+    );
+
+    // A value containing a line terminator must not end the comment, and a
+    // value containing `</script>` must not end the raw text element.
+    assert_eq!(
+        render_html(
+            "<script>// {{.V}}\nvar ok = 1;</script>",
+            "</script><b>\nalert(1)"
+        ),
+        "<script>// \\u003C/script\\u003E\\u003Cb\\u003E\\u000Aalert(1)\nvar ok = 1;</script>"
+    );
+}
+
+#[test]
+fn html_kind_js_block_comment_cannot_break_out() {
+    let rendered = render_html(
+        "<script>/* {{.V}} */ var x = 1;</script>",
+        "*/ alert(1); /*",
+    );
+    assert_eq!(
+        rendered,
+        r"<script>/* \u002A\u002F alert(1); \u002F\u002A */ var x = 1;</script>"
+    );
+    assert!(!rendered.contains("*/ alert(1)"), "{rendered}");
+}
+
+#[test]
+fn html_kind_js_regexp_cannot_break_out() {
+    assert_eq!(
+        render_html(
+            "<script>var re = /{{.V}}/g; var d = a / 2;</script>",
+            "x/; alert(1); //"
+        ),
+        r"<script>var re = /x\/; alert(1); \/\//g; var d = a / 2;</script>"
+    );
+    // `</script>` is neutralized in regexp context as well.
+    assert_eq!(
+        render_html("<script>var re = /{{.V}}/;</script>", "</script>"),
+        r"<script>var re = /\u003C\/script\u003E/;</script>"
+    );
+}
+
+#[test]
+fn html_kind_js_value_context_json_encodes() {
+    // Strings are JSON-quoted, so a value cannot add statements.
+    assert_eq!(
+        render_html("<script>var v = {{.V}};</script>", "1;alert(1)"),
+        r#"<script>var v = "1;alert(1)";</script>"#
+    );
+    // `</script>` is escaped so the raw text element stays intact.
+    assert_eq!(
+        render_html("<script>var v = {{.V}};</script>", "</script><b>"),
+        r#"<script>var v = "\u003c/script\u003e\u003cb\u003e";</script>"#
+    );
+
+    let registry = TemplateRegistry::new();
+    let renderer =
+        registry.load_string_with_kind("<script>var v = {{.V}};</script>", TemplateKind::Html);
+    // Go's jsValEscaper pads JSON scalars that begin or end with an
+    // identifier character so they cannot merge with adjacent source.
+    assert_eq!(
+        renderer.render(&map(&[("V", Value::Int(42))])).unwrap(),
+        "<script>var v =  42 ;</script>"
+    );
+    assert_eq!(
+        renderer.render(&map(&[("V", Value::Bool(true))])).unwrap(),
+        "<script>var v =  true ;</script>"
+    );
+    assert_eq!(
+        renderer.render(&map(&[("V", Value::Null)])).unwrap(),
+        "<script>var v =  null ;</script>"
+    );
+    // Containers become JSON arrays/objects.
+    assert_eq!(
+        renderer
+            .render(&map(&[(
+                "V",
+                Value::List(vec![Value::Str("x".into()), Value::Int(1)])
+            )]))
+            .unwrap(),
+        r#"<script>var v = ["x",1];</script>"#
+    );
+    assert_eq!(
+        renderer
+            .render(&map(&[(
+                "V",
+                Value::Map(BTreeMap::from([("a".to_owned(), Value::Int(1))]))
+            )]))
+            .unwrap(),
+        r#"<script>var v = {"a":1};</script>"#
+    );
+}
+
+#[test]
+fn html_kind_js_state_resets_after_script_and_stays_outside_strings() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(
+        "<script>var s = \"{{.A}}\";</script><p>{{.B}}</p>",
+        TemplateKind::Html,
+    );
+    let rendered = renderer
+        .render(&map(&[
+            ("A", Value::Str("\";alert(1);//".into())),
+            ("B", Value::Str("<b>".into())),
+        ]))
+        .unwrap();
+    assert_eq!(
+        rendered,
+        "<script>var s = \"\\\";alert(1);//\";</script><p>&lt;b&gt;</p>"
+    );
+
+    // Two script elements: the second starts in value position again.
+    assert_eq!(
+        render_html(
+            "<script>var a = '{{.V}}';</script><script>var b = {{.V}};</script>",
+            "</script>"
+        ),
+        "<script>var a = '\\u003C/script\\u003E';</script><script>var b = \"\\u003c/script\\u003e\";</script>"
+    );
+}
+
+#[test]
+fn html_kind_unquoted_attribute_values_use_no_space_escaping() {
+    // Go vector: a space must not split the value into a new attribute.
+    assert_eq!(
+        render_html("<div class={{.V}}>x</div>", "a b"),
+        "<div class=a&#32;b>x</div>"
+    );
+
+    let rendered = render_html("<div class={{.V}}>x</div>", "x onmouseover=alert(1)");
+    assert_eq!(
+        rendered,
+        "<div class=x&#32;onmouseover&#61;alert(1)>x</div>"
+    );
+    assert!(!rendered.contains(" onmouseover="), "{rendered}");
+
+    // Quotes, backtick, angle brackets and the remaining HTML specials.
+    assert_eq!(
+        render_html("<div class={{.V}}>x</div>", "\"'`<>&+"),
+        "<div class=&#34;&#39;&#96;&lt;&gt;&amp;&#43;>x</div>"
+    );
+    // Go's htmlNospaceEscaper defangs an empty value.
+    assert_eq!(
+        render_html("<div class={{.V}}>x</div>", ""),
+        "<div class=ZgotmplZ>x</div>"
+    );
+
+    // URL and JavaScript contexts still finish with the no-space escaper.
+    assert_eq!(
+        render_html("<a href={{.V}}>x</a>", "javascript:alert(1)"),
+        "<a href=#ZgotmplZ>x</a>"
+    );
+    assert_eq!(
+        render_html("<button onclick={{.V}}>", "1;alert(1)"),
+        "<button onclick=&#34;1;alert(1)&#34;>"
+    );
+}
+
+#[test]
+fn html_kind_srcset_filters_each_candidate() {
+    let registry = TemplateRegistry::new();
+    let renderer = registry.load_string_with_kind(r#"<img srcset="{{.V}}">"#, TemplateKind::Html);
+    // Each comma-separated candidate is filtered on its own: safe candidates
+    // are kept (with their whitespace and descriptor), unsafe ones become
+    // `#ZgotmplZ` instead of poisoning the whole attribute.
+    assert_eq!(
+        renderer
+            .render(&map(&[(
+                "V",
+                Value::Str("x.png 1x,javascript:alert(1) 2x".into())
+            )]))
+            .unwrap(),
+        r#"<img srcset="x.png 1x,#ZgotmplZ">"#
+    );
+    assert_eq!(
+        renderer
+            .render(&map(&[(
+                "V",
+                Value::Str("https://example.com/a.png 1x, https://example.com/b.png 2x".into())
+            )]))
+            .unwrap(),
+        r#"<img srcset="https://example.com/a.png 1x, https://example.com/b.png 2x">"#
+    );
+    // Unsafe candidates are filtered independently, safe ones are kept.
+    assert_eq!(
+        renderer
+            .render(&map(&[(
+                "V",
+                Value::Str("x.png 1x,javascript:alert(1) 2x,https://example.com/c.png 3x".into())
+            )]))
+            .unwrap(),
+        r#"<img srcset="x.png 1x,#ZgotmplZ,https://example.com/c.png 3x">"#
+    );
+
+    // An unquoted srcset still gets no-space escaping after filtering.
+    let unquoted = registry.load_string_with_kind("<img srcset={{.V}}>", TemplateKind::Html);
+    assert_eq!(
+        unquoted
+            .render(&map(&[(
+                "V",
+                Value::Str("x.png 1x,javascript:alert(1) 2x".into())
+            )]))
+            .unwrap(),
+        "<img srcset=x.png&#32;1x,#ZgotmplZ>"
+    );
+}
